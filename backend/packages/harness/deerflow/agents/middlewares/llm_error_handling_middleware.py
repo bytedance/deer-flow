@@ -58,6 +58,34 @@ _AUTH_PATTERNS = (
     "无权",
     "未授权",
 )
+# Context-window / prompt-too-long. NON-retriable. Pattern text adapted from the
+# OpenHands SDK classifier (llm/exceptions/classifier.py LONG_PROMPT_PATTERNS);
+# the SDK's litellm exception-type checks are replaced with class-name checks so
+# no litellm import is needed. Some providers wrap a context-window error as a
+# 500/InternalServerError, so this must be classified BEFORE the transient branch.
+_CONTEXT_WINDOW_PATTERNS = (
+    "contextwindowexceedederror",
+    "context window",
+    "context length",
+    "prompt is too long",
+    "input length and `max_tokens` exceed context limit",
+    "please reduce the length",
+    "exceeds the available context size",
+    "maximum context length",
+    "exceeds the context window",
+    "reduce the length of the messages",
+)
+_CONTEXT_WINDOW_EXC_NAMES = {"ContextWindowExceededError", "LLMContextWindowExceedError"}
+
+# Content-safety / policy rejection. NON-retriable; deterministic — retrying an
+# identical request will be rejected identically.
+_CONTENT_POLICY_PATTERNS = (
+    "content_policy",
+    "content filtering policy",
+    "output blocked by content filtering",
+    "content policy violation",
+)
+_CONTENT_POLICY_EXC_NAMES = {"ContentPolicyViolationError"}
 
 
 class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
@@ -79,6 +107,18 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return False, "auth"
 
         exc_name = exc.__class__.__name__
+
+        # Context-window / prompt-too-long: NON-retriable. MUST precede the
+        # transient InternalServerError branch — providers wrap context-window
+        # errors as 500/InternalServerError, which would otherwise be retried 3x
+        # for nothing (the input is identical each attempt).
+        if exc_name in _CONTEXT_WINDOW_EXC_NAMES or _matches_any(lowered, _CONTEXT_WINDOW_PATTERNS):
+            return False, "context_window"
+
+        # Content-policy / safety-filter rejection: NON-retriable; deterministic.
+        if exc_name in _CONTENT_POLICY_EXC_NAMES or _matches_any(lowered, _CONTENT_POLICY_PATTERNS):
+            return False, "content_policy"
+
         if exc_name in {
             "APITimeoutError",
             "APIConnectionError",
@@ -110,6 +150,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return "The configured LLM provider rejected the request because the account is out of quota, billing is unavailable, or usage is restricted. Please fix the provider account and try again."
         if reason == "auth":
             return "The configured LLM provider rejected the request because authentication or access is invalid. Please check the provider credentials and try again."
+        if reason == "context_window":
+            return "The request exceeded the model's context window (the conversation or inputs are too long). Please shorten the conversation or start a new one."
+        if reason == "content_policy":
+            return "The LLM provider rejected the request under its content-safety policy. Please rephrase the request and try again."
         if reason in {"busy", "transient"}:
             return "The configured LLM provider is temporarily unavailable after multiple retries. Please wait a moment and continue the conversation."
         return f"LLM request failed: {detail}"

@@ -13,6 +13,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from deerflow.agents.middlewares._shell_normalize import normalize_for_audit
 from deerflow.agents.thread_state import ThreadState
 
 logger = logging.getLogger(__name__)
@@ -160,16 +161,19 @@ def _classify_single_command(command: str) -> str:
     return "pass"
 
 
-def _classify_command(command: str) -> str:
-    """Return 'block', 'warn', or 'pass'.
+_VERDICT_RANK = {"pass": 0, "warn": 1, "block": 2}
+
+
+def _classify_scan(command: str) -> str:
+    """Scan one command string and return 'block', 'warn', or 'pass'.
 
     Strategy:
-    1. First scan the *whole* raw command against high-risk patterns. This
-       catches structural attacks like ``while true; do bash & done`` or
-       ``:(){ :|:& };:`` that span multiple shell statements — splitting them
-       on ``;`` would destroy the pattern context.
-    2. Then split compound commands (e.g. ``cmd1 && cmd2 ; cmd3``) and
-       classify each sub-command independently. The most severe verdict wins.
+    1. First scan the *whole* command against high-risk patterns. This catches
+       structural attacks like ``while true; do bash & done`` or ``:(){ :|:& };:``
+       that span multiple shell statements — splitting them on ``;`` would destroy
+       the pattern context.
+    2. Then split compound commands (e.g. ``cmd1 && cmd2 ; cmd3``) and classify
+       each sub-command independently. The most severe verdict wins.
     """
     # Pass 1: whole-command high-risk scan (catches multi-statement patterns)
     normalized = " ".join(command.split())
@@ -187,6 +191,31 @@ def _classify_command(command: str) -> str:
         if verdict == "warn":
             worst = "warn"
     return worst
+
+
+def _classify_command(command: str) -> str:
+    """Return 'block', 'warn', or 'pass' — the worst verdict of the RAW command
+    and its de-obfuscated form.
+
+    The command is scanned twice: once as-is, and once after de-obfuscation
+    (invisible-char strip + NFKC fold) so encoding evasions — zero-width chars
+    inside ``rm``, fullwidth ``ｒｍ -rf /``, a fullwidth ``；`` separator — match the
+    same patterns as their plain form. Taking the WORST of the two keeps
+    normalization monotonic: it can only ESCALATE a verdict (catch an obfuscated
+    attack), never DE-escalate one. This matters because ``normalize_for_audit``
+    deletes control chars (VT/FF/NEL) that Python's ``\\s`` treats as separators
+    but bash does not; scanning the raw string too guarantees such a command can
+    never drop below the block it earns un-normalized.
+
+    Classification only — the executed command bytes are never changed: the handler
+    runs the raw command from ``request.tool_call`` and the audit log records the
+    raw command.
+    """
+    raw_verdict = _classify_scan(command)
+    if raw_verdict == "block":
+        return "block"  # raw is already worst-case; normalization cannot exceed it
+    norm_verdict = _classify_scan(normalize_for_audit(command))
+    return norm_verdict if _VERDICT_RANK[norm_verdict] > _VERDICT_RANK[raw_verdict] else raw_verdict
 
 
 # ---------------------------------------------------------------------------

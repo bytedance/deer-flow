@@ -14,6 +14,7 @@ from deerflow.utils.redaction import (
     install_redaction,
     redact_api_key_literals,
     redact_text_secrets,
+    redact_url_credentials,
     redact_url_params,
 )
 
@@ -226,6 +227,95 @@ def test_install_redaction_attaches_uvicorn_access_logger():
         assert count == 1  # logger-level attach, timing-independent, no double-add
     finally:
         access.filters = [f for f in access.filters if not isinstance(f, SensitiveDataFilter) or f in had]
+
+
+# --- redact_api_key_literals: SDK-adopted provider prefixes -------------------
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "sk-or-v1-" + "a" * 24,  # OpenRouter
+        "gsk_" + "b" * 24,  # GROQ
+        "hf_" + "c" * 24,  # HuggingFace
+        "tgp_v1_" + "d" * 24,  # Together AI
+        "github_pat_" + "e" * 24,  # GitHub fine-grained PAT
+        "ctx7sk-" + "f" * 16,  # Context7 MCP
+        "cla_" + "g" * 24,  # Claude.ai MCP
+        "sntryu_" + "h" * 16,  # Sentry
+        "lin_api_" + "i" * 16,  # Linear
+        "ATATT3x" + "j" * 16,  # Atlassian/Jira
+    ],
+)
+def test_redact_provider_prefix_literals(literal: str):
+    out = redact_api_key_literals(f"using key {literal} for the call")
+    assert literal not in out
+    assert "<redacted>" in out
+
+
+def test_provider_prefix_does_not_over_redact_benign_lookalike():
+    # A too-short / wrong-shaped token must NOT be redacted.
+    text = "the huffington post hf article and grep results"
+    assert redact_api_key_literals(text) == text
+
+
+def test_generic_sk_does_not_clobber_openrouter_prefix():
+    # sk-or-v1- (contains hyphens) is caught by its specific pattern, not partially
+    # eaten by the generic sk- catch-all which must stay last.
+    out = redact_api_key_literals("sk-or-v1-" + "a" * 40)
+    assert out == "<redacted>"
+
+
+# --- redact_url_credentials: embedded userinfo (any scheme) -------------------
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://admin:s3cr3tpw@db:5432/app",
+        "redis://user:pw123456@cache:6379",
+        "mongodb+srv://u:pw123456@cluster0.example.net/db",
+        "amqp://guest:guestpw@broker:5672/vhost",
+    ],
+)
+def test_redact_embedded_dsn_credentials(url: str):
+    out = redact_url_credentials(f"could not connect to {url} : timeout")
+    # userinfo masked, scheme + host preserved
+    assert "s3cr3tpw" not in out and "pw123456" not in out and "guestpw" not in out
+    assert "<redacted>@" in out
+    assert url.split("://", 1)[0] + "://" in out  # scheme kept
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "git@github.com:owner/repo.git",  # SSH, no ://
+        "see /img@2x.png here",  # path, no ://
+        "scheme://host/no-at-sign",  # URL without userinfo
+        "link [label](http://example.com/path) end",  # markdown, no creds
+        "id 550e8400-e29b-41d4-a716-446655440000 ok",  # UUID
+    ],
+)
+def test_url_credentials_leaves_non_credential_text_unchanged(text: str):
+    assert redact_url_credentials(text) == text
+
+
+def test_filter_scrubs_embedded_dsn_in_log_record():
+    record = _record("sqlalchemy error: could not connect to postgresql://admin:s3cr3tpw@db:5432/app")
+    SensitiveDataFilter().filter(record)
+    out = record.getMessage()
+    assert "s3cr3tpw" not in out
+    assert "postgresql://<redacted>@db:5432/app" in out
+
+
+def test_url_credentials_linear_time_on_large_blob():
+    # Bounded-scheme regex must stay linear; a 40KB alnum blob with no '://' is the
+    # worst case for the old unbounded '*' pattern (was ~1.4s, quadratic).
+    import time as _time
+
+    blob = "A" * 40_000
+    start = _time.perf_counter()
+    redact_url_credentials(blob)
+    elapsed_ms = (_time.perf_counter() - start) * 1000
+    assert elapsed_ms < 100, f"redact_url_credentials too slow ({elapsed_ms:.1f}ms) — quadratic regression?"
 
 
 def test_install_redaction_idempotent():

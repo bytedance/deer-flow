@@ -72,8 +72,33 @@ _TOKEN_LITERAL_PATTERNS = [
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS access key id
     re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),  # JWT
+    # Provider key prefixes adopted from the OpenHands SDK (redact.py:349-369).
+    # Each has a hyphen/underscore the generic ``sk-`` catch-all stops at, so
+    # they must be listed explicitly; all precede the generic entry below.
+    re.compile(r"sk-or-v1-[A-Za-z0-9_-]{20,}"),  # OpenRouter
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),  # GROQ
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),  # HuggingFace
+    re.compile(r"tgp_v1_[A-Za-z0-9_-]{20,}"),  # Together AI
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),  # GitHub PAT (fine-grained); gh[porsu]_ covers classic
+    re.compile(r"ctx7sk-[A-Za-z0-9_-]{10,}"),  # Context7 MCP
+    re.compile(r"cla_[A-Za-z0-9_-]{20,}"),  # Claude.ai MCP
+    re.compile(r"sntryu_[A-Za-z0-9]{10,}"),  # Sentry
+    re.compile(r"lin_api_[A-Za-z0-9]{10,}"),  # Linear
+    re.compile(r"ATATT3x[A-Za-z0-9_-]{10,}"),  # Atlassian/Jira
     re.compile(r"sk-[A-Za-z0-9]{20,}"),  # generic OpenAI-style — MUST stay last
 ]
+
+# Embedded ``scheme://user:pass@host`` credentials anywhere in text. Generalized
+# from the SDK's https?://-only ``_EMBEDDED_URL_CREDENTIALS_RE`` (redact.py:177) to
+# ANY URL scheme so DSNs (postgresql://, redis://, amqp://, mongodb+srv://) are
+# covered: the checkpointer accepts a postgres DSN via ``connection_string``
+# (checkpointer_config.py:19-25) whose embedded credentials would leak on any
+# logged connection error/traceback. The userinfo class excludes ``/ @`` and
+# whitespace so the match stops at the first credential boundary and never spans a
+# path segment. The scheme length is BOUNDED ({0,15}) so per-position scanning is
+# constant — keeping the filter linear on the unbounded logging hot path; an
+# unbounded ``*`` is O(n^2) on long alnum runs without ``://`` (base64/tracebacks).
+_EMBEDDED_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)[^/@\s]+@")
 
 # ``Authorization: Bearer <token>`` / ``Basic <creds>`` — keep the scheme, drop creds.
 _BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})")
@@ -137,6 +162,27 @@ def redact_url_params(text: str) -> str:
     return _URL_PARAM_RE.sub(lambda m: f"{m.group('pre')}{REDACTED}", text)
 
 
+def redact_url_credentials(text: str) -> str:
+    """Redact ``scheme://user:pass@host`` embedded credentials, keeping scheme+host.
+
+    Masks the userinfo before the ``@`` in any embedded URL/DSN (postgres, redis,
+    amqp, https, ...) so a credential-bearing connection string cannot leak via a
+    logged connection error or traceback. A userinfo-only URL like
+    ``https://user@host`` also has its (non-secret) username masked — identical to
+    the upstream SDK behaviour and strictly fail-safe.
+
+    Known limitation (matches the SDK): the userinfo class stops at the FIRST
+    ``@``, so a password containing a raw, un-percent-encoded ``@`` leaks the
+    trailing fragment (``redis://u:p@ss@host`` → ``redis://<redacted>@ss@host``).
+    RFC 3986 requires such an ``@`` to be ``%40``-encoded, and an api-key-shaped
+    password is already scrubbed by :func:`redact_api_key_literals` earlier in the
+    filter. The first-``@`` class is deliberate: excluding ``@`` keeps the regex
+    backtracking-free (linear), whereas anchoring to the last ``@`` reintroduces a
+    ReDoS surface on the unbounded logging hot path.
+    """
+    return _EMBEDDED_URL_CREDENTIALS_RE.sub(r"\g<1>" + REDACTED + "@", text)
+
+
 def _sensitive_env_values() -> list[tuple[str, re.Pattern[str]]]:
     """Env values worth redacting, each paired with a boundary-anchored matcher so
     a value is only replaced as a whole token (never mid-word)."""
@@ -169,6 +215,7 @@ class SensitiveDataFilter(logging.Filter):
             msg = redact_api_key_literals(msg)
             msg = redact_text_secrets(msg)
             msg = redact_url_params(msg)
+            msg = redact_url_credentials(msg)
             # Overwrite the message and clear args so downstream formatting does not
             # re-apply %-args over the already-formatted, redacted string. NOTE: a
             # future structured/JSON handler that serializes record.args separately
