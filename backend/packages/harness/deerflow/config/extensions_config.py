@@ -41,6 +41,14 @@ class McpServerConfig(BaseModel):
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables for the MCP server")
     url: str | None = Field(default=None, description="URL of the MCP server (for sse or http type)")
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
+    timeout: float | None = Field(
+        default=None,
+        description="HTTP/SSE request timeout in seconds (sse or http type). None = adapter default.",
+    )
+    sse_read_timeout: float | None = Field(
+        default=None,
+        description="SSE read timeout in seconds (sse or http type). None = adapter default.",
+    )
     oauth: McpOAuthConfig | None = Field(default=None, description="OAuth configuration (for sse or http type)")
     description: str = Field(default="", description="Human-readable description of what this MCP server provides")
     model_config = ConfigDict(extra="allow")

@@ -22,6 +22,7 @@ from app.gateway.routers import (
     uploads,
 )
 from deerflow.config.app_config import get_app_config
+from deerflow.utils.redaction import install_redaction
 
 # Configure logging
 logging.basicConfig(
@@ -29,6 +30,9 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# Attach secret redaction at handler level so propagated third-party records
+# (httpx/litellm/uvicorn.access/deerflow.mcp) are scrubbed. See utils/redaction.py.
+install_redaction()
 
 logger = logging.getLogger(__name__)
 

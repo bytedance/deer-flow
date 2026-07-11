@@ -1,5 +1,7 @@
 """Core behavior tests for MCP client server config building."""
 
+from datetime import timedelta
+
 import pytest
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -54,6 +56,41 @@ def test_build_server_params_http_like_requires_url(transport: str):
 
     with pytest.raises(ValueError, match="requires 'url' field"):
         build_server_params("broken-remote", config)
+
+
+def test_build_server_params_http_timeout_is_timedelta():
+    config = McpServerConfig(type="http", url="https://example.com/mcp", timeout=120, sse_read_timeout=200)
+    params = build_server_params("remote", config)
+    assert params["timeout"] == timedelta(seconds=120)
+    assert params["sse_read_timeout"] == timedelta(seconds=200)
+
+
+def test_build_server_params_sse_timeout_is_float():
+    config = McpServerConfig(type="sse", url="https://example.com/mcp", timeout=120, sse_read_timeout=200)
+    params = build_server_params("remote", config)
+    assert params["timeout"] == 120.0
+    assert isinstance(params["timeout"], float)
+    assert params["sse_read_timeout"] == 200.0
+
+
+def test_build_server_params_timeout_omitted_stays_absent():
+    config = McpServerConfig(type="http", url="https://example.com/mcp")
+    params = build_server_params("remote", config)
+    assert "timeout" not in params
+    assert "sse_read_timeout" not in params
+
+
+def test_build_server_params_timeout_clamped():
+    low = build_server_params("s", McpServerConfig(type="http", url="https://x", timeout=0))
+    assert low["timeout"] == timedelta(seconds=1)
+    high = build_server_params("s", McpServerConfig(type="sse", url="https://x", timeout=99999))
+    assert high["timeout"] == 3600.0
+
+
+def test_build_server_params_stdio_ignores_timeout():
+    config = McpServerConfig(type="stdio", command="npx", args=["srv"], timeout=120)
+    params = build_server_params("s", config)
+    assert "timeout" not in params
 
 
 def test_build_server_params_rejects_unsupported_transport():

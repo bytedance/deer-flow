@@ -1,11 +1,22 @@
 """MCP client using langchain-mcp-adapters."""
 
 import logging
+from datetime import timedelta
 from typing import Any
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_timeout(seconds: float, http: bool) -> float | timedelta:
+    """Clamp a timeout to [1, 3600]s and return the type the adapter expects.
+
+    langchain-mcp-adapters uses ``timedelta`` for the streamable-http ("http")
+    transport and ``float`` seconds for the "sse" transport.
+    """
+    clamped = max(1.0, min(3600.0, float(seconds)))
+    return timedelta(seconds=clamped) if http else clamped
 
 
 def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
@@ -36,6 +47,13 @@ def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, 
         # Add headers if present
         if config.headers:
             params["headers"] = config.headers
+        # Optional per-server timeout override (adapter expects timedelta for
+        # streamable-http "http", float seconds for "sse").
+        is_http = transport_type == "http"
+        if config.timeout is not None:
+            params["timeout"] = _resolve_timeout(config.timeout, is_http)
+        if config.sse_read_timeout is not None:
+            params["sse_read_timeout"] = _resolve_timeout(config.sse_read_timeout, is_http)
     else:
         raise ValueError(f"MCP server '{server_name}' has unsupported transport type: {transport_type}")
 
