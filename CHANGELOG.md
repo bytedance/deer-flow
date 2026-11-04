@@ -1436,6 +1436,13 @@ This section accumulates work toward the **2.3.0** milestone
   return 403 with the policy message instead of resetting the connection, and a transient policy
   lookup failure fails closed without recording, so it cannot create an approval card that would
   replace an existing sandbox-lifetime grant with an expiring one. ([#8670])
+- **persistence:** The SQL agent and managed-subagent catalogs now skip a stored
+  row that no longer validates instead of failing the whole listing:
+  `SqlAgentStore.list`/`list_all` and `SqlManagedSubagentStore.list` log a
+  warning and answer with the rows they can read, matching what `FileAgentStore`
+  and `FileManagedSubagentStore` already do ("one bad agent must not hide the
+  rest"). Reading a damaged entry by name still raises so the row stays
+  inspectable and removable. ([#7740])
 
 - **agents:** A custom Agent's thinking and reasoning-effort settings now win over the web chat's
   mode preset in lead-agent runs. Choosing a mode such as Ultra sent `thinking_enabled` and
@@ -20313,6 +20320,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#7733]: https://github.com/bytedance/deer-flow/pull/7733
 [#7736]: https://github.com/bytedance/deer-flow/pull/7736
 [#7738]: https://github.com/bytedance/deer-flow/pull/7738
+[#7740]: https://github.com/bytedance/deer-flow/pull/7740
 [#7741]: https://github.com/bytedance/deer-flow/pull/7741
 [#7742]: https://github.com/bytedance/deer-flow/pull/7742
 [#7743]: https://github.com/bytedance/deer-flow/pull/7743
