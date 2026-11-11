@@ -1056,6 +1056,14 @@ This section accumulates work toward the **2.3.0** milestone
   now removes that record on conflicts such as `hitl_approval_disabled`, so the caller can retry.
   During recovery, a rotated grant can still authorize the same pending execution. ([#9262])
 
+- **web_fetch:** On native Windows hosts, Readability.js never activated:
+  readabilipy probes npm as a bare `npm` command, which raises
+  `FileNotFoundError` because npm ships as `npm.cmd` and CreateProcess ignores
+  PATHEXT. Every extraction silently degraded to the pure-Python fallback.
+  The Gateway now resolves npm through `shutil.which` and performs the one-time
+  `npm install` readabilipy's own probe cannot, keeping the Python fallback on
+  any failure. ([#8133])
+
 - **runtime:** Goal updates now read the reconstructed checkpoint state before publishing SSE
   `values` events. In delta mode this keeps chat history intact and lets the serializer filter
   hidden images. If the state cannot be reconstructed, the worker skips that event. ([#9264])
@@ -22533,6 +22541,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8128]: https://github.com/bytedance/deer-flow/pull/8128
 [#8131]: https://github.com/bytedance/deer-flow/pull/8131
 [#8132]: https://github.com/bytedance/deer-flow/pull/8132
+[#8133]: https://github.com/bytedance/deer-flow/pull/8133
 [#8134]: https://github.com/bytedance/deer-flow/pull/8134
 [#8135]: https://github.com/bytedance/deer-flow/pull/8135
 [#8136]: https://github.com/bytedance/deer-flow/pull/8136
