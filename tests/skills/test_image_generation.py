@@ -136,7 +136,7 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(raw).decode()]},
+                "data": [{"b64_json": base64.b64encode(raw).decode()}],
                 "base_resp": {"status_code": 0, "status_msg": "success"},
             }
         )
@@ -148,13 +148,13 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
     msg = img.generate_image(str(prompt_file), [], str(out), "16:9")
 
     assert out.read_bytes() == raw
-    assert captured["url"].endswith("/v1/image_generation")
+    assert captured["url"].endswith("/v1/images/generations")
     assert captured["headers"]["Authorization"] == "Bearer m"
-    assert captured["json"]["model"] == "image-01"
-    assert captured["json"]["response_format"] == "base64"
+    assert captured["json"]["model"] == "MiniMax-H3-Image"
+    assert captured["json"]["response_format"] == "b64_json"
     assert captured["json"]["aspect_ratio"] == "16:9"
     assert captured["json"]["n"] == 1
-    assert captured["json"]["prompt_optimizer"] is True
+    assert "prompt_optimizer" not in captured["json"]
     assert "Successfully generated image" in msg
 
 
@@ -163,10 +163,11 @@ def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
     captured = {}
 
     def fake_post(url, headers=None, json=None, **kw):
+        captured["url"] = url
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -178,12 +179,12 @@ def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
     prompt_file.write_text("scene", encoding="utf-8")
     img.generate_image(str(prompt_file), [str(ref)], str(tmp_path / "o.jpg"), "1:1")
 
-    subj = captured["json"]["subject_reference"]
-    assert subj[0]["type"] == "character"
-    assert subj[0]["image_file"].startswith("data:image/jpeg;base64,")
+    assert captured["url"].endswith("/v1/images/edits")
+    images = captured["json"]["images"]
+    assert images[0]["image_url"].startswith("data:image/jpeg;base64,")
     import base64 as _b64
 
-    encoded = subj[0]["image_file"].split(",", 1)[1]
+    encoded = images[0]["image_url"].split(",", 1)[1]
     assert _b64.b64decode(encoded) == b"\xff\xd8refbytes"
 
 
@@ -211,7 +212,7 @@ def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -227,11 +228,10 @@ def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
 
     # Only the JSON `prompt` field reaches MiniMax — no other fields, no JSON syntax.
     assert captured["json"]["prompt"] == "a red barn at dawn"
-    assert captured["json"]["prompt_optimizer"] is True
 
 
 @pytest.mark.parametrize(
-    "prompt", ["a red apple on a table", "x" * 1500], ids=["short", "at-limit"]
+    "prompt", ["a red apple on a table", "x" * 1501], ids=["short", "over-legacy-limit"]
 )
 def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
@@ -241,7 +241,7 @@ def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
         captured["json"] = json
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"x").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
@@ -254,49 +254,13 @@ def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
     assert captured["json"]["prompt"] == prompt
 
 
-@pytest.mark.parametrize(
-    "existing", [False, True], ids=["new-output", "existing-output"]
-)
-def test_cli_minimax_rejects_overlong_prompt(monkeypatch, tmp_path, capsys, existing):
-    monkeypatch.setenv("MINIMAX_API_KEY", "m")
-
-    def fake_post(*args, **kwargs):
-        pytest.fail("Overlong prompts must be rejected before calling MiniMax")
-
-    monkeypatch.setattr(img.requests, "post", fake_post)
-    prompt_file = tmp_path / "p.json"
-    prompt_file.write_text('{"prompt": "' + "x" * 1501 + '"}', encoding="utf-8")
-    out = tmp_path / "o.jpg"
-    if existing:
-        out.write_bytes(b"previous image")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [img.__file__, "--prompt-file", str(prompt_file), "--output-file", str(out)],
-    )
-
-    with pytest.raises(SystemExit) as error:
-        runpy.run_path(img.__file__, run_name="__main__")
-
-    assert error.value.code == 1
-    captured = capsys.readouterr()
-    assert not captured.out
-    assert "1501 characters" in captured.err
-    assert "at most 1500" in captured.err
-    assert "Shorten the prompt" in captured.err
-    if existing:
-        assert out.read_bytes() == b"previous image"
-    else:
-        assert not out.exists()
-
-
 def test_minimax_creates_nested_output_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
 
     def fake_post(url, headers=None, json=None, **kw):
         return FakeResp(
             {
-                "data": {"image_base64": [base64.b64encode(b"img").decode()]},
+                "data": [{"b64_json": base64.b64encode(b"img").decode()}],
                 "base_resp": {"status_code": 0},
             }
         )
