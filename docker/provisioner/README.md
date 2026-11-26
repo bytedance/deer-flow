@@ -179,7 +179,10 @@ The provisioner is configured via environment variables (set in [docker-compose-
 | `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container |
 | `SANDBOX_SERVICE_TYPE` | `NodePort` | Service type for sandbox access. Use `ClusterIP` when backend and provisioner run inside the same Kubernetes cluster |
 | `NODE_HOST` | `host.docker.internal` | Hostname that backend containers use to reach host NodePorts; ignored when `SANDBOX_SERVICE_TYPE=ClusterIP` |
-| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`) |
+| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`). Must use `https://` unless `K8S_API_SERVER_INSECURE=1` |
+| `K8S_API_SERVER_CA_FILE` | (from kubeconfig) | CA bundle used to verify the API server certificate when `K8S_API_SERVER` overrides the address |
+| `K8S_API_SERVER_TLS_SERVER_NAME` | original kubeconfig host | Certificate name to match after the address rewrite; set it when the certificate does not cover the original kubeconfig host |
+| `K8S_API_SERVER_INSECURE` | empty (verification on) | Set to `1` to disable TLS verification for a trusted local cluster. Logs a warning and allows a non-https URL |
 
 For the sandbox CPU, memory and ephemeral storage environment variables and their
 defaults, see [Kubernetes sandbox Pod resources](../../docs/guide/sandbox.md#kubernetes-sandbox-pod-resources).
@@ -295,6 +298,39 @@ Check your kubeconfig API server:
 ```bash
 kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
 ```
+
+**TLS verification stays on.** Overriding the address does not turn off certificate
+verification. The provisioner reuses the kubeconfig's CA and verifies against the
+original kubeconfig address, so a certificate issued for `127.0.0.1` or
+`localhost` still matches after the host is rewritten to `host.docker.internal`.
+
+If the kubeconfig sets `insecure-skip-tls-verify`, verification is re-enabled for
+the overridden connection, because the address now crosses to a different network
+hop. Keep it disabled only with an explicit opt-in (below).
+
+If the API server certificate does not cover the original kubeconfig host, point
+the client at the right name and CA explicitly:
+
+```yaml
+services:
+  provisioner:
+    environment:
+      - K8S_API_SERVER=https://host.docker.internal:26443
+      - K8S_API_SERVER_TLS_SERVER_NAME=my-cluster.local
+      # Optional, when the kubeconfig does not carry a CA. The file must exist
+      # inside the container, so mount it:
+      - K8S_API_SERVER_CA_FILE=/certs/ca.pem
+    volumes:
+      - ./ca.pem:/certs/ca.pem:ro
+```
+
+If the kubeconfig address is `0.0.0.0` or `::`, it cannot appear in a certificate,
+so set `K8S_API_SERVER_TLS_SERVER_NAME` to the name in the API server certificate.
+
+Only for a trusted local cluster, where you accept the risk of a man-in-the-middle
+between the container and the API server, set `K8S_API_SERVER_INSECURE=1`. It
+disables verification, logs a warning, and is the only way to use a non-`https`
+address.
 
 ## Prerequisites
 
@@ -460,6 +496,29 @@ The provisioner logs `provisioner auth rejected` for each such request.
    environment:
      - K8S_API_SERVER=https://host.docker.internal:PORT
    ```
+
+### Issue: TLS certificate verification fails after setting K8S_API_SERVER
+
+**Cause**: The API server certificate does not cover the original kubeconfig
+address (for example it was issued for a DNS name while the kubeconfig uses
+`127.0.0.1`), or the kubeconfig has no CA. Verification is on by default.
+
+**Solution**:
+1. Set the name the certificate was issued for:
+   ```yaml
+   environment:
+     - K8S_API_SERVER_TLS_SERVER_NAME=my-cluster.local
+   ```
+2. Provide the CA bundle if the kubeconfig does not carry one. The file must be
+   mounted into the container:
+   ```yaml
+   environment:
+     - K8S_API_SERVER_CA_FILE=/certs/ca.crt
+   volumes:
+     - ./ca.crt:/certs/ca.crt:ro
+   ```
+3. Only for a trusted local cluster, fall back to `K8S_API_SERVER_INSECURE=1`.
+   This disables verification and logs a warning.
 
 ### Issue: "Unprocessable Entity" when creating Pod
 
