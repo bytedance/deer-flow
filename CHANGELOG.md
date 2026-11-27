@@ -540,12 +540,16 @@ This section accumulates work toward the **2.3.0** milestone
 ### Fixed
 
 - **persistence:** The SQL agent and managed-subagent catalogs now skip a stored
-  row that no longer validates instead of failing the whole listing:
-  `SqlAgentStore.list`/`list_all` and `SqlManagedSubagentStore.list` log a
-  warning and answer with the rows they can read, matching what `FileAgentStore`
-  and `FileManagedSubagentStore` already do ("one bad agent must not hide the
-  rest"). Reading a damaged entry by name still raises so the row stays
-  inspectable and removable. ([#7740])
+  row with invalid JSON or a payload that no longer validates, instead of
+  failing the whole listing: `SqlAgentStore.list`/`list_all` and
+  `SqlManagedSubagentStore.list` decode each document inside a per-row guard and
+  answer with the rows they can read, matching what `FileAgentStore` and
+  `FileManagedSubagentStore` already do ("one bad agent must not hide the rest").
+  Reading a damaged entry by name still raises, while the row stays removable,
+  inspectable via `SqlAgentStore.exists`/`get_soul`, and repairable by a full
+  replacement through the repository's `update()` method (the normal Gateway
+  edit endpoints still load and validate the existing record first, so they fail
+  on unreadable rows). ([#7740])
 
 - **agents:** A custom Agent's thinking and reasoning-effort settings now win over the web chat's
   mode preset in lead-agent runs. Choosing a mode such as Ultra sent `thinking_enabled` and
