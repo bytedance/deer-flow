@@ -1254,7 +1254,7 @@ class TestAdaptMarkdownForDingtalk:
         assert "```" not in result
         assert result.endswith("\n\n> **python**\n> print(1)\n\nAfter")
 
-    @pytest.mark.parametrize("lead", ["- ", "12) ", "> ", "   "])
+    @pytest.mark.parametrize("lead", ["- ", "12) ", "> ", ">", "> >", "   "])
     def test_fence_after_list_or_quote_marker_is_converted(self, lead):
         result = _adapt_markdown_for_dingtalk(f"{lead}```c#\nint x = 1;\n```")
         assert result.startswith(f"{lead}> **c#**\n")

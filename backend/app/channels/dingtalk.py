@@ -118,7 +118,7 @@ def _extract_text_from_rich_text(rich_text_list: list) -> str:
 # otherwise the closing backticks of an inline ```code``` span followed by
 # punctuation would read as an opener and swallow the next block.
 _FENCED_CODE_BLOCK_RE = re.compile(
-    r"^(?P<lead>(?:[ \t]*(?:[-*+]|\d+[.)]|>)(?=[ \t]))*[ \t]*)```(?:(?P<lang>[\w#+.-]+)[^`\n]*)?\n(?P<code>.*?)```",
+    r"^(?P<lead>(?:[ \t]*(?:(?:[-*+]|\d+[.)])(?=[ \t])|>))*[ \t]*)```(?:(?P<lang>[\w#+.-]+)[^`\n]*)?\n(?P<code>.*?)```",
     re.DOTALL | re.MULTILINE,
 )
 # Match complete backtick runs of equal length so shorter runs stay inside the code.
