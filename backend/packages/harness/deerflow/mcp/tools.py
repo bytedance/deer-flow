@@ -641,7 +641,13 @@ def _convert_call_tool_result(
                 lc_content.append(create_text_block(text=_resolve_text(res.text)))
             elif isinstance(res, BlobResourceContents):
                 mime = res.mimeType or None
-                if is_error and not res.blob:
+                # Empty binary payloads cannot become LangChain blocks
+                # (``create_file_block``/``create_image_block`` reject an empty
+                # base64 string). On an error result that would hide the
+                # server's diagnostics, so name the shape in the fallback message
+                # instead. On a successful result, preserve the text blocks and
+                # note the empty resource without failing.
+                if not res.blob:
                     kind = "image" if mime and mime.startswith("image/") else "file"
                     empty_binary_shapes.append(f"{kind} ({mime or 'application/octet-stream'})")
                     continue
