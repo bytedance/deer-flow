@@ -16,7 +16,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import IO, Any, NamedTuple
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.command_scope import COMMAND_OWNER_ENV, current_command_scope
@@ -73,6 +73,36 @@ def _existing_regular_file_head(path: str) -> bytes:
     finally:
         with suppress(OSError):
             os.close(fd)
+
+
+def _open_regular_file(path: str, mode: str, **kwargs: Any) -> IO[Any]:
+    """Open *path* without waiting, and only when it is a regular file.
+
+    ``open()`` on a FIFO blocks in the kernel until the other end connects,
+    which pins the calling thread forever; ``O_NONBLOCK`` keeps the open
+    itself from waiting. The handle is checked with ``fstat`` before any read,
+    so the check and the read use the same descriptor. On POSIX a directory
+    keeps raising ``IsADirectoryError`` so the tools keep their existing
+    message; on Windows ``os.open`` rejects it first with ``PermissionError``,
+    as ``open()`` did. Other special files raise ``EINVAL``, except a device
+    the OS refuses to open, which fails with its own error.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        file_mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(file_mode):
+            raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
+        if not stat.S_ISREG(file_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", path)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    # Hand the descriptor to the file object. If fdopen itself fails, ownership
+    # is ambiguous: it may have closed the descriptor already, so closing here
+    # could hit a descriptor another thread has reused. Callers pass fixed,
+    # valid modes and encodings, which keeps that path unreachable.
+    return os.fdopen(fd, mode, **kwargs)
 
 
 def _content_path_translation_applies(path: str, content: str, *, append: bool, resolved_path: str) -> bool:
@@ -1328,7 +1358,7 @@ class LocalSandbox(Sandbox):
             # providers (a translated read hid CRLF from str_replace, which then
             # wrote the whole file back as LF), and ends lines only at "\n", the
             # rule count_file_lines and read_file's truncation marker count by.
-            with open(resolved_path, encoding="utf-8", newline="\n") as f:
+            with _open_regular_file(resolved_path, "r", encoding="utf-8", newline="\n") as f:
                 if not should_slice:
                     content = f.read()
 
@@ -1367,7 +1397,7 @@ class LocalSandbox(Sandbox):
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            with open(resolved_path, "rb") as f:
+            with _open_regular_file(resolved_path, "rb") as f:
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)

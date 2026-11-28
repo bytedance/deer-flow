@@ -60,6 +60,10 @@ provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
 warning.
 
+Local `read_file` and `download_file` open only regular files, so a FIFO or
+device path is rejected without waiting. `write_file(append=True)` still appends
+to a named pipe by design.
+
 For Docker development and production, service startup follows the configured
 sandbox mode, including when the `sandbox:` header or `use` field has a trailing
 YAML comment. With `AioSandboxProvider`, an omitted `provisioner_url`, an empty

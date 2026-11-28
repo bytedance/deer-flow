@@ -126,7 +126,7 @@ def test_local_growth_after_stat_is_still_bounded(monkeypatch):
             return stream.read(size)
 
     monkeypatch.setattr("os.path.getsize", lambda _: 4)
-    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: Reader())
+    monkeypatch.setattr("deerflow.sandbox.local.local_sandbox._open_regular_file", lambda *args, **kwargs: Reader())
     with pytest.raises(OSError) as error:
         box.download_file(PATH, max_bytes=4)
     assert error.value.errno == errno.EFBIG
@@ -230,7 +230,7 @@ def test_local_caller_cannot_raise_default_provider_ceiling(monkeypatch, max_byt
     box._resolve_path = lambda path: path
     monkeypatch.setattr("os.path.getsize", lambda _: DEFAULT_DOWNLOAD_LIMIT + 1)
     read = Mock()
-    monkeypatch.setattr("builtins.open", read)
+    monkeypatch.setattr("deerflow.sandbox.local.local_sandbox._open_regular_file", read)
     with pytest.raises(OSError) as error:
         box.download_file(PATH, max_bytes=max_bytes)
     assert error.value.errno == errno.EFBIG

@@ -392,11 +392,17 @@ def test_read_file_uses_utf8_on_windows_locale(tmp_path, monkeypatch):
     path = tmp_path / "utf8.txt"
     text = "\u201cutf8\u201d"
     path.write_text(text, encoding="utf-8")
-    base = builtins.open
+    opened: list[str | None] = []
+    base = local_sandbox._open_regular_file
 
-    monkeypatch.setattr(local_sandbox, "open", lambda file, mode="r", *args, **kwargs: _open(base, file, mode, *args, **kwargs), raising=False)
+    def open_with_locale_default(file, mode="r", *args, **kwargs):
+        opened.append(kwargs.get("encoding"))
+        return _open(base, file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(local_sandbox, "_open_regular_file", open_with_locale_default)
 
     assert LocalSandbox("t").read_file(str(path)) == text
+    assert opened == ["utf-8"]
 
 
 def test_write_file_uses_utf8_on_windows_locale(tmp_path, monkeypatch):
