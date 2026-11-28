@@ -55,6 +55,14 @@ export function CustomSkillDetails({
   const [reloadToken, setReloadToken] = useState(0);
   const loadFailedRef = useRef(text.skillLoadFailed);
   loadFailedRef.current = text.skillLoadFailed;
+  const detailsActive = useRef(false);
+
+  useEffect(() => {
+    detailsActive.current = true;
+    return () => {
+      detailsActive.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -90,7 +98,7 @@ export function CustomSkillDetails({
       setLoaded(result);
       setDraft(result.content);
       setEditing(false);
-      onChanged(result);
+      if (detailsActive.current) onChanged(result);
       void queryClient.invalidateQueries({ queryKey: ["skills"] });
       toast.success(text.skillSaved);
     } catch (caught) {
@@ -108,7 +116,7 @@ export function CustomSkillDetails({
       await deleteCustomSkill(skill.name);
       void queryClient.invalidateQueries({ queryKey: ["skills"] });
       toast.success(text.skillDeleted);
-      onDeleted();
+      if (detailsActive.current) onDeleted();
     } catch (caught) {
       setError(caught);
       setConfirmingDelete(false);
