@@ -949,13 +949,35 @@ _ALICE = {"namespace": "example.team", "provider": "members", "id": "alice", "la
 )
 def test_prepare_edit_regenerate_payload_keeps_mentions_still_in_text(replacement_text: str, expected: dict):
     """The edit box shows @ selections as "@label" text; deleting it drops the selection."""
+    source = "@skill-a @skill-b ask @Alice Chen to review the Acme contract"
+    kwargs = {"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == expected
+
+
+_ALICE_LI = {"namespace": "example.team", "provider": "members", "id": "alice-li", "label": "Alice"}
+_ALICE_WU = {"namespace": "example.team", "provider": "members", "id": "alice-wu", "label": "Alice"}
+
+
+@pytest.mark.parametrize(
+    ("replacement_text", "expected"),
+    [
+        ("@Alice Chen review the Globex contract", [_ALICE]),
+        ("@Alice review the Globex contract", [_ALICE_LI]),
+        ("@Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE]),
+        ("@Alice, @Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE_WU, _ALICE]),
+    ],
+)
+def test_prepare_edit_regenerate_payload_matches_overlapping_labels_once(replacement_text: str, expected: list):
+    """Like the composer, the longest label wins and each "@label" keeps one selection."""
+    source = "@Alice, @Alice and @Alice Chen review the Acme contract"
+    kwargs = {"extension_mentions": [_ALICE_LI, _ALICE_WU, _ALICE]}
+    assert _edited_kwargs(source, kwargs, replacement_text) == {"extension_mentions": expected}
+
+
+def _edited_kwargs(source: str, source_kwargs: dict, replacement_text: str) -> dict:
     from app.gateway.routers import thread_runs
 
-    human = HumanMessage(
-        id="human-1",
-        content="@skill-a @skill-b ask @Alice Chen to review the Acme contract",
-        additional_kwargs={"skill_references": ["skill-a", "skill-b"], "extension_mentions": [_ALICE]},
-    )
+    human = HumanMessage(id="human-1", content=source, additional_kwargs=source_kwargs)
     ai = AIMessage(id="ai-1", content="answer v1")
     checkpointer = FakeCheckpointer([_checkpoint("ckpt-ai", [human, ai]), _checkpoint("ckpt-base", [])])
     event_store, run_manager = _answer_run_fixtures()
@@ -968,8 +990,7 @@ def test_prepare_edit_regenerate_payload_keeps_mentions_still_in_text(replacemen
             _request(checkpointer, event_store, run_manager=run_manager),
         )
     )
-
-    assert response.input["messages"][0]["additional_kwargs"] == expected
+    return response.input["messages"][0]["additional_kwargs"]
 
 
 def _first_turn_checkpointer() -> FakeCheckpointer:

@@ -655,12 +655,6 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-def _still_mentioned(label: str, text: str) -> bool:
-    # Same left boundary as the composer's mention picker (mentions/query.ts):
-    # an "@" inside an email address or URL is not a mention.
-    return bool(label) and re.search(rf"(?<![^\s（(，,。:：]){re.escape(f'@{label}')}(?![\w-])", text) is not None
-
-
 def _edited_mention_metadata(source_kwargs: dict[str, Any], replacement_text: str) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
@@ -668,17 +662,29 @@ def _edited_mention_metadata(source_kwargs: dict[str, Any], replacement_text: st
     with readable "@label" text, which is what the edit box shows. Deleting
     that text is how a user drops the selection.
     """
-    kept: dict[str, Any] = {}
     skills = source_kwargs.get("skill_references")
-    if isinstance(skills, list):
-        names = [name for name in skills if isinstance(name, str) and _still_mentioned(name, replacement_text)]
-        if names:
-            kept["skill_references"] = names
     mentions = source_kwargs.get("extension_mentions")
-    if isinstance(mentions, list):
-        items = [deepcopy(item) for item in mentions if isinstance(item, Mapping) and isinstance(item.get("label"), str) and _still_mentioned(item["label"], replacement_text)]
-        if items:
-            kept["extension_mentions"] = items
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    if not selections:
+        return {}
+    # Like restoreReferenceLabels in the composer: try the longest label first
+    # and give each "@label" span to one selection, so "@Alice Chen" does not
+    # also keep "@Alice". The left boundary is the mention picker's
+    # (mentions/query.ts): an "@" inside an email address or URL is not a mention.
+    labels = sorted({label for _, label, _ in selections}, key=len, reverse=True)
+    pattern = re.compile(rf"(?<![^\s（(，,。:：])@(?:{'|'.join(map(re.escape, labels))})(?![\w-])")
+    remaining = list(enumerate(selections))
+    kept_indexes: set[int] = set()
+    for match in pattern.finditer(replacement_text):
+        label = match.group()[1:]
+        position = next((n for n, (_, (_, candidate, _)) in enumerate(remaining) if candidate == label), None)
+        if position is not None:
+            kept_indexes.add(remaining.pop(position)[0])
+    kept: dict[str, Any] = {}
+    for index, (key, _, value) in enumerate(selections):
+        if index in kept_indexes:
+            kept.setdefault(key, []).append(deepcopy(value))
     return kept
 
 
