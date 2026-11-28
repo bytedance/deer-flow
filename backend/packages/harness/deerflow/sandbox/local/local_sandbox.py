@@ -75,6 +75,25 @@ def _existing_regular_file_head(path: str) -> bytes:
             os.close(fd)
 
 
+def _assert_regular_file(path: str) -> None:
+    """Validate that ``path`` is a regular file; raise OSError otherwise.
+
+    Opens with ``O_NONBLOCK`` and checks ``S_ISREG`` via ``fstat`` to avoid
+    blocking on FIFOs or other special files. Raises ``OSError(errno.EINVAL)``
+    if the path is not a regular file or cannot be opened.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        raise OSError(e.errno, e.strerror, path) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Read operations require a regular file", path)
+    finally:
+        with suppress(OSError):
+            os.close(fd)
+
+
 def _content_path_translation_applies(path: str, content: str, *, append: bool, resolved_path: str) -> bool:
     """Whether container paths inside ``content`` are translated to host paths.
 
@@ -1323,6 +1342,7 @@ class LocalSandbox(Sandbox):
     ) -> str:
         resolved_path = self._resolve_path(path)
         should_slice = start_line is not None or end_line is not None
+        _assert_regular_file(resolved_path)
         try:
             # newline="\n" returns line endings as stored, like the remote
             # providers (a translated read hid CRLF from str_replace, which then
@@ -1363,6 +1383,7 @@ class LocalSandbox(Sandbox):
             raise PermissionError(errno.EACCES, f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}'", path)
 
         resolved_path = self._resolve_path(path)
+        _assert_regular_file(resolved_path)
         try:
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
