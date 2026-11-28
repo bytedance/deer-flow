@@ -1,4 +1,11 @@
-"""Compare DeerFlow's first search query with human queries for each backstory."""
+"""Compare DeerFlow's first search query with human queries for each backstory.
+
+Evaluation only. Prepare the dataset first with prepare.py; this script loads
+the newest runs/<dd-mm-yy>/dataset/ CSV by default.
+
+The Gateway comes from gateway.py: hosted in this process by default, or an
+already running one with --url. This file only evaluates.
+"""
 
 import argparse
 import csv
@@ -18,11 +25,18 @@ from statistics import fmean
 import httpx
 
 if __package__:
+    from .gateway import local_gateway, remote_gateway
     from .metrics import lexical, semantic
 else:  # python scripts/benchmark/search_query/run.py
+    from gateway import local_gateway, remote_gateway
     from metrics import lexical, semantic
 
 HERE = Path(__file__).resolve().parent
+RUNS_DIR = HERE / "runs"
+REPO_ROOT = HERE.parents[3]
+DATASET_NAME = "uqv100_evaluation_dataset.csv"
+DEFAULT_CONFIG = REPO_ROOT / "config.yaml"
+DEFAULT_ARTIFACTS = {"extensions_config": REPO_ROOT / "extensions_config.json"}
 COLUMNS = ("UQV100Id", "Backstory", "Top 5 SpelledNormQueries")
 CONTEXT = {"subagent_enabled": False}
 
@@ -34,12 +48,25 @@ class Case:
     references: list[str]
 
 
-def load_cases(path: Path, expected_hash: str) -> list[Case]:
-    data = path.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != expected_hash.lower():
-        raise ValueError(f"Dataset SHA-256 mismatch: got {digest}")
-    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""))
+def latest_dataset(runs_dir: Path | None = None) -> Path:
+    """Return the CSV in the most recent runs/<dd-mm-yy>/dataset/ folder."""
+    runs_dir = runs_dir or RUNS_DIR
+    found = []
+    for folder in runs_dir.iterdir() if runs_dir.is_dir() else []:
+        try:
+            day = datetime.strptime(folder.name, "%d-%m-%y").date()
+        except ValueError:
+            continue
+        candidate = folder / "dataset" / DATASET_NAME
+        if candidate.is_file():
+            found.append((day, candidate))
+    if not found:
+        raise FileNotFoundError(f"No prepared dataset found under {runs_dir}. Run prepare.py first")
+    return max(found)[1]
+
+
+def load_cases(path: Path) -> list[Case]:
+    reader = csv.DictReader(io.StringIO(path.read_bytes().decode("utf-8-sig"), newline=""))
     if not set(COLUMNS).issubset(reader.fieldnames or []):
         raise ValueError(f"Expected CSV columns {COLUMNS}")
     cases = []
@@ -178,9 +205,12 @@ def evaluate(case: Case, client: httpx.Client, model: str | None, encoder, *, ma
 def run(cases, client, model, encoder, output: Path, provenance: dict, *, max_decisions: int = 8) -> dict:
     if max_decisions < 1:
         raise ValueError("max_decisions must be positive")
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / "results.csv").exists():
+        raise ValueError(f"Output directory already holds results: {output}")
     (output / ".gitignore").write_text("*\n", encoding="utf-8")
     counts = Counter()
+    scored: list[Result] = []
     configuration = {
         "schema_version": 1,
         "case_ids": [case.case_id for case in cases],
@@ -204,55 +234,95 @@ def run(cases, client, model, encoder, output: Path, provenance: dict, *, max_de
             writer.writerow({**asdict(row), "backstory": case.backstory, "human_queries": json.dumps(case.references, ensure_ascii=False)})
             file.flush()
             counts[row.outcome] += 1
+            if row.outcome == "scored":
+                scored.append(row)
+            # Live progress, so a long run shows what it is doing.
+            score = f"semantic {row.semantic_mean:.3f}  lexical {row.lexical_jaccard_mean:.3f}" if row.outcome == "scored" else row.error or ""
+            print(f"[{index + 1}/{len(cases)}] {case.case_id}: {row.outcome}  {score}  {row.generated_query or ''}", flush=True)
     summary = {
         "backstories": len(cases),
         "outcomes": {key: counts[key] for key in ("scored", "direct_answer", "decision_limit", "error")},
         "coverage": counts["scored"] / len(cases),
+        # Means over scored backstories only; unscored outcomes are never zeros.
+        "scored_means": {metric: fmean(getattr(row, metric) for row in scored) if scored else None for metric in ("semantic_mean", "lexical_jaccard_mean")},
         "provenance": provenance,
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
 
+def default_artifacts(config: Path | None, extra: list[str]) -> dict:
+    defaults = {**DEFAULT_ARTIFACTS, **({"config": config} if config else {})}
+    return runtime_artifacts([f"{name}={path}" for name, path in defaults.items() if Path(path).is_file()] + extra)
+
+
+def run_directory(now: datetime, name: str | None = None, runs_dir: Path | None = None) -> Path:
+    """Group runs by local day, next to that day's dataset/: runs/<dd-mm-yy>/run-<HH-MM-SS>[-<name>]/."""
+    if name is not None and (not name.strip() or Path(name).name != name or name in (".", "..")):
+        raise ValueError("--name must be a plain folder name")
+    folder = f"run-{now:%H-%M-%S}" + (f"-{name}" if name else "")
+    return (runs_dir or RUNS_DIR) / now.strftime("%d-%m-%y") / folder
+
+
+def git(*args: str) -> str | None:
+    result = subprocess.run(["git", *args], cwd=HERE, capture_output=True, text=True, check=False)
+    return result.stdout.strip() or None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, required=True, help="Caller-supplied CSV; keep third-party datasets outside the repository")
-    parser.add_argument("--dataset-sha256", required=True, help="Expected SHA-256 of the supplied CSV bytes")
-    parser.add_argument("--dataset-revision", required=True, help="Immutable dataset source revision and derivation identifier (operator supplied)")
+    parser = argparse.ArgumentParser(description="Evaluate DeerFlow's first web_search query against human queries.")
+    parser.add_argument("--name", help="Optional label appended to the run folder: runs/<dd-mm-yy>/run-<HH-MM-SS>-<name>/")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="config.yaml for the in-process Gateway (default: the repository config.yaml)")
+    parser.add_argument("--url", default=os.getenv("DEERFLOW_BENCHMARK_URL"), help="Use an already running Gateway at this URL instead, e.g. http://127.0.0.1:8001/api (token: DEERFLOW_BENCHMARK_TOKEN)")
+    parser.add_argument("--dataset", type=Path, help="Prepared CSV (default: newest runs/<dd-mm-yy>/dataset/ CSV made by prepare.py)")
+    parser.add_argument("--limit", type=int, help="Evaluate only the first N backstories in CSV order")
     parser.add_argument("--model", help="DeerFlow model name (default: Gateway configuration)")
     parser.add_argument("--max-decisions", type=int, default=8, help="Maximum assistant checkpoints inspected per backstory")
-    parser.add_argument("--gateway-revision", required=True, help="Revision/image digest of the running Gateway (operator supplied)")
-    parser.add_argument("--runtime-artifact", action="append", required=True, metavar="NAME=PATH", help="Deployment snapshot to fingerprint; repeat for config, prompts, memory and extensions")
-    parser.add_argument("--limit", type=int, help="Evaluate the first N backstories in CSV order")
-    parser.add_argument("--output-dir", type=Path, help="New directory for results.csv and summary.json")
+    parser.add_argument("--gateway-revision", help="Revision of a remote Gateway (default: git rev-parse HEAD of this checkout)")
+    parser.add_argument("--runtime-artifact", action="append", default=[], metavar="NAME=PATH", help="Extra file to fingerprint (hashes only, never contents)")
+    parser.add_argument("--output-dir", type=Path, help="New directory for the results (overrides --name)")
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     if args.max_decisions < 1:
         parser.error("--max-decisions must be positive")
-    if not args.gateway_revision.strip():
+    if args.gateway_revision is not None and not args.gateway_revision.strip():
         parser.error("--gateway-revision must not be blank")
-    if not args.dataset_revision.strip():
-        parser.error("--dataset-revision must not be blank")
-    artifacts = runtime_artifacts(args.runtime_artifact)
-    cases = load_cases(args.dataset, args.dataset_sha256)[: args.limit]
-    output = args.output_dir or HERE / "runs" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    config = None if args.url else args.config
+    if config is not None and not config.is_file():
+        parser.error(f"Config not found: {config}. Run `make config` at the repository root, or pass --config")
+    git_revision = git("rev-parse", "HEAD")
+    if args.gateway_revision:
+        gateway_revision = {"value": args.gateway_revision, "source": "operator"}
+    elif git_revision:
+        gateway_revision = {"value": git_revision, "source": "git_rev_parse_head"}
+    else:
+        parser.error("git rev-parse HEAD failed; pass --gateway-revision")
+    artifacts = default_artifacts(config, args.runtime_artifact)
+    dataset = args.dataset
+    if dataset is None:
+        dataset = latest_dataset()
+    elif not dataset.is_file():
+        raise FileNotFoundError(f"Dataset not found: {dataset}. Run prepare.py first")
+    cases = load_cases(dataset)[: args.limit]
+    output = args.output_dir or run_directory(datetime.now(), args.name)
     if output.exists():
-        parser.error(f"Output directory already exists: {output}")
+        parser.error(f"Output directory already exists: {output}. Wait a second or pass another --name")
 
-    token = os.getenv("DEERFLOW_BENCHMARK_TOKEN")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    url = os.getenv("DEERFLOW_BENCHMARK_URL", "http://127.0.0.1:2026/api")
-    with httpx.Client(base_url=url.rstrip("/") + "/", headers=headers, timeout=180) as client:
+    gateway = remote_gateway(args.url) if args.url else local_gateway(config, output / "home")
+    with gateway as client:
         encoder = semantic.load_encoder()
-        git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, capture_output=True, text=True, check=False)
+        diff = git("diff", "HEAD")
         provenance = {
-            "git_revision": git.stdout.strip() or None,
-            "dataset_sha256": args.dataset_sha256.lower(),
-            "dataset_revision": args.dataset_revision,
+            "git_revision": git_revision,
+            # Uncommitted changes affect the result; hash them so runs from different working trees are distinguishable.
+            "uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
+            "gateway": "remote" if args.url else "in_process",
+            "dataset_path": str(dataset),
+            "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
             "source_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in [Path(__file__), *sorted((HERE / "metrics").glob("*.py"))]},
             "model_selection": args.model or "gateway default",
-            "gateway_revision": {"value": args.gateway_revision, "source": "operator"},
+            "gateway_revision": gateway_revision,
             "runtime_artifacts": artifacts,
             "started_at_utc": datetime.now(UTC).isoformat(),
             "client_retries": 0,
@@ -263,10 +333,26 @@ def main() -> int:
             "package_versions": {package: version(package) for package in ("httpx", "langchain", "langgraph", "deerflow-harness", "numpy", "torch")},
         }
         summary = run(cases, client, args.model, encoder, output, provenance, max_decisions=args.max_decisions)
-        if runtime_artifacts(args.runtime_artifact) != artifacts:
+        if default_artifacts(config, args.runtime_artifact) != artifacts:
             raise ValueError("Deployment snapshots changed during evaluation; discard this run")
-    print(f"Results: {output / 'results.csv'}\nSummary: {output / 'summary.json'}")
-    print(f"{summary['outcomes']['scored']}/{len(cases)} scored. Outcomes: {summary['outcomes']}")
+    means = summary["scored_means"]
+
+    def show(value):
+        return "n/a" if value is None else f"{value:.4f}"
+
+    print(
+        f"\n=== Search query benchmark: {output.name} ===\n"
+        f"Model:          {args.model or 'gateway default'}\n"
+        f"Backstories:    {len(cases)}\n"
+        f"Scored:         {summary['outcomes']['scored']} (coverage {summary['coverage']:.1%})\n"
+        f"Direct answer:  {summary['outcomes']['direct_answer']}\n"
+        f"Decision limit: {summary['outcomes']['decision_limit']}\n"
+        f"Errors:         {summary['outcomes']['error']}\n"
+        f"Semantic mean:  {show(means['semantic_mean'])}\n"
+        f"Lexical mean:   {show(means['lexical_jaccard_mean'])}\n"
+        f"Results:        {output / 'results.csv'}\n"
+        f"Summary:        {output / 'summary.json'}"
+    )
     return int(bool(summary["outcomes"]["error"]))
 
 

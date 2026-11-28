@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -18,7 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from deerflow.runtime.assembly_evidence import project_assembly_evidence
 from deerflow.runtime.serialization import serialize_channel_values_for_api
-from scripts.benchmark.search_query import run
+from scripts.benchmark.search_query import gateway, prepare, run
 from scripts.benchmark.search_query.metrics import lexical
 
 pytestmark = pytest.mark.benchmark
@@ -26,31 +27,71 @@ pytestmark = pytest.mark.benchmark
 
 def test_parse_quoted_backstories_and_separate_references(tmp_path):
     path = tmp_path / "synthetic.csv"
-    data = b'UQV100Id,Backstory,Top 5 SpelledNormQueries\r\ns1,"First line,\nsecond line", moon rock |lunar rock|  \r\n'
-    path.write_bytes(data)
-    digest = hashlib.sha256(data).hexdigest()
-    assert run.load_cases(path, digest) == [run.Case("s1", "First line,\nsecond line", ["moon rock", "lunar rock"])]
-    with pytest.raises(ValueError, match="SHA-256"):
-        run.load_cases(path, "0" * 64)
+    path.write_bytes(b'UQV100Id,Backstory,Top 5 SpelledNormQueries\r\ns1,"First line,\nsecond line", moon rock |lunar rock|  \r\n')
+    assert run.load_cases(path) == [run.Case("s1", "First line,\nsecond line", ["moon rock", "lunar rock"])]
 
 
-@pytest.mark.parametrize("missing", ["--dataset", "--dataset-sha256", "--dataset-revision"])
-def test_cli_requires_caller_supplied_dataset_provenance(monkeypatch, capsys, missing):
-    options = {
-        "--dataset": "synthetic.csv",
-        "--dataset-sha256": "0" * 64,
-        "--dataset-revision": "synthetic-v1",
-        "--gateway-revision": "synthetic-gateway",
-        "--runtime-artifact": "config=synthetic.yaml",
-    }
-    monkeypatch.setattr(sys, "argv", ["benchmark", *(value for key, value in options.items() if key != missing for value in (key, value))])
-    monkeypatch.setattr(run, "runtime_artifacts", lambda _: pytest.fail("Missing dataset provenance must fail before reading deployment files"))
-    with pytest.raises(SystemExit) as exc:
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"UQV100Id,Backstory,Top 5 SpelledNormQueries\n",
+        b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1, ,q\n",
+        b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,story,\n",
+        b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,a,q\ns1,b,q\n",
+        b"UQV100Id,Backstory\ns1,a\n",
+    ],
+)
+def test_load_cases_rejects_blank_duplicate_or_malformed_rows(tmp_path, body):
+    path = tmp_path / "bad.csv"
+    path.write_bytes(body)
+    with pytest.raises(ValueError):
+        run.load_cases(path)
+
+
+def test_latest_dataset_orders_folders_by_date_not_text(tmp_path):
+    for name in ["31-12-25", "02-01-26", "15-11-25", "not-a-date"]:
+        (tmp_path / name / "dataset").mkdir(parents=True)
+        (tmp_path / name / "dataset" / run.DATASET_NAME).write_text("x")
+    assert run.latest_dataset(tmp_path) == tmp_path / "02-01-26" / "dataset" / run.DATASET_NAME
+
+
+def test_latest_dataset_requires_prepare(tmp_path):
+    with pytest.raises(FileNotFoundError, match="Run prepare.py first"):
+        run.latest_dataset(tmp_path / "missing")
+    (tmp_path / "01-01-26").mkdir()
+    with pytest.raises(FileNotFoundError, match="Run prepare.py first"):
+        run.latest_dataset(tmp_path)
+
+
+def test_cli_unreachable_gateway_names_url(tmp_path, monkeypatch):
+    dataset = tmp_path / "d.csv"
+    dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Need,query\n")
+    artifact = tmp_path / "a.yaml"
+    artifact.write_bytes(b"x\n")
+    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {"config": artifact})
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--gateway-revision", "r", "--output-dir", str(tmp_path / "out")])
+    monkeypatch.setenv("DEERFLOW_BENCHMARK_URL", "http://benchmark.test/api")
+    monkeypatch.setattr(run.semantic, "load_encoder", lambda: pytest.fail("Gateway check must precede the encoder"))
+
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    client_type = httpx.Client
+    monkeypatch.setattr(run.httpx, "Client", lambda **kwargs: client_type(**kwargs, transport=httpx.MockTransport(refuse)))
+    with pytest.raises(ConnectionError, match=r"http://benchmark.test/api.*Start it first"):
         run.main()
-    assert exc.value.code == 2
-    error = capsys.readouterr().err
-    assert "the following arguments are required:" in error
-    assert missing in error
+
+
+def test_cli_without_prepared_dataset_says_run_prepare(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {})
+    config = tmp_path / "config.yaml"
+    config.write_bytes(b"x\n")
+    monkeypatch.setattr(run, "DEFAULT_CONFIG", config)
+    monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--gateway-revision", "r"])
+    with pytest.raises(FileNotFoundError, match="Run prepare.py first"):
+        run.main()
 
 
 def test_lexical_metric():
@@ -168,7 +209,8 @@ def test_first_search_and_per_backstory_report(tmp_path):
     assert first["model"] == "fixture-model"
     assert [row["outcome"] for row in rows] == ["scored", "scored", "direct_answer", "decision_limit", "error", "error", "direct_answer"]
     assert all(row["semantic_mean"] == row["lexical_jaccard_mean"] == "" for row in rows[2:])
-    assert set(summary) == {"backstories", "outcomes", "coverage", "provenance"}
+    assert set(summary) == {"backstories", "outcomes", "coverage", "scored_means", "provenance"}
+    assert summary["scored_means"] == {"semantic_mean": 0.5, "lexical_jaccard_mean": 0.5}
     assert summary["coverage"] == 2 / 7
     assert summary["outcomes"] == {"scored": 2, "direct_answer": 2, "decision_limit": 1, "error": 2}
     assert json.loads((output / "summary.json").read_text()) == summary
@@ -224,6 +266,8 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
     dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
     artifact = tmp_path / "deployment.yaml"
     artifact.write_bytes(b"api_key: private-key\n")
+    default_artifact = tmp_path / "config.yaml"
+    default_artifact.write_bytes(b"default\n")
     output = tmp_path / "output"
     monkeypatch.setattr(
         sys,
@@ -232,10 +276,6 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
             "benchmark",
             "--dataset",
             str(dataset),
-            "--dataset-sha256",
-            hashlib.sha256(dataset.read_bytes()).hexdigest(),
-            "--dataset-revision",
-            "synthetic-v1",
             "--gateway-revision",
             "deployed-revision",
             "--runtime-artifact",
@@ -246,6 +286,7 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
             "2",
         ],
     )
+    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {"default": default_artifact})
     monkeypatch.setenv("DEERFLOW_BENCHMARK_URL", "http://benchmark.test/api")
     monkeypatch.setenv("DEERFLOW_BENCHMARK_TOKEN", "private-token")
     monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
@@ -274,8 +315,138 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
     assert config["max_decisions"] == 2
     assert config["provenance"]["gateway_revision"] == {"value": "deployed-revision", "source": "operator"}
     assert config["provenance"]["git_revision"] == "runner-revision"
-    assert config["provenance"]["dataset_revision"] == "synthetic-v1"
+    assert set(config["provenance"]["runtime_artifacts"]) == {"default", "config"}
+    assert "dataset_revision" not in config["provenance"]
     assert config["provenance"]["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     saved = "".join(path.read_text(encoding="utf-8") for path in output.iterdir())
     assert "private-key" not in saved
     assert "private-token" not in saved
+
+
+def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
+    dataset = tmp_path / "synthetic.csv"
+    dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
+    config = tmp_path / "candidate.yaml"
+    config.write_bytes(b"models: []\n")
+    monkeypatch.setattr(run, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {})
+    monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--config", str(config), "--name", "candidate"])
+    monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
+    monkeypatch.setattr(run, "version", lambda package: "synthetic-version")
+    monkeypatch.setattr(run, "remote_gateway", lambda url: pytest.fail("No URL means an in-process Gateway"))
+    hosted = []
+
+    def transport(request):
+        assert "Authorization" not in request.headers
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"run_id": "run", "metadata": {"deerflow_assembly_evidence": assembly("thread", "run")}}])
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"thread_id": "thread"})
+        return httpx.Response(200, json={"messages": [{"type": "ai", "content": "An answer"}]})
+
+    @contextmanager
+    def fake_local_gateway(config_path, home):
+        hosted.append((config_path, home))
+        with httpx.Client(base_url="http://gateway.local/api/", transport=httpx.MockTransport(transport)) as client:
+            yield client
+
+    monkeypatch.setattr(run, "local_gateway", fake_local_gateway)
+    assert run.main() == 0
+    (output,) = (tmp_path / "runs").glob("*/run-*-candidate")
+    assert hosted == [(config, output / "home")]
+    provenance = json.loads((output / "summary.json").read_text())["provenance"]
+    assert provenance["gateway"] == "in_process"
+    assert provenance["runtime_artifacts"] == {"config": {"sha256": hashlib.sha256(b"models: []\n").hexdigest()}}
+
+
+def test_runs_are_grouped_by_day_beside_the_dataset(tmp_path):
+    now = run.datetime(2026, 11, 29, 9, 5, 7)
+    assert run.run_directory(now, runs_dir=tmp_path) == tmp_path / "29-11-26" / "run-09-05-07"
+    assert run.run_directory(now, "prompt-v2", tmp_path) == tmp_path / "29-11-26" / "run-09-05-07-prompt-v2"
+    # The day folder is the same one prepare.py writes dataset/ into, and run folders never hide it.
+    assert run.run_directory(now, runs_dir=tmp_path).parent == prepare.output_path(tmp_path, now.date()).parent.parent
+    (tmp_path / "29-11-26" / "dataset").mkdir(parents=True)
+    (tmp_path / "29-11-26" / "dataset" / run.DATASET_NAME).write_text("x")
+    run.run_directory(now, runs_dir=tmp_path).mkdir()
+    assert run.latest_dataset(tmp_path) == tmp_path / "29-11-26" / "dataset" / run.DATASET_NAME
+    for bad in ("", "../x", "a/b", ".."):
+        with pytest.raises(ValueError, match="plain folder name"):
+            run.run_directory(now, bad, tmp_path)
+
+
+def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path, monkeypatch):
+    import app.gateway.app as gateway_app
+
+    seen = {}
+
+    class FakeTestClient:
+        def __init__(self, app, base_url):
+            assert app is gateway_app.app
+            seen.update(base_url=base_url, env={key: gateway.os.environ.get(key) for key in ("DEER_FLOW_AUTH_DISABLED", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_HOME")})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("fastapi.testclient.TestClient", FakeTestClient)
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    config = tmp_path / "config.yaml"
+    config.write_text("x")
+    with gateway.local_gateway(config, tmp_path / "home"):
+        pass
+    assert seen["base_url"] == "http://gateway.local/api/"
+    assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(config.resolve()), "DEER_FLOW_HOME": str((tmp_path / "home").resolve())}
+    assert (tmp_path / "home").is_dir()
+    assert "DEER_FLOW_AUTH_DISABLED" not in gateway.os.environ
+
+
+def _uqv_tsv(rows):
+    header = "UQV100Id\tTRECTopicNumber\tBackstory\tSpelledNormQuery\tNormQuery"
+    lines = [header] + [f"{i}\t1\t{b}\t{q}\tx" for i, b, q in rows]
+    return ("\ufeff" + "\n".join(lines) + "\n").encode("utf-8")
+
+
+def _pin_prepare(monkeypatch, tmp_path, body, today=None):
+    monkeypatch.setattr(prepare, "EXPECTED_SHA256", hashlib.sha256(body).hexdigest())
+    monkeypatch.setattr(prepare, "RUNS_DIR", tmp_path / "runs")
+    source = tmp_path / "in.tsv"
+    source.write_bytes(body)
+    return source
+
+
+def test_prepare_rejects_wrong_file_before_parsing(tmp_path, monkeypatch, capsys):
+    source = _pin_prepare(monkeypatch, tmp_path, _uqv_tsv([("U1", "b", "a")]))
+    source.write_bytes(b"not the pinned file\n")
+    assert prepare.main(["--input", str(source)]) == 1
+    assert "not the pinned UQV100 file" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_prepare_requires_caller_supplied_input(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare, "RUNS_DIR", tmp_path / "runs")
+    with pytest.raises(SystemExit):
+        prepare.main([])
+    assert not (tmp_path / "runs").exists()
+
+
+def test_prepare_deduplicates_normalized_queries_and_keeps_top_five(tmp_path, monkeypatch):
+    rows = [("U1", "story", q) for q in ["Cheap  Pi", "cheap pi", "buy pi", "buy pi", "buy pi", "a", "b", "c", "d", "e"]]
+    body = _uqv_tsv(rows)
+    source = _pin_prepare(monkeypatch, tmp_path, body)
+    derived = prepare.derive(prepare.read_verified(source, prepare.EXPECTED_SHA256))
+    assert derived == [{"UQV100Id": "U1", "Backstory": "story", "Top 5 SpelledNormQueries": "buy pi|cheap pi|a|b|c"}]
+
+
+def test_prepare_writes_pipe_joined_deterministic_csv_in_dated_dir(tmp_path, monkeypatch):
+    body = _uqv_tsv([("U1", "one", "x y"), ("U1", "one", "z"), ("U2", "two", "q")])
+    source = _pin_prepare(monkeypatch, tmp_path, body)
+    assert prepare.main(["--input", str(source)]) == 0
+    out = prepare.output_path(tmp_path / "runs")
+    first = out.read_bytes()
+    assert out.parent.name == "dataset"
+    assert first.decode() == "UQV100Id,Backstory,Top 5 SpelledNormQueries\nU1,one,x y|z\nU2,two,q\n"
+    assert prepare.main(["--input", str(source)]) == 0
+    assert out.read_bytes() == first
