@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import posixpath
+import re
 import shlex
 import stat
 import tempfile
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from deerflow.config import get_app_config
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.acquire_serialization import AcquireSerializer, AcquireSerializerClosed
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
@@ -38,6 +40,7 @@ from .sandbox import _MAX_DOWNLOAD_SIZE, OpenSandboxSandbox, execution_stdout, f
 
 if TYPE_CHECKING:
     from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models import PVC, Volume
     from opensandbox.models.execd import RunCommandOpts
     from opensandbox.sync import SandboxSync
 
@@ -124,6 +127,42 @@ def _import_sdk() -> tuple[type[SandboxSync], type[ConnectionConfigSync], type[R
     except ImportError as exc:  # pragma: no cover - depends on optional install state
         raise ImportError("OpenSandboxProvider requires the optional 'opensandbox' dependency. Install it with: pip install 'deerflow-harness[opensandbox]' or pip install 'opensandbox>=1.1.0,<2.0.0'.") from exc
     return SandboxSync, ConnectionConfigSync, RunCommandOpts
+
+
+DEFAULT_THREAD_WORKSPACE_CLAIM_PREFIX = "deerflow-ws-"
+THREAD_WORKSPACE_VOLUME = "user-data"
+_CLAIM_PREFIX_RE = re.compile(r"[a-z][-a-z0-9]{0,40}")
+
+
+def _import_volume_models() -> tuple[type[Volume], type[PVC]]:
+    """Import the SDK's volume models only when a thread workspace is configured."""
+    from opensandbox.models import PVC, Volume
+
+    return Volume, PVC
+
+
+def _thread_workspace_volume(workspace: Mapping[str, Any], sandbox_id: str) -> Volume:
+    """The thread's persistent ``/mnt/user-data`` volume for a create request.
+
+    The claim is named after the sandbox scope token, so it follows the same
+    (user, thread) scope as the sandbox and the next sandbox of that scope
+    mounts it again. OpenSandbox creates the claim when it is missing and never
+    deletes it; removing unused claims is left to the operator.
+    """
+    volume_cls, pvc_cls = _import_volume_models()
+    return volume_cls(
+        name=THREAD_WORKSPACE_VOLUME,
+        pvc=pvc_cls(
+            claim_name=f"{workspace['claim_prefix']}{sandbox_id}",
+            create_if_not_exists=True,
+            delete_on_sandbox_termination=False,
+            storage=workspace["size"],
+            storage_class=workspace["storage_class"],
+            access_modes=["ReadWriteOnce"],
+        ),
+        mount_path=VIRTUAL_PATH_PREFIX,
+        read_only=False,
+    )
 
 
 class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxProvider):
@@ -213,6 +252,26 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 resources[key.strip()] = quantity
             return resources or None
 
+        def thread_workspace_option() -> dict[str, Any] | None:
+            value = option("thread_workspace")
+            if value is None:
+                return None
+            if not isinstance(value, Mapping):
+                raise ValueError("sandbox.thread_workspace must be a mapping, e.g. {size: 2Gi}")
+            unknown = sorted(str(key) for key in value if key not in ("size", "storage_class", "claim_prefix"))
+            if unknown:
+                raise ValueError(f"sandbox.thread_workspace has unknown keys: {', '.join(unknown)}")
+            size = resource_quantity(value.get("size"))
+            if size is None:
+                raise ValueError("sandbox.thread_workspace.size must be a positive quantity, e.g. 2Gi")
+            storage_class = value.get("storage_class")
+            if storage_class is not None and not isinstance(storage_class, str):
+                raise ValueError("sandbox.thread_workspace.storage_class must be a string")
+            claim_prefix = value.get("claim_prefix", DEFAULT_THREAD_WORKSPACE_CLAIM_PREFIX)
+            if not isinstance(claim_prefix, str) or not _CLAIM_PREFIX_RE.fullmatch(claim_prefix):
+                raise ValueError("sandbox.thread_workspace.claim_prefix must start with a lowercase letter and contain only lowercase letters, digits and '-' (at most 41 characters)")
+            return {"size": size, "storage_class": (storage_class or "").strip() or None, "claim_prefix": claim_prefix}
+
         api_key = option("api_key")
         domain = option("domain")
         protocol = option("protocol") or "http"
@@ -254,6 +313,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             "idle_timeout": idle_timeout if idle_timeout is not None else self.DEFAULT_IDLE_TIMEOUT,
             "resource": resource_option("resource"),
             "resource_requests": resource_option("resource_requests"),
+            "thread_workspace": thread_workspace_option(),
             "skills_root": _skills_root(app_config.skills.container_path),
         }
 
@@ -511,6 +571,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             metadata["deer_flow_thread"] = thread_id
         if user_id is not None:
             metadata["deer_flow_user"] = user_id
+        workspace = self._config["thread_workspace"]
+        volumes = [_thread_workspace_volume(workspace, sandbox_id)] if workspace is not None and thread_id is not None else None
         remote = sandbox_cls.create(
             self._config["image"],
             timeout=None if self._config["sandbox_timeout"] is None else timedelta(seconds=self._config["sandbox_timeout"]),
@@ -521,6 +583,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             resource_requests=self._config["resource_requests"],
             connection_config=connection_config,
             secure_access=self._config["secure_access"],
+            volumes=volumes,
         )
         try:
             bootstrap = remote.commands.run(

@@ -25,6 +25,7 @@ sandbox:
   # secure_access: false
   # resource: {cpu: "2", memory: 4Gi}          # limits; default 1 CPU / 2Gi
   # resource_requests: {cpu: "1", memory: 2Gi} # requests; default from the server
+  # thread_workspace: {size: 2Gi, storage_class: "", claim_prefix: deerflow-ws-}
   # sandbox_timeout: 14400  # remote lifetime; 0 means explicit cleanup only
   # bash_command_timeout: 600  # default command timeout
   # replicas: 3             # active + warm sandboxes per gateway process
@@ -61,6 +62,18 @@ SDK default limits when `resource` is unset (a request of 2 CPU without
 `resource` fails at sandbox creation). Positive numbers are passed as strings;
 blank names or quantities, zero, negative or non-finite numbers, and other
 value types cause a provider startup error.
+
+`thread_workspace` keeps a thread's `/mnt/user-data` (workspace, uploads,
+outputs) on a PersistentVolumeClaim instead of inside the sandbox pod, so the
+files survive a pod replacement (node drain, eviction) and a Gateway restart.
+It is off when unset. With `size` set, every sandbox that belongs to a thread
+mounts the claim `<claim_prefix><sandbox id>` (default prefix `deerflow-ws-`;
+the sandbox id is the 16-hex token of the user and thread), so the next sandbox
+of the same user and thread finds the files again and no other user shares
+them. OpenSandbox creates the claim when it is missing (`ReadWriteOnce`,
+`storage_class` or the cluster default) and never deletes it: plan a retention
+job that removes claims no pod has mounted for a while. Kubernetes runtimes
+only; the volume replaces a pool-template volume named `user-data`.
 
 Values in `sandbox.environment` that start with `$` are resolved from the
 Gateway process environment once, when `config.yaml` loads; a missing variable

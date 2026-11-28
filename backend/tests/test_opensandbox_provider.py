@@ -38,6 +38,7 @@ from deerflow.config import ExtensionsConfig, SkillsConfig
 from deerflow.config.extensions_config import SkillStateConfig
 from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.skills.projection import get_thread_skill_projection_paths
@@ -663,6 +664,80 @@ def test_create_forwards_resource_limits_and_requests(monkeypatch: pytest.Monkey
 def test_provider_rejects_invalid_resources(monkeypatch: pytest.MonkeyPatch, name: str, value: Any) -> None:
     with pytest.raises(ValueError, match=f"sandbox.{name} must map resource names to positive quantities"):
         _install(monkeypatch, config={name: value})
+
+
+def test_create_passes_no_volume_without_thread_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch)
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert sdk.create_calls[0]["volumes"] is None
+    provider.shutdown()
+
+
+def _fake_volume_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "deerflow.community.opensandbox.provider._import_volume_models",
+        lambda: (types.SimpleNamespace, types.SimpleNamespace),
+    )
+
+
+def test_thread_workspace_mounts_a_claim_per_user_and_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_volume_models(monkeypatch)
+    provider, sdk = _install(monkeypatch, config={"thread_workspace": {"size": " 2Gi "}})
+
+    provider.acquire("thread-1", user_id="user-1")
+    provider.acquire("thread-1", user_id="user-2")
+
+    first, second = (call["volumes"] for call in sdk.create_calls)
+    assert len(first) == 1
+    volume = first[0]
+    assert (volume.name, volume.mount_path, volume.read_only) == ("user-data", "/mnt/user-data", False)
+    assert volume.pvc.claim_name == "deerflow-ws-" + derive_sandbox_scope_token(user_id="user-1", thread_id="thread-1")
+    assert (volume.pvc.create_if_not_exists, volume.pvc.delete_on_sandbox_termination) == (True, False)
+    assert (volume.pvc.storage, volume.pvc.storage_class, volume.pvc.access_modes) == ("2Gi", None, ["ReadWriteOnce"])
+    # Another user's thread with the same id never shares the claim.
+    assert second[0].pvc.claim_name == "deerflow-ws-" + derive_sandbox_scope_token(user_id="user-2", thread_id="thread-1")
+    provider.shutdown()
+
+
+def test_thread_workspace_honors_storage_class_and_claim_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_volume_models(monkeypatch)
+    provider, sdk = _install(monkeypatch, config={"thread_workspace": {"size": "5Gi", "storage_class": "fast", "claim_prefix": "dfws-"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    pvc = sdk.create_calls[0]["volumes"][0].pvc
+    assert (pvc.claim_name, pvc.storage, pvc.storage_class) == ("dfws-" + derive_sandbox_scope_token(user_id="user-1", thread_id="thread-1"), "5Gi", "fast")
+    provider.shutdown()
+
+
+def test_thread_workspace_volume_builds_with_the_real_sdk_models() -> None:
+    pytest.importorskip("opensandbox.models")
+    from deerflow.community.opensandbox.provider import _thread_workspace_volume
+
+    volume = _thread_workspace_volume({"size": "2Gi", "storage_class": None, "claim_prefix": "deerflow-ws-"}, "0123456789abcdef")
+
+    assert (volume.name, volume.mount_path, volume.pvc.claim_name) == ("user-data", "/mnt/user-data", "deerflow-ws-0123456789abcdef")
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("2Gi", "must be a mapping"),
+        ({}, "size must be a positive quantity"),
+        ({"size": " "}, "size must be a positive quantity"),
+        ({"size": 0}, "size must be a positive quantity"),
+        ({"size": "2Gi", "storage_class": 1}, "storage_class must be a string"),
+        ({"size": "2Gi", "claim_prefix": "WS-"}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "claim_prefix": "-ws"}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "claim_prefix": "w" * 42}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "mount_path": "/data"}, "unknown keys: mount_path"),
+    ],
+)
+def test_provider_rejects_invalid_thread_workspace(monkeypatch: pytest.MonkeyPatch, value: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=f"sandbox.thread_workspace.*{message}"):
+        _install(monkeypatch, config={"thread_workspace": value})
 
 
 @pytest.mark.parametrize("value", ["true", "false", 1, 0])

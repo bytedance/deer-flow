@@ -11,7 +11,10 @@ booleans, default missing or null values to `false`, and reject strings and
 other types before creating an SDK connection. Validate `resource` and
 `resource_requests` the same way: a mapping of non-blank string names to
 non-blank string or finite positive numeric quantities, or missing/null/empty
-for the SDK default.
+for the SDK default. `thread_workspace` is missing/null (off) or a mapping with
+only `size` (required, positive quantity), `storage_class` and `claim_prefix`;
+reject anything else at startup. The claim name derives from the sandbox scope
+token, never from the raw thread id, so users never share a workspace.
 
 ## Command deadlines
 
