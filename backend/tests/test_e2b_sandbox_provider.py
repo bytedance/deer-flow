@@ -6360,6 +6360,59 @@ def test_append_preserves_non_utf8_preimage_bytes():
     assert files.write_calls == [("/home/user/outputs/report.bin", original + b" tail")]
 
 
+def test_append_binary_preimage_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK: drive the real E2B Filesystem over an
+    # in-memory transport so a change in the SDK's GET decoding or multipart
+    # encoding fails here, not only in production. The fake client above pins
+    # the adapter's arguments; this pins the bytes that reach the wire.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    original = b"binary\xff\xfepayload"
+    # A non-ASCII tail also pins the UTF-8 encoding of the appended chunk.
+    tail = " é"
+    uploads: list[tuple[httpx.Request, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/files"
+        if request.method == "GET":
+            assert request.url.params["path"] == "/home/user/outputs/report.bin"
+            return httpx.Response(200, content=original)
+        assert request.method == "POST", request.method
+        uploads.append((request, request.read()))
+        return httpx.Response(
+            200,
+            json=[{"name": "report.bin", "type": "file", "path": "/home/user/outputs/report.bin"}],
+        )
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    # e2b >= 2.64 takes one envd client in the constructor and reads through a
+    # second one it builds itself; earlier releases create the client lazily.
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        sb = _make_sandbox(FakeClient(files=files))  # type: ignore[arg-type]
+
+        sb.write_file("/mnt/user-data/outputs/report.bin", tail, append=True)
+
+    assert len(uploads) == 1
+    request, body = uploads[0]
+    assert request.url.params["path"] == "/home/user/outputs/report.bin"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'filename="/home/user/outputs/report.bin"' in body
+    assert original + tail.encode("utf-8") in body
+    assert b"\xef\xbf\xbd" not in body
+
+
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
 _RS_POSIX = pytest.mark.skipif(
