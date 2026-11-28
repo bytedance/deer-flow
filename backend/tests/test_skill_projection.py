@@ -506,113 +506,134 @@ def test_subagent_non_owner_preserves_restricted_lead_projection(
     assert not (projected.public / "omitted").exists()
 
 
-def test_lead_projects_authorized_explicit_subagent_skills_without_widening_lead_discovery(
-    projection_env,
-    monkeypatch,
-) -> None:
+@pytest.mark.anyio
+async def test_delegated_skill_files_are_available_only_to_the_matching_agent(projection_env, monkeypatch) -> None:
+    import importlib
+    import sys
+
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from deerflow import subagents
     from deerflow.agents.lead_agent.agent import build_middlewares
-    from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
-    from deerflow.authz.provider import AuthzDecision, Principal
-    from deerflow.authz.skill_filter import ResolvedSkillAuthorization
+    from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_ENTRY_KEY
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
     from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+    from deerflow.sandbox.tools import read_file_tool
+    from deerflow.subagents.config import SubagentConfig
 
-    env = projection_env
-    specialist_file = _write_skill(env.skills_root / "public", "specialist-skill")
-    (specialist_file.parent / "helper.py").write_text("print('ok')\n", encoding="utf-8")
-    _write_skill(env.skills_root / "public", "denied-skill")
-    _write_skill(env.skills_root / "public", "unreferenced-skill")
-    _write_skill(env.skills_root / "public", "disallowed-subagent-skill")
+    # Restore the suite-level import stub after exercising the real assembly.
+    monkeypatch.setattr(subagents, "executor", None, raising=False)
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
 
-    class _AllowOnlySpecialistProvider:
-        def authorize(self, request):
-            return AuthzDecision(allow=request.target != "denied-skill")
+    class ReadModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
 
-        def filter_resources(self, principal: Principal, resource: str, names: list[str]) -> list[str]:
-            return [name for name in names if name != "denied-skill"]
-
-    authz_provider = _AllowOnlySpecialistProvider()
     app_config = AppConfig(
+        models=[ModelConfig(name="test-model", use="langchain_openai:ChatOpenAI", model="test-model")],
         sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False),
-        subagents=SubagentsAppConfig(
-            custom_agents={
-                "specialist": CustomSubagentConfig(
-                    description="Specialist with explicit skills",
-                    system_prompt="Analyze.",
-                    skills=["specialist-skill", "denied-skill"],
-                ),
-                "blocked-worker": CustomSubagentConfig(
-                    description="Excluded by allowed_subagents",
-                    system_prompt="Blocked.",
-                    skills=["disallowed-subagent-skill"],
-                ),
-            }
-        ),
+        subagents=SubagentsAppConfig(custom_agents={"specialist": CustomSubagentConfig(description="Specialist", system_prompt="Read skills.", skills=["specialist-skill"])}),
     )
-    app_config.authorization.enabled = True
-    app_config.authorization.fail_closed = True
-    app_config.skills.path = str(env.skills_root)
+    app_config.authorization.enabled = False
+    app_config.skills.path = str(projection_env.skills_root)
+    skill = _write_skill(projection_env.skills_root / "public", "specialist-skill")
+    (skill.parent / "helper.py").write_text("support contents", encoding="utf-8")
+    _write_skill(projection_env.skills_root / "public", "other-skill")
 
+    thread_id = "thread-delegation"
+    user_id = "alice"
+    projection_env.paths.ensure_thread_dirs(thread_id, user_id=user_id)
+    workspace = projection_env.paths.sandbox_work_dir(thread_id, user_id=user_id)
+    (workspace / "handoff.txt").write_text("shared workspace contents", encoding="utf-8")
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
     monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: app_config)
-    monkeypatch.setattr(
-        "deerflow.skills.storage.get_or_new_user_skill_storage",
-        lambda *_args, **_kwargs: env.storage,
-    )
+    monkeypatch.setattr("deerflow.agents.middlewares.thread_data_middleware.get_paths", lambda: projection_env.paths)
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: projection_env.storage)
     provider = LocalSandboxProvider()
-    monkeypatch.setattr("deerflow.sandbox.middleware.get_sandbox_provider", lambda: provider)
+    set_sandbox_provider(provider)
 
-    skill_authz = ResolvedSkillAuthorization(
-        provider=authz_provider,
-        principal=Principal(user_id="alice", role="member"),
-        fail_closed=True,
-    )
-    middlewares = build_middlewares(
-        {
-            "configurable": {"subagent_enabled": True},
-            "metadata": {"allowed_subagents": ["general-purpose", "specialist"]},
-        },
-        app_config=app_config,
-        model_name=None,
-        user_id="alice",
-        available_skills=set(),
-        authorization_provider=authz_provider,
-        skill_authorization=skill_authz,
-    )
-    activation_middleware = next(m for m in middlewares if isinstance(m, SkillActivationMiddleware))
-    assert activation_middleware._available_skills == set()
+    paths = {
+        "skill": "/mnt/skills/public/specialist-skill/SKILL.md",
+        "support": "/mnt/skills/public/specialist-skill/helper.py",
+        "handoff": "/mnt/user-data/workspace/handoff.txt",
+    }
 
-    sandbox_middleware = next(m for m in middlewares if isinstance(m, SandboxMiddleware))
-    projected = sandbox_middleware._prepare_agent_skill_projection("thread-specialist", user_id="alice")
-    assert projected is not None
+    def make_model(**_kwargs):
+        return ReadModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": name} for name, path in paths.items()]),
+                AIMessage(content="Done"),
+            ]
+        )
 
-    sandbox = provider.get(provider.acquire("thread-specialist", user_id="alice"))
-    assert sandbox is not None
-    assert sandbox.read_file("/mnt/skills/public/specialist-skill/SKILL.md") == specialist_file.read_bytes().decode("utf-8")
-    assert sandbox.read_file("/mnt/skills/public/specialist-skill/helper.py") == (specialist_file.parent / "helper.py").read_bytes().decode("utf-8")
-    assert not (projected.public / "denied-skill").exists()
-    assert not (projected.public / "unreferenced-skill").exists()
-    assert not (projected.public / "disallowed-subagent-skill").exists()
+    async def read_with(agent, state, *, is_subagent=False):
+        result = await agent.ainvoke(
+            state,
+            config={"recursion_limit": 100},
+            context={"thread_id": thread_id, "user_id": user_id, "is_subagent": is_subagent},
+        )
+        return result["sandbox"], {message.tool_call_id: message for message in result["messages"] if isinstance(message, ToolMessage)}
 
-    # With subagent_enabled=False, even explicit subagent skills stay out of the projection.
-    disabled_middlewares = build_middlewares(
-        {
-            "configurable": {"subagent_enabled": False},
-            "metadata": {"allowed_subagents": ["general-purpose", "specialist"]},
-        },
-        app_config=app_config,
-        model_name=None,
-        user_id="alice",
-        available_skills=set(),
-        authorization_provider=authz_provider,
-        skill_authorization=skill_authz,
-    )
-    disabled_sandbox_mw = next(m for m in disabled_middlewares if isinstance(m, SandboxMiddleware))
-    projected_disabled = disabled_sandbox_mw._prepare_agent_skill_projection("thread-no-subagents", user_id="alice")
-    assert projected_disabled is not None
-    assert not (projected_disabled.public / "specialist-skill").exists()
+    async def read_as_lead(middlewares, inherited=None):
+        agent = create_agent(
+            model=make_model(),
+            tools=[read_file_tool],
+            middleware=[mw for mw in middlewares if isinstance(mw, (ThreadDataMiddleware, SandboxMiddleware, ToolErrorHandlingMiddleware))],
+        )
+        state = {"messages": [HumanMessage(content="Read the assigned files.")]}
+        if inherited is not None:
+            state["sandbox"] = inherited
+        return await read_with(agent, state)
+
+    async def read_as_subagent(name, skills, inherited):
+        executor = executor_module.SubagentExecutor(
+            config=SubagentConfig(name=name, description="Read skills.", model="test-model", skills=skills),
+            tools=[read_file_tool],
+            app_config=app_config,
+            sandbox_state=inherited,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
+        state, tools, deferred_setup = await executor._build_initial_state("Read the assigned files.")
+        agent = await executor._create_agent(tools=tools, deferred_setup=deferred_setup)
+        return await read_with(agent, state, is_subagent=True)
+
+    monkeypatch.setattr(executor_module, "create_chat_model", make_model)
+
+    try:
+        lead_middlewares = build_middlewares(
+            {"configurable": {"subagent_enabled": True}, "metadata": {"allowed_subagents": ["specialist"]}},
+            model_name=None,
+            available_skills=set(),
+            app_config=app_config,
+            user_id=user_id,
+        )
+        lead, lead_reads = await read_as_lead(lead_middlewares)
+        specialist, specialist_reads = await read_as_subagent("specialist", ["specialist-skill"], lead)
+        other, other_reads = await read_as_subagent("other", ["other-skill"], lead)
+        _, lead_reads_after = await read_as_lead(lead_middlewares, lead)
+
+        assert len({s["sandbox_id"] for s in (lead, specialist, other)}) == 3
+        for reads in (lead_reads, lead_reads_after, other_reads):
+            assert reads["skill"].status == reads["support"].status == "error"
+            assert SKILL_CONTEXT_ENTRY_KEY not in reads["skill"].additional_kwargs
+        assert specialist_reads["skill"].status == specialist_reads["support"].status == "success"
+        assert specialist_reads["skill"].additional_kwargs[SKILL_CONTEXT_ENTRY_KEY]["path"] == paths["skill"]
+        assert specialist_reads["support"].content == "support contents"
+        for reads in (lead_reads, specialist_reads, other_reads):
+            assert reads["handoff"].content == "shared workspace contents"
+    finally:
+        reset_sandbox_provider()
 
 
 def test_thread_projection_revokes_removed_skill_before_repopulation(projection_env, monkeypatch) -> None:

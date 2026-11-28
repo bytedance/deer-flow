@@ -582,18 +582,22 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     def _prepare_new_skill_view(self, sandbox: OpenSandboxSandbox, *, thread_id: str | None, user_id: str | None) -> None:
         if not user_id:
             return
+        from deerflow.config.paths import SkillSandboxScope
         from deerflow.skills.projection import ensure_skill_projections, get_thread_skill_projection_paths, thread_skill_projection_exists
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         storage = get_or_new_user_skill_storage(user_id, app_config=get_app_config())
-        if thread_id is not None and thread_skill_projection_exists(storage, thread_id):
+        if thread_id is not None and (isinstance(thread_id, SkillSandboxScope) or thread_skill_projection_exists(storage, thread_id)):
             # A policy-scoped thread gets the view the middleware prepared for
             # the run. Clear first so a failed upload never leaves the shared
             # view or a previous agent's files on a parked warm remote.
             # Installing the view here lets the middleware defer acquisition
             # to the first sandbox tool call (supports_lazy_agent_skill_isolation).
+            projection = get_thread_skill_projection_paths(storage, thread_id)
+            if isinstance(thread_id, SkillSandboxScope) and not projection.public.is_dir():
+                raise RuntimeError("The isolated sandbox skill projection is missing")
             self._replace_skill_projection(sandbox, None)
-            self._replace_skill_projection(sandbox, get_thread_skill_projection_paths(storage, thread_id))
+            self._replace_skill_projection(sandbox, projection)
             return
         self._replace_skill_projection(sandbox, ensure_skill_projections(storage))
 

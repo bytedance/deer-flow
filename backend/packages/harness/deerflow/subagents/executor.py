@@ -1261,6 +1261,8 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
+        if self.config.skills is not None or skill_authorization is not None:
+            middleware_kwargs["isolate_skill_files"] = True
         if mcp_routing_middleware is not None:
             middleware_kwargs["mcp_routing_middleware"] = mcp_routing_middleware
         middlewares = build_subagent_runtime_middlewares(**middleware_kwargs)

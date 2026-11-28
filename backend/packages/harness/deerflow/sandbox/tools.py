@@ -26,7 +26,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -41,6 +41,7 @@ from deerflow.sandbox.exceptions import (
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
@@ -2096,6 +2097,8 @@ def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
         raise SandboxRuntimeError("Tool runtime not available")
     if runtime.state is None:
         raise SandboxRuntimeError("Tool runtime state not available")
+    if isinstance(_resolve_runtime_thread_id(runtime), SkillSandboxScope):
+        return ensure_sandbox_initialized(runtime)
     # Read-only lookup: this only resolves the provider entry, and ownership
     # (release) stays with after_agent's short-circuit on the wrapped state.
     sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -2192,7 +2195,7 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     thread_id = runtime.context.get("thread_id") if runtime.context else None
     if thread_id is None:
         thread_id = runtime.config.get("configurable", {}).get("thread_id") if runtime.config else None
-    return thread_id
+    return sandbox_thread_id(thread_id, runtime.context or {})
 
 
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
@@ -2239,6 +2242,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:
@@ -2339,6 +2343,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:

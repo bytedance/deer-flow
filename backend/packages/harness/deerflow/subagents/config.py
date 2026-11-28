@@ -20,7 +20,7 @@ class SubagentConfig:
         system_prompt: The system prompt that guides the subagent's behavior.
         tools: Optional list of tool names to allow. If None, inherits all tools.
         disallowed_tools: Optional list of tool names to deny.
-        skills: Optional list of skill names to make discoverable and activatable.
+        skills: Optional allowlist for skill discovery, activation, and sandbox files.
                 If None, inherits the parent agent's available skills (all enabled
                 skills when unrestricted). If empty, skills are disabled for this
                 subagent. An explicit non-empty list applies independently of the

@@ -1381,17 +1381,25 @@ class E2BSandboxProvider(SandboxProvider):
 
         # One-shot mount uploads.  e2b has no host bind-mount, so we copy
         # files from ``host_path`` into ``container_path`` at sandbox start.
+        from deerflow.config.paths import SkillSandboxScope
+
+        sandbox = E2BSandbox(id=sandbox_id, client=client, home_dir=self._config["home_dir"])
         mount_result: MountUploadResult | None = None
         try:
             mount_result = self._apply_mounts(client, user_id=user_id, thread_id=thread_id)
-        except _ThreadResourceRestoreError:
-            remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
-            self._complete_reserved_remote_op(sandbox_id, remote_destroyed=remote_destroyed)
-            raise
+            if isinstance(thread_id, SkillSandboxScope):
+                from deerflow.skills.projection import get_thread_skill_projection_paths
+                from deerflow.skills.storage import get_or_new_user_skill_storage
+
+                storage = get_or_new_user_skill_storage(user_id, app_config=get_app_config())
+                self._install_skill_projection(sandbox, get_thread_skill_projection_paths(storage, thread_id))
         except Exception as e:
+            if isinstance(e, _ThreadResourceRestoreError) or isinstance(thread_id, SkillSandboxScope):
+                remote_destroyed = self._discard_unusable_sandbox(client, sandbox_id)
+                self._complete_reserved_remote_op(sandbox_id, remote_destroyed=remote_destroyed)
+                raise
             logger.warning("Failed to apply some mounts to e2b sandbox %s: %s", sandbox_id, e)
 
-        sandbox = E2BSandbox(id=sandbox_id, client=client, home_dir=self._config["home_dir"])
         sandbox.mount_upload_result = mount_result
 
         # Commit atomically.  If the provider shut down during bootstrap or
@@ -2150,7 +2158,7 @@ class E2BSandboxProvider(SandboxProvider):
         no mounts applied at all). Swallowing here keeps the two mount
         sources independent, matching the other two providers.
         """
-        from deerflow.config.paths import get_paths
+        from deerflow.config.paths import SkillSandboxScope, get_paths
         from deerflow.skills.projection import ensure_skill_projections
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
@@ -2168,6 +2176,8 @@ class E2BSandboxProvider(SandboxProvider):
                 .exists()
             ):
                 return []
+            if isinstance(thread_id, SkillSandboxScope):
+                raise ValueError("The isolated sandbox skill projection is missing")
             config = get_app_config()
             storage = get_or_new_user_skill_storage(user_id, app_config=config)
             projection = ensure_skill_projections(storage)
@@ -2179,6 +2189,8 @@ class E2BSandboxProvider(SandboxProvider):
                 (projection.integrations, f"{container_root}/integrations", True),
             ]
         except Exception as exc:
+            if isinstance(thread_id, SkillSandboxScope):
+                raise
             logger.warning("Could not ensure skills projection for user %s: %s", user_id, exc, exc_info=True)
             return []
 
@@ -2358,6 +2370,9 @@ class E2BSandboxProvider(SandboxProvider):
         if sandbox is None:
             raise RuntimeError(f"E2B sandbox {sandbox_id} is not available for skill synchronization")
 
+        self._install_skill_projection(sandbox, projection)
+
+    def _install_skill_projection(self, sandbox: E2BSandbox, projection: SkillProjectionPaths) -> None:
         skills_root = _validate_skills_reset_root(
             self._config["skills_container_path"],
             home_dir=sandbox.home_dir,
@@ -2506,7 +2521,7 @@ class E2BSandboxProvider(SandboxProvider):
         download is non-critical for sandbox lifecycle, and we already log
         the underlying e2b SDK errors elsewhere.
         """
-        from deerflow.config.paths import get_paths  # lazy import to avoid cycles
+        from deerflow.config.paths import SkillSandboxScope, get_paths, sandbox_data_thread_id
 
         client = sandbox.client
         if client is None:
@@ -2516,10 +2531,11 @@ class E2BSandboxProvider(SandboxProvider):
         home_dir = sandbox.home_dir.rstrip("/") or "/home/user"
         paths = get_paths()
 
-        thread_dir = paths.thread_dir(thread_id, user_id=user_id)
-        thread_root = thread_dir / "user-data"
+        thread_dir = paths.thread_dir(sandbox_data_thread_id(thread_id), user_id=user_id)
+        thread_root = paths.sandbox_user_data_dir(thread_id, user_id=user_id)
         host_targets: dict[str, Path] = {sub: thread_root / sub for sub in self._SYNC_BACK_SUBDIRS}
-        manifest_path = thread_dir / self._SYNC_MANIFEST_NAME
+        manifest_dir = paths.thread_skills_view_dir(thread_id, user_id=user_id) if isinstance(thread_id, SkillSandboxScope) else thread_dir
+        manifest_path = manifest_dir / self._SYNC_MANIFEST_NAME
         remote_sandbox_id = sandbox.sandbox_id
         manifest, manifest_dirty = self._load_sync_manifest(manifest_path, remote_sandbox_id)
 

@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any, NotRequired, override
 
@@ -21,9 +21,11 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config,
     safe_app_config_async,
 )
+from deerflow.config.paths import SkillSandboxScope
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox import get_sandbox_provider
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
+from deerflow.sandbox.identity import SKILL_SANDBOX_SCOPE_KEY, sandbox_thread_id
 from deerflow.sandbox.lease import (
     ensure_sandbox_lease_owner,
     get_sandbox_lease_manager,
@@ -76,11 +78,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         available_skills: set[str] | None = None,
         owns_agent_skill_projection: bool = True,
         skill_storage: "SkillStorage | None" = None,
-        subagent_enabled: bool = False,
-        allowed_subagents: Sequence[str] | None = None,
+        isolate_skill_files: bool = False,
         app_config: Any | None = None,
-        skill_authorization: Any | None = None,
-        authz_context: Mapping[str, Any] | None = None,
     ):
         """Initialize sandbox middleware.
 
@@ -89,88 +88,44 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                       If False, acquire sandbox eagerly in before_agent().
                       Default is True for optimal performance.
             owns_agent_skill_projection: Whether this middleware may create or
-                rebuild the thread's physical skill projection. Delegated
-                subagents share the lead thread sandbox and must preserve the
-                lead-owned view instead of applying their discovery policy to it.
-            skill_storage: Explicit catalog for the lead-owned thread projection.
-            subagent_enabled: Whether the owning lead agent can delegate to
-                subagents in this run. When enabled, authorized explicit skills
-                declared on delegatable subagents are included in the shared
-                thread projection without widening lead discovery.
-            allowed_subagents: Optional allowlist of subagent names this lead
-                agent may delegate to.
-            app_config: Explicit AppConfig for skill and subagent resolution.
-            skill_authorization: Resolved Layer-1 skill authorization context.
-            authz_context: Fallback authorization context from agent assembly.
+                rebuild the thread's physical skill projection.
+            skill_storage: Explicit catalog for the skill projection.
+            isolate_skill_files: Use a separate provider scope for this skill
+                allowlist while keeping the thread's data directories shared.
+            app_config: Explicit AppConfig for skill storage resolution.
         """
         super().__init__()
         self._lazy_init = lazy_init
         self._available_skills = set(available_skills) if available_skills is not None else None
         self._owns_agent_skill_projection = owns_agent_skill_projection
         self._skill_storage = skill_storage
-        self._subagent_enabled = subagent_enabled
-        self._allowed_subagents = tuple(allowed_subagents) if allowed_subagents is not None else None
+        if isolate_skill_files and available_skills is None:
+            raise ValueError("An isolated sandbox skill view requires an explicit allowlist")
+        self._isolate_skill_files = isolate_skill_files
         self._app_config = app_config
-        self._skill_authorization = skill_authorization
-        self._authz_context = dict(authz_context) if authz_context is not None else None
 
-    def _effective_projection_skills(
-        self,
-        *,
-        app_config: Any,
-        user_id: str,
-        context: Mapping[str, Any] | None = None,
-    ) -> set[str] | None:
-        """Resolve the skill names to materialize in the shared thread sandbox."""
-        if self._available_skills is None:
-            return None
-        effective = set(self._available_skills)
-        if not self._subagent_enabled:
-            return effective
-
-        from deerflow.subagents import get_available_subagent_names, get_subagent_config
-
-        registry_app_config = app_config if hasattr(app_config, "subagents") or hasattr(app_config, "custom_agents") else None
-        allowed_names = list(self._allowed_subagents) if self._allowed_subagents is not None else None
-        explicit_subagent_skills: set[str] = set()
-        for name in get_available_subagent_names(app_config=registry_app_config, allowed_subagents=allowed_names):
-            subagent_cfg = get_subagent_config(name, app_config=registry_app_config)
-            if subagent_cfg is not None and subagent_cfg.skills:
-                explicit_subagent_skills.update(subagent_cfg.skills)
-
-        extra_skills = explicit_subagent_skills - effective
-        if not extra_skills:
-            return effective
-
-        from deerflow.authz.skill_filter import filter_available_skills_by_authorization
-
-        merged_context: dict[str, Any] = dict(self._authz_context) if self._authz_context is not None else {}
-        if context is not None:
-            merged_context.update(context)
-        authorized_extra = filter_available_skills_by_authorization(
-            extra_skills,
-            context=merged_context,
-            app_config=app_config,
-            user_id=user_id,
-            authorization=self._skill_authorization,
-        )
-        if authorized_extra:
-            effective.update(authorized_extra)
-        return effective
+    def _bind_skill_scope(self, runtime: Runtime) -> str | None:
+        context = runtime.context
+        thread_id = (context or {}).get("thread_id")
+        if not self._isolate_skill_files:
+            if isinstance(context, dict):
+                context.pop(SKILL_SANDBOX_SCOPE_KEY, None)
+            return thread_id
+        if not isinstance(context, dict) or not thread_id:
+            raise SandboxRuntimeError("An isolated sandbox skill view requires a thread ID")
+        assert self._available_skills is not None
+        scope = SkillSandboxScope(thread_id, self._available_skills)
+        context[SKILL_SANDBOX_SCOPE_KEY] = scope
+        return scope
 
     def _prepare_agent_skill_projection(
         self,
         thread_id: str,
         *,
         user_id: str,
-        context: Mapping[str, Any] | None = None,
     ):
         """Build the run's physical skill view before any sandbox is reused."""
-        if not self._owns_agent_skill_projection:
-            # Subagents inherit the lead's thread id and sandbox state. Their
-            # skill lists scope discovery/activation only; rebuilding here
-            # would widen or narrow the shared filesystem for every concurrent
-            # agent using this sandbox.
+        if not self._owns_agent_skill_projection and not isinstance(thread_id, SkillSandboxScope):
             return None
 
         from deerflow.config.paths import get_paths
@@ -195,18 +150,13 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         app_config = self._app_config if self._app_config is not None else get_app_config()
-        effective_skills = self._effective_projection_skills(
-            app_config=app_config,
-            user_id=user_id,
-            context=context,
-        )
         if self._skill_storage is not None:
             from deerflow.skills.storage.skill_storage import validate_injected_skill_storage
 
             validate_injected_skill_storage(self._skill_storage, container_root=app_config.skills.container_path, user_id=user_id)
-            return ensure_thread_skill_projection(self._skill_storage, thread_id, effective_skills, projection_user_id=user_id)
+            return ensure_thread_skill_projection(self._skill_storage, thread_id, self._available_skills, projection_user_id=user_id)
         storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
-        return ensure_thread_skill_projection(storage, thread_id, effective_skills)
+        return ensure_thread_skill_projection(storage, thread_id, self._available_skills)
 
     @staticmethod
     def _require_projection_support(provider, projection) -> None:
@@ -228,7 +178,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         # the provider needs to refresh an active or initializing remote.
         if not provider.supports_lazy_agent_skill_isolation:
             return False
-        thread_id = (runtime.context or {}).get("thread_id")
+        context = runtime.context or {}
+        thread_id = sandbox_thread_id(context.get("thread_id"), context)
         return not provider.requires_eager_agent_skill_sync(thread_id, user_id=resolve_runtime_user_id(runtime))
 
     def _acquire_sandbox(
@@ -333,17 +284,13 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
 
     @override
     def before_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
-        thread_id = (runtime.context or {}).get("thread_id")
+        thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return super().before_agent(state, runtime)
-        self._apply_network_policy_response(state, runtime)
+        if not self._isolate_skill_files:
+            self._apply_network_policy_response(state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        context_snapshot = dict(runtime.context) if isinstance(runtime.context, Mapping) else None
-        projection = self._prepare_agent_skill_projection(
-            thread_id,
-            user_id=user_id,
-            context=context_snapshot,
-        )
+        projection = self._prepare_agent_skill_projection(thread_id, user_id=user_id)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
@@ -458,18 +405,13 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
 
     @override
     async def abefore_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
-        thread_id = (runtime.context or {}).get("thread_id")
+        thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return await super().abefore_agent(state, runtime)
-        await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
+        if not self._isolate_skill_files:
+            await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        context_snapshot = dict(runtime.context) if isinstance(runtime.context, Mapping) else None
-        projection = await asyncio.to_thread(
-            self._prepare_agent_skill_projection,
-            thread_id,
-            user_id=user_id,
-            context=context_snapshot,
-        )
+        projection = await run_sync_lifecycle_operation(self._prepare_agent_skill_projection, thread_id, user_id=user_id)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):

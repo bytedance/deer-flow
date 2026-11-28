@@ -632,10 +632,17 @@ class BoxdSandboxProvider(WarmPoolLifecycleMixin[BoxdSandbox], SandboxProvider):
         sandbox middleware through :meth:`sync_agent_skills`, so it never sees
         the shared view first.
         """
-        from deerflow.config.paths import get_paths
-        from deerflow.skills.projection import ensure_skill_projections
+        from deerflow.config.paths import SkillSandboxScope, get_paths
+        from deerflow.skills.projection import ensure_skill_projections, get_thread_skill_projection_paths
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
+        if isinstance(thread_id, SkillSandboxScope):
+            storage = get_or_new_user_skill_storage(user_id, app_config=get_app_config())
+            projection = get_thread_skill_projection_paths(storage, thread_id)
+            if not projection.public.is_dir():
+                raise RuntimeError("The isolated sandbox skill projection is missing")
+            self._upload_skills(sandbox, projection)
+            return
         try:
             if get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists():
                 return

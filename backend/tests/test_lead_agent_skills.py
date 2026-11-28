@@ -591,7 +591,7 @@ def test_make_lead_agent_keeps_update_agent_on_non_webhook_channels(monkeypatch)
     assert "update_agent" in [t.name for t in kwargs_tg["tools"]]
 
 
-def test_make_lead_agent_keeps_lead_prompt_lean_while_forwarding_subagent_projection_policy(monkeypatch):
+def test_make_lead_agent_keeps_lead_skill_policy_empty_when_delegating(monkeypatch):
     from unittest.mock import MagicMock
 
     from deerflow.agents.lead_agent import agent as lead_agent_module
@@ -653,5 +653,4 @@ def test_make_lead_agent_keeps_lead_prompt_lean_while_forwarding_subagent_projec
     assert "describe_skill" not in [tool.name for tool in agent_kwargs["tools"]]
     sandbox_mw = next(m for m in agent_kwargs["middleware"] if isinstance(m, SandboxMiddleware))
     assert sandbox_mw._available_skills == set()
-    assert sandbox_mw._subagent_enabled is True
-    assert sandbox_mw._allowed_subagents == ("specialist",)
+    assert "task" in [tool.name for tool in agent_kwargs["tools"]]

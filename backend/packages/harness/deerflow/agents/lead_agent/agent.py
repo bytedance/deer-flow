@@ -547,8 +547,6 @@ def build_middlewares(
 
     resolved_extensions = extensions if extensions is not None else get_agent_build_extensions()
     cfg = _get_runtime_config(config)
-    metadata = config.get("metadata") if isinstance(config, Mapping) else None
-    allowed_subagents = metadata.get("allowed_subagents") if isinstance(metadata, Mapping) else None
     runtime_middleware_kwargs = {
         "app_config": resolved_app_config,
         "lazy_init": True,
@@ -557,11 +555,6 @@ def build_middlewares(
         runtime_middleware_kwargs["available_skills"] = available_skills
     if not owns_agent_skill_projection:
         runtime_middleware_kwargs["owns_agent_skill_projection"] = False
-    elif available_skills is not None and cfg.get("subagent_enabled", False):
-        runtime_middleware_kwargs["subagent_enabled"] = True
-        runtime_middleware_kwargs["authz_context"] = cfg
-        if allowed_subagents is not None:
-            runtime_middleware_kwargs["allowed_subagents"] = allowed_subagents
     if authorization_provider is not None:
         runtime_middleware_kwargs["authorization_provider"] = authorization_provider
     if skill_authorization is not None:

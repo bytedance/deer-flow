@@ -14,6 +14,7 @@ import deerflow.skills.storage as storage_mod
 from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
 from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+from deerflow.config.paths import SkillSandboxScope
 from deerflow.skills.types import SkillCategory
 
 
@@ -688,9 +689,8 @@ def test_provisioner_create_forwards_supported_extra_mounts(monkeypatch):
     )
 
 
-def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
-    monkeypatch,
-):
+@pytest.mark.parametrize("subagent_scope", [False, True])
+def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(monkeypatch, subagent_scope):
     backend = RemoteSandboxBackend("http://provisioner:8002")
     monkeypatch.setattr(
         remote_backend_mod,
@@ -710,13 +710,16 @@ def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
 
     monkeypatch.setattr(requests, "post", mock_post)
     categories = ("public", "custom", "legacy", "integrations")
+    thread_id = "thread-1"
+    scope = SkillSandboxScope(thread_id, {"specialist"}) if subagent_scope else thread_id
+    projection_root = f"subagent_skills_views/{scope[1:]}" if subagent_scope else "skills_view"
 
     backend._provisioner_create(
-        "thread-1",
+        scope,
         "abc123",
         extra_mounts=[
             (
-                f"/state/users/alice/threads/thread-1/skills_view/{category}",
+                f"/state/users/alice/threads/thread-1/{projection_root}/{category}",
                 f"/custom-skills/{category}",
                 True,
             )
@@ -726,8 +729,9 @@ def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
         skills_container_path="/custom-skills",
     )
 
+    assert captured["thread_id"] == thread_id
     assert captured["skills_container_path"] == "/custom-skills"
-    assert {mount["container_path"] for mount in captured["extra_mounts"]} == {f"/custom-skills/{category}" for category in categories}
+    assert {mount["container_path"]: mount["host_path"] for mount in captured["extra_mounts"]} == {f"/custom-skills/{category}": f"/state/users/alice/threads/thread-1/{projection_root}/{category}" for category in categories}
 
 
 def test_provisioner_create_strips_runtime_mount_when_init_container_enabled(monkeypatch):
