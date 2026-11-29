@@ -843,6 +843,47 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return await self._amaybe_summarize(state, runtime)
 
+    def _token_trigger_budget(self) -> int | None:
+        """Return the smallest token threshold among the trigger clauses, if any."""
+        budgets: list[int] = []
+        for clause in self._trigger_clauses or []:
+            for kind, value in clause.items():
+                if kind == "tokens":
+                    budgets.append(max(int(value), 1))
+                elif kind == "fraction":
+                    max_input_tokens = self._get_profile_limits()
+                    if max_input_tokens is not None:
+                        budgets.append(max(int(max_input_tokens * value), 1))
+        return min(budgets) if budgets else None
+
+    def _reserve_cutoff_for_replay(self, messages: list[AnyMessage], cutoff_index: int, replay_tokens: int) -> int:
+        """Move the cutoff later so the retained tail leaves room for a replayed slash skill.
+
+        The retention policy picks the cutoff from state alone. A slash skill replayed
+        into every model call of its run is not in state, so a tail that fits the
+        policy can still push the next request past the token trigger. This only
+        moves the cutoff forward (summarizes more); it never keeps more than the
+        policy would.
+        """
+        budget = self._token_trigger_budget()
+        if budget is None or replay_tokens <= 0 or not messages:
+            return cutoff_index
+        target = max(budget - replay_tokens, 1)
+        start = max(cutoff_index, 0)
+        if self._partial_token_counter(messages[start:]) <= target:
+            return cutoff_index
+        left, right = start, len(messages)
+        while left < right:
+            mid = (left + right) // 2
+            if self._partial_token_counter(messages[mid:]) <= target:
+                right = mid
+            else:
+                left = mid + 1
+        if len(messages) == 1:
+            return cutoff_index
+        candidate = min(left, len(messages) - 1)
+        return max(self._find_safe_cutoff_point(messages, candidate), start)
+
     def _prepare_compaction(
         self,
         state: AgentState,
@@ -859,7 +900,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # the request, not in state. Count it so the trigger sees what the model will.
         from deerflow.agents.middlewares.skill_activation_middleware import replayed_slash_activation_messages
 
-        trigger_messages = [*trigger_messages, *replayed_slash_activation_messages(messages, getattr(runtime, "context", None))]
+        replayed = replayed_slash_activation_messages(messages, getattr(runtime, "context", None))
+        trigger_messages = [*trigger_messages, *replayed]
         total_tokens = self.token_counter(trigger_messages)
         if not force and not self._should_summarize(trigger_messages, total_tokens):
             return None
@@ -872,6 +914,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
 
         cutoff_index = self._determine_cutoff_index(messages)
+        if replayed:
+            cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
         if cutoff_index <= 0:
             return None
 

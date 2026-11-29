@@ -512,11 +512,15 @@ class _WindowLimitedChatModel(_ScriptedChatModel):
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
-def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, tmp_path):
+@pytest.mark.parametrize("keep_messages", [2, 10], ids=["keep-2", "keep-10-shipped-default"])
+def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, tmp_path, keep_messages):
     # The replayed reminder lives only in the model request. The summarization
     # trigger must count it, or a follow-up that fits in state can exceed the
     # model window once the skill is added: 30,050 in state + the replayed skill
     # > 32,768 while still under the 32,000 trigger.
+    # With the shipped `keep: {type: messages, value: 10}` the short history has
+    # fewer than ten messages, so the retention policy alone keeps everything.
+    # The cutoff must still reserve room for the replayed skill.
     from unittest.mock import MagicMock
 
     from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
@@ -535,7 +539,7 @@ def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, 
     summarization = DeerFlowSummarizationMiddleware(
         model=summary_model,
         trigger=("tokens", 32_000),
-        keep=("messages", 2),
+        keep=("messages", keep_messages),
         token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
     )
     model = _WindowLimitedChatModel(
