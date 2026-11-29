@@ -10,6 +10,7 @@ import logging
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TextIO
 
 from deerflow.uploads.companions import resolve_companion
 
@@ -61,27 +62,28 @@ _INDENTED_CODE_RE = re.compile(r"^( {4}| {0,3}\t)")
 
 
 # A Markdown line ends at "\n", "\r\n" or a lone "\r" (CommonMark line
-# endings). The outline iterator below splits on all three.
-_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+# endings). The outline iterator below splits on all three, streaming from
+# the open file so the heading limit stops the scan early.
 
 
-def _iter_markdown_lines(text: str) -> Iterator[tuple[int, str]]:
-    """Yield ``(lf_lineno, segment)`` for each Markdown line in *text*.
+def _iter_markdown_lines(f: TextIO) -> Iterator[tuple[int, str]]:
+    """Yield ``(lf_lineno, segment)`` for each Markdown line in *f*.
 
-    The segment is one Markdown line (split on ``\\n``, ``\\r\\n`` or a lone
-    ``\\r``), while ``lf_lineno`` is the ``LocalSandbox.read_file`` coordinate:
-    it advances only on ``\\n``, so segments split by a lone ``\\r`` share one
-    LF line number and outline ranges still read back the same text.
+    The file must be opened with ``newline=""`` so iteration splits on
+    ``\\n``, ``\\r\\n`` or a lone ``\\r`` and each yielded line keeps its
+    ending. ``lf_lineno`` is the ``LocalSandbox.read_file`` coordinate: it
+    advances only when the yielded line ends in ``\\n``, so segments split
+    by a lone ``\\r`` share one LF line number and outline ranges still
+    read back the same text. Streaming keeps the heading limit effective:
+    once the outline is truncated the file is never read further, so a
+    large file cannot exhaust memory and undecodable bytes past the limit
+    cannot wipe the outline.
     """
     lineno = 1
-    start = 0
-    for match in _LINE_END_RE.finditer(text):
-        yield lineno, text[start : match.start()]
-        if "\n" in match.group():
+    for raw in f:
+        yield lineno, raw.rstrip("\r\n")
+        if raw.endswith("\n"):
             lineno += 1
-        start = match.end()
-    if start < len(text):
-        yield lineno, text[start:]
 
 
 def _strip_atx_closing_hashes(raw: str) -> str:
@@ -162,63 +164,64 @@ def extract_outline(md_path: Path) -> list[dict]:
         # line, so a lone "\r" stays inside its line and outline ranges read
         # back the same text. Markdown parsing still treats a lone "\r" as a
         # line boundary (CommonMark), so a fence closed by "```\r..." does not
-        # swallow the headings after it.
+        # swallow the headings after it. The file is streamed (newline="")
+        # rather than read whole, so the heading limit stops the scan early.
         with md_path.open(encoding="utf-8-sig", newline="") as f:
-            text = f.read()
-        for lineno, line in _iter_markdown_lines(text):
-            if in_html_comment:
-                in_html_comment = "-->" not in line
-                continue
-
-            fence = _CODE_FENCE_RE.match(line.rstrip("\r\n"))
-            if fence_char:
-                if fence:
-                    marker, suffix = fence.groups()
-                    if marker[0] == fence_char and len(marker) >= fence_length and not suffix.strip(" \t"):
-                        fence_char = ""
-                continue
-            if _HTML_COMMENT_START_RE.match(line):
-                in_html_comment = "-->" not in line
-                continue
-            if fence:
-                marker, info = fence.groups()
-                # Backtick info strings cannot contain backticks; tilde
-                # info strings have no such restriction.
-                if marker[0] == "~" or "`" not in info:
-                    fence_char = marker[0]
-                    fence_length = len(marker)
+            lines = _iter_markdown_lines(f)
+            for lineno, line in lines:
+                if in_html_comment:
+                    in_html_comment = "-->" not in line
                     continue
 
-            if _INDENTED_CODE_RE.match(line):
-                continue
+                fence = _CODE_FENCE_RE.match(line.rstrip("\r\n"))
+                if fence_char:
+                    if fence:
+                        marker, suffix = fence.groups()
+                        if marker[0] == fence_char and len(marker) >= fence_length and not suffix.strip(" \t"):
+                            fence_char = ""
+                    continue
+                if _HTML_COMMENT_START_RE.match(line):
+                    in_html_comment = "-->" not in line
+                    continue
+                if fence:
+                    marker, info = fence.groups()
+                    # Backtick info strings cannot contain backticks; tilde
+                    # info strings have no such restriction.
+                    if marker[0] == "~" or "`" not in info:
+                        fence_char = marker[0]
+                        fence_length = len(marker)
+                        continue
 
-            stripped = line.strip()
-            if not stripped:
-                continue
+                if _INDENTED_CODE_RE.match(line):
+                    continue
 
-            # Style 1: standard Markdown heading
-            if m := _ATX_HEADING_RE.fullmatch(line.rstrip("\r\n")):
-                title = _clean_bold_title(_strip_atx_closing_hashes(m.group(1) or "").strip())
-                if title:
-                    outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
+                stripped = line.strip()
+                if not stripped:
+                    continue
 
-            # Style 2: single bold block with SEC structural keyword
-            elif m := _BOLD_HEADING_RE.match(stripped):
-                title = m.group(1).strip()
-                if title:
-                    outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
+                # Style 1: standard Markdown heading
+                if m := _ATX_HEADING_RE.fullmatch(line.rstrip("\r\n")):
+                    title = _clean_bold_title(_strip_atx_closing_hashes(m.group(1) or "").strip())
+                    if title:
+                        outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
 
-            # Style 3: split-bold heading — **<num>** **<title>**
-            # Regex enforces max 4 blocks and rejects numeric columns after the number.
-            elif _SPLIT_BOLD_HEADING_RE.match(stripped):
-                title = " ".join(re.findall(r"\*\*([^*]+)\*\*", stripped))
-                if title:
-                    outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
+                # Style 2: single bold block with SEC structural keyword
+                elif m := _BOLD_HEADING_RE.match(stripped):
+                    title = m.group(1).strip()
+                    if title:
+                        outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
 
-            if len(outline) > MAX_OUTLINE_ENTRIES:
-                outline.pop()
-                outline.append({"truncated": True})
-                break
+                # Style 3: split-bold heading — **<num>** **<title>**
+                # Regex enforces max 4 blocks and rejects numeric columns after the number.
+                elif _SPLIT_BOLD_HEADING_RE.match(stripped):
+                    title = " ".join(re.findall(r"\*\*([^*]+)\*\*", stripped))
+                    if title:
+                        outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
+
+                if len(outline) > MAX_OUTLINE_ENTRIES:
+                    outline.pop()
+                    outline.append({"truncated": True})
+                    break
     except Exception:
         return []
 
