@@ -163,9 +163,23 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
+{{/* The bundled StatefulSet and Service share a DNS label. For oversized
+     names, keep a readable release prefix and hash the complete candidate so
+     releases which differ only near the end still get distinct hostnames.
+     Credential Secrets use their original names for lookups during upgrades. */}}
+{{- define "deer-flow.bundledServiceName" -}}
+{{- $name := printf "%s-%s" (include "deer-flow.fullname" .root) .component -}}
+{{- if gt (len $name) 63 -}}
+{{- $prefix := .root.Release.Name | replace "." "-" | trunc 24 | trimSuffix "-" -}}
+{{- printf "%s-%s-%.12s" .component $prefix (sha256sum $name) -}}
+{{- else -}}
+{{- $name -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the postgres StatefulSet/Service. */}}
 {{- define "deer-flow.postgresFullname" -}}
-{{- printf "%s-postgres" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "postgres") -}}
 {{- end -}}
 
 {{/* Name of the operator-managed postgres Secret, or empty when the chart owns
@@ -189,12 +203,12 @@ imagePullSecrets:
        3. chart-managed secret `<release>-postgres`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.databaseUrlSecret" -}}
-{{- include "deer-flow.databaseUserSecret" . | default (include "deer-flow.postgresFullname" .) -}}
+{{- include "deer-flow.databaseUserSecret" . | default (printf "%s-postgres" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the redis StatefulSet/Service. */}}
 {{- define "deer-flow.redisFullname" -}}
-{{- printf "%s-redis" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "redis") -}}
 {{- end -}}
 
 {{/* Name of the Secret holding the redis stream-bridge URL (key `redis-url`,
@@ -204,7 +218,7 @@ imagePullSecrets:
        3. chart-managed secret `<release>-redis`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.redisUrlSecret" -}}
-{{- include "deer-flow.redisUserSecret" . | default (include "deer-flow.redisFullname" .) -}}
+{{- include "deer-flow.redisUserSecret" . | default (printf "%s-redis" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the operator-managed redis Secret, or empty when the chart owns the

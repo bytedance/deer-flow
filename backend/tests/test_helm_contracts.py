@@ -141,6 +141,31 @@ def test_docs_mention_the_key() -> None:
 RELEASE = "deer-flow"
 
 
+@pytest.mark.parametrize(("component", "url_env"), [("postgres", "DATABASE_URL"), ("redis", "DEER_FLOW_STREAM_BRIDGE_REDIS_URL")])
+def test_bundled_service_names_fit_dns_labels_and_match_connection_urls(component: str, url_env: str) -> None:
+    suffix = f"-deer-flow-{component}"
+    boundary = "a" * (63 - len(suffix))
+    longest = "a" * 53
+    same_prefix = longest[:-1] + "b"
+    names = {}
+    for release in (boundary, longest, same_prefix):
+        documents = _render_chart(release=release)
+        resources = {doc["kind"]: doc for doc in documents if doc["metadata"].get("labels", {}).get("app.kubernetes.io/component") == component}
+        name = resources["Service"]["metadata"]["name"]
+        assert len(name) <= 63, name
+        assert re.fullmatch(r"[a-z]([-a-z0-9]*[a-z0-9])?", name)
+        assert resources["StatefulSet"]["metadata"]["name"] == resources["StatefulSet"]["spec"]["serviceName"] == name
+
+        secret = resources["Secret"]
+        ref = _secret_ref(_container(documents, "gateway"), url_env)
+        assert ref["name"] == secret["metadata"]["name"] == release + suffix
+        assert urlsplit(secret["stringData"][ref["key"]]).hostname == name
+        names[release] = name
+
+    assert names[boundary] == boundary + suffix
+    assert names[longest] != names[same_prefix]
+
+
 def _postgres_secrets(documents: list[dict]) -> list[str]:
     return sorted(document["metadata"]["name"] for document in documents if document.get("kind") == "Secret" and document["metadata"]["name"].endswith("-postgres"))
 

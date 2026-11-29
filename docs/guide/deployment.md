@@ -509,6 +509,13 @@ Thread-scoped `runs.wait()` calls that finish with `status: error` report the cu
 
 DeerFlow's built-in custom events are available through both LangGraph streaming interfaces: native clients can continue subscribing to `stream_mode="custom"`, while callback-based integrations can consume the same payloads as `on_custom_event` records from `astream_events(version="v2")`. The callback event name matches the payload's `type` field.
 
+## Helm Service names
+
+If the release and chart names would push a bundled PostgreSQL or Redis Service
+name past 63 characters, the chart generates a shorter name. To find the hostname,
+read the Service's `metadata.name` in the output of `helm template`. The StatefulSet
+and the chart-generated connection URL use the same hostname for discovery.
+
 ## Docker Production Deployment
 
 `./scripts/deploy.sh` supports building and starting separately:
