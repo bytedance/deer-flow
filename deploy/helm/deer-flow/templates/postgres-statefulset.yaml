@@ -76,6 +76,7 @@ spec:
           emptyDir: {}
       {{- end }}
   {{- if .Values.postgresql.primary.persistence.enabled }}
+  {{- include "deer-flow.checkBundledDataClaim" (dict "root" . "component" "postgres") }}
   volumeClaimTemplates:
     - metadata:
         name: data

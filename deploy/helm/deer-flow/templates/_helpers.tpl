@@ -163,17 +163,32 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
-{{/* The bundled StatefulSet and Service share a DNS label. For oversized
-     names, keep a readable release prefix and hash the complete candidate so
-     releases which differ only near the end still get distinct hostnames.
-     Credential Secrets use their original names for lookups during upgrades. */}}
+{{/* The Service shares its name with the StatefulSet. Kubernetes appends
+     "-0" for the Pod hostname and "-<hash>" for the controller-revision-hash
+     label. Reserve 11 of the label's 63 characters for the latter. Credential
+     Secrets keep their original names for lookups during upgrades. */}}
 {{- define "deer-flow.bundledServiceName" -}}
 {{- $name := printf "%s-%s" (include "deer-flow.fullname" .root) .component -}}
-{{- if gt (len $name) 63 -}}
+{{- if gt (len $name) 52 -}}
 {{- $prefix := .root.Release.Name | replace "." "-" | trunc 24 | trimSuffix "-" -}}
 {{- printf "%s-%s-%.12s" .component $prefix (sha256sum $name) -}}
 {{- else -}}
 {{- $name -}}
+{{- end -}}
+{{- end -}}
+
+{{/* A renamed StatefulSet asks for a different data-<name>-0 claim. On a
+     connected upgrade, catch an unmigrated claim before an empty one is created. */}}
+{{- define "deer-flow.checkBundledDataClaim" -}}
+{{- if .root.Release.IsUpgrade -}}
+  {{- $oldClaim := printf "data-%s-%s-0" (include "deer-flow.fullname" .root) .component -}}
+  {{- $newClaim := printf "data-%s-0" (include "deer-flow.bundledServiceName" .) -}}
+  {{- if ne $oldClaim $newClaim -}}
+    {{- $ns := include "deer-flow.namespace" .root -}}
+    {{- if and (not (lookup "v1" "PersistentVolumeClaim" $ns $newClaim)) (lookup "v1" "PersistentVolumeClaim" $ns $oldClaim) -}}
+      {{- fail (printf "Bundled %s StatefulSet rename: PVC %s/%s exists. Restore its data into %s/%s before upgrading (see docs/guide/deployment.md#helm-service-names)." .component $ns $oldClaim $ns $newClaim) -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 

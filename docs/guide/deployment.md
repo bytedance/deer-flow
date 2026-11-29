@@ -511,10 +511,23 @@ DeerFlow's built-in custom events are available through both LangGraph streaming
 
 ## Helm Service names
 
-If the release and chart names would push a bundled PostgreSQL or Redis Service
-name past 63 characters, the chart generates a shorter name. To find the hostname,
-read the Service's `metadata.name` in the output of `helm template`. The StatefulSet
-and the chart-generated connection URL use the same hostname for discovery.
+Bundled PostgreSQL and Redis share a name between each Service and its StatefulSet.
+The chart shortens names over 52 characters to leave room for the Pod ordinal and
+the controller revision hash. The rendered Service name is the host in the
+chart-generated connection URL.
+
+Before upgrading a persistent installation, compare the StatefulSet names in
+`helm get manifest` with those in `helm template` for the same release, namespace
+and values. If a name changes, the first replica will request `data-<new-name>-0`.
+Quiesce writes and take a database backup, or scale the old StatefulSet to zero
+and wait for its Pod to stop before taking a volume snapshot. Restore into a PVC
+with the new name in the StatefulSet's namespace before upgrading. Keep the old
+writer stopped during cutover and retain `data-<old-name>-0` until you verify
+the data. Update the Service hostname in any connection URL you supply yourself.
+
+A connected Helm upgrade stops if it finds the old claim and the new claim is
+missing. For client-side or GitOps rendering, check the two claim names in the
+cluster before applying the manifests.
 
 ## Docker Production Deployment
 
