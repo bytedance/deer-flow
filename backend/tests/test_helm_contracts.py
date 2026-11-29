@@ -184,9 +184,34 @@ def helm_claim_api(tmp_path: Path):
     helm = shutil.which("helm")
     if not helm or "--dry-run=server" not in subprocess.check_output([helm, "template", "--help"], text=True, encoding="utf-8"):
         pytest.skip("requires Helm with server-side dry run")
-    objects = {}
-    for path, version, kinds in [("/api/v1", "v1", ["Secret", "PersistentVolumeClaim"]), ("/apis/apps/v1", "apps/v1", ["StatefulSet"])]:
-        resources = [{"name": kind.lower() + "s", "kind": kind, "namespaced": True, "verbs": ["get"]} for kind in kinds]
+    # Helm 4 checks cluster reachability and resolves the chart's resource kinds on server dry runs.
+    groups = []
+    objects = {
+        "/version": {"major": "1", "minor": "32", "gitVersion": "v1.32.0"},
+        "/api": {"apiVersion": "v1", "kind": "APIVersions", "versions": ["v1"]},
+        "/apis": {"apiVersion": "v1", "kind": "APIGroupList", "groups": groups},
+    }
+    for version, kinds in {
+        "v1": ["ConfigMap", "PersistentVolumeClaim", "Secret", "Service", "ServiceAccount"],
+        "apps/v1": ["Deployment", "StatefulSet"],
+        "networking.k8s.io/v1": ["Ingress"],
+        "rbac.authorization.k8s.io/v1": ["ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding"],
+    }.items():
+        path = "/api/v1"
+        if "/" in version:
+            group, short_version = version.split("/")
+            entry = {"groupVersion": version, "version": short_version}
+            groups.append({"name": group, "versions": [entry], "preferredVersion": entry})
+            path = f"/apis/{version}"
+        resources = [
+            {
+                "kind": kind,
+                "name": "ingresses" if kind == "Ingress" else kind.lower() + "s",
+                "namespaced": kind not in {"ClusterRole", "ClusterRoleBinding"},
+                "verbs": ["get"],
+            }
+            for kind in kinds
+        ]
         objects[path] = {"apiVersion": "v1", "kind": "APIResourceList", "groupVersion": version, "resources": resources}
 
     class Api(BaseHTTPRequestHandler):
@@ -203,7 +228,9 @@ def helm_claim_api(tmp_path: Path):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield objects, ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}", "--dry-run=server")
+            connection = ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}")
+            # The synthetic API serves discovery and object lookups only.
+            yield objects, (*connection, "--dry-run=server", "--disable-openapi-validation")
         finally:
             server.shutdown()
             thread.join()
