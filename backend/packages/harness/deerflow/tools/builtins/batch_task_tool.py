@@ -18,6 +18,7 @@ from langchain.tools import InjectedToolCallId, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.runtime import ExecutionInfo
 from langgraph.types import Command
 from pydantic import BaseModel, Field, StrictInt, create_model
@@ -222,7 +223,8 @@ def _dispatch_receipts(runtime: Runtime, thread_id: str, dispatch: AIMessage, to
             previous.update(verified_previous_batch_receipt_ids(receipt))
     execution = getattr(runtime, "execution_info", None)
     confirm_previous = partial(_confirm_previous_receipts, runtime.config, execution, thread_id, dispatch.id, tool_call_id, verified_previous) if execution is not None else None
-    return BatchDispatchReceipts(current=frozenset(current), previous=frozenset(previous), confirm_previous=confirm_previous)
+    checkpointless = execution is not None and runtime.config.get("configurable", {}).get(CONFIG_KEY_CHECKPOINTER) is None
+    return BatchDispatchReceipts(current=frozenset(current), previous=frozenset(previous), confirm_previous=confirm_previous, checkpointless=checkpointless)
 
 
 @tool("batch_task", parse_docstring=True)

@@ -17,7 +17,7 @@ from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
-from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BatchItemInput, BatchSubmitRequest, batch_continuation_key
+from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BatchItemInput, BatchSubmitRequest, batch_continuation_key, forwarded_batch_submission
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 from deerflow.utils.time import coerce_iso
 
@@ -199,6 +199,9 @@ class SubagentBatchRepository:
 
     async def find_submission(self, request: BatchSubmitRequest, *, title: str, submission_digest: str) -> dict[str, Any] | None:
         """Resolve a replay before applying the current limits for new batches."""
+        return await self._find_submission(request, title=title, submission_digest=submission_digest)
+
+    async def _find_submission(self, request: BatchSubmitRequest, *, title: str, submission_digest: str | None) -> dict[str, Any] | None:
         incarnation = request.execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY)
         async with self._sf() as session:
             existing = await session.scalar(select(SubagentBatchRow).filter_by(user_id=request.user_id, submission_key=request.submission_key))
@@ -214,6 +217,11 @@ class SubagentBatchRepository:
             legacy = legacy.where(SubagentBatchRow.submission_key == func.coalesce(SubagentBatchRow.run_id, SubagentBatchRow.thread_id) + f":{request.tool_call_id}")
             candidates = []
             for batch in await session.scalars(legacy):
+                # Without a checkpointer, distinct explicit run IDs identify
+                # independent invocations. Keep unknown IDs and checkpoint
+                # replays in scope, even if they use a different run ID.
+                if receipts.checkpointless and batch.id not in receipts.current and isinstance(request.run_id, str) and request.run_id.strip() and batch.run_id and batch.run_id.strip() and batch.run_id != request.run_id:
+                    continue
                 stored_incarnation = batch.execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY)
                 # A missing incarnation cannot prove the row is unrelated.
                 if (batch.id in receipts.current or batch.id not in receipts.previous) and (incarnation is None or stored_incarnation in (None, incarnation)):
@@ -288,6 +296,13 @@ class SubagentBatchRepository:
         if submission_digest is None:
             # Legacy adapters forward the digest inside the execution snapshot.
             submission_digest = execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY)
+        forwarded = forwarded_batch_submission.get()
+        if forwarded is not None:
+            forwarded_id, request = forwarded
+            if (batch_id, user_id, thread_id, run_id, tool_call_id, submission_key) == (forwarded_id, request.user_id, request.thread_id, request.run_id, request.tool_call_id, request.submission_key):
+                existing = await self._find_submission(request, title=title, submission_digest=submission_digest)
+                if existing is not None:
+                    return existing
         dependencies = batch_dependencies(items)
         now = datetime.now(UTC)
         values = dict(

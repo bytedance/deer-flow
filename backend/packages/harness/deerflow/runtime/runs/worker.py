@@ -66,6 +66,7 @@ from deerflow.runtime.checkpoint_state import (
 from deerflow.runtime.context_keys import (
     AGENT_AUTH_CONTEXT_KEY,
     CHECKPOINT_AGENT_NAME_METADATA_KEY,
+    CHECKPOINT_RESTORE_SOURCE_METADATA_KEY,
     CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY,
     DEFAULT_AGENT_NAME_METADATA_VALUE,
     MCP_BROWSER_USER_CONTEXT_KEY,
@@ -3616,7 +3617,8 @@ async def _linearize_delta_checkpoint_resume(
     then run linearly. Every materialized channel is restored; channels that
     exist only on the newer head are reset to their schema default (or
     ``None`` when the channel has no constructible default). The abandoned
-    turn stays in checkpoint history as the rewritten head's ancestry.
+    turn stays in the physical ancestry. Receipt recovery follows the recorded
+    source checkpoint.
 
     The owner's current goal and continuation budget survive replay; the old
     achievement record cannot certify the new answer. Full mode applies that
@@ -3671,7 +3673,10 @@ async def _linearize_delta_checkpoint_resume(
                 f"Run {run_id} cannot resume an older delta checkpoint {checkpoint_id}: the {location} checkpoint {inspected_id} has pending execution{pending_detail}. "
                 "Resume pending work from the latest checkpoint; to regenerate completed work, submit new input from the latest checkpoint."
             )
-    head_config["metadata"] = checkpoint_agent_binding_metadata(getattr(snapshot, "metadata", None))
+    head_config["metadata"] = {
+        **checkpoint_agent_binding_metadata(getattr(snapshot, "metadata", None)),
+        CHECKPOINT_RESTORE_SOURCE_METADATA_KEY: checkpoint_id,
+    }
 
     # Write through the thread's effective schema so every application and
     # middleware channel can be restored. Reducer channels need Overwrite to
@@ -3770,6 +3775,8 @@ async def _rollback_to_pre_run_checkpoint(
         replacement_values = {"messages": Overwrite(list(rollback_point.messages))}
 
     restore_config["metadata"] = checkpoint_agent_binding_metadata(rollback_point.metadata)
+    if accessor.mode == "delta":
+        restore_config["metadata"][CHECKPOINT_RESTORE_SOURCE_METADATA_KEY] = configurable["checkpoint_id"]
 
     restored_config = await mutation_accessor.aupdate(
         restore_config,

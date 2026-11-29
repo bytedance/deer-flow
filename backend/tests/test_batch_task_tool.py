@@ -33,6 +33,9 @@ from deerflow.mcp_scope import (
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.runtime.checkpoint_mode import inject_checkpoint_mode
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.context_keys import CHECKPOINT_RESTORE_SOURCE_METADATA_KEY
+from deerflow.runtime.runs.worker import _capture_rollback_point, _linearize_delta_checkpoint_resume, _rollback_to_pre_run_checkpoint
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, COMPACTED_BATCH_RECEIPTS_CHANNEL
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
@@ -183,9 +186,16 @@ async def test_checkpoint_replay_under_new_run_returns_original_batch(batch_serv
         pytest.param("unconfirmed-replay", "full", "async", id="unconfirmed-replay"),
         pytest.param("unconfirmed-replay-with-sibling", "full", "async", id="unconfirmed-replay-with-sibling"),
         pytest.param("later-response", "full", "async", id="later-response"),
+        pytest.param("interleaved-notice", "full", "async", id="interleaved-notice"),
+        pytest.param("create-only-replay", "full", "async", id="create-only-replay"),
+        pytest.param("create-only-confirmed", "full", "async", id="create-only-confirmed"),
         pytest.param("compacted-response", "full", "async", id="compacted-response"),
         pytest.param("compacted-before-upgrade", "full", "async", id="compacted-before-upgrade"),
         pytest.param("compacted-before-upgrade", "delta", "async", id="compacted-before-upgrade-delta"),
+        pytest.param("delta-resume", "delta", "async", id="delta-resume"),
+        pytest.param("old-delta-resume", "delta", "async", id="old-delta-resume"),
+        pytest.param("delta-resume-compacted", "delta", "async", id="delta-resume-compacted"),
+        pytest.param("delta-rollback", "delta", "async", id="delta-rollback"),
         pytest.param("compacted-before-upgrade", "full", "exit", id="compacted-before-upgrade-full-exit"),
         pytest.param("compacted-before-upgrade", "delta", "exit", id="compacted-before-upgrade-delta-exit"),
         pytest.param("unconfirmed-replay", "full", "exit", id="unconfirmed-replay-full-exit"),
@@ -197,10 +207,11 @@ async def test_checkpoint_replay_under_new_run_returns_original_batch(batch_serv
 async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batch_service, monkeypatch, tmp_path, scenario, checkpoint_mode, durability, run_id):
     service, repository = batch_service
     confirm_in_sibling = scenario == "unconfirmed-replay-with-sibling"
-    lost_receipt = scenario == "unconfirmed-replay" or confirm_in_sibling
+    lost_receipt = scenario in {"unconfirmed-replay", "create-only-replay"} or confirm_in_sibling
     drop_receipt = lost_receipt
     compact_history = scenario == "compacted-response"
-    compact_before_upgrade = scenario == "compacted-before-upgrade"
+    compact_before_upgrade = scenario in {"compacted-before-upgrade", "delta-resume-compacted"}
+    delta_rewrite = scenario in {"delta-resume", "old-delta-resume", "delta-rollback"}
     config = {"configurable": {"thread_id": "thread-1"}}
     inject_checkpoint_mode(config, checkpoint_mode)
     resume_config = config
@@ -234,17 +245,22 @@ async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batc
         if drop_receipt:
             drop_receipt = False
             raise RuntimeError("Lost legacy receipt before checkpoint")
-        return Command(update={"messages": [receipt]})
+        notices = [HumanMessage(content="Background notice", name="notice")] if scenario == "interleaved-notice" else []
+        return Command(update={"messages": [*notices, receipt]})
 
     with monkeypatch.context() as legacy:
         legacy.setattr(repository, "create_batch", write_legacy_batch)
         legacy.setattr(repository, "find_submission", None)
         legacy_responses = [_dispatch(1), AIMessage(content="Done")]
+        if delta_rewrite:
+            legacy_responses.insert(0, AIMessage(content="Ready"))
         legacy_middleware = [legacy_tool_call]
         if compact_before_upgrade:
             legacy.setattr("deerflow.agents.middlewares.summarization_middleware.compacted_batch_receipt_update", lambda *_: {})
             legacy_middleware.append(summarization())
             legacy_responses.append(AIMessage(content="Acknowledged"))
+            if scenario == "delta-resume-compacted":
+                legacy_responses.append(AIMessage(content="More recent answer"))
         async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
             graph = create_agent(
                 model=_ScriptedModel(messages=iter(legacy_responses)),
@@ -253,6 +269,11 @@ async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batc
                 middleware=normalize_middleware_state_schemas(legacy_middleware, checkpoint_mode),
                 state_schema=schema,
             )
+            if delta_rewrite:
+                await graph.ainvoke({"messages": [HumanMessage("Get ready")]}, config, context=context)
+                accessor = CheckpointStateAccessor.bind(graph, saver, mode=checkpoint_mode)
+                rollback_point = await _capture_rollback_point(accessor, saver, config)
+                assert rollback_point is not None
             if lost_receipt:
                 with pytest.raises(RuntimeError, match="Lost legacy receipt before checkpoint"):
                     await graph.ainvoke({"messages": [HumanMessage("Submit first job")]}, config, context=context)
@@ -267,15 +288,44 @@ async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batc
                     [sibling_receipt] = [message for message in sibling["messages"] if isinstance(message, ToolMessage)]
                     assert sibling_receipt.status == "success"
             else:
-                await graph.ainvoke({"messages": [HumanMessage("Submit first job")]}, config, context=context)
+                first = await graph.ainvoke({"messages": [HumanMessage("Submit first job")]}, config, context=context)
+                if delta_rewrite:
+                    assert any(isinstance(message, ToolMessage) and message.status == "success" for message in first["messages"])
+                    if scenario != "delta-rollback":
+                        resume = {"configurable": dict(rollback_point.config["configurable"])}
+                        with monkeypatch.context() as rewrite:
+                            if scenario == "old-delta-resume":
+                                aput = saver.aput
+
+                                async def write_without_restore_source(config, checkpoint, metadata, new_versions):
+                                    config = {**config, "metadata": dict(config.get("metadata", {}))}
+                                    config["metadata"].pop(CHECKPOINT_RESTORE_SOURCE_METADATA_KEY, None)
+                                    return await aput(config, checkpoint, metadata, new_versions)
+
+                                rewrite.setattr(saver, "aput", write_without_restore_source)
+                            assert await _linearize_delta_checkpoint_resume(accessor=accessor, checkpointer=saver, config=resume, thread_id="thread-1", run_id="restoring-run") is not None
+                    else:
+                        assert await _rollback_to_pre_run_checkpoint(accessor=accessor, checkpointer=saver, thread_id="thread-1", run_id="original-run", rollback_point=rollback_point, snapshot_capture_failed=False)
+                    rewritten = await accessor.aget(config)
+                    source = None if scenario == "old-delta-resume" else rollback_point.config["configurable"]["checkpoint_id"]
+                    assert rewritten.metadata.get(CHECKPOINT_RESTORE_SOURCE_METADATA_KEY) == source
+                    assert not any(isinstance(message, ToolMessage) for message in rewritten.values["messages"])
                 if compact_before_upgrade:
                     await graph.ainvoke({"messages": [HumanMessage("Acknowledge the earlier work")]}, config, context=context)
                     compacted = (await graph.aget_state(config)).values
                     assert compacted["summary_text"] == "Earlier work summarized"
                     assert COMPACTED_BATCH_RECEIPTS_CHANNEL not in compacted
                     assert not any(isinstance(message, ToolMessage) for message in compacted["messages"])
+                    if scenario == "delta-resume-compacted":
+                        resume = {"configurable": dict((await graph.aget_state(config)).config["configurable"])}
+                        await graph.ainvoke({"messages": [HumanMessage("A later turn")]}, config, context=context)
+                        accessor = CheckpointStateAccessor.bind(graph, saver, mode=checkpoint_mode)
+                        assert await _linearize_delta_checkpoint_resume(accessor=accessor, checkpointer=saver, config=resume, thread_id="thread-1", run_id="restoring-run") is not None
+                        assert all(message.content != "More recent answer" for message in (await accessor.aget(config)).values["messages"])
 
     [original] = await repository.list_by_thread("thread-1", user_id="user-1")
+    if scenario.startswith("create-only"):
+        service = SubagentBatchService(repository=_CreateOnlyBatchRepository(repository), config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
     responses = [AIMessage(content="Done")] if lost_receipt else [_dispatch(2), AIMessage(content="Done")]
     ancestry_walks = 0
     if compact_before_upgrade:
@@ -307,6 +357,12 @@ async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batc
             assert await repository.list_by_thread("thread-1", user_id="user-1") == [original]
             claimed = await repository.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=10)
             assert [item["batch_id"] for item in claimed] == [original["id"]]
+        elif delta_rewrite:
+            state = await graph.ainvoke({"messages": [HumanMessage("Submit another job")]}, config, context={**context, "run_id": "new-run"}, durability=durability)
+            [receipt] = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+            assert receipt.status == "error"
+            assert "Batch submission conflict" in receipt.content
+            assert await repository.list_by_thread("thread-1", user_id="user-1") == [original]
         else:
             if not compact_before_upgrade:
                 checkpoint_state = (await graph.aget_state(config)).values
@@ -372,6 +428,68 @@ async def test_upgrade_recovers_legacy_checkpoint_without_duplicate_batches(batc
                 assert [item["item_key"] for item in await repository.list_items(fourth_id, user_id="user-1")] == ["job-4"]
                 assert COMPACTED_BATCH_RECEIPTS_CHANNEL not in state
                 assert set((await rebuilt_graph.aget_state(config)).values[COMPACTED_BATCH_RECEIPTS_CHANNEL]) == {original["id"], second_id, third_id}
+
+
+class _CreateOnlyBatchRepository:
+    def __init__(self, repository):
+        self.repository = repository
+
+    async def create_batch(self, *, batch_id, user_id, thread_id, run_id, tool_call_id, submission_key, title, subagent_type, items, max_live_items, max_running_items, max_attempts, execution_spec, continuation=None):
+        return await self.repository.create_batch(
+            batch_id=batch_id,
+            user_id=user_id,
+            thread_id=thread_id,
+            run_id=run_id,
+            tool_call_id=tool_call_id,
+            submission_key=submission_key,
+            title=title,
+            subagent_type=subagent_type,
+            items=items,
+            max_live_items=max_live_items,
+            max_running_items=max_running_items,
+            max_attempts=max_attempts,
+            execution_spec=execution_spec,
+            continuation=continuation,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_run_id", ["new-run", "original-run", None], ids=["independent-run", "same-run", "unknown-run"])
+async def test_sdk_checkpointless_upgrade_with_reused_call_id(batch_service, monkeypatch, next_run_id):
+    service, repository = batch_service
+    create_batch = repository.create_batch
+
+    async def write_legacy_batch(**kwargs):
+        kwargs.pop("submission_digest", None)
+        kwargs["execution_spec"].pop(BATCH_SUBMISSION_DIGEST_KEY, None)
+        kwargs["submission_key"] = f"{kwargs['run_id']}:{kwargs['tool_call_id']}"
+        return await create_batch(**kwargs)
+
+    runtime = SubagentRuntime(SubagentRuntimeConfig(), batch_submitter=service, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}))
+    model = _ScriptedModel(messages=iter([_dispatch(1), AIMessage(content="Done"), _dispatch(2), AIMessage(content="Done")]))
+    graph = create_deerflow_agent(model, features=RuntimeFeatures(subagent=True, sandbox=False, loop_detection=False), subagent_runtime=runtime)
+    config = {"configurable": {"thread_id": "thread-1"}}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(repository, "create_batch", write_legacy_batch)
+        legacy.setattr(repository, "find_submission", None)
+        first = await graph.ainvoke({"messages": [HumanMessage("Submit first job")]}, config, context={"user_id": "user-1", "run_id": "original-run"})
+    [first_receipt] = [message for message in first["messages"] if isinstance(message, ToolMessage)]
+    assert first_receipt.status == "success"
+    original_id = first_receipt.additional_kwargs["subagent_batch_id"]
+
+    second = await graph.ainvoke({"messages": [HumanMessage("Submit another job")]}, config, context={"user_id": "user-1", "run_id": next_run_id})
+    [receipt] = [message for message in second["messages"] if isinstance(message, ToolMessage)]
+    stored_ids = {batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")}
+    if next_run_id == "new-run":
+        assert receipt.status == "success", receipt.content
+        new_id = receipt.additional_kwargs["subagent_batch_id"]
+        assert new_id != original_id
+        assert stored_ids == {original_id, new_id}
+        assert [item["item_key"] for item in await repository.list_items(new_id, user_id="user-1")] == ["job-2"]
+    else:
+        assert receipt.status == "error"
+        assert "Batch submission conflict" in receipt.content
+        assert stored_ids == {original_id}
 
 
 @pytest.mark.asyncio

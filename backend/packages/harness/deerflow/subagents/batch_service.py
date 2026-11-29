@@ -21,7 +21,7 @@ from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BatchSubmitRequest
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BatchSubmitRequest, forwarded_batch_submission
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -384,8 +384,9 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
-        return await create_batch(
-            batch_id=f"subagent-batch-{uuid.uuid4().hex}",
+        batch_id = f"subagent-batch-{uuid.uuid4().hex}"
+        create_fields = dict(
+            batch_id=batch_id,
             user_id=request.user_id,
             thread_id=request.thread_id,
             run_id=request.run_id,
@@ -401,6 +402,14 @@ class SubagentBatchService:
             **submission_fields,
             **({"continuation": continuation} if continuation is not None else {}),
         )
+        if callable(find_submission) or request.dispatch_receipts is None:
+            return await create_batch(**create_fields)
+
+        token = forwarded_batch_submission.set((batch_id, request))
+        try:
+            return await create_batch(**create_fields)
+        finally:
+            forwarded_batch_submission.reset(token)
 
     async def _continue_batch(self, batch, owner):
         try:

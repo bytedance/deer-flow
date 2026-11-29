@@ -14,6 +14,10 @@ CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: Final[str] = "__deerflow_pre_run_messa
 CHECKPOINT_AGENT_NAME_METADATA_KEY: Final[str] = "deerflow_agent_name"
 DEFAULT_AGENT_NAME_METADATA_VALUE: Final[str] = "__default__"
 
+# A linear delta state rewrite has a physical parent and a different logical
+# source. Checkpoint receipt traversal resumes from the logical source.
+CHECKPOINT_RESTORE_SOURCE_METADATA_KEY: Final[str] = "deerflow_restored_checkpoint_id"
+
 # Server-owned pinned project snapshot for a run, resolved once at admission
 # (spec §7.1). Holds ``{project_id, name, instructions, shelf, shelf_hash}``.
 # Clients can never supply it: it is popped from both run-config sections at

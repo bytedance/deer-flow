@@ -12,8 +12,9 @@ from langgraph.runtime import ExecutionInfo
 from langgraph.types import StateSnapshot
 
 from deerflow.checkpoint_patches import RUN_START_CHECKPOINT_KEY, RunStartCheckpoint
-from deerflow.runtime.checkpoint_mode import INTERNAL_CHECKPOINT_MODE_KEY
+from deerflow.runtime.checkpoint_mode import INTERNAL_CHECKPOINT_MODE_KEY, state_snapshot_uses_delta
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+from deerflow.runtime.context_keys import CHECKPOINT_RESTORE_SOURCE_METADATA_KEY
 
 _ASYNC_CHECKPOINT_WAIT_SECONDS = 2
 
@@ -66,7 +67,31 @@ async def task_checkpoint_ancestors(config: RunnableConfig, execution: Execution
             return
         visited.add(checkpoint_id)
         yield snapshot
-        cursor = (snapshot.parent_config or {}).get("configurable", {})
+        parent = snapshot.parent_config
+        metadata = snapshot.metadata or {}
+        if state_snapshot_uses_delta(snapshot) and metadata.get("source") == "update" and parent is not None:
+            if CHECKPOINT_RESTORE_SOURCE_METADATA_KEY in metadata:
+                source_id = metadata[CHECKPOINT_RESTORE_SOURCE_METADATA_KEY]
+                if not isinstance(source_id, str) or not source_id:
+                    return
+                cursor = {**scope, "checkpoint_id": source_id}
+                continue
+
+            # Older state updates have no provenance. If the update changed
+            # messages, its physical parent could contain abandoned receipts.
+            if read_sync:
+                current_tuple = await asyncio.to_thread(accessor.get_tuple, read_config)
+                parent_tuple = await asyncio.to_thread(accessor.get_tuple, parent)
+            else:
+                current_tuple = await accessor.aget_tuple(read_config)
+                parent_tuple = await accessor.aget_tuple(parent)
+            if current_tuple is None or parent_tuple is None:
+                return
+            current_version = current_tuple.checkpoint["channel_versions"].get("messages")
+            parent_version = parent_tuple.checkpoint["channel_versions"].get("messages")
+            if current_version is None or current_version != parent_version:
+                return
+        cursor = (parent or {}).get("configurable", {})
 
 
 async def recent_checkpoint_history(checkpointer: Any, read_config: dict[str, Any], *, limit: int = 20) -> AsyncIterator[Any]:

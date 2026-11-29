@@ -366,12 +366,19 @@ dispatch. When automatic or manual context compaction removes a dispatch and
 its successful receipt, the checkpoint retains the batch ID. Later turns can
 then reuse the tool-call ID after the earlier receipt leaves the conversation.
 For threads compacted before batch IDs were retained, DeerFlow checks the
-current checkpoint's ancestors for the original dispatch and successful
-receipt. With SDK exit durability, the lookup starts at the persisted
-checkpoint selected at the start of the run. A successful submission records
-the verified older batch IDs in its receipt. Later calls reuse that evidence,
-which is retained in the checkpoint when compaction removes the receipt. If
-the evidence is unavailable, the submission returns a conflict.
+active checkpoint history for the original dispatch and successful receipt.
+A Gateway delta resume or rollback follows the checkpoint it restored. For
+older delta updates that changed messages without recording their source,
+receipt recovery stops at the update. With SDK exit durability, the lookup
+starts at the persisted checkpoint selected at the start of the run. A
+successful submission records the verified older batch IDs in its receipt.
+Later calls reuse that evidence, which is retained in the checkpoint when
+compaction removes the receipt. If the evidence is unavailable, the
+submission returns a conflict. In SDK
+graphs without a checkpointer, distinct explicit `context["run_id"]` values
+identify independent invocations. Keep the same run ID when retrying an
+invocation. A legacy row with the same run ID or no known run ID still requires
+evidence of its dispatch.
 
 Queued requests finish removing their queue entry and returning any transferred
 slot before cancellation propagates. The cleanup waits for the capacity lock
@@ -429,10 +436,11 @@ normalized title so the retry can reuse the original receipt.
 
 Custom SDK repositories can keep their original `create_batch` signature. The
 built-in SQL repository verifies submission digests and resolves replays before
-applying new batch limits. Adapters that forward the execution snapshot to SQL
-can replay a submission with the original signature. An adapter can also
-declare the `submission_digest` keyword and expose `find_submission` to resolve
-replays before checking current batch limits.
+applying new batch limits. Adapters that forward `create_batch` to the built-in
+SQL repository within the SDK call also resolve legacy-key replays before
+inserting a row. An adapter can also declare the `submission_digest` keyword
+and expose `find_submission` to resolve replays before checking current batch
+limits.
 
 Gateway run finalization also retains ownership through caller cancellation: it finishes terminal persistence, stream completion, and resource cleanup before propagating the interruption. Backend I/O must terminate or enforce its own timeout. Gateway shutdown includes workers still finalizing after their terminal status commits; an expired shutdown drain budget is logged and does not cancel their outstanding writes.
 

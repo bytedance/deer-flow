@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict
 
 from langchain_core.messages import AIMessage, ToolMessage
+
+from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
 BATCH_RECEIPT_ID_KEY = "subagent_batch_id"
@@ -16,21 +19,15 @@ COMPACTED_BATCH_RECEIPTS_CHANNEL = "compacted_batch_receipt_ids"
 BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
 
 
-def iter_batch_dispatch_receipts(messages: Iterable[object]) -> Iterator[tuple[AIMessage, ToolMessage, str]]:
+def iter_batch_dispatch_receipts(messages: Sequence[object]) -> Iterator[tuple[AIMessage, ToolMessage, str]]:
     """Pair successful receipts with the model response that issued their call."""
-    dispatch = None
-    for message in messages:
-        if isinstance(message, AIMessage):
-            dispatch = message
-        elif not isinstance(message, ToolMessage):
-            dispatch = None
-        elif dispatch is not None and message.name == "batch_task" and message.status == "success":
-            batch_id = message.additional_kwargs.get(BATCH_RECEIPT_ID_KEY)
-            if not isinstance(batch_id, str):
-                continue
-            calls = [call for call in dispatch.tool_calls or () if isinstance(call, dict) and call.get("id") == message.tool_call_id]
-            if len(calls) == 1 and calls[0].get("name") == "batch_task":
-                yield dispatch, message, batch_id
+    for occurrence in pair_tool_call_results(messages):
+        dispatch, receipt = occurrence.message, occurrence.result
+        if occurrence.name != "batch_task" or receipt is None or receipt.name != "batch_task" or receipt.status != "success":
+            continue
+        batch_id = receipt.additional_kwargs.get(BATCH_RECEIPT_ID_KEY)
+        if isinstance(batch_id, str) and sum(isinstance(call, dict) and call.get("id") == occurrence.call_id for call in dispatch.tool_calls) == 1:
+            yield dispatch, receipt, batch_id
 
 
 def compacted_batch_receipt_ids(state: object) -> set[str]:
@@ -69,11 +66,12 @@ class BatchItemInput(TypedDict):
 
 @dataclass(frozen=True)
 class BatchDispatchReceipts:
-    """Persisted receipt IDs paired with their dispatch in the graph state."""
+    """Receipt attribution for the current graph dispatch."""
 
     current: frozenset[str]
     previous: frozenset[str]
     confirm_previous: Callable[[frozenset[str]], Awaitable[bool]] | None = None
+    checkpointless: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +96,11 @@ class BatchSubmitRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "title", self.title.strip()[:256].rstrip() or "Subagent batch")
+
+
+# The original create_batch signature has no receipt argument. A forwarding
+# adapter keeps this request in process, including its async history verifier.
+forwarded_batch_submission: ContextVar[tuple[str, BatchSubmitRequest] | None] = ContextVar("forwarded_batch_submission", default=None)
 
 
 class SubagentBatchSubmitter(Protocol):

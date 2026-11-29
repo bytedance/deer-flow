@@ -94,7 +94,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.checkpoint_state import graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
-from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
+from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, CHECKPOINT_RESTORE_SOURCE_METADATA_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import build_checkpoint_history_seed_events
@@ -112,7 +112,7 @@ from deerflow.runtime.user_context import get_current_user, reset_current_user, 
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
 from deerflow.scheduler.runtime import scheduler_tools_enabled
 from deerflow.scheduler.schedules import validate_timezone
-from deerflow.subagents.batch_runtime import BATCH_RECEIPT_ID_KEY, COMPACTED_BATCH_RECEIPTS_CHANNEL
+from deerflow.subagents.batch_runtime import BATCH_PREVIOUS_RECEIPT_IDS_KEY, BATCH_RECEIPT_ID_KEY, COMPACTED_BATCH_RECEIPTS_CHANNEL
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, ensure_trace_id
 from deerflow.utils.assembly_io import run_assembly
@@ -207,6 +207,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             SUBAGENT_RECEIPT_VERDICT_KEY,
             SUBAGENT_ACCEPTANCE_VERDICT_KEY,
             # Checkpoint receipts establish the dispatch of a legacy batch.
+            BATCH_PREVIOUS_RECEIPT_IDS_KEY,
             BATCH_RECEIPT_ID_KEY,
             "subagent_batch_error",
             "subagent_batch_status",
@@ -1255,6 +1256,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             # never survive in either run-config section.
             PROJECT_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
+            CHECKPOINT_RESTORE_SOURCE_METADATA_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
             MCP_BROWSER_USER_CONTEXT_KEY,
@@ -2701,6 +2703,7 @@ async def start_run(
         run_metadata = _admit_scheduler_metadata(body.metadata, trusted=scheduled_task_runtime is not None)
         run_metadata.pop(RUN_GRANT_METADATA, None)
         run_metadata.pop(WORKER_CHECKPOINT_RUN, None)
+        run_metadata.pop(CHECKPOINT_RESTORE_SOURCE_METADATA_KEY, None)
         run_metadata.pop(DEERFLOW_ORIGIN_KEY, None)
         if origin is not None:
             run_metadata[DEERFLOW_ORIGIN_KEY] = origin
@@ -2715,6 +2718,7 @@ async def start_run(
             config["metadata"] = _admit_scheduler_metadata(config["metadata"], trusted=scheduled_task_runtime is not None)
             config["metadata"].pop(RUN_GRANT_METADATA, None)
             config["metadata"].pop(WORKER_CHECKPOINT_RUN, None)
+            config["metadata"].pop(CHECKPOINT_RESTORE_SOURCE_METADATA_KEY, None)
             config["metadata"].pop(DEERFLOW_ORIGIN_KEY, None)
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
