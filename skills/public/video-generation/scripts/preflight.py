@@ -59,10 +59,12 @@ _SHOT_LINE_RE = re.compile(r"^(\d+)s-(\d+)s\s*\(([^)]+)\):\s*(.+)$")
 _IMAGE_REF_RE = re.compile(r"@Image\s+(\d+)")
 _CAPTION_RE = re.compile(r"【([^】]+)】")
 _BRACE_RE = re.compile(r"\{([^}]+)\}")
-_SPEECH_LINE_RE = re.compile(
-    r"(?:Voiceover|On-camera dialogue\s*\(lip-synced\)):\s*([^\n(<【}]+)",
+_SPEECH_MARKER_RE = re.compile(
+    r"(?:Voiceover|On-camera dialogue\s*\(lip-synced\)):\s*",
     re.IGNORECASE,
 )
+_SFX_RE = re.compile(r"<[^>]*>")
+_PAREN_ANNOTATION_RE = re.compile(r"\([^()]*\)|（[^（）]*）")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
 _EMOJI_RE = re.compile(
@@ -153,6 +155,44 @@ def _check_captions(text: str, errors: list[str]) -> int:
     return len(captions)
 
 
+def _strip_speech_annotations(segment: str) -> str:
+    """Remove parenthetical directions/cues, SFX tags, and captions from spoken text."""
+    cleaned = _CAPTION_RE.sub(" ", segment)
+    cleaned = _SFX_RE.sub(" ", cleaned)
+    while True:
+        updated = _PAREN_ANNOTATION_RE.sub(" ", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = cleaned.replace("{", " ").replace("}", " ")
+    return " ".join(cleaned.split())
+
+
+def _extract_speech_segments(text: str) -> list[str]:
+    """Extract full spoken segments after speech markers, preserving words across parentheticals."""
+    segments: list[str] = []
+    matches = list(_SPEECH_MARKER_RE.finditer(text))
+    for idx, match in enumerate(matches):
+        start = match.end()
+        line_end = text.find("\n", start)
+        if line_end == -1:
+            line_end = len(text)
+        if idx + 1 < len(matches) and matches[idx + 1].start() < line_end:
+            seg_end = matches[idx + 1].start()
+        else:
+            seg_end = line_end
+
+        raw_segment = text[start:seg_end]
+        lstrip_seg = raw_segment.lstrip()
+        if lstrip_seg.startswith("{") and "}" in lstrip_seg:
+            raw_segment = lstrip_seg[1 : lstrip_seg.find("}")]
+
+        cleaned = _strip_speech_annotations(raw_segment)
+        if cleaned:
+            segments.append(cleaned)
+    return segments
+
+
 def _check_speech(text: str, audio_text: str, errors: list[str]) -> None:
     """Validate SPEECH INVENTORY declaration and optional voiceover budget."""
     if "SPEECH INVENTORY:" not in audio_text:
@@ -169,9 +209,9 @@ def _check_speech(text: str, audio_text: str, errors: list[str]) -> None:
     if zero_speech and braces:
         errors.append("Curly braces '{...}' must be omitted when SPEECH INVENTORY declares 0 speech lines")
 
-    speech_segments = _SPEECH_LINE_RE.findall(text)
+    speech_segments = _extract_speech_segments(text)
     if not speech_segments and not zero_speech and braces:
-        speech_segments = braces
+        speech_segments = [cleaned for raw in braces if (cleaned := _strip_speech_annotations(raw))]
 
     if speech_segments:
         combined = " ".join(speech_segments)

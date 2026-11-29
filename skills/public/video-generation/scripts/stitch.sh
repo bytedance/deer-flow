@@ -17,7 +17,8 @@ Usage: stitch.sh --output-file <path.(mp4|mov)> --inputs <clip1> <clip2> [clip3 
 Options:
   --output-file  Destination video path (.mp4 or .mov). Written atomically; existing output is preserved on failure.
   --inputs       Two or more input video clip files in playback order.
-  --mode         normalize (default, re-encodes to H.264/AAC for reliable cuts) or copy (lossless stream copy).
+  --mode         normalize (default, decodes separate inputs and normalizes video/audio via the concat filter)
+                 or copy (lossless concat demuxer stream copy for clips with identical streams).
   --fps          Optional constant frame rate integer (1-120), supported only in normalize mode.
   -h, --help     Show this help message.
 EOF
@@ -126,11 +127,32 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ "$MODE" == "normalize" ]] && ! command -v ffprobe >/dev/null 2>&1; then
+  echo "Error: ffprobe is required for normalize mode stitching but was not found on PATH" >&2
+  exit 1
+fi
+
 resolve_abs_path() {
   local target="$1"
   local dir
   dir="$(cd "$(dirname "$target")" && pwd -P)"
   printf '%s/%s\n' "$dir" "$(basename "$target")"
+}
+
+escape_concat_path() {
+  local remaining="$1"
+  local quote="'"
+  local out=""
+  while [[ "$remaining" == *"$quote"* ]]; do
+    out+="${remaining%%"$quote"*}'\\''"
+    remaining="${remaining#*"$quote"}"
+  done
+  printf '%s%s' "$out" "$remaining"
+}
+
+is_positive_number() {
+  local val="$1"
+  [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ "$val" =~ [1-9] ]]
 }
 
 ABS_INPUTS=()
@@ -150,6 +172,83 @@ for clip in "${INPUTS[@]}"; do
   ABS_INPUTS+=("$(resolve_abs_path "$clip")")
 done
 
+TARGET_W=""
+TARGET_H=""
+TARGET_FPS="$FPS"
+ANY_AUDIO=0
+CLIP_HAS_AUDIO=()
+CLIP_DURATIONS=()
+
+if [[ "$MODE" == "normalize" ]]; then
+  for idx in "${!ABS_INPUTS[@]}"; do
+    abs_clip="${ABS_INPUTS[$idx]}"
+    if ! video_probe="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,duration -of default=noprint_wrappers=1 "$abs_clip")"; then
+      echo "Error: ffprobe failed to inspect video stream of '$abs_clip'" >&2
+      exit 1
+    fi
+
+    clip_w=""
+    clip_h=""
+    clip_fps=""
+    clip_dur=""
+    while IFS='=' read -r key val; do
+      val="${val%$'\r'}"
+      case "$key" in
+        width) clip_w="$val" ;;
+        height) clip_h="$val" ;;
+        r_frame_rate) clip_fps="$val" ;;
+        duration) clip_dur="$val" ;;
+      esac
+    done <<< "$video_probe"
+
+    if [[ ! "$clip_w" =~ ^[1-9][0-9]*$ || ! "$clip_h" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Error: input clip has no valid video stream dimensions: $abs_clip" >&2
+      exit 1
+    fi
+
+    if [[ "$idx" -eq 0 ]]; then
+      TARGET_W=$(( clip_w + (clip_w % 2) ))
+      TARGET_H=$(( clip_h + (clip_h % 2) ))
+      if [[ -z "$TARGET_FPS" ]]; then
+        if [[ "$clip_fps" =~ ^[1-9][0-9]*(/[1-9][0-9]*)?$ ]]; then
+          TARGET_FPS="$clip_fps"
+        else
+          TARGET_FPS="30"
+        fi
+      fi
+    fi
+
+    if ! audio_probe="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 "$abs_clip")"; then
+      echo "Error: ffprobe failed to inspect audio stream of '$abs_clip'" >&2
+      exit 1
+    fi
+    audio_probe="${audio_probe%$'\r'}"
+    if [[ -n "$audio_probe" ]]; then
+      CLIP_HAS_AUDIO+=(1)
+      ANY_AUDIO=1
+    else
+      CLIP_HAS_AUDIO+=(0)
+      if ! is_positive_number "$clip_dur"; then
+        if ! fmt_dur="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$abs_clip")"; then
+          echo "Error: ffprobe failed to inspect duration of '$abs_clip'" >&2
+          exit 1
+        fi
+        clip_dur="${fmt_dur%$'\r'}"
+      fi
+    fi
+    CLIP_DURATIONS+=("$clip_dur")
+  done
+
+  if [[ "$ANY_AUDIO" -eq 1 ]]; then
+    for idx in "${!ABS_INPUTS[@]}"; do
+      if [[ "${CLIP_HAS_AUDIO[$idx]}" -eq 0 ]] && ! is_positive_number "${CLIP_DURATIONS[$idx]}"; then
+        echo "Error: could not determine duration of silent clip for audio alignment: ${ABS_INPUTS[$idx]}" >&2
+        exit 1
+      fi
+    done
+  fi
+fi
+
 OUT_DIR="$(dirname "$OUTPUT_FILE")"
 mkdir -p "$OUT_DIR"
 
@@ -163,41 +262,59 @@ cleanup() {
 }
 trap cleanup EXIT
 
-escape_concat_path() {
-  local remaining="$1"
-  local quote="'"
-  local out=""
-  while [[ "$remaining" == *"$quote"* ]]; do
-    out+="${remaining%%"$quote"*}'\\''"
-    remaining="${remaining#*"$quote"}"
-  done
-  printf '%s%s' "$out" "$remaining"
-}
-
-: > "$MANIFEST"
-for abs_clip in "${ABS_INPUTS[@]}"; do
-  escaped="$(escape_concat_path "$abs_clip")"
-  printf "file '%s'\n" "$escaped" >> "$MANIFEST"
-done
-
 FFMPEG_ARGS=(
   -nostdin
   -hide_banner
   -loglevel error
   -y
-  -f concat
-  -safe 0
-  -i "$MANIFEST"
 )
 
 if [[ "$MODE" == "copy" ]]; then
-  FFMPEG_ARGS+=(-c copy)
+  : > "$MANIFEST"
+  for abs_clip in "${ABS_INPUTS[@]}"; do
+    escaped="$(escape_concat_path "$abs_clip")"
+    printf "file '%s'\n" "$escaped" >> "$MANIFEST"
+  done
+  FFMPEG_ARGS+=(-f concat -safe 0 -i "$MANIFEST" -c copy)
 else
-  FFMPEG_ARGS+=(-c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p)
-  if [[ -n "$FPS" ]]; then
-    FFMPEG_ARGS+=(-r "$FPS")
+  for abs_clip in "${ABS_INPUTS[@]}"; do
+    FFMPEG_ARGS+=(-i "$abs_clip")
+  done
+
+  FILTER_PARTS=""
+  CONCAT_INPUTS=""
+  for idx in "${!ABS_INPUTS[@]}"; do
+    FILTER_PARTS+="[${idx}:v:0]fps=${TARGET_FPS},scale=${TARGET_W}:${TARGET_H}:force_original_aspect_ratio=decrease,pad=${TARGET_W}:${TARGET_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v${idx}];"
+    if [[ "$ANY_AUDIO" -eq 1 ]]; then
+      if [[ "${CLIP_HAS_AUDIO[$idx]}" -eq 1 ]]; then
+        FILTER_PARTS+="[${idx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}];"
+      else
+        FILTER_PARTS+="anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${CLIP_DURATIONS[$idx]},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}];"
+      fi
+      CONCAT_INPUTS+="[v${idx}][a${idx}]"
+    else
+      CONCAT_INPUTS+="[v${idx}]"
+    fi
+  done
+
+  if [[ "$ANY_AUDIO" -eq 1 ]]; then
+    FILTER_GRAPH="${FILTER_PARTS}${CONCAT_INPUTS}concat=n=${#ABS_INPUTS[@]}:v=1:a=1[outv][outa]"
+    FFMPEG_ARGS+=(
+      -filter_complex "$FILTER_GRAPH"
+      -map "[outv]"
+      -map "[outa]"
+      -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p
+      -c:a aac -b:a 192k -ar 48000 -ac 2
+    )
+  else
+    FILTER_GRAPH="${FILTER_PARTS}${CONCAT_INPUTS}concat=n=${#ABS_INPUTS[@]}:v=1:a=0[outv]"
+    FFMPEG_ARGS+=(
+      -filter_complex "$FILTER_GRAPH"
+      -map "[outv]"
+      -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p
+      -an
+    )
   fi
-  FFMPEG_ARGS+=(-c:a aac -b:a 192k -ar 48000)
 fi
 
 FFMPEG_ARGS+=(-movflags +faststart "$TMP_OUTPUT")

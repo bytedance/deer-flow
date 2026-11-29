@@ -13,9 +13,13 @@
 - **`scripts/preflight.py` is stdlib-only and deterministic.** It validates the
   6-section beat-synced plain-text format in `templates/commercial-short-ad.md`
   and rejects invalid `--image-count` or `--duration` values before reading.
-- **`scripts/stitch.sh` wraps `ffmpeg` concat assembly in POSIX bash** (keeping
-  Python scripts free of `subprocess` calls for SkillScan compliance). It
-  validates all arguments, input clips, output extension (`.mp4`/`.mov`), and
-  `ffmpeg` availability before creating directories, writes into a sibling temp
+- **`scripts/stitch.sh` wraps `ffmpeg` clip assembly in POSIX bash** (keeping
+  Python scripts free of `subprocess` calls for SkillScan compliance). Default
+  `normalize` mode probes inputs with `ffprobe` and decodes separate `-i` inputs
+  into FFmpeg's `concat` filter to unify resolution, SAR, frame rate, pixel
+  format, and audio layout (synthesizing silence for silent clips when mixed
+  with audio clips); `copy` mode uses the concat demuxer for homogeneous clips.
+  It validates all arguments, input clips, output extension (`.mp4`/`.mov`), and
+  tool availability before creating directories, writes into a sibling temp
   directory, and atomically moves the verified output so existing files are
   preserved on failure.

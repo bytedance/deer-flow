@@ -189,6 +189,62 @@ def test_blocks_speech_inventory_violations_and_budget_overflow():
     assert any("Spoken lines exceed English budget" in err for err in res_vo.errors)
 
 
+def test_counts_speech_continuing_after_parenthetical_directions():
+    example = _extract_worked_example().replace(
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
+    )
+
+    # Parenthetical direction must not truncate subsequent spoken words.
+    overflow_after_paren = example.replace(
+        "(groove continues, plucked synth melody)",
+        f"Voiceover: Buy (pause) {' '.join(['shoes'] * 40)} (groove continues, plucked synth melody)",
+    )
+    res_overflow = preflight.validate_prompt(overflow_after_paren, image_count=2, expected_duration=15)
+    assert not res_overflow.ok
+    assert any("Spoken lines exceed English budget" in err and "(41)" in err for err in res_overflow.errors)
+
+    # Words inside parenthetical directions, SFX, and captions are excluded from speech budget.
+    within_budget = example.replace(
+        "(groove continues, plucked synth melody)",
+        "Voiceover: Buy (pause briefly here with calm tone) this (softly) light runner today (groove continues, plucked synth melody) <soft click>",
+    )
+    res_ok = preflight.validate_prompt(within_budget, image_count=2, expected_duration=15)
+    assert res_ok.ok, f"Expected valid voiceover with parentheticals to pass, got: {res_ok.errors}"
+
+    # Braced speech still counts words after internal parenthetical directions.
+    braced_overflow = example.replace(
+        "(groove continues, plucked synth melody)",
+        f"Voiceover: {{Buy (pause) {' '.join(['shoes'] * 18)}}} she smiles (groove continues, plucked synth melody)",
+    )
+    res_braced_over = preflight.validate_prompt(braced_overflow, image_count=2, expected_duration=15)
+    assert not res_braced_over.ok
+    assert any("Spoken lines exceed English budget" in err and "(19)" in err for err in res_braced_over.errors)
+
+    braced_ok = example.replace(
+        "(groove continues, plucked synth melody)",
+        "Voiceover: {Feel (pause) every stride} she walks into light (groove continues, plucked synth melody)",
+    )
+    res_braced_ok = preflight.validate_prompt(braced_ok, image_count=2, expected_duration=15)
+    assert res_braced_ok.ok, f"Expected braced voiceover with parenthetical to pass, got: {res_braced_ok.errors}"
+
+    # Full-width Chinese parenthetical directions do not truncate Chinese speech counting.
+    zh_overflow = example.replace(
+        "(groove continues, plucked synth melody)",
+        f"Voiceover: 轻盈开跑（停顿）{'每一步都很舒服' * 6} (groove continues, plucked synth melody)",
+    )
+    res_zh = preflight.validate_prompt(zh_overflow, image_count=2, expected_duration=15)
+    assert not res_zh.ok
+    assert any("Spoken lines exceed Chinese budget" in err for err in res_zh.errors)
+
+
+def test_template_track_b_carries_preflight_duration_to_provider():
+    template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
+    track_b = template_text.split("Step 6: Track B", 1)[1]
+    assert "BYTEPLUS_AGENTPLAN_VIDEO_DURATION" in track_b
+    assert "MINIMAX_VIDEO_DURATION" in track_b
+
+
 def test_rejects_invalid_numeric_parameters():
     example = _extract_worked_example()
     with pytest.raises(ValueError, match="image_count"):

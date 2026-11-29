@@ -168,10 +168,24 @@ Use this track for multi-scene 15–30s commercial ads, product launch trailers,
 2. **Create consistent reference keyframes (optional but strongly recommended)**: load the `image-generation` skill to generate 2–4 matching keyframe/product reference images (with BytePlus Agent Plan, the same `BYTEPLUS_AGENTPLAN_API_KEY` powers Seedream 5.0 Pro / 5.5 image generation).
 3. **Validate & generate clips in parallel**:
    - When using the 6-section beat-synced format per clip, validate each clip prompt with `scripts/preflight.py --duration <clip_seconds>`.
-   - Launch parallel sub-agents (in batches of <= 3) or sequential calls to `scripts/generate.py` using identical `--aspect-ratio` and resolution settings across all clips (render `480p` drafts first when iterating, then `720p`/`1080p` finals).
+   - `scripts/preflight.py` validates only prompt text and does **not** configure provider request parameters. On every `scripts/generate.py` call (whether via parallel sub-agents in batches of <= 3 or sequential runs), explicitly carry the exact preflight-checked duration into the provider's duration setting (`BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` for BytePlus Agent Plan, or `MINIMAX_VIDEO_DURATION=<clip_seconds>` for MiniMax) alongside consistent `--aspect-ratio` and resolution settings across all clips (render `480p` drafts first when iterating, then `720p`/`1080p` finals):
+
+```bash
+# Example per-clip render carrying the exact 6s duration validated in preflight
+VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
+BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5 \
+BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=720p \
+BYTEPLUS_AGENTPLAN_VIDEO_DURATION=6 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/scene_01_hook.txt \
+    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
+    --output-file /mnt/user-data/outputs/scene_01_hook.mp4 \
+    --aspect-ratio 9:16
+```
+
 4. **Assemble the final video with `scripts/stitch.sh`**:
-   - Default `--mode normalize` re-encodes to H.264/AAC (`-movflags +faststart`) for clean cuts across independently generated AI clips; pass `--fps 24` (or `30`) if you need a fixed frame rate.
-   - Use `--mode copy` only when every clip already shares identical codec, resolution, frame rate, and audio stream layout.
+   - Default `--mode normalize` probes each clip with `ffprobe` and decodes all inputs separately into FFmpeg's `concat` filter (normalizing resolution/aspect-ratio/SAR, frame rate, pixel format, and 48kHz stereo AAC audio — synthesizing silence for silent clips when mixing with audio clips) so heterogeneous AI clips merge cleanly into H.264/AAC (`-movflags +faststart`); pass `--fps 24` (or `30`) if you need a specific constant frame rate.
+   - Use `--mode copy` (concat demuxer stream copy) only when every clip already shares identical codec, resolution, time base, frame rate, and audio stream layout.
 
 ```bash
 bash /mnt/skills/public/video-generation/scripts/stitch.sh \
