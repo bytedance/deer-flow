@@ -91,6 +91,7 @@ test("renders only complete SVGs as data URL images and reports invalid images",
           threadId: "thread",
         }}
         content={content}
+        svgImageUrl={`data:image/svg+xml;base64,${Buffer.from(content).toString("base64")}`}
         language="svg"
         scrollKey="chart"
         truncated={truncated}
@@ -109,8 +110,9 @@ test("renders only complete SVGs as data URL images and reports invalid images",
   result.rerender(component(svg));
   const image = result.getByRole("img", { name: "chart.svg" });
   const src = image.getAttribute("src")!;
-  expect(src).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
-  expect(decodeURIComponent(src.slice(src.indexOf(",") + 1))).toBe(svg);
+  expect(src).toBe(
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+  );
   expect(
     result.container.querySelector("iframe, object, embed, svg"),
   ).toBeNull();

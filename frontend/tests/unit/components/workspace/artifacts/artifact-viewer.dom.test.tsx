@@ -155,6 +155,10 @@ describe("ArtifactViewer", () => {
       const path = `/mnt/user-data/outputs/report.${ext}`;
       mockedLoadArtifactContent.mockImplementation(async ({ full }) => ({
         content: full ? fullContent : prefix,
+        svgImageUrl:
+          ext === "svg" && full
+            ? `data:image/svg+xml;base64,${btoa(fullContent)}`
+            : undefined,
         url: urlOfArtifact({ filepath: path, threadId }),
         sha256: undefined,
         truncated: !full,

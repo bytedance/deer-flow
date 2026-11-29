@@ -120,21 +120,17 @@ const ArtifactTablePreview = dynamic(() =>
 );
 
 function SvgArtifactImage({
-  content,
+  src,
   filename,
 }: {
-  content: string;
+  src?: string;
   filename: string;
 }) {
   const { t } = useI18n();
   // Image mode disables SVG scripts. A data URL also gives the image an opaque
   // origin if the user opens it separately through the browser's image menu.
-  const src = useMemo(
-    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`,
-    [content],
-  );
   const [failedSrc, setFailedSrc] = useState<string>();
-  if (failedSrc === src) {
+  if (!src || failedSrc === src) {
     return (
       <p className="text-muted-foreground p-6 text-sm" role="status">
         {t.artifactPreview.previewFailed}
@@ -153,6 +149,7 @@ function SvgArtifactImage({
 
 export function ArtifactFilePreview({
   content,
+  svgImageUrl,
   language,
   scrollKey,
   url,
@@ -162,6 +159,7 @@ export function ArtifactFilePreview({
   onTextSelection,
 }: {
   content: string;
+  svgImageUrl?: string;
   language: string;
   scrollKey: string;
   url?: string;
@@ -305,7 +303,7 @@ export function ArtifactFilePreview({
   if (language === "svg" && !truncated) {
     return (
       <SvgArtifactImage
-        content={content}
+        src={svgImageUrl}
         filename={filepath ? getFileName(filepath) : t.common.preview}
       />
     );

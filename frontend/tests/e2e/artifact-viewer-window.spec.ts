@@ -120,13 +120,18 @@ test.describe("Artifact viewer window", () => {
       filename: "presented-report.html",
       contentType: "text/html",
       threadId: "00000000-0000-0000-0000-000000003131",
-      body: '<!doctype html><html><body><h1>Report draft</h1><img src="./chart.svg" alt="Chart"></body></html>',
+      body: Buffer.from(
+        '<!doctype html><html><body><h1>Report draft</h1><img src="./chart.svg" alt="Chart"></body></html>',
+      ),
     },
     {
       filename: "presented-chart.svg",
       contentType: "image/svg+xml",
       threadId: "00000000-0000-0000-0000-000000003133",
-      body: CHART_SVG,
+      body: Buffer.from(
+        `\uFEFF<?xml version="1.0" encoding="UTF-16"?>${CHART_SVG}`,
+        "utf16le",
+      ),
     },
   ]) {
     test(`previews ${artifact.filename} safely and downloads the original separately`, async ({
@@ -220,7 +225,7 @@ test.describe("Artifact viewer window", () => {
         .click();
       const download = await received;
       expect(download.suggestedFilename()).toBe(filename);
-      expect(await readFile(await download.path(), "utf8")).toBe(body);
+      expect(await readFile(await download.path())).toEqual(body);
       expect(downloadRequests).toEqual([endpoint]);
       await viewer.close();
     });

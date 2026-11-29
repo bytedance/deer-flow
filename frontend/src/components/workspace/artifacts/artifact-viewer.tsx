@@ -63,6 +63,7 @@ function TextArtifactViewer({
   const {
     content,
     url,
+    svgImageUrl,
     truncated,
     previewBytes,
     totalBytes,
@@ -148,6 +149,7 @@ function TextArtifactViewer({
         ) : (
           <ArtifactFilePreview
             content={content}
+            svgImageUrl={svgImageUrl}
             language={language}
             scrollKey={`${threadId}:${filepath}`}
             artifact={{ filepath, threadId, isMock }}
