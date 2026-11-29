@@ -119,6 +119,38 @@ const ArtifactTablePreview = dynamic(() =>
   ),
 );
 
+function SvgArtifactImage({
+  content,
+  filename,
+}: {
+  content: string;
+  filename: string;
+}) {
+  const { t } = useI18n();
+  // Image mode disables SVG scripts. A data URL also gives the image an opaque
+  // origin if the user opens it separately through the browser's image menu.
+  const src = useMemo(
+    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`,
+    [content],
+  );
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (failedSrc === src) {
+    return (
+      <p className="text-muted-foreground p-6 text-sm" role="status">
+        {t.artifactPreview.previewFailed}
+      </p>
+    );
+  }
+  return (
+    <img
+      alt={filename}
+      className="size-full object-contain"
+      src={src}
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
+
 export function ArtifactFilePreview({
   content,
   language,
@@ -231,37 +263,53 @@ export function ArtifactFilePreview({
       return;
     }
     const controller = new AbortController();
-    let objectUrl: string | undefined;
-    void prepareHtmlPreview(content ?? "", url, controller.signal).then(
+    const reader = new FileReader();
+    const showError = () => {
+      if (!controller.signal.aborted)
+        setHtmlPreview({ identity: previewIdentity, error: true });
+    };
+    reader.onerror = showError;
+    void prepareHtmlPreview(content, url, controller.signal).then(
       (prepared) => {
         if (controller.signal.aborted) {
           return;
         }
-        const previewContent = appendHtmlPreviewScrollRestoration(
+        const html = appendHtmlPreviewScrollRestoration(
           prepared.content,
           scrollKey,
         );
-        objectUrl = URL.createObjectURL(
-          new Blob([previewContent], { type: "text/html;charset=utf-8" }),
+        // A data document has an opaque origin and honors the artifact's doctype,
+        // including quirks mode for HTML fragments. srcdoc forces standards mode.
+        reader.onload = () => {
+          if (!controller.signal.aborted && typeof reader.result === "string") {
+            setHtmlPreview({
+              identity: previewIdentity,
+              url: reader.result,
+              failedResources: prepared.failedResources,
+            });
+          }
+        };
+        reader.readAsDataURL(
+          new Blob([html], { type: "text/html;charset=utf-8" }),
         );
-        setHtmlPreview({
-          identity: previewIdentity,
-          url: objectUrl,
-          failedResources: prepared.failedResources,
-        });
       },
-      () => {
-        if (!controller.signal.aborted)
-          setHtmlPreview({ identity: previewIdentity, error: true });
-      },
+      showError,
     );
 
     return () => {
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reader.abort();
     };
   }, [content, language, scrollKey, url, previewIdentity]);
 
+  if (language === "svg" && !truncated) {
+    return (
+      <SvgArtifactImage
+        content={content}
+        filename={filepath ? getFileName(filepath) : t.common.preview}
+      />
+    );
+  }
   const delimiter = getTabularDelimiter(language);
   if (delimiter !== null) {
     return (
