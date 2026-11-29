@@ -2,6 +2,8 @@
 
 import json
 import logging
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -44,6 +46,23 @@ def _patch_get(mock_resp: MagicMock):
     mock_client_cls = patcher.start()
     mock_client_cls.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_resp)
     return patcher, mock_client_cls
+
+
+def _install_offline_httpx(monkeypatch: pytest.MonkeyPatch, handler):
+    """Replace the You.com module's httpx reference with a MockTransport facade.
+
+    Leaves the shared ``httpx.AsyncClient`` class intact while routing requests
+    through the real HTTPX client and response decoder.
+    """
+    import deerflow.community.youcom.tools as youcom_tools
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        youcom_tools,
+        "httpx",
+        SimpleNamespace(AsyncClient=client, HTTPStatusError=httpx.HTTPStatusError),
+    )
+    return youcom_tools
 
 
 def _get_call(mock_client_cls):
@@ -359,16 +378,15 @@ class TestWebSearchTool:
         payload,
         leaked_value,
         mock_config_with_key,
+        monkeypatch,
         caplog,
     ):
-        patcher, _ = _patch_get(_make_response(payload))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            with caplog.at_level(logging.ERROR, logger="deerflow.community.youcom.tools"):
-                raw = await web_search_tool.ainvoke({"query": "test"})
-        finally:
-            patcher.stop()
+        youcom_tools = _install_offline_httpx(
+            monkeypatch,
+            lambda _request: httpx.Response(200, json=payload),
+        )
+        with caplog.at_level(logging.ERROR, logger="deerflow.community.youcom.tools"):
+            raw = await youcom_tools.web_search_tool.ainvoke({"query": "test"})
 
         parsed = json.loads(raw)
         assert parsed == {"error": "You.com returned an unexpected response format", "query": "test"}
@@ -398,44 +416,38 @@ class TestWebSearchTool:
             "sections-null",
         ],
     )
-    async def test_null_or_empty_containers_remain_empty_search(self, payload, mock_config_with_key):
-        patcher, _ = _patch_get(_make_response(payload))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
+    async def test_null_or_empty_containers_remain_empty_search(self, payload, mock_config_with_key, monkeypatch):
+        youcom_tools = _install_offline_httpx(
+            monkeypatch,
+            lambda _request: httpx.Response(200, json=payload),
+        )
+        parsed = json.loads(await youcom_tools.web_search_tool.ainvoke({"query": "test"}))
 
         assert parsed == {"error": "No results found", "query": "test"}
 
-    async def test_valid_results_with_top_level_message_still_return_results(self, mock_config_with_key):
+    async def test_valid_results_with_top_level_message_still_return_results(self, mock_config_with_key, monkeypatch):
         payload = {"message": "ok", "results": {"web": [_web(url="https://ex.com/w1", title="W1")]}}
-        patcher, _ = _patch_get(_make_response(payload))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
+        youcom_tools = _install_offline_httpx(
+            monkeypatch,
+            lambda _request: httpx.Response(200, json=payload),
+        )
+        parsed = json.loads(await youcom_tools.web_search_tool.ainvoke({"query": "test"}))
 
         assert [r["title"] for r in parsed] == ["W1"]
 
-    async def test_mixed_section_entries_preserve_valid_objects_and_warn(self, mock_config_with_key, caplog):
+    async def test_mixed_section_entries_preserve_valid_objects_and_warn(self, mock_config_with_key, monkeypatch, caplog):
         payload = {
             "results": {
                 "web": [_web(url="https://ex.com/w1", title="W1"), "secret-skipped-web"],
                 "news": [123, {"url": "https://ex.com/n1", "title": "N1", "description": "news-d"}],
             }
         }
-        patcher, _ = _patch_get(_make_response(payload))
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
-
-            with caplog.at_level(logging.WARNING, logger="deerflow.community.youcom.tools"):
-                raw = await web_search_tool.ainvoke({"query": "test"})
-        finally:
-            patcher.stop()
+        youcom_tools = _install_offline_httpx(
+            monkeypatch,
+            lambda _request: httpx.Response(200, json=payload),
+        )
+        with caplog.at_level(logging.WARNING, logger="deerflow.community.youcom.tools"):
+            raw = await youcom_tools.web_search_tool.ainvoke({"query": "test"})
 
         parsed = json.loads(raw)
         assert [r["title"] for r in parsed] == ["W1", "N1"]
@@ -458,24 +470,19 @@ class TestWebSearchTool:
         body_bytes,
         content_type,
         mock_config_with_key,
+        monkeypatch,
         caplog,
     ):
-        real_async_client = httpx.AsyncClient
-        transport = httpx.MockTransport(
+        youcom_tools = _install_offline_httpx(
+            monkeypatch,
             lambda _request: httpx.Response(
                 200,
                 content=body_bytes,
                 headers={"content-type": content_type},
-            )
+            ),
         )
-        with patch(
-            "deerflow.community.youcom.tools.httpx.AsyncClient",
-            side_effect=lambda **kwargs: real_async_client(transport=transport, **kwargs),
-        ):
-            from deerflow.community.youcom.tools import web_search_tool
-
-            with caplog.at_level(logging.ERROR, logger="deerflow.community.youcom.tools"):
-                raw = await web_search_tool.ainvoke({"query": "test"})
+        with caplog.at_level(logging.ERROR, logger="deerflow.community.youcom.tools"):
+            raw = await youcom_tools.web_search_tool.ainvoke({"query": "test"})
 
         parsed = json.loads(raw)
         assert parsed == {"error": "You.com returned an unexpected response format", "query": "test"}
@@ -488,15 +495,12 @@ class TestWebSearchTool:
         assert "Exceeds the limit" not in raw
         assert "Exceeds the limit" not in caplog.text
 
-    async def test_request_value_error_stays_on_generic_error_path(self, mock_config_with_key):
-        patcher, mock_client_cls = _patch_get(MagicMock())
-        mock_client_cls.return_value.__aenter__.return_value.get.side_effect = ValueError("invalid proxy URL")
-        try:
-            from deerflow.community.youcom.tools import web_search_tool
+    async def test_request_value_error_stays_on_generic_error_path(self, mock_config_with_key, monkeypatch):
+        def _raise_value_error(_request: httpx.Request) -> httpx.Response:
+            raise ValueError("invalid proxy URL")
 
-            parsed = json.loads(await web_search_tool.ainvoke({"query": "test"}))
-        finally:
-            patcher.stop()
+        youcom_tools = _install_offline_httpx(monkeypatch, _raise_value_error)
+        parsed = json.loads(await youcom_tools.web_search_tool.ainvoke({"query": "test"}))
 
         assert parsed == {"error": "invalid proxy URL", "query": "test"}
 
