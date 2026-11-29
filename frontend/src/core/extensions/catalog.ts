@@ -84,6 +84,11 @@ export const extensionCatalog = [
     namespace: null,
   },
   {
+    key: "skillsSh",
+    package: "deerflow-extension-skills-sh",
+    namespace: null,
+  },
+  {
     key: "runPostmortem",
     package: "deerflow-extension-run-postmortem",
     namespace: "community.run-postmortem",

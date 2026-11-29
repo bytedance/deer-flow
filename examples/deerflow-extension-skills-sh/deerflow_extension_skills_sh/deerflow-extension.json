@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "catalog/skillsSh",
+  "locales": {
+    "en-US": {
+      "title": "skills.sh skill sources",
+      "description": "Fetch bounded skill snapshots from skills.sh for validation and installation by the DeerFlow host.",
+      "usage": [
+        {
+          "title": "Install and enable",
+          "description": "Install this optional extension and enable it in the Gateway extension configuration."
+        },
+        {
+          "title": "Configure the upstream credential",
+          "description": "Provide the Vercel OIDC credential through the deployment environment, then select a supported owner/repository@skill source in the custom skill installation flow."
+        }
+      ],
+      "requirements": [
+        "Requires a host with extension skill-source provider support and a valid Vercel OIDC credential.",
+        "The host continues to enforce snapshot validation, security scanning, installation, and publication policy."
+      ]
+    },
+    "zh-CN": {
+      "title": "skills.sh 技能来源",
+      "description": "从 skills.sh 获取有大小限制的技能快照，并交由 DeerFlow 宿主校验和安装。",
+      "usage": [
+        {
+          "title": "安装并启用",
+          "description": "安装此可选扩展，并在 Gateway 扩展配置中启用。"
+        },
+        {
+          "title": "配置上游凭据",
+          "description": "通过部署环境提供 Vercel OIDC 凭据，然后在自定义技能安装流程中选择受支持的 owner/repository@skill 来源。"
+        }
+      ],
+      "requirements": [
+        "需要宿主支持扩展技能来源提供器，并具有有效的 Vercel OIDC 凭据。",
+        "快照校验、安全扫描、安装和发布策略仍由宿主执行。"
+      ]
+    }
+  },
+  "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-skills-sh#readme"
+}

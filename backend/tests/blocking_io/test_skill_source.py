@@ -7,9 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
-import httpx
 import pytest
-from fastapi import Request
+from deerflow_extension_api import SkillSourceFile, SkillSourceSnapshot
+from fastapi import FastAPI, Request
 
 from app.gateway import skill_source
 from app.gateway.auth.models import User
@@ -17,39 +17,38 @@ from app.gateway.authz import AuthContext
 from app.gateway.routers.skills import SkillSourceInspectRequest, inspect_skill_source
 from deerflow.config.authorization_config import AuthorizationConfig
 
-_REAL_ASYNC_CLIENT = httpx.AsyncClient
 _SKILL_MD = "---\nname: find-skills\ndescription: Find useful skills.\n---\n\n# Find skills\n"
 
 pytestmark = pytest.mark.asyncio
 
 
-def _request() -> Request:
+def _request(provider) -> Request:
+    app = FastAPI()
+    app.state.extensions = SimpleNamespace(skill_source_providers=(("skills.sh", provider),))
     user = User(email="admin@example.com", password_hash="x", system_role="admin", id=uuid4())
-    request = Request({"type": "http", "headers": [], "state": {}})
+    request = Request({"type": "http", "headers": [], "state": {}, "app": app})
     request.state.user = user
     request.state.auth = AuthContext(user=user, permissions=["skills:manage"])
     return request
 
 
+class _FakeProvider:
+    def is_available(self) -> bool:
+        return True
+
+    async def fetch_snapshot(self, reference):
+        return SkillSourceSnapshot(
+            reference=reference,
+            source_url=f"https://skills.sh/{reference.id}",
+            files=[
+                SkillSourceFile("SKILL.md", _SKILL_MD.encode()),
+                SkillSourceFile("references/guide.md", b"# Guide\n"),
+            ],
+        )
+
+
 async def test_source_inspect_archive_work_does_not_block_event_loop(monkeypatch):
     """Drive the real route through a real local temporary .skill archive."""
-    payload = {
-        "id": "vercel-labs/skills/find-skills",
-        "source": "vercel-labs/skills",
-        "slug": "find-skills",
-        "hash": None,
-        "files": [
-            {"path": "SKILL.md", "contents": _SKILL_MD},
-            {"path": "references/guide.md", "contents": "# Guide\n"},
-        ],
-    }
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
-
-    def _client(**kwargs):
-        assert kwargs["trust_env"] is False
-        return _REAL_ASYNC_CLIENT(transport=transport, **kwargs)
-
-    monkeypatch.setattr(skill_source.httpx, "AsyncClient", _client)
     created: list[str] = []
     real_mkdtemp = skill_source.tempfile.mkdtemp
 
@@ -59,10 +58,9 @@ async def test_source_inspect_archive_work_does_not_block_event_loop(monkeypatch
         return path
 
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", _mkdtemp)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
     config = SimpleNamespace(skill_scan=SimpleNamespace(enabled=False), authorization=AuthorizationConfig(enabled=False))
 
-    response = await inspect_skill_source(_request(), SkillSourceInspectRequest(source="vercel-labs/skills@find-skills"), config)
+    response = await inspect_skill_source(_request(_FakeProvider()), SkillSourceInspectRequest(source="vercel-labs/skills@find-skills"), config)
 
     assert response.file_count == 2
     assert len(response.snapshot_digest) == 64

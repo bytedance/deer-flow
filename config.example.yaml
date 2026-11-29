@@ -3905,6 +3905,11 @@ authorization:
 #     # SQLite/Postgres reuse the application database. Memory deployments use:
 #     config:
 #       path: .deer-flow/workspace-search.db
+#   - name: skills-sh
+#     package: deerflow-extension-skills-sh
+#     use: deerflow_extension_skills_sh:install
+#     enabled: true
+#     # Optional skills.sh source provider; VERCEL_OIDC_TOKEN is read per request.
 #   - name: example                       # PEP 621 entry-point name
 #     package: deerflow-extension-example # Python distribution managed by uv
 #     use: deerflow_extension_example:install

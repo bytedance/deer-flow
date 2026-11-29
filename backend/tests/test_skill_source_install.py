@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-import httpx
 import pytest
+from deerflow_extension_api import SkillSourceFile, SkillSourceProviderError, SkillSourceSnapshot
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
@@ -19,11 +19,9 @@ from app.gateway.routers import skills as skills_router
 from app.gateway.skill_source import (
     PreparedSkillSource,
     SkillSourceError,
-    SnapshotFile,
-    _fetch_snapshot_payload,
-    _parse_snapshot,
     _prepare_snapshot,
     _SourceRateLimiter,
+    _validate_snapshot,
     compute_snapshot_digest,
     parse_skill_source,
 )
@@ -32,21 +30,32 @@ from deerflow.skills.security_scanner import ScanResult
 from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 from deerflow.skills.types import SkillCategory
 
-_REAL_ASYNC_CLIENT = httpx.AsyncClient
 _SOURCE = "vercel-labs/skills@find-skills"
 _SKILL_MD = "---\nname: find-skills\ndescription: Find useful skills.\n---\n\n# Find skills\n"
 
 
-def _payload(files: list[dict] | None = None, **overrides) -> dict:
-    payload = {
-        "id": "vercel-labs/skills/find-skills",
-        "source": "vercel-labs/skills",
-        "slug": "find-skills",
-        "hash": "upstream-hash",
-        "files": files if files is not None else [{"path": "SKILL.md", "contents": _SKILL_MD}],
-    }
-    payload.update(overrides)
-    return payload
+def _snapshot(files: list[SkillSourceFile] | None = None, *, reference=None, source_url: str | None = None) -> SkillSourceSnapshot:
+    reference = reference or parse_skill_source(_SOURCE)
+    return SkillSourceSnapshot(
+        reference=reference,
+        source_url=source_url or f"https://skills.sh/{reference.id}",
+        files=files if files is not None else [SkillSourceFile("SKILL.md", _SKILL_MD.encode())],
+        upstream_hash="upstream-hash",
+    )
+
+
+class _FakeProvider:
+    def __init__(self, snapshot: SkillSourceSnapshot | None = None):
+        self.snapshot = snapshot
+        self.references = []
+        self.available = True
+
+    def is_available(self) -> bool:
+        return self.available
+
+    async def fetch_snapshot(self, reference):
+        self.references.append(reference)
+        return self.snapshot or _snapshot(reference=reference)
 
 
 def _config(*, static: bool = False):
@@ -57,8 +66,9 @@ def _make_user(role: str = "admin") -> User:
     return User(email=f"{role}@example.com", password_hash="x", system_role=role, id=uuid4())
 
 
-def _make_app(config, *, permissions: list[str] | None = None) -> FastAPI:
+def _make_app(config, *, permissions: list[str] | None = None, provider: _FakeProvider | None = None) -> FastAPI:
     app = FastAPI()
+    app.state.extensions = SimpleNamespace(skill_source_providers=(("skills.sh", provider),) if provider is not None else ())
     user = _make_user("admin" if permissions is None else "user")
     granted = ["skills:manage"] if permissions is None else permissions
 
@@ -73,27 +83,11 @@ def _make_app(config, *, permissions: list[str] | None = None) -> FastAPI:
     return app
 
 
-def _mock_upstream(monkeypatch, handler, constructor_calls: list[dict] | None = None) -> None:
-    transport = httpx.MockTransport(handler)
-
-    def _client(**kwargs):
-        if constructor_calls is not None:
-            constructor_calls.append(kwargs)
-        return _REAL_ASYNC_CLIENT(transport=transport, **kwargs)
-
-    monkeypatch.setattr(skill_source.httpx, "AsyncClient", _client)
-
-
-def _success_handler(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json=_payload())
-
-
-def test_source_parser_normalizes_and_maps_fixed_api_path():
+def test_source_parser_normalizes_identifiers():
     parsed = parse_skill_source("Vercel-Labs/Skills@Find-Skills")
     assert parsed.source == "vercel-labs/skills"
     assert parsed.slug == "find-skills"
     assert parsed.id == "vercel-labs/skills/find-skills"
-    assert parsed.api_url == "https://skills.sh/api/v1/skills/vercel-labs/skills/find-skills"
 
 
 @pytest.mark.parametrize(
@@ -125,140 +119,82 @@ def test_source_parser_rejects_invalid_identifiers(source):
 
 
 def test_snapshot_digest_is_unambiguous_order_independent_and_length_sensitive():
-    first = [SnapshotFile("a", b"bc"), SnapshotFile("ab", b"c")]
+    first = [SkillSourceFile("a", b"bc"), SkillSourceFile("ab", b"c")]
     assert compute_snapshot_digest(first[:1]) != compute_snapshot_digest(first[1:])
     assert compute_snapshot_digest(first) == compute_snapshot_digest(list(reversed(first)))
-    assert compute_snapshot_digest(first) != compute_snapshot_digest([SnapshotFile("a", b"b"), SnapshotFile("abc", b"c")])
+    assert compute_snapshot_digest(first) != compute_snapshot_digest([SkillSourceFile("a", b"b"), SkillSourceFile("abc", b"c")])
     assert compute_snapshot_digest(first) != compute_snapshot_digest(first[:1])
-    assert compute_snapshot_digest(first) != compute_snapshot_digest([SnapshotFile("a", b"bc"), SnapshotFile("ab", b"c"), SnapshotFile("x", b"")])
-
-
-@pytest.mark.asyncio
-async def test_oidc_header_is_reread_and_client_ignores_environment(monkeypatch):
-    requests: list[httpx.Request] = []
-    constructors: list[dict] = []
-
-    def _handler(request):
-        requests.append(request)
-        return httpx.Response(200, json={})
-
-    _mock_upstream(monkeypatch, _handler, constructors)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "first-token")
-    await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "rotated-token")
-    await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-
-    assert [request.headers["authorization"] for request in requests] == ["Bearer first-token", "Bearer rotated-token"]
-    assert all(str(request.url) == parse_skill_source(_SOURCE).api_url for request in requests)
-    assert len(constructors) == 2
-    assert all(call["trust_env"] is False and call["follow_redirects"] is False for call in constructors)
-    assert all(call["timeout"].connect == 3 and call["timeout"].read == 15 for call in constructors)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "code", "http_status"),
-    [(401, "skill_source_auth_failed", 503), (403, "skill_source_auth_failed", 503), (404, "skill_source_not_found", 404), (500, "skill_source_unavailable", 503)],
-)
-async def test_upstream_status_errors_are_structured(monkeypatch, status, code, http_status):
-    _mock_upstream(monkeypatch, lambda request: httpx.Response(status, text="secret upstream body"))
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
-    with pytest.raises(SkillSourceError) as caught:
-        await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-    assert (caught.value.status_code, caught.value.code) == (http_status, code)
-    assert "secret upstream body" not in caught.value.message
-
-
-@pytest.mark.asyncio
-async def test_upstream_retry_after_is_validated_and_forwarded(monkeypatch):
-    retry = "Wed, 21 Nov 2026 12:00:00 GMT"
-    _mock_upstream(monkeypatch, lambda request: httpx.Response(429, headers={"Retry-After": retry}))
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
-    with pytest.raises(SkillSourceError) as caught:
-        await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-    assert caught.value.code == "skill_source_rate_limited"
-    assert caught.value.retry_after == retry
-
-    _mock_upstream(monkeypatch, lambda request: httpx.Response(429, headers={"Retry-After": "٣".encode()}))
-    with pytest.raises(SkillSourceError) as non_ascii:
-        await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-2")
-    assert non_ascii.value.retry_after is None
-    assert skills_router._source_http_exception(non_ascii.value).headers is None
-
-
-@pytest.mark.asyncio
-async def test_network_failure_maps_to_unavailable(monkeypatch):
-    def _timeout(request):
-        raise httpx.ConnectTimeout("slow upstream", request=request)
-
-    _mock_upstream(monkeypatch, _timeout)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
-    with pytest.raises(SkillSourceError) as caught:
-        await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-    assert caught.value.status_code == 503
-    assert caught.value.code == "skill_source_unavailable"
-
-
-@pytest.mark.asyncio
-async def test_streaming_response_aborts_above_twelve_mib(monkeypatch):
-    _mock_upstream(monkeypatch, lambda request: httpx.Response(200, content=b"x" * (12 * 1024 * 1024 + 1)))
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
-    with pytest.raises(SkillSourceError) as caught:
-        await _fetch_snapshot_payload(parse_skill_source(_SOURCE), "user-1")
-    assert caught.value.code == "skill_source_snapshot_unusable"
-    assert "12 MiB" in caught.value.message
+    assert compute_snapshot_digest(first) != compute_snapshot_digest(first + [SkillSourceFile("x", b"")])
 
 
 def test_snapshot_numeric_limits_and_identity_are_checked_before_install():
     reference = parse_skill_source(_SOURCE)
     with pytest.raises(SkillSourceError, match="too many files"):
-        _parse_snapshot(reference, _payload(files=[{"path": f"{index}.txt", "contents": ""} for index in range(257)]))
+        _validate_snapshot(reference, _snapshot([SkillSourceFile(f"{index}.txt", b"") for index in range(257)]))
     with pytest.raises(SkillSourceError, match="1 MiB"):
-        _parse_snapshot(reference, _payload(files=[{"path": "large.txt", "contents": "x" * (1024 * 1024 + 1)}]))
+        _validate_snapshot(reference, _snapshot([SkillSourceFile("large.txt", b"x" * (1024 * 1024 + 1))]))
     with pytest.raises(SkillSourceError, match="8 MiB"):
-        _parse_snapshot(reference, _payload(files=[{"path": f"{index}.txt", "contents": "x" * (1024 * 1024)} for index in range(9)]))
+        _validate_snapshot(reference, _snapshot([SkillSourceFile(f"{index}.txt", b"x" * (1024 * 1024)) for index in range(9)]))
     with pytest.raises(SkillSourceError, match="identity"):
-        _parse_snapshot(reference, _payload(slug="other"))
-    with pytest.raises(SkillSourceError, match="identity"):
-        _parse_snapshot(reference, _payload(id="vercel-labs/skills/FIND-SKILLS"))
-    accepted, _ = _parse_snapshot(reference, _payload(files=[{"path": f"{index}.txt", "contents": "x" * (1024 * 1024)} for index in range(8)]))
+        _validate_snapshot(reference, _snapshot(reference=parse_skill_source("vercel-labs/skills@other")))
+    accepted, _ = _validate_snapshot(reference, _snapshot([SkillSourceFile(f"{index}.txt", b"x" * (1024 * 1024)) for index in range(8)]))
     assert sum(len(file.content) for file in accepted) == 8 * 1024 * 1024
-    # GitHub owner/repository casing is insignificant; the slug is not.
-    files, _ = _parse_snapshot(reference, _payload(source="Vercel-Labs/Skills", id="Vercel-Labs/Skills/find-skills"))
-    assert files[0].path == "SKILL.md"
 
 
-def test_official_contents_field_is_required():
-    files, _ = _parse_snapshot(parse_skill_source(_SOURCE), _payload())
+def test_snapshot_contract_and_source_url_are_validated():
+    reference = parse_skill_source(_SOURCE)
+    files, upstream_hash = _validate_snapshot(reference, _snapshot())
     assert files[0].content.decode("utf-8") == _SKILL_MD
+    assert upstream_hash == "upstream-hash"
+
+    for snapshot in (
+        _snapshot(source_url="http://insecure.example/skill"),
+        _snapshot(files=[]),
+        _snapshot(files=[object()]),
+    ):
+        with pytest.raises(SkillSourceError) as caught:
+            _validate_snapshot(reference, snapshot)
+        assert caught.value.status_code == 422
+        assert caught.value.code == "skill_source_snapshot_unusable"
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_keep_their_structured_route_metadata():
+    class _RateLimitedProvider(_FakeProvider):
+        async def fetch_snapshot(self, reference):
+            raise SkillSourceProviderError(429, "skill_source_rate_limited", "Try later.", retry_after="12")
 
     with pytest.raises(SkillSourceError) as caught:
-        _parse_snapshot(parse_skill_source(_SOURCE), _payload(files=[{"path": "SKILL.md", "content": _SKILL_MD}]))
-    assert caught.value.status_code == 422
-    assert caught.value.code == "skill_source_snapshot_unusable"
-    assert "contents" in caught.value.message
+        await skill_source.prepare_skill_source(_SOURCE, provider=_RateLimitedProvider(), user_id="user-1", app_config=_config())
+    assert caught.value.status_code == 429
+    assert caught.value.code == "skill_source_rate_limited"
+    assert skills_router._source_http_exception(caught.value).headers == {"Retry-After": "12"}
+
+
+def _file(path: str, content: str) -> SkillSourceFile:
+    return SkillSourceFile(path, content.encode())
 
 
 @pytest.mark.parametrize(
     ("files", "message"),
     [
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "", "contents": "x"}], "must name a file"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "dir/", "contents": "x"}], "must name a file"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "nested/SKILL.md", "contents": _SKILL_MD}], "nested SKILL.md"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "scripts/run.sh:ads", "contents": "echo ok"}], "unsafe member path"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "scripts/CON.txt", "contents": "x"}], "portable to Windows"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "scripts/name. ", "contents": "x"}], "portable to Windows"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "a", "contents": "x"}, {"path": "a/b", "contents": "x"}], "conflict"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "scripts/run", "contents": "\x7fELFpayload"}], "executable binary"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "../escape", "contents": "x"}], "unsafe member path"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "/absolute", "contents": "x"}], "absolute"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "bad\x00name", "contents": "x"}], "NUL"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "x" * 256, "contents": "x"}], "segment is too long"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "/".join(["x"] * 35), "contents": "x"}], "too deep"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "/".join(["x" * 60] * 20), "contents": "x"}], "path is too long"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD}, {"path": "a//b", "contents": "x"}, {"path": "a/b", "contents": "y"}], "conflicting member paths"),
-        ([{"path": "SKILL.md", "contents": _SKILL_MD.replace("description:", "unknown: 1\ndescription:")}], "Unexpected key"),
-        ([{"path": "README.md", "contents": "missing root"}], "SKILL.md not found"),
+        ([_file("SKILL.md", _SKILL_MD), _file("", "x")], "must name a file"),
+        ([_file("SKILL.md", _SKILL_MD), _file("dir/", "x")], "must name a file"),
+        ([_file("SKILL.md", _SKILL_MD), _file("nested/SKILL.md", _SKILL_MD)], "nested SKILL.md"),
+        ([_file("SKILL.md", _SKILL_MD), _file("scripts/run.sh:ads", "echo ok")], "unsafe member path"),
+        ([_file("SKILL.md", _SKILL_MD), _file("scripts/CON.txt", "x")], "portable to Windows"),
+        ([_file("SKILL.md", _SKILL_MD), _file("scripts/name. ", "x")], "portable to Windows"),
+        ([_file("SKILL.md", _SKILL_MD), _file("a", "x"), _file("a/b", "x")], "conflict"),
+        ([_file("SKILL.md", _SKILL_MD), _file("scripts/run", "\x7fELFpayload")], "executable binary"),
+        ([_file("SKILL.md", _SKILL_MD), _file("../escape", "x")], "unsafe member path"),
+        ([_file("SKILL.md", _SKILL_MD), _file("/absolute", "x")], "absolute"),
+        ([_file("SKILL.md", _SKILL_MD), _file("bad\x00name", "x")], "NUL"),
+        ([_file("SKILL.md", _SKILL_MD), _file("x" * 256, "x")], "segment is too long"),
+        ([_file("SKILL.md", _SKILL_MD), _file("/".join(["x"] * 35), "x")], "too deep"),
+        ([_file("SKILL.md", _SKILL_MD), _file("/".join(["x" * 60] * 20), "x")], "path is too long"),
+        ([_file("SKILL.md", _SKILL_MD), _file("a//b", "x"), _file("a/b", "y")], "conflicting member paths"),
+        ([_file("SKILL.md", _SKILL_MD.replace("description:", "unknown: 1\ndescription:"))], "Unexpected key"),
+        ([_file("README.md", "missing root")], "SKILL.md not found"),
     ],
 )
 def test_inspect_preflight_rejects_unsafe_or_incompatible_snapshots(files, message, tmp_path, monkeypatch):
@@ -271,7 +207,7 @@ def test_inspect_preflight_rejects_unsafe_or_incompatible_snapshots(files, messa
 
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", _mkdtemp)
     with pytest.raises(SkillSourceError) as caught:
-        _prepare_snapshot(parse_skill_source(_SOURCE), _payload(files=files), app_config=_config())
+        _prepare_snapshot(parse_skill_source(_SOURCE), _snapshot(files), app_config=_config())
     assert caught.value.code == "skill_source_snapshot_unusable"
     assert message in caught.value.message
     assert not (tmp_path / "source-0").exists()
@@ -279,14 +215,9 @@ def test_inspect_preflight_rejects_unsafe_or_incompatible_snapshots(files, messa
 
 def test_inspect_static_scan_returns_findings_and_cleans_temporary_files(tmp_path, monkeypatch):
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
-    payload = _payload(
-        files=[
-            {"path": "SKILL.md", "contents": _SKILL_MD},
-            {"path": "scripts/run.py", "contents": "exec(user_input)\n"},
-        ]
-    )
+    snapshot = _snapshot([_file("SKILL.md", _SKILL_MD), _file("scripts/run.py", "exec(user_input)\n")])
     with pytest.raises(SkillSourceError) as caught:
-        _prepare_snapshot(parse_skill_source(_SOURCE), payload, app_config=_config(static=True))
+        _prepare_snapshot(parse_skill_source(_SOURCE), snapshot, app_config=_config(static=True))
     assert caught.value.code == "skill_source_snapshot_unusable"
     assert any(finding["rule_id"] == "python-dynamic-exec" for finding in caught.value.findings)
     assert not tmp_path.exists()
@@ -322,8 +253,7 @@ async def test_local_user_and_concurrency_limits_reject_without_queuing():
 async def test_source_concurrency_limit_covers_preflight(monkeypatch):
     limiter = _SourceRateLimiter()
     monkeypatch.setattr(skill_source, "_source_rate_limiter", limiter)
-    fetch = AsyncMock(return_value=_payload())
-    monkeypatch.setattr(skill_source, "_fetch_snapshot_payload", fetch)
+    provider = _FakeProvider()
     all_entered = threading.Event()
     release = threading.Event()
     lock = threading.Lock()
@@ -339,14 +269,14 @@ async def test_source_concurrency_limit_covers_preflight(monkeypatch):
         raise ValueError("preflight finished")
 
     monkeypatch.setattr(skill_source, "_prepare_snapshot", _hold_preflight)
-    tasks = [asyncio.create_task(skill_source.prepare_skill_source(_SOURCE, user_id=f"preflight-user-{index}", app_config=_config())) for index in range(4)]
+    tasks = [asyncio.create_task(skill_source.prepare_skill_source(_SOURCE, provider=provider, user_id=f"preflight-user-{index}", app_config=_config())) for index in range(4)]
     try:
         assert await asyncio.to_thread(all_entered.wait, 5)
         with pytest.raises(SkillSourceError) as caught:
-            await skill_source.prepare_skill_source(_SOURCE, user_id="preflight-user-5", app_config=_config())
+            await skill_source.prepare_skill_source(_SOURCE, provider=provider, user_id="preflight-user-5", app_config=_config())
         assert caught.value.status_code == 429
         assert entered == 4
-        assert fetch.await_count == 4
+        assert len(provider.references) == 4
     finally:
         release.set()
     outcomes = await asyncio.gather(*tasks, return_exceptions=True)
@@ -370,7 +300,7 @@ async def test_source_limiter_prunes_stale_users_and_releases_on_cancellation(mo
     started = asyncio.Event()
 
     async def hold():
-        async with skill_source._upstream_request_slot("cancel-user"):
+        async with skill_source._source_request_slot("cancel-user"):
             started.set()
             await asyncio.Event().wait()
 
@@ -388,26 +318,20 @@ async def test_source_limiter_prunes_stale_users_and_releases_on_cancellation(mo
     assert limiter._active == 0
 
 
-def test_source_routes_envelope_missing_credentials_and_denied_permission(monkeypatch):
-    monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
+def test_source_routes_envelope_missing_provider_and_denied_permission():
     with TestClient(_make_app(_config())) as client:
         response = client.post("/api/skills/install/source/inspect", json={"source": _SOURCE})
-        invalid = client.post("/api/skills/install/source/inspect", json={"source": "https://github.com/owner/repo@skill"})
     assert response.status_code == 503
-    assert response.json()["detail"] == {"code": "skill_source_not_configured", "message": "This deployment does not have skills.sh credentials."}
+    assert response.json()["detail"] == {"code": "skill_source_not_configured", "message": "This deployment does not have a skill source provider."}
+
+    provider = _FakeProvider()
+    with TestClient(_make_app(_config(), provider=provider)) as client:
+        invalid = client.post("/api/skills/install/source/inspect", json={"source": "https://github.com/owner/repo@skill"})
     assert invalid.status_code == 400
     assert invalid.json()["detail"]["code"] == "skill_source_invalid"
 
-    called = False
-
-    def _unexpected(request):
-        nonlocal called
-        called = True
-        return httpx.Response(500)
-
-    _mock_upstream(monkeypatch, _unexpected)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
-    with TestClient(_make_app(_config(), permissions=[])) as client:
+    provider = _FakeProvider()
+    with TestClient(_make_app(_config(), permissions=[], provider=provider)) as client:
         denied = client.post("/api/skills/install/source/inspect", json={"source": _SOURCE})
         denied_install = client.post(
             "/api/skills/install/source",
@@ -415,7 +339,7 @@ def test_source_routes_envelope_missing_credentials_and_denied_permission(monkey
         )
     assert denied.status_code == 403
     assert denied_install.status_code == 403
-    assert called is False
+    assert provider.references == []
 
 
 def test_denied_role_cannot_reach_any_owned_lifecycle_handler():
@@ -447,14 +371,12 @@ def test_manage_permission_does_not_authorize_public_toggle(monkeypatch):
 
 
 def test_source_inspect_response_and_changed_install_cleanup(monkeypatch, tmp_path):
-    constructors: list[dict] = []
-    _mock_upstream(monkeypatch, _success_handler, constructors)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
+    provider = _FakeProvider()
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
     installer = AsyncMock()
     monkeypatch.setattr(skills_router, "_install_skill_archive", installer)
 
-    with TestClient(_make_app(_config())) as client:
+    with TestClient(_make_app(_config(), provider=provider)) as client:
         preview = client.post("/api/skills/install/source/inspect", json={"source": _SOURCE})
         assert preview.status_code == 200, preview.text
         assert preview.json()["source"] == _SOURCE
@@ -474,8 +396,7 @@ def test_source_inspect_response_and_changed_install_cleanup(monkeypatch, tmp_pa
 
 
 def test_source_install_preserves_scanner_findings_and_cleans_archive(monkeypatch, tmp_path):
-    _mock_upstream(monkeypatch, _success_handler)
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
+    provider = _FakeProvider()
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
 
     async def _blocked(archive_path, config):
@@ -484,7 +405,7 @@ def test_source_install_preserves_scanner_findings_and_cleans_archive(monkeypatc
         raise HTTPException(400, detail={"message": "Content scan blocked the skill", "findings": [{"rule_id": "content-rule"}]})
 
     monkeypatch.setattr(skills_router, "_install_skill_archive", _blocked)
-    with TestClient(_make_app(_config())) as client:
+    with TestClient(_make_app(_config(), provider=provider)) as client:
         preview = client.post("/api/skills/install/source/inspect", json={"source": _SOURCE})
         tmp_path.mkdir()
         response = client.post(
@@ -509,9 +430,8 @@ async def test_cancelled_snapshot_preparation_cleans_worker_result(monkeypatch, 
         return original(*args, **kwargs)
 
     monkeypatch.setattr(skill_source, "_prepare_snapshot", _slow_prepare)
-    monkeypatch.setattr(skill_source, "_fetch_snapshot_payload", AsyncMock(return_value=_payload()))
     monkeypatch.setattr(skill_source.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
-    task = asyncio.create_task(skill_source.prepare_skill_source(_SOURCE, user_id="user-1", app_config=_config()))
+    task = asyncio.create_task(skill_source.prepare_skill_source(_SOURCE, provider=_FakeProvider(), user_id="user-1", app_config=_config()))
     assert await asyncio.to_thread(entered.wait, 5)
     task.cancel()
     release.set()
@@ -528,6 +448,7 @@ async def test_cancellation_after_drained_install_finishes_and_cleans_archive(mo
     await asyncio.to_thread(archive.touch)
     prepared = PreparedSkillSource(
         reference=parse_skill_source(_SOURCE),
+        source_url="https://skills.sh/vercel-labs/skills/find-skills",
         archive_path=archive,
         temporary_root=tmp_path,
         snapshot_digest="a" * 64,
@@ -556,7 +477,8 @@ async def test_cancellation_after_drained_install_finishes_and_cleans_archive(mo
 
     monkeypatch.setattr(skills_router, "_install_skill_archive", _install)
     user = _make_user()
-    request = Request({"type": "http", "headers": [], "state": {}})
+    app = _make_app(_config(), provider=_FakeProvider())
+    request = Request({"type": "http", "headers": [], "state": {}, "app": app})
     request.state.user = user
     request.state.auth = AuthContext(user=user, permissions=["skills:manage"])
     body = skills_router.SkillSourceInstallRequest(source=_SOURCE, expected_snapshot_digest="a" * 64)
@@ -610,22 +532,11 @@ def test_real_source_install_scans_and_supports_complete_owned_lifecycle(monkeyp
     monkeypatch.setattr(skills_router, "scan_skill_content", _scan)
     monkeypatch.setattr(skills_router, "refresh_user_skills_system_prompt_cache_async", AsyncMock())
     monkeypatch.setattr(skills_router, "_publish_skills_cache_reset", AsyncMock())
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
+    provider = _FakeProvider(_snapshot([_file("SKILL.md", skill_md)], reference=parse_skill_source(source)))
     (tmp_path / "extensions.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(tmp_path / "extensions.json"))
-    _mock_upstream(
-        monkeypatch,
-        lambda _request: httpx.Response(
-            200,
-            json=_payload(
-                id="vercel-labs/skills/external-skill",
-                slug="external-skill",
-                files=[{"path": "SKILL.md", "contents": skill_md}],
-            ),
-        ),
-    )
 
-    with TestClient(_make_app(config, permissions=["skills:manage"])) as client:
+    with TestClient(_make_app(config, permissions=["skills:manage"], provider=provider)) as client:
         preview = client.post("/api/skills/install/source/inspect", json={"source": source})
         assert preview.status_code == 200, preview.text
         assert scan_calls == [], "Preview performs deterministic/static gates, not the content scan"

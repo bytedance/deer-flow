@@ -1287,9 +1287,9 @@ non-file `archive` part is rejected during multipart parsing and returns `400`.
 
 #### Inspect and Install from Source
 
-On deployments with a valid Vercel project OIDC credential for skills.sh, users
-with `skills:manage` can inspect an `owner/repo@skill` source before installing:
-
+On deployments with an available skill source provider, users with
+`skills:manage` can inspect an `owner/repo@skill` source before installing. The
+optional skills.sh adapter also requires a valid Vercel project OIDC credential:
 ```http
 POST /api/skills/install/source/inspect
 Content-Type: application/json
@@ -1316,10 +1316,11 @@ The Gateway fetches the source again and returns `409` with code
 returns `429` with code `skill_source_rate_limited`; a valid `Retry-After`
 header is preserved and exposed to CORS-allowed browser origins. Source errors
 use `{"detail":{"code":"...","message":"..."}}`; security errors may also
-include `findings`. Source downloads never execute `npx` or downloaded code, reuse the
-normal archive installation pipeline, and install into the caller's custom
-skill storage. Ordinary self-hosted deployments without Vercel OIDC do not
-expose this capability. Source provenance is not persisted in this version.
+include `findings`. Source downloads never execute `npx` or downloaded code,
+reuse the normal archive installation pipeline, and install into the caller's
+custom skill storage. Ordinary self-hosted deployments without a provider, or
+without skills.sh credentials when using that adapter, do not expose this
+capability. Source provenance is not persisted in this version.
 
 #### List Custom Skills
 

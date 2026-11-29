@@ -61,6 +61,11 @@ def test_every_contract_kind_added_for_the_0_2_series_is_exported():
         "read_provenance",
         "require_admin",
         "resolve_principal",
+        "SkillSourceFile",
+        "SkillSourceProvider",
+        "SkillSourceProviderError",
+        "SkillSourceRef",
+        "SkillSourceSnapshot",
     ):
         assert name in api.__all__, f"{name} must be part of the public contract"
 
@@ -77,5 +82,6 @@ def test_registry_protocol_declares_every_registration_method():
         "service",
         "routers",
         "plugin",
+        "skill_source",
     ):
         assert hasattr(ExtensionRegistry, method), f"ExtensionRegistry must declare {method}()"

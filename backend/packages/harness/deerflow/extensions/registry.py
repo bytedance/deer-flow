@@ -58,6 +58,7 @@ class LoadedExtensions:
     plugins: tuple[tuple[str, PluginContribution], ...] = ()
     knowledge_providers: tuple[tuple[str, tuple[str, Any]], ...] = ()
     workspace_search_providers: tuple[tuple[str, Any], ...] = ()
+    skill_source_providers: tuple[tuple[str, Any], ...] = ()
     documentation: tuple[tuple[str, dict], ...] = ()
 
     # Precomputed attributes, not methods: hook sites read one attribute to
@@ -89,6 +90,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._plugins: list[_Entry] = []
         self._knowledge_providers: list[_Entry] = []
         self._workspace_search_providers: list[_Entry] = []
+        self._skill_source_providers: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
 
@@ -159,6 +161,17 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._workspace_search_providers.append((self._source(), provider))
         return True
 
+    def skill_source(self, provider: Any) -> bool:
+        if self._skill_source_providers:
+            raise ValueError("Only one skill source provider may be installed")
+        if not inspect.iscoroutinefunction(getattr(provider, "fetch_snapshot", None)):
+            raise ValueError("Skill source providers require an async fetch_snapshot method")
+        available = getattr(provider, "is_available", None)
+        if not callable(available) or inspect.iscoroutinefunction(available):
+            raise ValueError("Skill source providers require a synchronous is_available method")
+        self._skill_source_providers.append((self._source(), provider))
+        return True
+
     def middlewares(self, contributor: MiddlewareContributor) -> None:
         self._middlewares.append((self._source(), contributor))
 
@@ -218,6 +231,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             self._plugins,
             self._knowledge_providers,
             self._workspace_search_providers,
+            self._skill_source_providers,
         ):
             bucket[:] = [entry for entry in bucket if entry[0] != source]
 
@@ -234,6 +248,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             len(self._plugins),
             len(self._knowledge_providers),
             len(self._workspace_search_providers),
+            len(self._skill_source_providers),
         )
 
     def rollback_to(self, mark: tuple[int, ...]) -> None:
@@ -255,6 +270,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
                 self._plugins,
                 self._knowledge_providers,
                 self._workspace_search_providers,
+                self._skill_source_providers,
             ),
             mark,
             strict=True,
@@ -274,6 +290,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             plugins=tuple(self._plugins),
             knowledge_providers=tuple(self._knowledge_providers),
             workspace_search_providers=tuple(self._workspace_search_providers),
+            skill_source_providers=tuple(self._skill_source_providers),
             has_middleware_contributors=bool(self._middlewares),
             has_task_lifecycle=bool(self._task_lifecycle),
             has_system_model_observers=bool(self._system_model_observers),

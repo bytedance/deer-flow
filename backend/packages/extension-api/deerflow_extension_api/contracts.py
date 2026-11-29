@@ -298,6 +298,10 @@ class ExtensionRegistry(Protocol):
         """Register one WorkspaceSearchProvider; False on hosts without search."""
         return False
 
+    def skill_source(self, provider: Any) -> bool:
+        """Register one SkillSourceProvider; False on hosts without source installs."""
+        return False
+
     def middlewares(self, contributor: MiddlewareContributor) -> None:
         return None
 

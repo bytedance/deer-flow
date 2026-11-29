@@ -204,6 +204,7 @@ export const enUS: Translations = {
         "deerflow-extension-skill-evolution",
         "en-US",
       ),
+      skillsSh: bundledCopy("deerflow-extension-skills-sh", "en-US"),
       lightrag: bundledCopy("deerflow-extension-lightrag", "en-US"),
       runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "en-US"),
       weknora: bundledCopy("deerflow-extension-weknora", "en-US"),

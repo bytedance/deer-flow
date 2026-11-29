@@ -25,6 +25,7 @@ from app.gateway.skill_source import (
     SkillSourceError,
     discard_prepared_source,
     prepare_skill_source,
+    require_skill_source_provider,
     validate_expected_snapshot_digest,
 )
 from deerflow.agents.lead_agent.prompt import (
@@ -528,10 +529,10 @@ async def list_skills(request: Request, config: AppConfig = Depends(get_config))
 async def inspect_skill_source(request: Request, body: SkillSourceInspectRequest, config: AppConfig = Depends(get_config)) -> SkillSourceInspectResponse:
     prepared = None
     try:
-        prepared = await prepare_skill_source(body.source, user_id=get_effective_user_id(), app_config=config)
+        prepared = await prepare_skill_source(body.source, provider=require_skill_source_provider(getattr(request.app.state, "extensions", None)), user_id=get_effective_user_id(), app_config=config)
         return SkillSourceInspectResponse(
             source=f"{prepared.reference.source}@{prepared.reference.slug}",
-            source_url=prepared.reference.source_url,
+            source_url=prepared.source_url,
             skill_name=prepared.skill_name,
             description=prepared.description,
             snapshot_digest=prepared.snapshot_digest,
@@ -552,7 +553,7 @@ async def install_skill_from_source(request: Request, body: SkillSourceInstallRe
     prepared = None
     try:
         expected_digest = validate_expected_snapshot_digest(body.expected_snapshot_digest)
-        prepared = await prepare_skill_source(body.source, user_id=get_effective_user_id(), app_config=config)
+        prepared = await prepare_skill_source(body.source, provider=require_skill_source_provider(getattr(request.app.state, "extensions", None)), user_id=get_effective_user_id(), app_config=config)
         if prepared.snapshot_digest != expected_digest:
             raise SkillSourceError(409, "skill_source_changed", "The source changed; inspect it again.")
         try:

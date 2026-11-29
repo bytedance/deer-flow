@@ -1,10 +1,10 @@
 # Python extensions (`deerflow/extensions/`)
 
 Loads operator-installed Python extensions and composes what they contribute:
-middleware, lifecycle observers, Gateway services and routers, knowledge providers
-and full-stack plugins. `ExtensionManager` (behind `deerflow extensions ...`)
-installs, upgrades and removes them. The public contract is the separate
-`deerflow_extension_api` package. Related docs:
+middleware, lifecycle observers, Gateway services and routers, knowledge and
+skill source providers and full-stack plugins. `ExtensionManager` (behind
+`deerflow extensions ...`) installs, upgrades and removes them. The public
+contract is the separate `deerflow_extension_api` package. Related docs:
 [full-stack plugins](../../../../../docs/full-stack-plugins.md),
 [extension Agent runs](../../../../docs/extension-agent-runs.md),
 [model invocation](../../../../docs/extension-model-invocation.md),

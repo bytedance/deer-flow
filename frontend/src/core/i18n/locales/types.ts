@@ -154,6 +154,7 @@ export interface Translations {
       | "knowledgePlatform"
       | "knowledgeCenter"
       | "skillEvolution"
+      | "skillsSh"
       | "runPostmortem"
       | "weknora"
       | "lightrag"

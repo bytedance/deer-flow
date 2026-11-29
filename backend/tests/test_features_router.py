@@ -21,7 +21,6 @@ def isolated_worker_env(monkeypatch):
     """
     monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
     monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
-    monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
 
 
 def _app_with_config(
@@ -44,6 +43,7 @@ def _app_with_config(
     skill_management_enabled: bool = True,
 ) -> FastAPI:
     app = FastAPI()
+    app.state.extensions = SimpleNamespace(skill_source_providers=())
     if permissions is not None:
 
         @app.middleware("http")
@@ -157,21 +157,32 @@ def test_features_reports_skill_management_from_current_request_permissions(perm
     }
 
 
-def test_features_reevaluates_source_install_availability_per_request(monkeypatch) -> None:
+def test_features_reevaluates_source_install_availability_per_request() -> None:
+    class _Provider:
+        def __init__(self):
+            self.available = True
+            self.checks = 0
+
+        def is_available(self):
+            self.checks += 1
+            return self.available
+
+    provider = _Provider()
     app = _app_with_config(agents_api_enabled=True, permissions=[Permissions.SKILLS_MANAGE])
+    app.state.extensions = SimpleNamespace(skill_source_providers=(("skills.sh", provider),))
     with TestClient(app) as client:
-        monkeypatch.setenv("VERCEL_OIDC_TOKEN", "first-token")
         assert client.get("/api/features").json()["skill_management"]["source_install_available"] is True
 
-        monkeypatch.setenv("VERCEL_OIDC_TOKEN", "  ")
+        provider.available = False
         assert client.get("/api/features").json()["skill_management"]["source_install_available"] is False
 
-        monkeypatch.setenv("VERCEL_OIDC_TOKEN", "rotated-token")
+        provider.available = True
         assert client.get("/api/features").json()["skill_management"]["source_install_available"] is True
 
+    assert provider.checks == 3
 
-def test_features_disables_skill_management_deployment_wide(monkeypatch) -> None:
-    monkeypatch.setenv("VERCEL_OIDC_TOKEN", "oidc-token")
+
+def test_features_disables_skill_management_deployment_wide() -> None:
     app = _app_with_config(
         agents_api_enabled=True,
         permissions=[Permissions.SKILLS_MANAGE],

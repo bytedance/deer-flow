@@ -97,7 +97,7 @@ class SkillManagementFeature(BaseModel):
 
     lifecycle_permissions: bool = Field(default=True, description="Whether skill lifecycle routes use skills:manage")
     can_manage: bool = Field(..., description="Whether the current request may manage its own custom skills")
-    source_install_available: bool = Field(..., description="Whether this deployment has Vercel OIDC source-install credentials")
+    source_install_available: bool = Field(..., description="Whether a configured skill source provider is available")
 
 
 class VoiceInputFeature(BaseModel):
@@ -171,7 +171,7 @@ async def list_features(request: Request, config: AppConfig = Depends(get_config
         thread_activity=ThreadActivityFeature(available=thread_activity_available(request.app.state)),
         skill_management=SkillManagementFeature(
             can_manage=bool(skill_management_enabled and auth and Permissions.SKILLS_MANAGE in auth.permissions),
-            source_install_available=bool(skill_management_enabled and source_install_available()),
+            source_install_available=bool(skill_management_enabled and source_install_available(getattr(request.app.state, "extensions", None))),
         ),
     )
 

@@ -57,17 +57,21 @@ visibility remains a separate `skills` resource policy. PAT credentials cannot
 install or manage skills.
 
 Users with this permission can choose **Install skill → From .skill file** and
-upload an archive. Imported custom skills are enabled immediately and can be
-disabled or deleted from the same page. Public and integration skill management
-remains administrator-only.
+upload an archive. Newly imported custom skills are enabled by default unless
+operator policy disables them. Reinstalling a skill preserves its saved
+per-user enabled/disabled preference, so a successful import does not
+necessarily make it active. Skills can be disabled or deleted from the same
+page. Public and integration skill management remains administrator-only.
 
-**Install skill → From source** is available only when the Gateway has a valid
-Vercel project OIDC credential for skills.sh. Enter `owner/repo@skill`, inspect
-the deterministic compatibility checks, then confirm installation. The final
-content security scan still runs during installation. Ordinary self-hosted
-deployments without this credential show only file installation. Source names
-and snapshot digests are not persisted as queryable provenance in this version.
-General preferences remain in Settings.
+**Install skill → From source** requires an installed and enabled skill source
+provider. The optional [skills.sh adapter](../../examples/deerflow-extension-skills-sh/README.md)
+uses a valid Vercel project OIDC credential for skills.sh. Install the adapter,
+restart the Gateway, then enter `owner/repo@skill`, inspect the deterministic
+compatibility checks, and confirm installation. The final content security
+scan still runs during installation. Ordinary self-hosted deployments without
+a provider or the required credentials show only file installation. Source
+names and snapshot digests are not persisted as queryable provenance in this
+version. General preferences remain in Settings.
 
 Failed skill requests retain their HTTP error status and a readable fallback
 when the server returns an unusable error body.

@@ -30,6 +30,7 @@ class FakeRegistry:
         self.plugins: list[Any] = []
         self.knowledge_providers: list[tuple[str, Any]] = []
         self.workspace_search_providers: list[Any] = []
+        self.skill_source_providers: list[Any] = []
         self.middleware_contributors: list[Any] = []
         self.task_lifecycle_contributors: list[Any] = []
         self.system_model_observers: list[Any] = []
@@ -48,6 +49,10 @@ class FakeRegistry:
 
     def workspace_search(self, provider: Any) -> bool:
         self.workspace_search_providers.append(provider)
+        return True
+
+    def skill_source(self, provider: Any) -> bool:
+        self.skill_source_providers.append(provider)
         return True
 
     def middlewares(self, contributor: Any) -> None:
@@ -98,6 +103,7 @@ def test_install_registers_the_five_demonstrated_contribution_kinds() -> None:
     assert registry.context_compaction_observers == []
     assert registry.knowledge_providers == []
     assert registry.workspace_search_providers == []
+    assert registry.skill_source_providers == []
     assert registry.plugins == []
     assert [route.path for route in registry.contributed_routers[0].routes] == ["/api/extension-example/stats"]
     assert install.__deerflow_api__ == "0.2.0"
