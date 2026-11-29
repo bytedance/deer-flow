@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import errno
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -105,15 +106,45 @@ def test_read_file_rejects_a_file_above_the_download_limit(provider, monkeypatch
     monkeypatch.setattr(local_module, "DEFAULT_DOWNLOAD_LIMIT", 64)
     sbx = provider.get(provider.acquire("alpha"))
     virtual = "/mnt/user-data/workspace/big.log"
-    sbx.write_file(virtual, "x" * 64)
-    assert sbx.read_file(virtual) == "x" * 64
+    at_limit = "é" * 32
+    sbx.write_file(virtual, at_limit)
+    assert sbx.read_file(virtual) == at_limit
+    assert sbx.read_file(virtual, start_line=1, end_line=1) == at_limit
 
-    sbx.write_file(virtual, "x" * 65)
+    sbx.write_file(virtual, at_limit + "x")
     # Both a full and a ranged read are bounded, like the remote providers.
     for kwargs in ({}, {"start_line": 1, "end_line": 1}):
         with pytest.raises(OSError) as raised:
             sbx.read_file(virtual, **kwargs)
         assert raised.value.errno == errno.EFBIG
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [{}, {"start_line": 2, "end_line": 2}, {"end_line": 1}],
+    ids=["full", "range-past-limit", "range-before-limit"],
+)
+def test_read_file_rejects_growth_after_size_check(provider, monkeypatch, bounds):
+    import deerflow.sandbox.local.local_sandbox as local_module
+
+    monkeypatch.setattr(local_module, "DEFAULT_DOWNLOAD_LIMIT", 64)
+    sbx = provider.get(provider.acquire("alpha"))
+    virtual = "/mnt/user-data/workspace/growing.log"
+    sbx.write_file(virtual, "log\n" + "x" * 60)
+
+    @contextmanager
+    def open_growing_file(path, *args, **kwargs):
+        with open(path, *args, **kwargs) as stream:
+            # Simulate a writer appending after the size check with a reader open.
+            with open(path, "ab") as writer:
+                writer.write(b"x")
+            yield stream
+
+    monkeypatch.setattr(local_module, "open", open_growing_file, raising=False)
+    with pytest.raises(OSError) as raised:
+        sbx.read_file(virtual, **bounds)
+    assert raised.value.errno == errno.EFBIG
+    assert raised.value.filename == virtual
 
 
 def test_list_dir_via_public_api_with_virtual_path(provider):

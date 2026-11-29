@@ -407,7 +407,7 @@ A full `read_file` returns line endings as stored, and `str_replace` changes onl
 
 On AIO, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
 
-The local provider applies the same 100 MB limit before it reads, so a larger file cannot be buffered into the Gateway and the read-before-write check blocks a write over it. Use `bash` to read or change such a file.
+The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 
 Concurrent reads and writes to the same file share a gate across synchronous and asynchronous tool calls. Async callers waiting for that gate do not occupy worker threads needed to finish the current read or write. Cancelling a waiting call leaves the current operation running; a call that already started file inspection still waits for that work to finish before releasing its gate.
 
