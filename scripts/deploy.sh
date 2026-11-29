@@ -42,7 +42,8 @@ esac
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-ENV_FILE="${DEER_FLOW_COMPOSE_ENV_FILE:-$REPO_ROOT/.env}"
+ENV_FILE_SELECTOR="${DEER_FLOW_COMPOSE_ENV_FILE:-}"
+ENV_FILE="${ENV_FILE_SELECTOR:-$REPO_ROOT/.env}"
 # Docker Compose's interpolation file and service env_file must select the same
 # host file. Relative selectors are rooted at this checkout, not docker/.
 if command -v cygpath >/dev/null 2>&1; then
@@ -50,7 +51,7 @@ if command -v cygpath >/dev/null 2>&1; then
 elif [[ "$ENV_FILE" != /* ]]; then
     ENV_FILE="$REPO_ROOT/$ENV_FILE"
 fi
-if [ -n "${DEER_FLOW_COMPOSE_ENV_FILE:-}" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ] || [ ! -r "$ENV_FILE" ]; }; then
+if [ -n "$ENV_FILE_SELECTOR" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ] || [ ! -r "$ENV_FILE" ]; }; then
     echo "DEER_FLOW_COMPOSE_ENV_FILE must name a readable file: $ENV_FILE" >&2
     exit 1
 fi
@@ -552,6 +553,11 @@ else
 fi
 echo ""
 echo "  Manage:"
-echo "    make down      — stop and remove containers"
-echo "    make prod-logs — view production logs"
+echo "    make down — stop and remove containers"
+echo "    Follow production logs"
+if [ -n "$ENV_FILE_SELECTOR" ]; then
+    printf '      DEER_FLOW_COMPOSE_ENV_FILE=%q make prod-logs\n' "$ENV_FILE_SELECTOR"
+else
+    echo "      make prod-logs"
+fi
 echo ""
