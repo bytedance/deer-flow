@@ -225,15 +225,15 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
                         image_data = recovered
                     else:
                         return Command(
-                            update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                            update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
                         )
                 else:
                     return Command(
-                        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
                     )
             elif _is_file_not_found_error(e):
                 return Command(
-                    update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                    update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
                 )
             else:
                 return Command(
@@ -244,7 +244,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         path = Path(actual_path)
         if not path.exists():
             return Command(
-                update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
             )
         if not path.is_file():
             return Command(
