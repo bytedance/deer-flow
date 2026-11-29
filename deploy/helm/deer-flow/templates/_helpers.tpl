@@ -177,17 +177,15 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
-{{/* A renamed StatefulSet asks for a different data-<name>-0 claim. On a
-     connected upgrade, catch an unmigrated claim before an empty one is created. */}}
+{{/* StatefulSet PVCs survive uninstall. Check for the old claim on both
+     install and upgrade before a renamed StatefulSet can request an empty one. */}}
 {{- define "deer-flow.checkBundledDataClaim" -}}
-{{- if .root.Release.IsUpgrade -}}
-  {{- $oldClaim := printf "data-%s-%s-0" (include "deer-flow.fullname" .root) .component -}}
-  {{- $newClaim := printf "data-%s-0" (include "deer-flow.bundledServiceName" .) -}}
-  {{- if ne $oldClaim $newClaim -}}
-    {{- $ns := include "deer-flow.namespace" .root -}}
-    {{- if and (not (lookup "v1" "PersistentVolumeClaim" $ns $newClaim)) (lookup "v1" "PersistentVolumeClaim" $ns $oldClaim) -}}
-      {{- fail (printf "Bundled %s StatefulSet rename: PVC %s/%s exists. Restore its data into %s/%s before upgrading (see docs/guide/deployment.md#helm-service-names)." .component $ns $oldClaim $ns $newClaim) -}}
-    {{- end -}}
+{{- $oldClaim := printf "data-%s-%s-0" (include "deer-flow.fullname" .root) .component -}}
+{{- $newClaim := printf "data-%s-0" (include "deer-flow.bundledServiceName" .) -}}
+{{- if ne $oldClaim $newClaim -}}
+  {{- $ns := include "deer-flow.namespace" .root -}}
+  {{- if and (not (lookup "v1" "PersistentVolumeClaim" $ns $newClaim)) (lookup "v1" "PersistentVolumeClaim" $ns $oldClaim) -}}
+    {{- fail (printf "Bundled %s StatefulSet rename: PVC %s/%s exists. Restore its data into %s/%s before continuing (see docs/guide/deployment.md#helm-service-names)." .component $ns $oldClaim $ns $newClaim) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -518,16 +518,23 @@ chart-generated connection URL.
 
 Before upgrading a persistent installation, compare the StatefulSet names in
 `helm get manifest` with those in `helm template` for the same release, namespace
-and values. If a name changes, the first replica will request `data-<new-name>-0`.
-Quiesce writes and take a database backup, or scale the old StatefulSet to zero
-and wait for its Pod to stop before taking a volume snapshot. Restore into a PVC
-with the new name in the StatefulSet's namespace before upgrading. Keep the old
-writer stopped during cutover and retain `data-<old-name>-0` until you verify
-the data. Update the Service hostname in any connection URL you supply yourself.
+and values. If the release was uninstalled, its data PVCs are retained by default.
+Before reinstalling with the same release name, list the PVCs in the workload
+namespace and compare them with the claim the first replica will request,
+`data-<new-name>-0`.
 
-A connected Helm upgrade stops if it finds the old claim and the new claim is
-missing. For client-side or GitOps rendering, check the two claim names in the
-cluster before applying the manifests.
+If the name changes, restore the data from `data-<old-name>-0` into a PVC with
+the new name in the same namespace. For a running database, quiesce writes
+before taking a backup, or scale the old StatefulSet to zero and wait for its
+Pod to stop before taking a volume snapshot. Keep the old writer stopped during
+cutover and retain the old claim until you verify the data. Update the Service
+hostname in any connection URL you supply yourself. For bundled PostgreSQL,
+reuse the retained database's credentials on reinstall.
+
+Connected installs and upgrades stop if the old claim exists and the new claim is
+missing. This includes `helm upgrade --install` after the release record is gone.
+For client-side or GitOps rendering, check the two claim names in the cluster
+before applying the manifests.
 
 ## Docker Production Deployment
 

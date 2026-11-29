@@ -203,24 +203,27 @@ def helm_claim_api(tmp_path: Path):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield objects, ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}", "--is-upgrade", "--dry-run=server")
+            yield objects, ("--kubeconfig", str(config), "--kube-apiserver", f"http://127.0.0.1:{server.server_port}", "--dry-run=server")
         finally:
             server.shutdown()
             thread.join()
 
 
 @pytest.mark.parametrize("component", ["postgres", "redis"])
-def test_bundled_upgrade_detects_an_unmigrated_data_claim(helm_claim_api, component: str) -> None:
-    objects, helm_args = helm_claim_api
+@pytest.mark.parametrize("mode_args", [(), ("--is-upgrade",)], ids=["install", "upgrade"])
+def test_bundled_install_and_upgrade_detect_an_unmigrated_data_claim(helm_claim_api, component: str, mode_args: tuple[str, ...]) -> None:
+    objects, connection_args = helm_claim_api
+    helm_args = connection_args + mode_args
     # A 53-character legacy StatefulSet can have a populated claim from an earlier revision.
     release = "a" * (53 - len(f"-deer-flow-{component}"))
-    docs = _render_chart(release=release)
+    namespace = "bundled-data"
+    docs = _render_chart(f"namespace={namespace}", release=release, helm_args=helm_args)
     workload = next(doc for doc in docs if doc["kind"] == "StatefulSet" and doc["metadata"]["labels"]["app.kubernetes.io/component"] == component)
     (claim,) = workload["spec"]["volumeClaimTemplates"]
     claim_prefix = claim["metadata"]["name"]
     old = f"{claim_prefix}-{release}-deer-flow-{component}-0"
     new = f"{claim_prefix}-{workload['metadata']['name']}-0"
-    namespace = "bundled-data"
+    assert old != new
     api = f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/"
     objects[api + old] = {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": old, "namespace": namespace}}
     with pytest.raises(subprocess.CalledProcessError) as error:
