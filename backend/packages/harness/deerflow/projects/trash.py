@@ -112,7 +112,7 @@ def make_purge_file_remover(paths: Paths, *, user_id: str | None) -> Callable[[d
 def _remove_namespace_tree(paths: Paths, *, user_id: str, relpath: str) -> None:
     """Worker-thread: remove one document's whole namespace + empty parents."""
     namespace = paths.project_document_path(user_id, relpath)
-    shutil.rmtree(namespace, ignore_errors=True)
+    shutil.rmtree(namespace)
     documents_dir = namespace.parents[2]
     parent = namespace.parent
     while parent != documents_dir:
@@ -150,8 +150,10 @@ async def restore_document(
             await run_file_io(_remove_namespace_tree, paths, user_id=user_id, relpath=source["stored_relpath"])
         except Exception:
             logger.warning(
-                "Merge cleanup of the discarded namespace for document %s failed",
+                "Merge cleanup failed for discarded document %s (user_id=%s, stored_relpath=%s)",
                 document_id,
+                user_id,
+                source["stored_relpath"],
                 exc_info=True,
             )
     return outcome, row

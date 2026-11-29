@@ -160,6 +160,20 @@ therefore preserves original and converted files in published document
 directories. If an upload crashes after placing its original but before the
 database commit, that directory can remain on disk.
 
+A restore that merges identical documents can also leave a directory behind.
+The merge commits before the Gateway removes the discarded copy. If removal
+fails, the target document stays available and the source has no Trash entry
+to retry. Look for `Merge cleanup failed for discarded document` in the Gateway
+log. Its `user_id` and `stored_relpath` identify the directory under
+`DEER_FLOW_HOME/users/<user_id>/projects/<stored_relpath>`. The log also
+includes the filesystem error.
+
+Before removing that directory, check the `project_documents` table in every
+database that uses this storage for the logged `user_id` and `stored_relpath`,
+including trashed rows. If any database still references it or cannot be
+checked, keep the directory. Once all references are ruled out, remove only
+the logged document directory. Other copies can share its parent hash directory.
+
 Trash expiration still uses the state in the connected database. To use the
 same projects and trash history from multiple working directories, set
 `database.sqlite_dir` to the absolute directory containing the original
