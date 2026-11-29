@@ -42,6 +42,11 @@ _EXPLICIT_MAPPING_VALUE = "_deerflow_explicit_value"
 class _UniqueKeySafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate mapping keys."""
 
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._mapping_nodes_in_progress: set[int] = set()
+        self._validated_mapping_nodes: set[int] = set()
+
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         """Expand merge keys only after their source mappings are validated."""
         _validate_mapping_before_flatten(self, node)
@@ -85,21 +90,37 @@ def _validate_mapping_before_flatten(
     deep: bool = False,
 ) -> None:
     """Validate explicit keys before PyYAML mutates shared merge sources."""
-    explicit_value = getattr(node, _EXPLICIT_MAPPING_VALUE, None)
-    if explicit_value is None:
-        explicit_value = node.value
-        setattr(node, _EXPLICIT_MAPPING_VALUE, explicit_value)
-        _assert_unique_explicit_keys(loader, node, explicit_value, deep=deep)
+    node_id = id(node)
+    if node_id in loader._validated_mapping_nodes:
+        return
+    if node_id in loader._mapping_nodes_in_progress:
+        raise yaml.constructor.ConstructorError(
+            "while constructing a mapping",
+            node.start_mark,
+            "found recursive merge reference",
+            node.start_mark,
+        )
 
-    for key_node, value_node in explicit_value:
-        if key_node.tag != _YAML_MERGE_TAG:
-            continue
-        if isinstance(value_node, yaml.MappingNode):
-            _validate_mapping_before_flatten(loader, value_node, deep=deep)
-        elif isinstance(value_node, yaml.SequenceNode):
-            for merge_source in value_node.value:
-                if isinstance(merge_source, yaml.MappingNode):
-                    _validate_mapping_before_flatten(loader, merge_source, deep=deep)
+    loader._mapping_nodes_in_progress.add(node_id)
+    explicit_value = getattr(node, _EXPLICIT_MAPPING_VALUE, None)
+    try:
+        if explicit_value is None:
+            explicit_value = node.value
+            setattr(node, _EXPLICIT_MAPPING_VALUE, explicit_value)
+            _assert_unique_explicit_keys(loader, node, explicit_value, deep=deep)
+
+        for key_node, value_node in explicit_value:
+            if key_node.tag != _YAML_MERGE_TAG:
+                continue
+            if isinstance(value_node, yaml.MappingNode):
+                _validate_mapping_before_flatten(loader, value_node, deep=deep)
+            elif isinstance(value_node, yaml.SequenceNode):
+                for merge_source in value_node.value:
+                    if isinstance(merge_source, yaml.MappingNode):
+                        _validate_mapping_before_flatten(loader, merge_source, deep=deep)
+        loader._validated_mapping_nodes.add(node_id)
+    finally:
+        loader._mapping_nodes_in_progress.remove(node_id)
 
 
 def _construct_unique_mapping(

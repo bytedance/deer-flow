@@ -393,6 +393,14 @@ class TestSplitSkillMarkdownDuplicateKeys:
         assert parts is None
         assert "found duplicate key '<<'" in error
 
+    def test_recursive_yaml_merge_reference_is_rejected(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  profile: &profile\n    <<: *profile\n---\n",
+        )
+
+        assert parts is None
+        assert "found recursive merge reference" in error
+
     def test_control_document_without_bom_is_parsed_identically(self):
         parts, error = split_skill_markdown("---\nname: my-skill\ndescription: A valid skill\n---\nBody\n")
 
