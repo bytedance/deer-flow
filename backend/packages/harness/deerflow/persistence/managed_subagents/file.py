@@ -90,7 +90,7 @@ class FileManagedSubagentStore(ManagedSubagentStore):
 
     @staticmethod
     def _atomic_write(path: Path, definition: ManagedSubagentDefinition, *, overwrite: bool = True) -> None:
-        payload = definition.model_dump_json(indent=2) + "\n"
+        payload = definition.model_dump_json(indent=2, exclude=definition.storage_exclude()) + "\n"
         tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, suffix=".tmp", delete=False) as handle:

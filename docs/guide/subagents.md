@@ -437,3 +437,19 @@ it at submission and uses it again on retry. An existing `tools` allowlist
 still matches exact tool names, including selected MCP tools, and
 `disallowed_tools` takes precedence. The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
+
+### Upgrading gateways with shared managed-subagent storage
+
+During a rolling upgrade, leave managed bindings set to inherit until every
+Gateway that reads the shared catalog supports independent bindings. A saved
+empty or nonempty list is an explicit binding and requires the new version.
+Legacy file-backed gateways skip those definitions. Legacy SQL-backed gateways
+can fail to load the entire catalog.
+
+For a rollback that must preserve explicit selections, keep a separate copy of
+the catalog for the old version. Otherwise, while the new Gateway is still
+running, export the selections you need to recover and update each affected
+definition with `{"mcp_plugins": null}` to deliberately restore inheritance.
+Verify that the shared catalog has no stored `mcp_plugins` keys before
+starting a legacy Gateway. Apply the same update to any definitions written
+with a stored null by an earlier build of this feature.

@@ -45,6 +45,10 @@ class ManagedSubagentDefinition(BaseModel):
     timeout_seconds: int = Field(default=900, ge=1)
     enabled: bool = True
 
+    def storage_exclude(self) -> set[str]:
+        """Keep inherited bindings readable by gateways predating MCP bindings."""
+        return {"mcp_plugins"} if self.mcp_plugins is None else set()
+
     @field_validator("name")
     @classmethod
     def _normalize_name(cls, value: str) -> str:

@@ -309,3 +309,50 @@ def test_store_rejects_windows_reserved_device_names(request, store_fixture):
     store = request.getfixturevalue(store_fixture)
     with pytest.raises(ValueError, match="reserved Windows device name"):
         store.create(_definition("nul"))
+
+
+@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+@pytest.mark.parametrize("selection", [None, [], ["deployment-id"]])
+def test_persisted_mcp_selection_preserves_legacy_fields(request, store_fixture, selection):
+    store = request.getfixturevalue(store_fixture)
+    definition = _definition(mcp_plugins=selection)
+
+    def stored_document():
+        if store_fixture == "file_store":
+            from deerflow.config.paths import get_paths
+
+            return json.loads(get_paths().managed_subagent_file(definition.name).read_text(encoding="utf-8"))
+        with store._Session() as session:
+            return session.execute(select(ManagedSubagentRow.definition)).scalar_one()
+
+    store.create(definition)
+    for description in (definition.description, "Updated description"):
+        assert store.get(definition.name).description == description
+        document = stored_document()
+        assert document["tools"] is None
+        assert document["skills"] is None
+        if selection is None:
+            assert "mcp_plugins" not in document
+        else:
+            assert document["mcp_plugins"] == selection
+        assert store.list()[0].mcp_plugins == selection
+        if description == definition.description:
+            store.update(store.get(definition.name).model_copy(update={"description": "Updated description"}))
+
+
+@pytest.mark.parametrize("sql_store", ["sqlite", "postgresql"], indirect=True)
+def test_invalid_managed_definition_does_not_hide_sql_catalog(sql_store, caplog):
+    from pydantic import ValidationError
+
+    valid = _definition(mcp_plugins=[])
+    sql_store.create(valid)
+    sql_store.create(_definition("broken"))
+    with sql_store._Session() as session:
+        row = session.execute(select(ManagedSubagentRow).where(ManagedSubagentRow.name == "broken")).scalar_one()
+        row.definition = {**row.definition, "unknown_field": True}
+        session.commit()
+
+    assert sql_store.list() == [valid]
+    assert "Skipping invalid managed subagent definition broken" in caplog.text
+    with pytest.raises(ValidationError):
+        sql_store.get("broken")

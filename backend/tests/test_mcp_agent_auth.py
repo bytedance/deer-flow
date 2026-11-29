@@ -1,9 +1,7 @@
 """Administrator-granted MCP identities stay owner-bound and revocable."""
 
 import asyncio
-import importlib.util
 import json
-import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
 from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import real_subagents as real_subagents
 
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config, reset_app_config, set_app_config
@@ -44,23 +43,6 @@ from deerflow.persistence.mcp_agent_grants.sql import SqlMcpAgentGrantStore
 def test_agent_auth_rejects_competing_sources_and_unsupported_transports(options):
     with pytest.raises(ValidationError):
         McpServerConfig.model_validate({"type": "http", "url": "https://mcp.example", "agent_auth": True, **options})
-
-
-@pytest.fixture
-def real_subagents(monkeypatch):
-    # conftest stubs this module to break collection-time import cycles.
-    # Restore production execution, including its persistent loop and registry.
-    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
-    spec = importlib.util.spec_from_file_location("_mcp_auth_executor", path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    for name in ("deerflow.tools.builtins.task_tool", "deerflow.subagents.batch_service"):
-        target = importlib.import_module(name)
-        for attribute in ("SubagentExecutor", "SubagentStatus", "cleanup_background_task", "force_cleanup_background_task", "get_background_task_result", "request_cancel_background_task", "run_on_isolated_subagent_loop"):
-            monkeypatch.setattr(target, attribute, getattr(module, attribute))
-    yield module
-    module._shutdown_isolated_subagent_loop()
 
 
 def test_admission_pins_the_approved_definition(agent_auth_env):
