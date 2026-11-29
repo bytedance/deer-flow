@@ -45,6 +45,12 @@ Windows. The portable string assertions do not replace it.
   container only when the local count is zero.
 - **`get()` and `get_scoped()` never block.** They run on the event loop and read
   process memory only. Store and network calls belong in the acquire path.
+- **Deleted files stay deleted.** A provider that keeps thread files outside the
+  Gateway (a remote copy of an upload, a persistent volume) implements
+  `delete_thread_upload()` and `delete_thread_storage()`. The Gateway calls the
+  first after it deleted an upload and the second before it deletes a thread;
+  `delete_thread_storage()` raises when files remain, so the deletion can be
+  retried.
 - **Shutdown can be retried.** A provider whose shutdown failed stays registered so
   that the next attempt can finish. Hosts that drain runs first (the Gateway
   lifespan) take shutdown ownership before any provider exists; providers created

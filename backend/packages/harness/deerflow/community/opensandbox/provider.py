@@ -42,7 +42,8 @@ if TYPE_CHECKING:
     from opensandbox.config.connection_sync import ConnectionConfigSync
     from opensandbox.models import PVC, Volume
     from opensandbox.models.execd import RunCommandOpts
-    from opensandbox.sync import SandboxSync
+    from opensandbox.models.sandboxes import SandboxFilter
+    from opensandbox.sync import SandboxManagerSync, SandboxSync
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +132,36 @@ def _import_sdk() -> tuple[type[SandboxSync], type[ConnectionConfigSync], type[R
 
 DEFAULT_THREAD_WORKSPACE_CLAIM_PREFIX = "deerflow-ws-"
 THREAD_WORKSPACE_VOLUME = "user-data"
+# Metadata naming the claim a sandbox mounts, so a later process can find the
+# sandbox that still holds a ReadWriteOnce claim.
+THREAD_WORKSPACE_METADATA_KEY = "deer_flow_workspace"
 _CLAIM_PREFIX_RE = re.compile(r"[a-z][-a-z0-9]{0,40}")
+# Kubernetes quantity: a decimal number with an optional binary, decimal or
+# exponent suffix.
+_QUANTITY_RE = re.compile(r"(?P<number>[+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:[eE][+-]?\d+|[KMGTPE]i|[numkMGTPE])?")
+_UPLOADS_DIR = f"{VIRTUAL_PATH_PREFIX}/uploads"
+_HANDOFF_POLL_SECONDS = 1.0
+
+
+def _positive_quantity(value: str) -> bool:
+    match = _QUANTITY_RE.fullmatch(value)
+    return match is not None and float(match.group("number")) > 0
+
+
+def _import_manager() -> tuple[type[SandboxManagerSync], type[SandboxFilter]]:
+    """Import the SDK's lifecycle manager only when a thread workspace is configured."""
+    from opensandbox.models.sandboxes import SandboxFilter
+    from opensandbox.sync import SandboxManagerSync
+
+    return SandboxManagerSync, SandboxFilter
+
+
+def _is_not_found(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 404
+
+
+def _claim_name(workspace: Mapping[str, Any], sandbox_id: str) -> str:
+    return f"{workspace['claim_prefix']}{sandbox_id}"
 
 
 def _import_volume_models() -> tuple[type[Volume], type[PVC]]:
@@ -141,21 +171,23 @@ def _import_volume_models() -> tuple[type[Volume], type[PVC]]:
     return Volume, PVC
 
 
-def _thread_workspace_volume(workspace: Mapping[str, Any], sandbox_id: str) -> Volume:
+def _thread_workspace_volume(workspace: Mapping[str, Any], sandbox_id: str, *, discard_new_claim: bool = False) -> Volume:
     """The thread's persistent ``/mnt/user-data`` volume for a create request.
 
     The claim is named after the sandbox scope token, so it follows the same
     (user, thread) scope as the sandbox and the next sandbox of that scope
     mounts it again. OpenSandbox creates the claim when it is missing and never
-    deletes it; removing unused claims is left to the operator.
+    deletes it; removing unused claims is left to the operator. With
+    ``discard_new_claim`` a claim this request creates is deleted again when
+    the sandbox ends (an existing claim is kept).
     """
     volume_cls, pvc_cls = _import_volume_models()
     return volume_cls(
         name=THREAD_WORKSPACE_VOLUME,
         pvc=pvc_cls(
-            claim_name=f"{workspace['claim_prefix']}{sandbox_id}",
+            claim_name=_claim_name(workspace, sandbox_id),
             create_if_not_exists=True,
-            delete_on_sandbox_termination=False,
+            delete_on_sandbox_termination=discard_new_claim,
             storage=workspace["size"],
             storage_class=workspace["storage_class"],
             access_modes=["ReadWriteOnce"],
@@ -232,7 +264,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
 
         def resource_quantity(value: Any) -> str | None:
             if isinstance(value, str):
-                return value.strip() or None
+                quantity = value.strip()
+                return quantity if _positive_quantity(quantity) else None
             if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
                 return str(value)
             return None
@@ -557,7 +590,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         with self._lock:
             self._reserved_creates.discard(sandbox_id)
 
-    def _create_sandbox(self, sandbox_id: str, *, thread_id: str | None, user_id: str | None) -> OpenSandboxSandbox:
+    def _create_sandbox(self, sandbox_id: str, *, thread_id: str | None, user_id: str | None, purge: bool = False) -> OpenSandboxSandbox:
         if self._config["overflow_policy"] != "reject":
             replicas, total = self._replica_count()
             if total >= replicas:
@@ -571,8 +604,13 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             metadata["deer_flow_thread"] = thread_id
         if user_id is not None:
             metadata["deer_flow_user"] = user_id
-        workspace = self._config["thread_workspace"]
-        volumes = [_thread_workspace_volume(workspace, sandbox_id)] if workspace is not None and thread_id is not None else None
+        workspace = self._config["thread_workspace"] if thread_id is not None else None
+        volumes = None
+        if workspace is not None:
+            claim = _claim_name(workspace, sandbox_id)
+            metadata[THREAD_WORKSPACE_METADATA_KEY] = claim
+            self._release_stale_claim_holders(claim)
+            volumes = [_thread_workspace_volume(workspace, sandbox_id, discard_new_claim=purge)]
         remote = sandbox_cls.create(
             self._config["image"],
             timeout=None if self._config["sandbox_timeout"] is None else timedelta(seconds=self._config["sandbox_timeout"]),
@@ -597,6 +635,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             if exit_code != 0:
                 detail = format_execution(bootstrap).strip() or ("no exit code" if exit_code is None else f"exit code {exit_code}")
                 raise RuntimeError(f"OpenSandbox bootstrap failed: {detail}")
+            if workspace is not None and thread_id is not None and user_id and not purge:
+                self._drop_deleted_uploads(remote, run_command_opts_cls, thread_id=thread_id, user_id=user_id)
         except Exception:
             try:
                 remote.destroy()
@@ -614,6 +654,133 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             on_terminal_failure=lambda _sandbox_id, reason: self._invalidate_sandbox(sandbox, reason),
         )
         return sandbox
+
+    def _release_stale_claim_holders(self, claim: str) -> None:
+        """Terminate remotes that still mount ``claim`` and wait until they are gone.
+
+        A remote from an earlier Gateway process (an ungraceful restart) or a
+        remote this process failed to destroy keeps the ReadWriteOnce claim
+        attached; a replacement on another node would not become ready until
+        that remote's lifetime ends. Like the warm pool, this assumes one
+        Gateway process serves a thread at a time.
+        """
+        manager_cls, filter_cls = _import_manager()
+        _, connection_config_cls, _ = self._get_sdk()
+        manager = manager_cls.create(self._new_connection_config(connection_config_cls))
+        try:
+            infos = manager.list_sandbox_infos(filter_cls(metadata={THREAD_WORKSPACE_METADATA_KEY: claim}, page_size=50)).sandbox_infos
+            pending = {str(info.id) for info in infos if str(info.status.state).lower() != "terminated"}
+            if not pending:
+                return
+            logger.warning("Terminating %d earlier OpenSandbox remote(s) that still mount workspace claim %s", len(pending), claim)
+            for remote_id in sorted(pending):
+                try:
+                    manager.kill_sandbox(remote_id)
+                except Exception as exc:
+                    if not _is_not_found(exc):
+                        raise
+            deadline = time.monotonic() + self._config["ready_timeout"]
+            while True:
+                for remote_id in sorted(pending):
+                    try:
+                        state = str(manager.get_sandbox_info(remote_id).status.state).lower()
+                    except Exception as exc:
+                        if not _is_not_found(exc):
+                            raise
+                        state = "terminated"
+                    if state == "terminated":
+                        pending.discard(remote_id)
+                if not pending:
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Earlier OpenSandbox remote(s) still hold workspace claim {claim}; retry shortly")
+                time.sleep(_HANDOFF_POLL_SECONDS)
+        finally:
+            manager.close()
+
+    @staticmethod
+    def _drop_deleted_uploads(remote: Any, run_command_opts_cls: Any, *, thread_id: str, user_id: str) -> None:
+        """Remove uploads from a reused workspace that the Gateway has deleted.
+
+        The Gateway copy of ``uploads`` is authoritative. Only top-level regular
+        files are compared; without a Gateway uploads directory nothing is removed.
+        """
+        from deerflow.config.paths import get_paths
+
+        try:
+            keep = sorted(entry.name for entry in get_paths().sandbox_uploads_dir(thread_id, user_id=user_id).iterdir() if entry.is_file())
+        except FileNotFoundError:
+            return
+        patterns = "|".join(shlex.quote(name) for name in keep)
+        keep_case = f"{patterns}) continue ;; " if patterns else ""
+        command = f'cd {shlex.quote(_UPLOADS_DIR)} || exit 1; for _f in * .[!.]* ..?*; do [ -f "$_f" ] && [ ! -L "$_f" ] || continue; case "$_f" in {keep_case}*) rm -f -- "$_f" || exit 1 ;; esac; done'
+        result = remote.commands.run(command, opts=run_command_opts_cls(timeout=timedelta(seconds=_BOOTSTRAP_TIMEOUT)))
+        if getattr(result, "exit_code", None) != 0:
+            raise RuntimeError("OpenSandbox could not remove deleted uploads from the thread workspace")
+
+    def _live_scope_sandbox(self, thread_id: str, user_id: str | None) -> OpenSandboxSandbox | None:
+        """The scope's active or warm remote, read from process memory only."""
+        sandbox_id = self._sandbox_id(thread_id, user_id or "")
+        with self._lock:
+            active = self._sandboxes.get(sandbox_id)
+            warm = self._warm_pool.get(sandbox_id)
+        return active if active is not None else (warm[0] if warm is not None else None)
+
+    @staticmethod
+    def _run_strict(sandbox: OpenSandboxSandbox, command: str, *, failure: str) -> None:
+        result = sandbox._run(command, timeout=_BOOTSTRAP_TIMEOUT)
+        if getattr(result, "exit_code", None) != 0 or getattr(result, "error", None) is not None:
+            raise RuntimeError(failure)
+
+    def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
+        """Delete the upload from this scope's live remote, if any.
+
+        A remote created later never sees it: a reused workspace drops uploads
+        the Gateway no longer has when its sandbox starts.
+        """
+        if not filename or "/" in filename or filename in (".", ".."):
+            raise ValueError("Invalid upload filename")
+        sandbox = self._live_scope_sandbox(thread_id, user_id)
+        if sandbox is None:
+            return
+        path = shlex.quote(f"{_UPLOADS_DIR}/{filename}")
+        self._run_strict(sandbox, f"rm -f -- {path}", failure="OpenSandbox could not delete the upload")
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        """Empty the thread's workspace claim and destroy the remote that mounts it.
+
+        Without ``thread_workspace`` the files live only in the remote, which ends
+        with its lifetime. With it, the claim outlives every remote: the scope's
+        live remote, or a short-lived one, deletes the files. A claim that the
+        short-lived remote had to create is deleted with it; an emptied existing
+        claim is left to the operator's retention job.
+        """
+        if self._config["thread_workspace"] is None:
+            return
+        sandbox_id = self._sandbox_id(thread_id, user_id or "")
+        with self._acquire_serializer.hold(sandbox_id):
+            with self._lock:
+                sandbox = self._sandboxes.pop(sandbox_id, None)
+                warm = self._warm_pool.pop(sandbox_id, None)
+                for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
+                    self._thread_sandboxes.pop(key, None)
+            if sandbox is None and warm is not None:
+                sandbox = warm[0]
+            elif warm is not None:
+                self._destroy_quietly(warm[0], context="thread deleted")
+            with ExitStack() as stack:
+                if sandbox is None:
+                    # Keep the slot reserved until the short-lived remote is gone.
+                    stack.enter_context(self._create_capacity(sandbox_id))
+                    sandbox = self._create_sandbox(sandbox_id, thread_id=thread_id, user_id=user_id, purge=True)
+                try:
+                    self._run_strict(
+                        sandbox,
+                        f"find {shlex.quote(VIRTUAL_PATH_PREFIX)} -mindepth 1 -delete",
+                        failure="OpenSandbox could not delete the thread workspace files",
+                    )
+                finally:
+                    self._destroy_quietly(sandbox, context="thread deleted")
 
     def _reclaim_warm_pool(self, sandbox_id: str) -> OpenSandboxSandbox | None:
         with self._lock:

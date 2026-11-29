@@ -1996,6 +1996,48 @@ def test_delete_uploaded_file_keeps_the_converted_markdown(tmp_path):
     assert (thread_uploads_dir / "report_1.md").read_text(encoding="utf-8") == "converted from the pdf"
 
 
+def test_delete_uploaded_file_drops_the_sandbox_copy(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    provider.delete_thread_upload.assert_called_once()
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "report.pdf")
+
+
+def test_delete_uploaded_file_leaves_mounted_sandboxes_alone(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=True)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-mounted", "report.pdf", request=MagicMock()))
+
+    provider.delete_thread_upload.assert_not_called()
+
+
+def test_delete_uploaded_file_succeeds_when_the_sandbox_copy_cannot_be_dropped(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+    provider.delete_thread_upload.side_effect = RuntimeError("remote unreachable")
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    # The Gateway copy is gone; a later sandbox drops its copy on start.
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    assert not (thread_uploads_dir / "report.pdf").exists()
+    assert "Failed to delete the sandbox copy" in caplog.text
+
+
 def test_delete_uploaded_file_rejects_symlink_to_sibling_upload(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

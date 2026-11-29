@@ -367,7 +367,17 @@ def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
 
 def _delete_uploaded_file_for_thread(thread_id: str, filename: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
-    return delete_file_safe(uploads_dir, filename)
+    result = delete_file_safe(uploads_dir, filename)
+    # A non-mounted sandbox holds its own copy; drop it so the agent cannot
+    # read an upload the user deleted. The Gateway copy is already gone, so a
+    # failure here is logged instead of turning the deletion into an error.
+    try:
+        sandbox_provider = get_sandbox_provider()
+        if not _uses_thread_data_mounts(sandbox_provider):
+            sandbox_provider.delete_thread_upload(thread_id, Path(filename).name, user_id=user_id)
+    except Exception:
+        logger.warning("Failed to delete the sandbox copy of an upload in thread %s", thread_id, exc_info=True)
+    return result
 
 
 async def _stream_upload_file(file: UploadFile) -> AsyncIterator[bytes]:

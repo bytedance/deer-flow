@@ -486,8 +486,11 @@ async def test_thread_delete_removes_events(tmp_path):
             occurrence_id, run_id = await occurrence(sf, runs, task_id)
             await complete(tasks, occurrence_id, run_id, task_id=task_id)
         assert len(await event_rows(sf)) == 2
-        async with http_client(sf, with_threads=True, tmp_path=tmp_path) as client:
-            response = await client.delete("/api/threads/origin")
+        # The route asks the sandbox provider to drop its thread files first.
+        provider = SimpleNamespace(delete_thread_storage=lambda thread_id, *, user_id: None)
+        with patch("deerflow.sandbox.sandbox_provider.get_sandbox_provider", return_value=provider):
+            async with http_client(sf, with_threads=True, tmp_path=tmp_path) as client:
+                response = await client.delete("/api/threads/origin")
         assert response.status_code == 200, response.text
         assert [row.thread_id for row in await event_rows(sf)] == ["kept-chat"]
 

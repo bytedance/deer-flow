@@ -282,7 +282,8 @@ class SandboxConfig(BaseModel):
             resource, the SDK default of 1 CPU / 2Gi applies.
         thread_workspace: Keep a thread's /mnt/user-data on a PVC named
             <claim_prefix><sandbox id>: {size: 2Gi, storage_class, claim_prefix}.
-            Unset = off. OpenSandbox never deletes the claims (Kubernetes only).
+            Unset = off. Thread deletion empties the claim; OpenSandbox never
+            deletes claims. Kubernetes, non-pooled sandboxes only.
         ready_timeout: Create/readiness deadline in seconds (default: 30).
         sandbox_timeout: Remote lifetime in seconds (default: 14400); 0 requires
             explicit provider cleanup.

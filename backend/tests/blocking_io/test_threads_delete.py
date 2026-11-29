@@ -52,7 +52,9 @@ async def test_delete_thread_does_not_block_event_loop(tmp_path: Path) -> None:
     thread_dir = await asyncio.to_thread(_seed_workspace, paths, "thread-loop-delete", user_id)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(run_manager=_RunManager(), checkpointer=None)))
 
-    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+    # The route asks the sandbox provider to drop its thread files first.
+    provider = SimpleNamespace(delete_thread_storage=lambda thread_id, *, user_id: None)
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths), patch("deerflow.sandbox.sandbox_provider.get_sandbox_provider", return_value=provider):
         response = await threads.delete_thread_data.__wrapped__("thread-loop-delete", request)
 
     assert response.success is True

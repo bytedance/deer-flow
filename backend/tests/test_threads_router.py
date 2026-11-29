@@ -38,6 +38,7 @@ from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.context_keys import CHECKPOINT_AGENT_NAME_METADATA_KEY
 from deerflow.runtime.goal import build_goal_outcome, build_goal_state, write_thread_goal
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.uploads.companions import companion_names, register_companion, resolve_companion
 from deerflow.utils.file_outline import extract_outline_for_file
 
@@ -349,6 +350,29 @@ class _RawStateAccessor:
         return await self.checkpointer.aput(write_config, checkpoint, metadata, new_versions)
 
 
+class _RecordingSandboxProvider:
+    """Stands in for the configured provider in thread deletion."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, str | None]] = []
+        self.on_call = None
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        self.calls.append((thread_id, user_id))
+        if self.on_call is not None:
+            self.on_call()
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture(autouse=True)
+def sandbox_provider(monkeypatch):
+    provider = _RecordingSandboxProvider()
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
+    return provider
+
+
 @pytest.fixture(autouse=True)
 def _patch_checkpoint_state_builder(monkeypatch):
     def _builder(request, *, thread_id, assistant_id=None, checkpoint_id=None):
@@ -502,6 +526,55 @@ def test_delete_thread_route_cleans_thread_directory(tmp_path):
     assert response.status_code == 200
     assert response.json() == {"success": True, "message": "Deleted local thread data for thread-route"}
     assert not thread_dir.exists()
+
+
+def _delete_thread_route_setup(tmp_path):
+    paths = Paths(tmp_path)
+    owner = User(email="thread-owner@example.com", password_hash="x")
+    user_id = str(owner.id)
+    work_dir = paths.sandbox_work_dir("thread-route", user_id=user_id)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "notes.txt").write_text("hello", encoding="utf-8")
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+    return paths, user_id, app
+
+
+def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    thread_dir = paths.thread_dir("thread-route", user_id=user_id)
+    local_data_at_call: list[bool] = []
+    sandbox_provider.on_call = lambda: local_data_at_call.append(thread_dir.exists())
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200
+    assert sandbox_provider.calls == [("thread-route", user_id)]
+    assert local_data_at_call == [True]
+    assert not thread_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (RuntimeError("remote unreachable"), 500),
+        (SandboxCapacityExceededError(), 503),
+    ],
+)
+def test_delete_thread_route_keeps_the_thread_when_sandbox_files_remain(tmp_path, sandbox_provider, error, status):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    sandbox_provider.error = error
+
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == status
+    # Nothing was deleted, so the user can retry.
+    assert (paths.sandbox_work_dir("thread-route", user_id=user_id) / "notes.txt").read_text(encoding="utf-8") == "hello"
 
 
 def test_delete_thread_route_closes_browser_session(tmp_path):

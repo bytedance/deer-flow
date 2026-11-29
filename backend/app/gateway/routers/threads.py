@@ -700,6 +700,20 @@ class ThreadBranchResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _delete_sandbox_thread_storage(thread_id: str, *, user_id: str | None) -> None:
+    """Remove thread files the sandbox provider keeps outside the Gateway."""
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+    from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+
+    try:
+        get_sandbox_provider().delete_thread_storage(thread_id, user_id=user_id)
+    except SandboxCapacityExceededError as exc:
+        raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
+    except Exception as exc:
+        logger.exception("Failed to delete sandbox files for thread %s", sanitize_log_param(thread_id))
+        raise HTTPException(status_code=500, detail="Failed to delete the thread's sandbox files.") from exc
+
+
 def _delete_thread_data(thread_id: str, paths: Paths | None = None, *, user_id: str | None = None) -> ThreadDeleteResponse:
     """Delete local persisted filesystem data for a thread."""
     path_manager = paths or get_paths()
@@ -846,6 +860,8 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     run_manager = get_run_manager(request)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
+    # First, so a failure leaves the thread intact and the deletion retryable.
+    await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id))
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:

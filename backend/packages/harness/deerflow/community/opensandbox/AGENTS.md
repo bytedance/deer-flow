@@ -13,8 +13,13 @@ other types before creating an SDK connection. Validate `resource` and
 non-blank string or finite positive numeric quantities, or missing/null/empty
 for the SDK default. `thread_workspace` is missing/null (off) or a mapping with
 only `size` (required, positive quantity), `storage_class` and `claim_prefix`;
-reject anything else at startup. The claim name derives from the sandbox scope
-token, never from the raw thread id, so users never share a workspace.
+reject anything else at startup. String quantities must parse as positive
+Kubernetes quantities. The claim name derives from the sandbox scope token,
+never from the raw thread id, so users never share a workspace. Tag each
+workspace sandbox with its claim (`deer_flow_workspace` metadata) and terminate
+earlier holders of the claim before a create; the Gateway's uploads directory is
+authoritative for `uploads`. Test the create request through the real SDK and an
+offline HTTPX transport (`_FakeOpenSandboxServer`).
 
 ## Command deadlines
 
