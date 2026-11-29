@@ -240,6 +240,37 @@ async def test_delayed_cleanup_preserves_replay_until_its_grace_expires():
 
 
 @pytest.mark.asyncio
+async def test_delayed_cleanup_does_not_retire_a_replacement_stream(monkeypatch):
+    bridge = MemoryStreamBridge()
+    run_id = "recreated"
+    delay_started = asyncio.Event()
+    release_delay = asyncio.Event()
+
+    async def pause_cleanup(_delay):
+        delay_started.set()
+        await release_delay.wait()
+
+    monkeypatch.setattr("deerflow.runtime.stream_bridge.memory.asyncio", SimpleNamespace(sleep=pause_cleanup))
+    await bridge.publish(run_id, "messages", "old")
+    delayed = asyncio.create_task(bridge.cleanup(run_id, delay=60))
+    try:
+        await asyncio.wait_for(delay_started.wait(), 0.5)
+        await bridge.cleanup(run_id)
+        await bridge.publish(run_id, "messages", "replacement")
+        await bridge.publish_end(run_id)
+
+        release_delay.set()
+        await delayed
+
+        assert await bridge.stream_exists(run_id)
+        replay = [item async for item in bridge.subscribe(run_id)]
+        assert replay[0].data == "replacement"
+        assert replay[-1] is END_SENTINEL
+    finally:
+        await _finish(bridge, [], [delayed])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["cleanup", "close"])
 @pytest.mark.parametrize("count", [0, 1, 5])
 async def test_fully_consumed_terminal_generation_keeps_end_even_after_recreation(operation, count):
