@@ -5,11 +5,14 @@ context -> model references the handle in a later tool call -> resolution
 rewrites it to the real reference at the tool-call boundary.
 """
 
+import importlib
 import json
+import os
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -20,6 +23,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from PIL import Image
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
@@ -141,10 +145,32 @@ def test_handle_projected_into_model_context():
 
 
 @pytest.mark.asyncio
-async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_path):
+@pytest.mark.parametrize("missing_at", ["initially", "stat", "open"])
+async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_path, monkeypatch, missing_at):
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     missing_path = "/mnt/user-data/uploads/missing.png"
+    local_path = uploads / "missing.png"
+    if missing_at != "initially":
+        view_image_module = importlib.import_module("deerflow.tools.builtins.view_image_tool")
+        Image.new("RGB", (1, 1)).save(local_path)
+        # Keep the OS diagnostic path maskable on Windows as well as POSIX.
+        if missing_at == "stat":
+
+            def stat_after_removal():
+                local_path.unlink()
+                return os.stat(local_path.as_posix())
+
+            tool_path = Mock(wraps=local_path)
+            tool_path.stat.side_effect = stat_after_removal
+            monkeypatch.setattr(view_image_module, "Path", lambda path: tool_path if Path(path) == local_path else Path(path))
+        else:
+
+            def open_after_removal(path, mode):
+                local_path.unlink()
+                return open(Path(path).as_posix(), mode)
+
+            monkeypatch.setattr(view_image_module, "open", open_after_removal, raising=False)
     summary = "The first request finished."
     model = RecordingToolCallingModel(
         responses=[
@@ -178,20 +204,23 @@ async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_
         context=context,
     )
     before = (await agent.aget_state(config)).values
-    stored_result = next(message for message in before["messages"] if isinstance(message, ToolMessage))
-    model_result = next(message for message in model.received[1] if isinstance(message, ToolMessage))
-    error_text = f"Error: Image file not found: {missing_path}"
-    assert stored_result.content == error_text
-    assert json.loads(model_result.content) == {TOOL_META_KEY: {"status": "error", "source": "tool_return"}, "content": error_text}
+    assert not local_path.exists()
 
     await agent.ainvoke({"messages": [HumanMessage(content="Continue with the next request.")]}, config, context=context)
     after = (await agent.aget_state(config)).values
     compacted_request = model.received[-1]
     assert after["summary_text"] == summary
     assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
+    assert not any("missing.png [available]" in message.content for message in compacted_request)
     assert not before.get("tool_artifacts")
     assert not after.get("tool_artifacts")
-    assert not any("missing.png [available]" in message.content for message in compacted_request)
+
+    stored_result = next(message for message in before["messages"] if isinstance(message, ToolMessage))
+    model_result = next(message for message in model.received[1] if isinstance(message, ToolMessage))
+    error_text = f"Error: Image file not found: {missing_path}"
+    assert stored_result.status == "error"
+    assert stored_result.content == error_text
+    assert json.loads(model_result.content) == {TOOL_META_KEY: {"status": "error", "source": "tool_return"}, "content": error_text}
 
 
 @pytest.mark.parametrize(
