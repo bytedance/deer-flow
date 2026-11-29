@@ -160,7 +160,7 @@ def test_install_skill_archive_runs_security_scan(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("endpoint", ["thread", "upload"])
 @pytest.mark.parametrize("static_enabled", [True, False])
-@pytest.mark.parametrize("invalid_member", ["directory", "crc", "deflate", "encrypted"])
+@pytest.mark.parametrize("invalid_member", ["directory", "crc", "deflate", "encrypted", "unsupported_version"])
 def test_install_skill_archive_with_invalid_member_returns_400(monkeypatch, tmp_path, endpoint, static_enabled, invalid_member):
     skills_root = tmp_path / "skills"
     (skills_root / "custom").mkdir(parents=True)
@@ -190,6 +190,12 @@ def test_install_skill_archive_with_invalid_member_returns_400(monkeypatch, tmp_
         raw[6] |= 1
         cd_pos = raw.rfind(b"PK\x01\x02")
         raw[cd_pos + 8] |= 1
+        archive.write_bytes(bytes(raw))
+    elif invalid_member == "unsupported_version":
+        raw = bytearray(archive.read_bytes())
+        cd_pos = raw.rfind(b"PK\x01\x02")
+        raw[cd_pos + 6] = 99
+        raw[cd_pos + 7] = 0
         archive.write_bytes(bytes(raw))
 
     from deerflow.config.paths import Paths
