@@ -14,6 +14,18 @@ Use the table below as a practical starting point when choosing how to run DeerF
 - Linux plus Docker is the recommended deployment target for a persistent server. macOS and Windows are best treated as development or evaluation environments.
 - If CPU or memory usage stays pinned, reduce concurrent runs first, then move to the next sizing tier.
 
+The Helm chart manages the data directory for the official `postgres:16` image and numeric minor tags such as `16.16`. When a mirror keeps the canonical path (for example, `registry.example.com/library/postgres`), change only `postgresql.image.repository`. You can append `@sha256:<hash>` to the tag to pin the image.
+
+For a copy of the same image under another repository path or tag (for example, `registry.example.com/team/postgres` or `postgres:16-trixie`), set `postgresql.image.useChartDataDirectory: true` to keep using the same volume layout. This overrides both repository and tag detection and runs `docker-entrypoint.sh postgres` as UID 999. Custom repositories such as `team/postgres` keep their own entrypoint by default. Set the option to `false` if a custom image occupies a canonical path and needs its own entrypoint.
+
+With chart-managed storage, a new database starts in `pgdata/`, including on a volume with a storage-managed `.snapshot/` directory. An existing database at the volume root stays there. Run `readlink -f "$PGDATA"` in the database Pod to find the physical directory. Use that directory when switching images or taking a file-level backup after a clean shutdown.
+
+Before uninstalling a Kubernetes release, check the home PVC retention policy
+if persistence is enabled. To restore the workspace on reinstall, export the
+installed release's user-supplied values and preserve the database credentials
+and the app's credential encryption key. See the
+[Helm uninstall instructions](../../deploy/helm/deer-flow/README.md#uninstall).
+
 ## Option 1: Docker (Recommended)
 
 Requires Docker Desktop / Docker Engine and **Docker Compose v2.24+**
@@ -29,6 +41,18 @@ make docker-logs    # View logs
 ```
 
 `make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: deerflow.community.aio_sandbox:AioSandboxProvider` with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
+
+When using the provisioner bundled with Compose or Helm, set
+`sandbox.provisioner_url` to its internal address, `http://provisioner:8002`.
+
+The web ingress routes `/api/sandboxes` to the Gateway. If a provisioner
+management client used the web ingress, change its base URL to the
+provisioner's internal address. To use `http://provisioner:8002`, run the
+client on the same Compose network or in the same Kubernetes namespace as
+the provisioner. Set a nonempty `PROVISIONER_API_KEY` on the provisioner and
+send that key in the `X-API-Key` header on every management request.
+
+The Gateway and the provisioner compare `PROVISIONER_API_KEY` after stripping surrounding whitespace from the configured value on each side, so a key that arrives with a trailing newline (for example from a Kubernetes Secret created with `kubectl create secret --from-file`) still authenticates; see the [Helm architecture notes](../../deploy/helm/deer-flow/README.md#architecture-notes).
 With `USERDATA_PVC_NAME`, sandbox data, extra mounts and Lark broker credentials share one `user-data` volume with separate `subPath` mounts, avoiding duplicate references to the same claim on NFS CSI drivers.
 
 Docker builds use the upstream `uv` registry by default. The gateway image installs with `uv sync --locked`, and `uv.lock` pins `https://pypi.org/simple`, so `UV_INDEX_URL` has to keep that value: exporting a mirror such as `https://pypi.tuna.tsinghua.edu.cn/simple` fails the build with ``The lockfile at `uv.lock` needs to be updated, but `--locked` was provided`` (reproduce in an already-synced environment with `cd backend && UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --locked --check`; if the environment itself is stale, `--check` reports that instead for either index, so use `uv lock --check` to see it without syncing). Installing from a mirror requires regenerating the lock or dropping `--locked`, and both change what the image installs, so keep the default index for a checkout you intend to contribute back. `NPM_REGISTRY=https://registry.npmmirror.com` is independent of this: it applies to the frontend image's `pnpm` install and to the gateway image's Lark CLI install (`@larksuite/cli`, which `backend/Dockerfile` installs with npm).
@@ -105,13 +129,15 @@ for the retention constraints.
 **Production** (builds images locally, mounts runtime config and data):
 
 ```bash
-make up     # Build images and start all production services
-make down   # Stop and remove containers
+make up         # Build images and start all production services
+make prod-logs  # Follow production container logs
+make down       # Stop and remove containers
 ```
 
 Access: http://localhost:2026
 
-`make up` waits for the Gateway `/health` endpoint before reporting success.
+`make up` uses Docker Compose to wait for the services to start and for the
+Gateway's `/health/ready` probe to pass before reporting success.
 If the Gateway does not become healthy within the startup window, deployment
 exits non-zero and prints the container status plus recent Gateway logs. The
 production image starts from its already-built environment and never resolves
@@ -139,7 +165,12 @@ without reading or generating secrets.
 Production Docker commands can select a root dotenv profile with
 `DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env make up`. The same file
 feeds Compose interpolation, Gateway/provisioner variables, and deployment
-secret checks. YAML and runtime-state locations remain separate selectors;
+secret checks. To follow the production logs, copy the command from the
+startup banner. It includes the selector when you supply one. Relative
+profile paths resolve from the checkout root.
+`make prod-logs` requires an explicitly selected profile to be a readable
+regular file and reports the path on failure.
+YAML and runtime-state locations remain separate selectors;
 see [production env files](../../backend/docs/CONFIGURATION.md#production-compose-env-files).
 
 For persistent deployments, configure `database.backend` as `sqlite` or
@@ -243,7 +274,19 @@ DeerFlow still uses `Forwarded` / `X-Forwarded-*` headers to recover the browser
 
 > Cancelling a model recovery probe, including while it is queued or waiting to retry, lets the next call check whether the provider has recovered. Cancellation does not count as a provider failure or release another call's active recovery probe.
 >
-> Model retries honor valid provider `Retry-After` hints up to 24 hours, including waits longer than the local backoff cap. Malformed, non-finite, or over-limit hints use normal backoff instead. This applies to numeric and HTTP-date hints in LLM error handling and Codex's retry path, and integer-second hints in Claude's retry path. Codex prioritizes numeric `retry-after-ms` hints; past HTTP-date hints retry immediately.
+> Model retries honor valid provider hints up to 24 hours, including waits
+> longer than the local backoff cap. Past HTTP dates allow immediate retry.
+>
+> In their own retry loops, the Claude and Codex adapters prefer a valid
+> `retry-after-ms` hint in milliseconds and check `Retry-After` if that hint is
+> missing or unusable. `Retry-After` accepts seconds (including fractional
+> values) or an HTTP date. The adapters use local backoff if neither header
+> supplies a usable delay.
+>
+> With `request_admission` enabled, LLM error handling manages retries and uses
+> the first nonempty header in the same order. If the selected hint is
+> unusable, the middleware uses local backoff even when the lower-priority
+> header contains a valid delay.
 >
 > With lease heartbeat enabled, a transient RunStore renewal error is retried only until the last confirmed lease expires; the stale worker then cancels local execution and suppresses checkpoint, completion-hook, delivery-receipt, and thread-status finalization. A remote tool side effect already in flight may still be outside local cancellation.
 >

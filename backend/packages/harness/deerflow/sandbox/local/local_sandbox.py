@@ -25,16 +25,10 @@ from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, path_matches
+from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
-
-
-def _is_user_data_container(container_path: str) -> bool:
-    """Whether a mount's container path belongs to the user-data tree."""
-    normalized = container_path.rstrip("/")
-    return normalized == VIRTUAL_PATH_PREFIX or normalized.startswith(VIRTUAL_PATH_PREFIX + "/")
 
 
 # Default wall-clock timeout (seconds) for a single host bash command. A
@@ -603,12 +597,12 @@ class LocalSandbox(Sandbox):
         """
         mapping = self._find_path_mapping(path)
         if mapping is not None:
-            return _is_user_data_container(mapping[0].container_path)
+            return is_user_data_path(mapping[0].container_path)
         resolved = os.path.realpath(path)
         for candidate in self._mappings_by_local_specificity:
             root = self._resolved_local_paths[candidate]
             if resolved == root or resolved.startswith(root + os.sep):
-                return _is_user_data_container(candidate.container_path)
+                return is_user_data_path(candidate.container_path)
         return False
 
     def _find_path_mapping(self, path: str) -> tuple[PathMapping, str] | None:
@@ -1329,25 +1323,46 @@ class LocalSandbox(Sandbox):
     ) -> str:
         resolved_path = self._resolve_path(path)
         should_slice = start_line is not None or end_line is not None
-        try:
-            # newline="\n" returns line endings as stored, like the remote
-            # providers (a translated read hid CRLF from str_replace, which then
-            # wrote the whole file back as LF), and ends lines only at "\n", the
-            # rule count_file_lines and read_file's truncation marker count by.
-            with open(resolved_path, encoding="utf-8", newline="\n") as f:
-                if not should_slice:
-                    content = f.read()
+        limit = DEFAULT_DOWNLOAD_LIMIT
 
-                start = max(start_line or 1, 1)
+        def check_size(size: int) -> None:
+            if size > limit:
+                raise OSError(
+                    errno.EFBIG,
+                    f"File is larger than {limit // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
+                    path,
+                )
+
+        try:
+            # Reject oversized files before reading and cap reads in case the
+            # file grows. The read-before-write gate relies on EFBIG here.
+            check_size(os.path.getsize(resolved_path))
+            with open(resolved_path, "rb") as f:
                 if should_slice:
+                    start = max(start_line or 1, 1)
                     selected: list[str] = []
-                    for line_number, line in enumerate(f, start=1):
-                        if line_number < start:
-                            continue
-                        if end_line is not None and line_number > end_line:
+                    bytes_read = 0
+                    line_number = 1
+                    # Binary readline splits only at LF. Count the bytes in
+                    # skipped lines and cap even an unterminated line.
+                    while end_line is None or line_number <= end_line:
+                        line = f.readline(limit - bytes_read + 1)
+                        if not line:
                             break
-                        selected.append(line.rstrip("\r\n"))
+                        bytes_read += len(line)
+                        check_size(bytes_read)
+                        text = line.decode("utf-8")
+                        if line_number >= start:
+                            selected.append(text.rstrip("\r\n"))
+                        line_number += 1
+                    # A short slice may end before the bytes appended by a writer.
+                    check_size(os.fstat(f.fileno()).st_size)
                     content = "\n".join(selected)
+                else:
+                    data = f.read(limit + 1)
+                    check_size(len(data))
+                    # Full reads preserve stored line endings for str_replace.
+                    content = data.decode("utf-8")
             # Only reverse-resolve paths in files that were previously written
             # by write_file (agent-authored content). User-uploaded files,
             # external tool output, and other non-agent content should not be

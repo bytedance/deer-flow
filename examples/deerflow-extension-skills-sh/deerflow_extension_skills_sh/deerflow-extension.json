@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "id": "catalog/skillsSh",
+  "category": "workspace",
+  "icon": "download",
   "locales": {
     "en-US": {
       "title": "skills.sh skill sources",
