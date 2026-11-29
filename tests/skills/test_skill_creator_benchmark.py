@@ -656,6 +656,8 @@ def test_cli_delta_weighs_each_shared_eval_equally(tmp_path, benchmark_script):
         "run_summary"
     ]["delta"]
     assert delta == {"pass_rate": "+0.00", "time_seconds": "+0.0", "tokens": "+0"}
+    markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert "| Delta (equal weight per shared eval) |" in markdown
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -700,4 +702,5 @@ console.log(elements["benchmark-content"].innerHTML);
 
     assert completed.returncode == 0, completed.stderr
     assert expected in completed.stdout
+    assert "<th>Delta (equal weight per shared eval)</th>" in completed.stdout
     assert "? runs per configuration" not in completed.stdout

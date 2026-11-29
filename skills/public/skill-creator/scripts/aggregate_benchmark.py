@@ -373,7 +373,7 @@ def generate_markdown(benchmark: dict) -> str:
         "",
         "## Summary",
         "",
-        f"| Metric | {label_a} | {label_b} | Delta |",
+        f"| Metric | {label_a} | {label_b} | Delta (equal weight per shared eval) |",
         "|--------|------------|---------------|-------|",
     ]
 
