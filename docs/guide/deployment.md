@@ -20,6 +20,12 @@ For a copy of the same image under another repository path or tag (for example, 
 
 With chart-managed storage, a new database starts in `pgdata/`, including on a volume with a storage-managed `.snapshot/` directory. An existing database at the volume root stays there. Run `readlink -f "$PGDATA"` in the database Pod to find the physical directory. Use that directory when switching images or taking a file-level backup after a clean shutdown.
 
+Before uninstalling a Kubernetes release, check the home PVC retention policy
+if persistence is enabled. To restore the workspace on reinstall, export the
+installed release's user-supplied values and preserve the database credentials
+and the app's credential encryption key. See the
+[Helm uninstall instructions](../../deploy/helm/deer-flow/README.md#uninstall).
+
 ## Option 1: Docker (Recommended)
 
 Requires Docker Desktop / Docker Engine and **Docker Compose v2.24+**
@@ -148,7 +154,12 @@ without reading or generating secrets.
 Production Docker commands can select a root dotenv profile with
 `DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env make up`. The same file
 feeds Compose interpolation, Gateway/provisioner variables, and deployment
-secret checks. YAML and runtime-state locations remain separate selectors;
+secret checks. To follow the production logs, copy the command from the
+startup banner. It includes the selector when you supply one. Relative
+profile paths resolve from the checkout root.
+`make prod-logs` requires an explicitly selected profile to be a readable
+regular file and reports the path on failure.
+YAML and runtime-state locations remain separate selectors;
 see [production env files](../../backend/docs/CONFIGURATION.md#production-compose-env-files).
 
 For persistent deployments, configure `database.backend` as `sqlite` or
@@ -252,7 +263,19 @@ DeerFlow still uses `Forwarded` / `X-Forwarded-*` headers to recover the browser
 
 > Cancelling a model recovery probe, including while it is queued or waiting to retry, lets the next call check whether the provider has recovered. Cancellation does not count as a provider failure or release another call's active recovery probe.
 >
-> Model retries honor valid provider `Retry-After` hints up to 24 hours, including waits longer than the local backoff cap. Malformed, non-finite, or over-limit hints use normal backoff instead. This applies to numeric and HTTP-date hints in LLM error handling and Codex's retry path, and integer-second hints in Claude's retry path. Codex prioritizes numeric `retry-after-ms` hints; past HTTP-date hints retry immediately.
+> Model retries honor valid provider hints up to 24 hours, including waits
+> longer than the local backoff cap. Past HTTP dates allow immediate retry.
+>
+> In their own retry loops, the Claude and Codex adapters prefer a valid
+> `retry-after-ms` hint in milliseconds and check `Retry-After` if that hint is
+> missing or unusable. `Retry-After` accepts seconds (including fractional
+> values) or an HTTP date. The adapters use local backoff if neither header
+> supplies a usable delay.
+>
+> With `request_admission` enabled, LLM error handling manages retries and uses
+> the first nonempty header in the same order. If the selected hint is
+> unusable, the middleware uses local backoff even when the lower-priority
+> header contains a valid delay.
 >
 > With lease heartbeat enabled, a transient RunStore renewal error is retried only until the last confirmed lease expires; the stale worker then cancels local execution and suppresses checkpoint, completion-hook, delivery-receipt, and thread-status finalization. A remote tool side effect already in flight may still be outside local cancellation.
 >

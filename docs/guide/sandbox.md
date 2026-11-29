@@ -32,7 +32,22 @@ Explicit `glob` patterns and `grep` file filters can name data directories such
 as `logs/*.txt`, `**/logs/*.txt` or `.cache/*.txt`, even outside the user-data
 mounts. Generic searches keep ignoring those directories outside user data.
 Repository metadata, dependency directories and in-flight `.upload-*.part`
-files remain filtered.
+files remain filtered. These rules apply on every sandbox provider, local and
+remote alike: an uploaded `app.log` under `/mnt/user-data/uploads` is listed by
+`ls` and found by `glob` on AIO, E2B, BoxLite, Tenki, OpenSandbox and Boxd, and
+by `grep` on E2B, BoxLite, Tenki, OpenSandbox and Boxd, while the same name
+inside a code checkout stays hidden unless a pattern names it. AIO's `grep`
+needs an image that serves the file grep endpoint: 1.11.0 returns the uploaded
+log, while the frozen `latest` tag used by default answers 404 for that
+endpoint. On E2B and Tenki the label follows the path you address: a search
+rooted at `/mnt/user-data` treats its whole backing home directory as user
+data, including a skills root configured inside that home; addressing the home
+path directly keeps the repository filter. Both providers report paths under
+the backing home as virtual paths, even when the search addressed the home path
+directly, so a path from `ls` can be searched again directly; that follow-up
+search then carries the user-data label. Disabled-skill access checks still
+apply to results under a configured skills root, whatever spelling the search
+used.
 
 Sandbox references in conversation state are server-owned. External run and
 thread-state APIs reject caller-supplied `sandbox` values; when restoring a
@@ -405,7 +420,9 @@ Ranged `read_file` calls count lines the same way on every sandbox provider: a l
 
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 
-On AIO, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+
+The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 
 Concurrent reads and writes to the same file share a gate across synchronous and asynchronous tool calls. Async callers waiting for that gate do not occupy worker threads needed to finish the current read or write. Cancelling a waiting call leaves the current operation running; a call that already started file inspection still waits for that work to finish before releasing its gate.
 
