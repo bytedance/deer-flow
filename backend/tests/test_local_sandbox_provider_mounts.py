@@ -993,19 +993,13 @@ class TestLocalSandboxProviderMounts:
             def __exit__(self, exc_type, exc, tb):
                 return self._wrapped.__exit__(exc_type, exc, tb)
 
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                return next(self._wrapped)
-
             def read(self, *args, **kwargs):
                 raise AssertionError("full read() should not be used for ranged reads")
 
             def __getattr__(self, name):
                 return getattr(self._wrapped, name)
 
-        real_open = local_sandbox._open_regular_file
+        real_open = open
         guarded_paths: list[Path] = []
 
         def guarded_open(file, *args, **kwargs):
@@ -1015,7 +1009,7 @@ class TestLocalSandboxProviderMounts:
                 return GuardedFile(handle)
             return handle
 
-        with patch("deerflow.sandbox.local.local_sandbox._open_regular_file", side_effect=guarded_open):
+        with patch.object(local_sandbox, "open", side_effect=guarded_open, create=True):
             content = sandbox.read_file("/mnt/data/huge.log", start_line=1, end_line=10)
 
         assert guarded_paths == [big_file], "the streaming guard was not injected"
@@ -1284,3 +1278,33 @@ class TestNonRegularFileReads:
 
         assert sandbox.read_file("/mnt/user-data/link.txt") == "linked\n"
         assert sandbox.download_file("/mnt/user-data/link.txt") == b"linked\n"
+
+    def test_regular_file_reads_work_with_path_only_open_auditing(self, tmp_path):
+        _, data_dir = self._sandbox(tmp_path)
+        (data_dir / "sample.txt").write_bytes(b"first\r\nsecond\n")
+        # Audit hooks cannot be removed, so install this one in a child process.
+        script = """
+import sys
+
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
+
+sandbox = LocalSandbox("test", [PathMapping("/mnt/user-data", sys.argv[1])])
+path = "/mnt/user-data/sample.txt"
+
+def require_path(event, args):
+    if event == "open" and isinstance(args[0], int):
+        raise PermissionError("Reading requires a path")
+
+sys.addaudithook(require_path)
+assert sandbox.read_file(path) == "first\\r\\nsecond\\n"
+assert sandbox.read_file(path, start_line=1, end_line=1) == "first"
+assert sandbox.download_file(path) == b"first\\r\\nsecond\\n"
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(data_dir)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr

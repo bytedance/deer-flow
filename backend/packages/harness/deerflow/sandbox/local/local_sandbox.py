@@ -16,7 +16,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import IO, Any, NamedTuple
+from typing import NamedTuple
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.command_scope import COMMAND_OWNER_ENV, current_command_scope
@@ -75,8 +75,8 @@ def _existing_regular_file_head(path: str) -> bytes:
             os.close(fd)
 
 
-def _open_regular_file(path: str, mode: str, **kwargs: Any) -> IO[Any]:
-    """Open *path* without waiting, and only when it is a regular file.
+def _open_regular_file(path: str, flags: int) -> int:
+    """Give ``open`` a checked regular-file descriptor without waiting on FIFOs.
 
     ``open()`` on a FIFO blocks in the kernel until the other end connects,
     which pins the calling thread forever; ``O_NONBLOCK`` keeps the open
@@ -87,7 +87,7 @@ def _open_regular_file(path: str, mode: str, **kwargs: Any) -> IO[Any]:
     as ``open()`` did. Other special files raise ``EINVAL``, except a device
     the OS refuses to open, which fails with its own error.
     """
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
     try:
         file_mode = os.fstat(fd).st_mode
         if stat.S_ISDIR(file_mode):
@@ -98,11 +98,7 @@ def _open_regular_file(path: str, mode: str, **kwargs: Any) -> IO[Any]:
         with suppress(OSError):
             os.close(fd)
         raise
-    # Hand the descriptor to the file object. If fdopen itself fails, ownership
-    # is ambiguous: it may have closed the descriptor already, so closing here
-    # could hit a descriptor another thread has reused. Callers pass fixed,
-    # valid modes and encodings, which keeps that path unreachable.
-    return os.fdopen(fd, mode, **kwargs)
+    return fd
 
 
 def _content_path_translation_applies(path: str, content: str, *, append: bool, resolved_path: str) -> bool:
@@ -1353,25 +1349,46 @@ class LocalSandbox(Sandbox):
     ) -> str:
         resolved_path = self._resolve_path(path)
         should_slice = start_line is not None or end_line is not None
-        try:
-            # newline="\n" returns line endings as stored, like the remote
-            # providers (a translated read hid CRLF from str_replace, which then
-            # wrote the whole file back as LF), and ends lines only at "\n", the
-            # rule count_file_lines and read_file's truncation marker count by.
-            with _open_regular_file(resolved_path, "r", encoding="utf-8", newline="\n") as f:
-                if not should_slice:
-                    content = f.read()
+        limit = DEFAULT_DOWNLOAD_LIMIT
 
-                start = max(start_line or 1, 1)
+        def check_size(size: int) -> None:
+            if size > limit:
+                raise OSError(
+                    errno.EFBIG,
+                    f"File is larger than {limit // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
+                    path,
+                )
+
+        try:
+            # Reject oversized files before reading and cap reads in case the
+            # file grows. The read-before-write gate relies on EFBIG here.
+            check_size(os.path.getsize(resolved_path))
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 if should_slice:
+                    start = max(start_line or 1, 1)
                     selected: list[str] = []
-                    for line_number, line in enumerate(f, start=1):
-                        if line_number < start:
-                            continue
-                        if end_line is not None and line_number > end_line:
+                    bytes_read = 0
+                    line_number = 1
+                    # Binary readline splits only at LF. Count the bytes in
+                    # skipped lines and cap even an unterminated line.
+                    while end_line is None or line_number <= end_line:
+                        line = f.readline(limit - bytes_read + 1)
+                        if not line:
                             break
-                        selected.append(line.rstrip("\r\n"))
+                        bytes_read += len(line)
+                        check_size(bytes_read)
+                        text = line.decode("utf-8")
+                        if line_number >= start:
+                            selected.append(text.rstrip("\r\n"))
+                        line_number += 1
+                    # A short slice may end before the bytes appended by a writer.
+                    check_size(os.fstat(f.fileno()).st_size)
                     content = "\n".join(selected)
+                else:
+                    data = f.read(limit + 1)
+                    check_size(len(data))
+                    # Full reads preserve stored line endings for str_replace.
+                    content = data.decode("utf-8")
             # Only reverse-resolve paths in files that were previously written
             # by write_file (agent-authored content). User-uploaded files,
             # external tool output, and other non-agent content should not be
@@ -1397,7 +1414,7 @@ class LocalSandbox(Sandbox):
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            with _open_regular_file(resolved_path, "rb") as f:
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
