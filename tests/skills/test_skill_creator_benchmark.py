@@ -628,6 +628,36 @@ def test_cli_computes_delta_over_shared_evals_only(tmp_path, benchmark_script):
     assert "Delta covers only the evals measured in both configurations: 1." in markdown
 
 
+def test_cli_delta_weighs_each_shared_eval_equally(tmp_path, benchmark_script):
+    # Both configs pass eval 1 and fail eval 2; only the repeat counts differ.
+    counts = {"with_skill": {1: 2, 2: 1}, "old_skill": {1: 1, 2: 2}}
+    for config, by_eval in counts.items():
+        for eval_id, repeats in by_eval.items():
+            for run in range(1, repeats + 1):
+                run_dir = tmp_path / f"eval-{eval_id}" / config / f"run-{run}"
+                run_dir.mkdir(parents=True)
+                grading = {
+                    "summary": {"pass_rate": 1.0 if eval_id == 1 else 0.0},
+                    "timing": {
+                        "total_duration_seconds": 30.0 if eval_id == 1 else 10.0
+                    },
+                    "execution_metrics": {
+                        "output_chars": 3000 if eval_id == 1 else 1000
+                    },
+                }
+                (run_dir / "grading.json").write_text(
+                    json.dumps(grading), encoding="utf-8"
+                )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    delta = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))[
+        "run_summary"
+    ]["delta"]
+    assert delta == {"pass_rate": "+0.00", "time_seconds": "+0.0", "tokens": "+0"}
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 @pytest.mark.parametrize(
     "metadata,expected",

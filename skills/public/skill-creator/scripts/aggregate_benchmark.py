@@ -251,15 +251,20 @@ def aggregate_results(results: dict) -> dict:
         }
 
     # Calculate delta between the first two configs, using only the evals both
-    # of them measured: different prompts are not a comparison.
+    # of them measured: different prompts are not a comparison. Each eval counts
+    # once per side, so uneven repeat counts do not change its weight.
     shared = shared_eval_ids(results)
     if not shared:
         run_summary["delta"] = {}
         return run_summary
 
     def shared_mean(config: str, key: str) -> float:
-        values = [r.get(key, 0) for r in results[config] if r["eval_id"] in shared]
-        return calculate_stats(values)["mean"]
+        by_eval = {}
+        for r in results[config]:
+            if r["eval_id"] in shared:
+                by_eval.setdefault(r["eval_id"], []).append(r.get(key, 0))
+        eval_means = [sum(by_eval[e]) / len(by_eval[e]) for e in sorted(by_eval)]
+        return sum(eval_means) / len(eval_means)
 
     delta_pass_rate = shared_mean(configs[0], "pass_rate") - shared_mean(configs[1], "pass_rate")
     delta_time = shared_mean(configs[0], "time_seconds") - shared_mean(configs[1], "time_seconds")
