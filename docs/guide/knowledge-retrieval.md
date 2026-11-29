@@ -209,11 +209,17 @@ Model tools can opt into separate structured artifacts with
 their JSON text output. The
 [local retrieval example](../../examples/deerflow-extension-retrieval/README.md)
 demonstrates bounded, read-only results and checkpoint replay without an external
-knowledge service; artifacts do not automatically enable citations. It also appears
-in the extension catalog with localized installation-guide metadata.
+knowledge service; artifacts do not automatically enable citations.
+
+To find the example's localized installation guide, open **Capability Center →
+Extensions → All extensions**. Expand **Developer & demo examples** at the
+bottom to browse uninstalled examples, or search for `example.retrieval`.
+The **Installed** tab lists this deployment's installed extensions and their
+status.
+
 Reopening a bookmark resolves the conversation's current agent through the host, so
 custom-agent conversations retain their original chat entry point, including older bookmarks.
-In **Capabilities → Extensions**, an enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
+An enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
 Extension packages can provide localized purpose and usage steps in `deerflow-extension.json`, including optional prerequisites. The same detail page supports background extensions without a browser module. All bundled examples include this description; see the [authoring contract](../../examples/README.md#describe-the-extension).
 
 The independent [Agent teams example](../../examples/deerflow-extension-agent-teams/README.md)
