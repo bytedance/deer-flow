@@ -24,26 +24,28 @@ COMPOSE_PATHS = {
 BASH_EXECUTABLE = find_script_bash()
 
 
-def _render_gateway_env_through_docker_start(
+LOCAL_SANDBOX_CONFIG = "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
+
+
+def _render_services_through_docker_start(
     tmp_path: Path,
     env_file: str,
     shell_value: str | None = None,
     *,
     shell_var: str,
-) -> dict[str, str]:
-    """Render the dev gateway environment with the exact command, cwd, and environment ``make docker-start`` uses."""
+    config_yaml: str = LOCAL_SANDBOX_CONFIG,
+) -> dict[str, dict]:
+    """Render the dev services with the exact command, cwd, and environment ``make docker-start`` uses."""
     docker_dir = tmp_path / "docker"
     shutil.copytree(REPO_ROOT / "docker", docker_dir)
     (tmp_path / "frontend").mkdir()
     (tmp_path / "frontend" / ".env").write_text("", encoding="utf-8")
     (tmp_path / ".env").write_text(env_file, encoding="utf-8")
-    (tmp_path / "config.yaml").write_text(
-        "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n",
-        encoding="utf-8",
-    )
+    (tmp_path / "config.yaml").write_text(config_yaml, encoding="utf-8")
     (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
     rendered = tmp_path / "rendered.json"
     env = {key: value for key, value in os.environ.items() if not key.startswith(("DEER_FLOW_", "COMPOSE_", "AUTH_"))}
+    env.pop(shell_var, None)
     if shell_value is not None:
         env[shell_var] = shell_value
     script = f"""
@@ -62,7 +64,18 @@ docker() {{
 start
 """
     subprocess.run([BASH_EXECUTABLE, "-c", script], env=env, capture_output=True, text=True, timeout=120, check=True)
-    return json.loads(rendered.read_text(encoding="utf-8"))["services"]["gateway"]["environment"]
+    return json.loads(rendered.read_text(encoding="utf-8"))["services"]
+
+
+def _render_gateway_env_through_docker_start(
+    tmp_path: Path,
+    env_file: str,
+    shell_value: str | None = None,
+    *,
+    shell_var: str,
+) -> dict[str, str]:
+    """Render the dev gateway environment the way ``make docker-start`` does."""
+    return _render_services_through_docker_start(tmp_path, env_file, shell_value, shell_var=shell_var)["gateway"]["environment"]
 
 
 def _render_trusted_proxies_through_docker_start(
@@ -238,6 +251,42 @@ def test_only_the_gateway_receives_the_credentials_key(variant: str) -> None:
 def test_make_docker_start_keeps_the_dotenv_credentials_key(tmp_path, env_file: str, shell_value: str | None, expected: str):
     """The dev launcher must hand the checkout .env key to interpolation; an empty override would replace it."""
     assert _render_credentials_key_through_docker_start(tmp_path, env_file, shell_value)["DEER_FLOW_CREDENTIALS_KEY"] == expected
+
+
+# --- test_compose_provisioner_api_key ---
+
+PROVISIONER_MODE_CONFIG = "sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n  provisioner_url: http://provisioner:8002\n  provisioner_api_key: $PROVISIONER_API_KEY\n"
+
+
+DOTENV_PROVISIONER_KEY = "provisioner-key-from-dotenv"
+
+
+SHELL_PROVISIONER_KEY = "provisioner-key-from-shell"
+
+
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize(
+    ("env_file", "shell_value", "expected"),
+    [
+        ("", None, ""),
+        (f"PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", None, DOTENV_PROVISIONER_KEY),
+        (f"PROVISIONER_API_KEY='{DOTENV_PROVISIONER_KEY}'\r\n", None, DOTENV_PROVISIONER_KEY),
+        (f"PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", SHELL_PROVISIONER_KEY, SHELL_PROVISIONER_KEY),
+    ],
+    ids=["unset", "dotenv", "quoted-crlf", "shell-export-wins"],
+)
+def test_make_docker_start_hands_the_dotenv_provisioner_key_to_both_sides(tmp_path, env_file: str, shell_value: str | None, expected: str):
+    """The provisioner rejects every /api/* request while its key is empty, and the Gateway must send the same key.
+
+    Both services declare ``PROVISIONER_API_KEY=${PROVISIONER_API_KEY:-}``, which outranks the key their
+    ``env_file`` loads, so the launcher has to hand the checkout .env key to interpolation.
+    """
+    services = _render_services_through_docker_start(tmp_path, env_file, shell_value, shell_var="PROVISIONER_API_KEY", config_yaml=PROVISIONER_MODE_CONFIG)
+
+    assert "provisioner" in services, "provisioner mode starts the provisioner profile"
+    assert services["provisioner"]["environment"]["PROVISIONER_API_KEY"] == expected
+    assert services["gateway"]["environment"]["PROVISIONER_API_KEY"] == expected
 
 
 # --- test_compose_default_workers ---

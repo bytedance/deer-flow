@@ -1689,9 +1689,16 @@ This mode runs each sandbox in an isolated Kubernetes Pod on your **host machine
 sandbox:
    use: deerflow.community.aio_sandbox:AioSandboxProvider
    provisioner_url: http://provisioner:8002
+   provisioner_api_key: $PROVISIONER_API_KEY
 ```
 
 When using Docker development (`make docker-start`), DeerFlow starts the `provisioner` service only if this provisioner mode is configured. In local or plain Docker sandbox modes, `provisioner` is skipped.
+
+The provisioner answers `401` to every `/api/*` request without a matching
+`X-API-Key`, and to every request while its `PROVISIONER_API_KEY` is empty. Set
+`PROVISIONER_API_KEY` in the root `.env` (`openssl rand -hex 32`).
+`make docker-start` passes it to the provisioner and the Gateway, and
+`provisioner_api_key` sends it with every provisioner request.
 
 Remote/provisioner backends default to explicit file synchronization because
 DeerFlow cannot infer whether their `/mnt/user-data` mount points reference the
@@ -1702,6 +1709,7 @@ the same thread user-data directories, opt out of that extra transfer:
 sandbox:
   use: deerflow.community.aio_sandbox:AioSandboxProvider
   provisioner_url: http://provisioner:8002
+  provisioner_api_key: $PROVISIONER_API_KEY
   thread_data_mounts: true
 ```
 

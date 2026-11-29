@@ -6,10 +6,13 @@ import asyncio
 import inspect
 import json
 import logging
+import re
+import shlex
 import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1684,6 +1687,64 @@ async def test_auth_middleware_unset_key(monkeypatch: pytest.MonkeyPatch, provis
 
         r = await client.get("/api/sandboxes", headers={"X-API-Key": "anything"})
         assert r.status_code == 401
+
+
+PROVISIONER_README = Path(__file__).resolve().parents[2] / "docker" / "provisioner" / "README.md"
+README_KEY_ASSIGNMENT = "PROVISIONER_API_KEY=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)"
+
+
+def _readme_provisioner_api_requests() -> list[tuple[str, str, dict[str, str], str | None]]:
+    """Return (method, path, headers, body) for every README curl that calls the provisioner API."""
+    text = PROVISIONER_README.read_text(encoding="utf-8")
+    requests_: list[tuple[str, str, dict[str, str], str | None]] = []
+    for section in ("### Manual API Testing", "### Verify from Backend Containers"):
+        block = text.split(section, 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+        commands = block.replace("\\\n", " ").splitlines()
+        uses_key = any("$PROVISIONER_API_KEY" in command for command in commands)
+        if uses_key:
+            # The commands send the key the provisioner container runs with.
+            assert README_KEY_ASSIGNMENT in commands, section
+        for command in commands:
+            match = re.search(r"docker exec deer-flow-provisioner (curl [^|)]*)", command)
+            if not match or "/api/" not in match.group(1):
+                continue
+            method, headers, body, url = "GET", {}, None, None
+            tokens = iter(shlex.split(match.group(1))[1:])
+            for token in tokens:
+                if token == "-X":
+                    method = next(tokens)
+                elif token == "-H":
+                    name, _, value = next(tokens).partition(": ")
+                    headers[name] = value
+                elif token == "-d":
+                    body = next(tokens)
+                elif token.startswith("http://localhost:8002/"):
+                    url = token
+            assert url is not None, command
+            requests_.append((method, url.removeprefix("http://localhost:8002"), headers, body))
+    return requests_
+
+
+@pytest.mark.asyncio
+async def test_readme_api_requests_authenticate(monkeypatch: pytest.MonkeyPatch, provisioner_module) -> None:
+    """The README's manual requests must pass the key check, which rejects every /api/* request without it."""
+    monkeypatch.setattr(provisioner_module, "PROVISIONER_API_KEY", "readme-key")
+    monkeypatch.setattr(provisioner_module, "core_v1", _RecordingCoreV1(event_loop_thread_id=-1))
+    readme_requests = _readme_provisioner_api_requests()
+    assert {(method, path) for method, path, _, _ in readme_requests} == {
+        ("POST", "/api/sandboxes"),
+        ("GET", "/api/sandboxes/test-001"),
+        ("GET", "/api/sandboxes"),
+        ("DELETE", "/api/sandboxes/test-001"),
+    }
+
+    transport = httpx.ASGITransport(app=provisioner_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        for method, path, headers, body in readme_requests:
+            sent = {name: value.replace("$PROVISIONER_API_KEY", "readme-key") for name, value in headers.items()}
+            response = await client.request(method, path, headers=sent, content=body)
+            # Past the key check, and a request body the endpoint accepts.
+            assert response.status_code not in {401, 422}, (method, path, response.text)
 
 
 @pytest.mark.asyncio
