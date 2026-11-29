@@ -59,6 +59,18 @@ fail the storage operation; retry after access recovers.
 Hand-edited DeerMem summaries and fact Markdown files may have a leading UTF-8
 BOM; reads accept it, while writes remain BOM-free UTF-8.
 
+DeerMem extracts with the first entry in `models` unless
+`memory.backend_config.model` names one explicitly. A Gateway that started
+without a usable extraction model needs no restart: adding the first model in
+Settings > Models resumes extraction on a later memory operation, and so does
+repairing an entry that does not build — for example a missing provider package
+or an invalid `use`. A model set that keeps failing is retried at most once a
+minute. Once a client is installed, the Gateway keeps it for its lifetime, so
+editing that entry or rotating its credential still needs a Gateway restart, and
+an explicit `memory.backend_config.model` is never replaced by this fallback.
+Until a model is available, extraction writes nothing and each attempt logs
+`no LLM is configured`.
+
 Gateway shutdown drains memory updates before closing the backend, even when
 shutdown is cancelled. Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
