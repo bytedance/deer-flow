@@ -2666,7 +2666,7 @@ export const zhCN: Translations = {
       skillSecurityScanFailed: "安全检查阻止了安装，请查看下方检查结果。",
       sourceDialogTitle: "从来源安装技能",
       sourceDialogDescription:
-        "输入 skills.sh 的 owner/repo@skill 来源，检查快照后确认安装。",
+        "输入受当前来源提供器支持的 owner/repo@skill 来源，检查快照后确认安装。",
       sourceLabel: "技能来源",
       sourcePlaceholder: "owner/repo@skill",
       sourceInspect: "预览技能",
@@ -2676,7 +2676,7 @@ export const zhCN: Translations = {
       sourceDigest: "快照摘要",
       sourceUpstreamHash: "上游哈希",
       sourceImmediateEffect:
-        "安装会立即启用此自定义技能，并在你的后续 Agent 运行中生效。",
+        "新技能安装后默认启用，并用于后续 Agent 运行。重装会保留已保存的偏好，部署策略也可能使技能保持禁用。",
       sourceFinalScanNotice:
         "预览已通过确定性兼容性检查；最终内容扫描将在安装时执行。",
       sourceInstall: "安装技能",
@@ -2687,10 +2687,10 @@ export const zhCN: Translations = {
       sourceInvalid:
         "请输入一个有效的 owner/repo@skill 来源，不支持 URL、本地路径或私有 Git 来源。",
       sourceNotConfigured:
-        "当前部署不具备 skills.sh 来源安装能力，请改用 .skill 文件安装。",
+        "当前部署没有可用的来源提供器，请改用 .skill 文件安装。",
       sourceAuthFailed:
-        "skills.sh 拒绝了部署凭据，请联系部署维护者检查 Vercel OIDC 凭据来源及有效期。",
-      sourceUnavailable: "skills.sh 暂时不可用或请求超时，请稍后重试。",
+        "来源提供器拒绝了部署凭据，请联系部署维护者检查已配置的提供器凭据。",
+      sourceUnavailable: "来源提供器暂时不可用或请求超时，请稍后重试。",
       sourceRateLimited: (retryAfter: string | null) =>
         retryAfter
           ? `来源请求已触发限流，请在 ${/^\d+$/.test(retryAfter) ? `${retryAfter} 秒` : retryAfter} 后重试。`

@@ -136,13 +136,13 @@ def require_skill_source_provider(extensions: Any) -> SkillSourceProvider:
     return provider
 
 
-def source_install_available(extensions: Any) -> bool:
-    """Evaluate the configured provider afresh for every feature request."""
+async def source_install_available(extensions: Any) -> bool:
+    """Evaluate synchronous provider readiness off the request event loop."""
     provider = _provider_from_extensions(extensions)
     if provider is None:
         return False
     try:
-        return bool(provider.is_available())
+        return bool(await asyncio.to_thread(provider.is_available))
     except Exception:
         logger.warning("Skill source provider availability check failed", exc_info=True)
         return False
@@ -289,7 +289,7 @@ async def prepare_skill_source(source: str, *, provider: SkillSourceProvider, us
     reference = parse_skill_source(source)
     async with _source_request_slot(user_id):
         try:
-            if not provider.is_available():
+            if not await asyncio.to_thread(provider.is_available):
                 raise SkillSourceProviderError(503, "skill_source_not_configured", "The skill source provider is not configured.")
             snapshot = await provider.fetch_snapshot(reference)
         except SkillSourceProviderError as error:

@@ -33,8 +33,11 @@ def _request(provider) -> Request:
 
 
 class _FakeProvider:
+    def __init__(self, readiness: Path | None = None) -> None:
+        self.readiness = readiness
+
     def is_available(self) -> bool:
-        return True
+        return self.readiness is None or self.readiness.read_text(encoding="utf-8") == "ready"
 
     async def fetch_snapshot(self, reference):
         return SkillSourceSnapshot(
@@ -66,3 +69,16 @@ async def test_source_inspect_archive_work_does_not_block_event_loop(monkeypatch
     assert len(response.snapshot_digest) == 64
     assert len(created) == 1
     assert not await asyncio.to_thread(Path(created[0]).exists)
+
+
+async def test_source_availability_file_reads_do_not_block_event_loop(tmp_path):
+    readiness = tmp_path / "ready"
+    await asyncio.to_thread(readiness.write_text, "ready", encoding="utf-8")
+    provider = _FakeProvider(readiness)
+    extensions = SimpleNamespace(skill_source_providers=(("test", provider),))
+    config = SimpleNamespace(skill_scan=SimpleNamespace(enabled=False), authorization=AuthorizationConfig(enabled=False))
+
+    assert await skill_source.source_install_available(extensions) is True
+    response = await inspect_skill_source(_request(provider), SkillSourceInspectRequest(source="vercel-labs/skills@find-skills"), config)
+
+    assert response.skill_name == "find-skills"

@@ -171,7 +171,7 @@ async def list_features(request: Request, config: AppConfig = Depends(get_config
         thread_activity=ThreadActivityFeature(available=thread_activity_available(request.app.state)),
         skill_management=SkillManagementFeature(
             can_manage=bool(skill_management_enabled and auth and Permissions.SKILLS_MANAGE in auth.permissions),
-            source_install_available=bool(skill_management_enabled and source_install_available(getattr(request.app.state, "extensions", None))),
+            source_install_available=bool(skill_management_enabled and await source_install_available(getattr(request.app.state, "extensions", None))),
         ),
     )
 

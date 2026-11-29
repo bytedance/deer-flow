@@ -2839,7 +2839,7 @@ export const enUS: Translations = {
         "Security checks blocked the installation. Review the findings below.",
       sourceDialogTitle: "Install skill from source",
       sourceDialogDescription:
-        "Enter an owner/repo@skill source from skills.sh, inspect its snapshot, then confirm installation.",
+        "Enter an owner/repo@skill source supported by the configured provider, inspect its snapshot, then confirm installation.",
       sourceLabel: "Skill source",
       sourcePlaceholder: "owner/repo@skill",
       sourceInspect: "Preview skill",
@@ -2849,7 +2849,7 @@ export const enUS: Translations = {
       sourceDigest: "Snapshot digest",
       sourceUpstreamHash: "Upstream hash",
       sourceImmediateEffect:
-        "Installing enables this custom skill immediately for your subsequent agent runs.",
+        "New skills are enabled by default after installation. Reinstalls preserve your saved preference, and operator policy may keep a skill disabled.",
       sourceFinalScanNotice:
         "This preview passes deterministic compatibility checks. Final content scanning runs when you install.",
       sourceInstall: "Install skill",
@@ -2860,11 +2860,11 @@ export const enUS: Translations = {
       sourceInvalid:
         "Enter one valid owner/repo@skill source. URLs, local paths, and private Git sources are not supported.",
       sourceNotConfigured:
-        "This deployment does not have skills.sh source installation. Use a .skill file instead.",
+        "This deployment does not have an available source provider. Use a .skill file instead.",
       sourceAuthFailed:
-        "skills.sh rejected the deployment credential. Ask the deployment maintainer to check its Vercel OIDC credential and validity.",
+        "The source provider rejected the deployment credential. Ask the deployment maintainer to check the configured provider credentials.",
       sourceUnavailable:
-        "skills.sh is temporarily unavailable or timed out. Try again later.",
+        "The source provider is temporarily unavailable or timed out. Try again later.",
       sourceRateLimited: (retryAfter: string | null) =>
         retryAfter
           ? `The source request was rate limited. Retry after ${/^\d+$/.test(retryAfter) ? `${retryAfter} seconds` : retryAfter}.`
