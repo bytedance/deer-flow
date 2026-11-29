@@ -729,6 +729,8 @@ export interface Translations {
     instructionsSaved: string;
     instructionsSaveFailed: string;
     instructionsConflict: string;
+    instructionsReloadRequired: string;
+    instructionsReload: string;
     instructionsEmpty: string;
     instructionsReviewed: string;
     // Project page — Documents tab shelf (Phase 2 Slice E)

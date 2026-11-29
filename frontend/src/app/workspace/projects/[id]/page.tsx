@@ -145,6 +145,10 @@ export default function ProjectPage() {
                     <ProjectInstructionsSection
                       key={project.id}
                       project={project}
+                      reloadProject={async () =>
+                        (await projectQuery.refetch()).isSuccess
+                      }
+                      isReloading={projectQuery.isFetching}
                     />
                   </TabsContent>
                   <TabsContent value="settings">
@@ -357,7 +361,15 @@ function ProjectSettingsSection({ project }: { project: Project }) {
   );
 }
 
-function ProjectInstructionsSection({ project }: { project: Project }) {
+function ProjectInstructionsSection({
+  project,
+  reloadProject,
+  isReloading,
+}: {
+  project: Project;
+  reloadProject: () => Promise<boolean>;
+  isReloading: boolean;
+}) {
   const { t } = useI18n();
   const patchProject = usePatchProject();
   const memoryMutationPending = useProjectMemoryMutationPending(project.id);
@@ -372,6 +384,7 @@ function ProjectInstructionsSection({ project }: { project: Project }) {
   const [draft, setDraft] = useState<{ base: string; text: string } | null>(
     null,
   );
+  const [rejectedBase, setRejectedBase] = useState<string | null>(null);
   const base = draft?.base ?? project.instructions;
   const instructions = draft?.text ?? project.instructions;
   useEffect(() => {
@@ -386,9 +399,12 @@ function ProjectInstructionsSection({ project }: { project: Project }) {
   const overCap = byteCount > maxBytes;
   const isDirty = instructions !== project.instructions;
   const hasConflict = isDirty && base !== project.instructions;
+  // A failed refetch leaves the rejected version in the query cache.
+  const needsReload = rejectedBase === project.instructions;
   const canSave =
     isDirty &&
     !hasConflict &&
+    !needsReload &&
     !overCap &&
     !patchProject.isPending &&
     !memoryMutationPending;
@@ -413,6 +429,10 @@ function ProjectInstructionsSection({ project }: { project: Project }) {
           );
         },
         onError: (error) => {
+          if (error instanceof GatewayApiError && error.status === 409) {
+            setRejectedBase(base);
+            return;
+          }
           toast.error(
             error instanceof Error && error.message
               ? error.message
@@ -447,22 +467,46 @@ function ProjectInstructionsSection({ project }: { project: Project }) {
         placeholder={t.projects.instructionsPlaceholder}
         aria-invalid={overCap}
       />
-      {hasConflict && !patchProject.isPending && (
+      {(needsReload || hasConflict) && !patchProject.isPending && (
         <div className="flex flex-col items-start gap-2 rounded-md border p-3 text-sm">
-          <p role="alert">{t.projects.instructionsConflict}</p>
-          <pre className="bg-muted max-h-40 w-full overflow-auto rounded-md p-2 text-sm wrap-anywhere whitespace-pre-wrap">
-            {project.instructions || t.projects.instructionsEmpty}
-          </pre>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              setDraft({ base: project.instructions, text: instructions })
-            }
-          >
-            {t.projects.instructionsReviewed}
-          </Button>
+          <p role="alert">
+            {needsReload
+              ? t.projects.instructionsReloadRequired
+              : t.projects.instructionsConflict}
+          </p>
+          {needsReload ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isReloading}
+              aria-busy={isReloading}
+              onClick={async () => {
+                if (await reloadProject()) {
+                  setRejectedBase(null);
+                }
+              }}
+            >
+              {t.projects.instructionsReload}
+            </Button>
+          ) : (
+            <>
+              <pre className="bg-muted max-h-40 w-full overflow-auto rounded-md p-2 text-sm wrap-anywhere whitespace-pre-wrap">
+                {project.instructions || t.projects.instructionsEmpty}
+              </pre>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setRejectedBase(null);
+                  setDraft({ base: project.instructions, text: instructions });
+                }}
+              >
+                {t.projects.instructionsReviewed}
+              </Button>
+            </>
+          )}
         </div>
       )}
       <div className="flex items-center justify-between gap-2">

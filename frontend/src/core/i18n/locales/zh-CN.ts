@@ -866,6 +866,9 @@ export const zhCN: Translations = {
     instructionsSaveFailed: "保存指令失败",
     instructionsConflict:
       "开始编辑后，项目指令已有更新。请查看下方已保存的版本，将需要保留的改动合并进草稿。",
+    instructionsReloadRequired:
+      "开始编辑后，项目指令已有更新。请重新加载已保存的版本后继续。",
+    instructionsReload: "重新加载已保存的指令",
     instructionsEmpty: "已保存的指令为空。",
     instructionsReviewed: "我已核对已保存的指令",
     documentsShelf: "文件架",

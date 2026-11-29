@@ -2,12 +2,14 @@ rs.mock("@/components/workspace/projects/project-memory-section", () => ({
   ProjectMemorySection: () => null,
 }));
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import type { PropsWithChildren, ReactNode } from "react";
 
@@ -28,6 +30,9 @@ const mocks = rs.hoisted(() => ({
   projectsConfig: undefined as
     | { instructions_max_bytes: number; trash_retention_days: number }
     | undefined,
+  fetch: rs.fn(),
+  useProject: rs.fn(),
+  usePatchProject: rs.fn(),
   patchMutate: rs.fn(),
   patchPending: false,
   patchSuccess: false,
@@ -60,16 +65,14 @@ rs.mock("@/core/static-mode", () => ({
   isStaticWebsiteOnly: () => false,
 }));
 
+rs.mock("@/core/api/fetcher", () => ({ fetch: mocks.fetch }));
+
 rs.mock("@/core/projects", () => ({
   PROJECTS_CONFIG_DEFAULT: {
     instructions_max_bytes: 8192,
     trash_retention_days: 30,
   },
-  useProject: () => ({
-    data: mocks.project,
-    isError: mocks.projectError !== null,
-    error: mocks.projectError,
-  }),
+  useProject: mocks.useProject,
   useInfiniteProjectThreads: () => ({
     data: { pages: [[]] },
     isLoading: false,
@@ -79,11 +82,7 @@ rs.mock("@/core/projects", () => ({
     fetchNextPage: rs.fn(),
   }),
   useProjectsConfig: () => ({ data: mocks.projectsConfig }),
-  usePatchProject: () => ({
-    mutate: mocks.patchMutate,
-    isPending: mocks.patchPending,
-    isSuccess: mocks.patchSuccess,
-  }),
+  usePatchProject: mocks.usePatchProject,
   useArchiveProject: () => ({ mutate: rs.fn(), isPending: false }),
   useRestoreProject: () => ({ mutate: rs.fn(), isPending: false }),
   useDeleteProject: () => ({ mutate: rs.fn(), isPending: false }),
@@ -107,6 +106,8 @@ rs.mock("@/components/workspace/projects/project-threads-section", () => ({
 import ProjectPage from "@/app/workspace/projects/[id]/page";
 import { parseGatewayApiError } from "@/core/api/errors";
 import { I18nProvider } from "@/core/i18n/context";
+import { PROJECTS_QUERY_KEY } from "@/core/projects/api";
+import { usePatchProject, useProject } from "@/core/projects/hooks";
 
 function Wrapper({ children }: PropsWithChildren) {
   return <I18nProvider initialLocale="en-US">{children}</I18nProvider>;
@@ -136,11 +137,22 @@ beforeEach(() => {
   mocks.projectsConfig = undefined;
   mocks.patchPending = false;
   mocks.patchSuccess = false;
+  mocks.useProject.mockImplementation(() => ({
+    data: mocks.project,
+    isError: mocks.projectError !== null,
+    error: mocks.projectError,
+  }));
+  mocks.usePatchProject.mockImplementation(() => ({
+    mutate: mocks.patchMutate,
+    isPending: mocks.patchPending,
+    isSuccess: mocks.patchSuccess,
+  }));
 });
 
 afterEach(() => {
   cleanup();
   rs.clearAllMocks();
+  mocks.fetch.mockReset();
 });
 
 describe("ProjectPage instructions limit", () => {
@@ -242,13 +254,18 @@ describe("ProjectPage instructions reconciliation", () => {
 
     act(() => {
       mocks.patchMutate.mock.lastCall?.[1].onError(
-        new Error("Project instructions changed."),
+        parseGatewayApiError(
+          { detail: "Project instructions changed." },
+          409,
+          "",
+        ),
       );
     });
     // A failed conflict refetch must not unmount the draft.
     mocks.projectError = new TypeError("Failed to fetch");
     rerender(<ProjectPage />);
     expect(editor()).toHaveProperty("value", "Use USD");
+    expect(save.hasAttribute("disabled")).toBe(true);
     mocks.projectError = null;
     const promoted = "- Reports exclude tax";
     refetchWith(promoted);
@@ -273,6 +290,101 @@ describe("ProjectPage instructions reconciliation", () => {
       },
       expect.anything(),
     );
+  });
+
+  it("keeps Save disabled until a failed conflict refresh can be retried and reviewed", async () => {
+    mocks.useProject.mockImplementation(useProject);
+    mocks.usePatchProject.mockImplementation(usePatchProject);
+    const client = new QueryClient();
+    const promoted = "- Reports exclude tax";
+    const merged = `Use USD\n${promoted}`;
+    const get = rs
+      .fn<() => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json(makeProject("")))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(makeProject(promoted)))
+      .mockResolvedValueOnce(Response.json(makeProject(merged)));
+    const patch = rs
+      .fn<(input: unknown) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        Response.json(
+          { detail: "Project instructions changed." },
+          { status: 409 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json(makeProject(merged)));
+    mocks.fetch.mockImplementation((_url: string, init: RequestInit) =>
+      init.method === "PATCH" ? patch(JSON.parse(init.body as string)) : get(),
+    );
+
+    try {
+      render(<ProjectPage />, {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>
+            <Wrapper>{children}</Wrapper>
+          </QueryClientProvider>
+        ),
+      });
+      fireEvent.mouseDown(
+        await screen.findByRole("tab", { name: "Instructions" }),
+      );
+      const save = screen.getByRole("button", { name: "Save" });
+      fireEvent.change(editor(), { target: { value: "Use USD" } });
+      fireEvent.click(save);
+      const detailKey = [...PROJECTS_QUERY_KEY, "detail", "proj-1"];
+      await waitFor(() =>
+        expect(client.getQueryState(detailKey)?.status).toBe("error"),
+      );
+      const reload = await screen.findByRole("button", {
+        name: "Reload saved instructions",
+      });
+      await waitFor(() => expect(reload.hasAttribute("disabled")).toBe(false));
+      expect(save.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(save);
+      expect(patch).toHaveBeenCalledTimes(1);
+      expect(editor()).toHaveProperty("value", "Use USD");
+      expect(
+        screen.queryByRole("button", {
+          name: "I've reviewed the saved instructions",
+        }),
+      ).toBeNull();
+
+      fireEvent.click(reload);
+      await waitFor(() => {
+        expect(get).toHaveBeenCalledTimes(3);
+        expect(client.getQueryState(detailKey)).toMatchObject({
+          status: "error",
+          fetchStatus: "idle",
+        });
+        expect(reload.hasAttribute("disabled")).toBe(false);
+      });
+      expect(save.hasAttribute("disabled")).toBe(true);
+      expect(editor()).toHaveProperty("value", "Use USD");
+
+      fireEvent.click(reload);
+      expect(await screen.findByText(promoted)).toBeDefined();
+      expect(save.hasAttribute("disabled")).toBe(true);
+      expect(editor()).toHaveProperty("value", "Use USD");
+      fireEvent.change(editor(), { target: { value: merged } });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "I've reviewed the saved instructions",
+        }),
+      );
+      fireEvent.click(save);
+      await waitFor(() =>
+        expect(patch).toHaveBeenLastCalledWith({
+          instructions: merged,
+          expected_instructions: promoted,
+        }),
+      );
+      expect(patch).toHaveBeenCalledTimes(2);
+      expect(await screen.findByText("Saved")).toBeDefined();
+    } finally {
+      cleanup();
+      client.clear();
+    }
   });
 
   it("closes the editor when a refetch confirms the project is gone", () => {

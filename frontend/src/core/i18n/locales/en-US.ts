@@ -926,6 +926,9 @@ export const enUS: Translations = {
     instructionsSaveFailed: "Failed to save instructions",
     instructionsConflict:
       "Instructions changed since you started editing. Review the saved version below and merge the changes you want to keep into your draft.",
+    instructionsReloadRequired:
+      "Instructions changed since you started editing. Reload the saved version to continue.",
+    instructionsReload: "Reload saved instructions",
     instructionsEmpty: "The saved instructions are empty.",
     instructionsReviewed: "I've reviewed the saved instructions",
     documentsShelf: "Shelf",

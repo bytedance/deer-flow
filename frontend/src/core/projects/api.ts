@@ -173,9 +173,7 @@ export async function patchProject(
   });
 
   if (!response.ok) {
-    throw new Error(
-      await readProjectAPIError(response, "Failed to update project."),
-    );
+    return throwGatewayApiError(response, "Failed to update project.");
   }
 
   return (await response.json()) as Project;

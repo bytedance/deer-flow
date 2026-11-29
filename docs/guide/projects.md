@@ -33,7 +33,10 @@ are rejected with a `422` at write time and are never silently truncated.
 If another tab changes the instructions or promotes a memory while you are
 editing, the editor keeps your draft and shows the saved text below it. Merge
 the changes you want to keep into your draft, confirm that you have reviewed
-the saved version, then save.
+the saved version, then save. If the editor cannot load the saved version
+after a rejected save, use **Reload saved instructions**. Your draft stays
+in the editor while you retry, and Save stays disabled until you can review
+the saved version.
 
 ## Project memory
 
