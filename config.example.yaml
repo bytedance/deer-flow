@@ -1318,6 +1318,7 @@ tools:
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
     timeout: 10
+    # max_chars: 4096                  # Output cap in characters (default 4096); cut pages end with a truncation note.
     # Opt-in retries may increase upstream requests and cost.
     # max_retries: 0
     # retry_budget_seconds: 30
