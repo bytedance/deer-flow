@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING
 from deerflow.config.paths import Paths
 from deerflow.projects.documents import _content_intact, check_document_content, converted_markdown_path, original_file_path
 from deerflow.utils.file_io import await_drained, run_file_io
-from deerflow.utils.host_paths import extended_length_path
 from deerflow.utils.time import coerce_iso
 
 if TYPE_CHECKING:
@@ -243,8 +242,8 @@ def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], c
             _rmdir_if_empty(current)
 
 
-def _reconcile_storage(paths: Paths, *, user_id: str | None, rows: list[dict], guard_cutoff: datetime, report: SweepReport) -> None:
-    """Worker-thread: storage reconciliation across the swept users' trees."""
+def _reconcile_storage(paths: Paths, *, project_keys: list[tuple[str, str]], rows: list[dict], guard_cutoff: datetime, report: SweepReport) -> None:
+    """Worker-thread: reconcile project trees identified by the open catalog."""
     cutoff_ts = guard_cutoff.timestamp()
     protected_by_user: dict[str, set[Path]] = {}
     for row in rows:
@@ -256,23 +255,11 @@ def _reconcile_storage(paths: Paths, *, user_id: str | None, rows: list[dict], g
         except (KeyError, ValueError):
             continue
         protected_by_user.setdefault(owner, set()).add(namespace)
-    if user_id is not None:
-        user_ids = [user_id]
-    else:
-        users_root = extended_length_path(paths.base_dir / "users")
-        user_ids = sorted(entry.name for entry in users_root.iterdir() if entry.is_dir()) if users_root.is_dir() else []
-    for uid in user_ids:
-        projects_root = paths.user_projects_dir(uid)
-        if not projects_root.is_dir():
-            continue
-        for project_dir in sorted(projects_root.iterdir()):
-            documents_dir = project_dir / "documents"
-            if documents_dir.is_dir():
-                # Protected namespaces come from ``project_document_path``, which
-                # resolves symlinks. Walking an unresolved root through a
-                # symlinked ``.deer-flow``, ``users/`` or ``projects/`` would match
-                # none of them and collect live originals as orphans.
-                _sweep_project_documents_dir(documents_dir.resolve(), protected=protected_by_user.get(uid, set()), cutoff_ts=cutoff_ts, report=report)
+    for owner, project_id in project_keys:
+        documents_dir = paths.project_documents_dir(owner, project_id)
+        if documents_dir.is_dir():
+            # Resolve symlinks the same way as the protected namespaces.
+            _sweep_project_documents_dir(documents_dir.resolve(), protected=protected_by_user.get(owner, set()), cutoff_ts=cutoff_ts, report=report)
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -358,8 +345,9 @@ async def run_trash_retention_sweep(
         if purged:
             report.purged += 1
     if include_reconciliation:
+        project_keys = await repo.list_project_keys_for_sweep(user_id=user_id)
         rows = await repo.list_all_for_sweep(user_id=user_id)
         guard_cutoff = now - _ORPHAN_GUARD
-        await await_drained(run_file_io(_reconcile_storage, paths, user_id=user_id, rows=rows, guard_cutoff=guard_cutoff, report=report))
+        await await_drained(run_file_io(_reconcile_storage, paths, project_keys=project_keys, rows=rows, guard_cutoff=guard_cutoff, report=report))
         await await_drained(run_file_io(_reconcile_rows, paths, rows=rows, guard_cutoff=guard_cutoff, report=report))
     return report
