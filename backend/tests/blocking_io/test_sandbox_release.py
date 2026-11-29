@@ -17,13 +17,71 @@ real file IO, so the anchor keeps its teeth regardless of the configured backend
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from langgraph.runtime import Runtime
+
+from deerflow.config.app_config import AppConfig
+from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.config.paths import Paths
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.sandbox import tools
+from deerflow.sandbox.lease import release_sandbox_execution_lease_async
+from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def deferred_skill_anchor(tmp_path, monkeypatch):
+    skills_root = tmp_path / "skills"
+    source = skills_root / "public" / "demo" / "SKILL.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("---\nname: demo\ndescription: Demo skill\n---\n\nDemo.\n", encoding="utf-8")
+    paths = Paths(base_dir=tmp_path)
+    config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False))
+    config.skills.path = str(skills_root)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    extensions = ExtensionsConfig()
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args, **kwargs: extensions)
+    monkeypatch.setattr("deerflow.config.extensions_config.get_extensions_config", lambda: extensions)
+    monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: config)
+    sync_threads = []
+
+    class ProbedProvider(LocalSandboxProvider):
+        def sync_agent_skills(self, sandbox_id, *, thread_id, user_id, projection):
+            assert (projection.public / "demo" / "SKILL.md").read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+            sync_threads.append(threading.get_ident())
+
+    return ProbedProvider(), config, sync_threads
+
+
+async def test_deferred_skill_view_prepares_and_synchronizes_off_the_loop(deferred_skill_anchor):
+    provider, config, sync_threads = deferred_skill_anchor
+    loop_thread = threading.get_ident()
+    set_sandbox_provider(provider)
+    runtime = Runtime(context={"thread_id": "skill-anchor", "user_id": "alice"})
+    state = {}
+    try:
+        middleware = SandboxMiddleware(available_skills={"demo"}, isolate_skill_files=True, app_config=config)
+        await middleware.abefore_agent(state, runtime)
+        tool_runtime = SimpleNamespace(context=runtime.context, state=state, config={})
+        sandbox = await tools.ensure_sandbox_initialized_async(tool_runtime)
+        assert state["sandbox"] == {"sandbox_id": sandbox.id}
+        assert len(sync_threads) == 1
+        assert sync_threads[0] != loop_thread
+    finally:
+        await release_sandbox_execution_lease_async(runtime.context)
+        await asyncio.to_thread(reset_sandbox_provider)
 
 
 class _BlockingProbeStore:

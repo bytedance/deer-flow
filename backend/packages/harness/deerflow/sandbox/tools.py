@@ -2227,34 +2227,6 @@ def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
     return view
 
 
-def _initialize_skill_sandbox(runtime: Runtime, view: DeferredSkillView) -> Sandbox:
-    view.prepare()
-    provider = get_sandbox_provider()
-    sandbox_id = get_sandbox_lease_manager(provider).acquire(view.owner_id, view.scope, user_id=view.user_id)
-    sandbox = provider.get(sandbox_id)
-    if sandbox is None:
-        _rollback_failed_sandbox_lookup(provider, sandbox_id, view.owner_id)
-        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
-    runtime.context["sandbox_id"] = sandbox_id
-    view.sync(provider, sandbox)
-    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-    return sandbox
-
-
-async def _initialize_skill_sandbox_async(runtime: Runtime, view: DeferredSkillView) -> Sandbox:
-    await run_sync_lifecycle_operation(view.prepare)
-    provider = get_sandbox_provider()
-    sandbox_id = await get_sandbox_lease_manager(provider).acquire_async(view.owner_id, view.scope, user_id=view.user_id)
-    sandbox = provider.get(sandbox_id)
-    if sandbox is None:
-        await _rollback_failed_sandbox_lookup_async(provider, sandbox_id, view.owner_id)
-        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
-    runtime.context["sandbox_id"] = sandbox_id
-    await run_sync_lifecycle_operation(view.sync, provider, sandbox)
-    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-    return sandbox
-
-
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     """Ensure sandbox is initialized, acquiring lazily if needed.
 
@@ -2290,7 +2262,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
 
     view = _deferred_skill_view(runtime)
     if view is not None:
-        return _initialize_skill_sandbox(runtime, view)
+        return view.initialize(runtime)
 
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
@@ -2397,7 +2369,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
 
     view = _deferred_skill_view(runtime)
     if view is not None:
-        return await _initialize_skill_sandbox_async(runtime, view)
+        return await view.initialize_async(runtime)
 
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.

@@ -1780,12 +1780,7 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             if self._config["port"]:
                 image_info["Port"] = self._config["port"]
 
-        from deerflow.config.paths import SkillSandboxScope
-
-        tos_scope = sandbox_id
-        if isinstance(thread_id, SkillSandboxScope) and user_id and self._uses_tos_for_user_data():
-            tos_scope = derive_sandbox_scope_token(user_id=user_id, thread_id=thread_id.data_thread_id)
-        tos_mount_config = self._build_tos_mount_config(tos_scope)
+        tos_mount_config = self._build_tos_mount_config(sandbox_id)
         auto_pause_config: dict[str, Any] | None = None
         if self._config["auto_pause"]:
             auto_pause_config = {
@@ -2683,17 +2678,10 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             )
 
     def _upload_shared_skills(self, sandbox: AioSandbox, *, thread_id: str, user_id: str) -> None:
-        from deerflow.config.paths import SkillSandboxScope, get_paths
-        from deerflow.skills.projection import ensure_skill_projections, get_thread_skill_projection_paths
+        from deerflow.config.paths import get_paths
+        from deerflow.skills.projection import ensure_skill_projections
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
-        if isinstance(thread_id, SkillSandboxScope):
-            storage = get_or_new_user_skill_storage(user_id, app_config=get_app_config())
-            projection = get_thread_skill_projection_paths(storage, thread_id)
-            if not projection.public.is_dir():
-                raise RuntimeError("The isolated sandbox skill projection is missing")
-            self._upload_skills(sandbox, projection)
-            return
         try:
             if get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists():
                 return

@@ -712,7 +712,7 @@ def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(mo
     categories = ("public", "custom", "legacy", "integrations")
     thread_id = "thread-1"
     scope = SkillSandboxScope(thread_id, {"specialist"}) if subagent_scope else thread_id
-    projection_root = f"subagent_skills_views/{scope[1:]}" if subagent_scope else "skills_view"
+    projection_root = f"subagent_skills_views/{scope}" if subagent_scope else "skills_view"
 
     backend._provisioner_create(
         scope,

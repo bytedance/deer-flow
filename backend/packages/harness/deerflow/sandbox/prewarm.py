@@ -16,7 +16,6 @@ from deerflow.config import get_app_config
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
-from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     SANDBOX_PREWARM_CONTEXT_KEY,
     SandboxLeaseManager,
@@ -215,7 +214,7 @@ def start_sandbox_prewarm(state: dict[str, Any], runtime: Any) -> None:
     if not sandbox_prewarm_cleanup_registered(context) or SANDBOX_PREWARM_CONTEXT_KEY in context or state.get("sandbox") is not None:
         return
     owner_id = sandbox_lease_owner(context)
-    thread_id = sandbox_thread_id(context.get("thread_id"), context)
+    thread_id = context.get("thread_id")
     if owner_id is None or not isinstance(thread_id, str) or not thread_id or not should_prewarm_sandbox(state):
         return
     snapshot = dict(context)
@@ -229,7 +228,7 @@ async def claim_sandbox_prewarm(runtime: Any, *, provider: SandboxProvider) -> s
     handle = context.get(SANDBOX_PREWARM_CONTEXT_KEY) if isinstance(context, dict) else None
     if not isinstance(handle, SandboxPrewarm):
         return None
-    if handle.owner_id != sandbox_lease_owner(context) or handle.thread_id != sandbox_thread_id(context.get("thread_id"), context) or handle.user_id != resolve_runtime_user_id(runtime):
+    if handle.owner_id != sandbox_lease_owner(context) or handle.thread_id != context.get("thread_id") or handle.user_id != resolve_runtime_user_id(runtime):
         return None
     return await handle.claim(provider)
 

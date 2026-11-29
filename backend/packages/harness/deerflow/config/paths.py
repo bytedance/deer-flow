@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+from base64 import b32encode
 from pathlib import Path, PureWindowsPath
 
 from deerflow.config.runtime_paths import runtime_home
@@ -30,9 +31,10 @@ class SkillSandboxScope(str):
     def __new__(cls, thread_id: str, allowed_skills: set[str]):
         validate_thread_id(thread_id)
         payload = json.dumps([thread_id, sorted(allowed_skills)], separators=(",", ":")).encode()
-        # The prefix is outside the public thread-ID alphabet. An ordinary
-        # thread can never resolve to one of these provider cache keys.
-        scope = super().__new__(cls, "@" + hashlib.sha256(payload).hexdigest())
+        # The dot reserves a namespace outside public thread IDs. Keep the
+        # full digest in a form that also fits provider metadata labels.
+        digest = b32encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=").lower()
+        scope = super().__new__(cls, "skill." + digest)
         scope._data_thread_id = thread_id
         return scope
 
@@ -368,14 +370,14 @@ class Paths:
         """
         root = self.thread_dir(sandbox_data_thread_id(thread_id), user_id=user_id)
         if isinstance(thread_id, SkillSandboxScope):
-            return root / "subagent_skills_views" / thread_id[1:]
+            return root / "subagent_skills_views" / thread_id
         return root / "skills_view"
 
     def host_thread_skills_view_dir(self, thread_id: str, *, user_id: str) -> str:
         """Host path for a thread-scoped skill projection."""
         root = self.host_thread_dir(sandbox_data_thread_id(thread_id), user_id=user_id)
         if isinstance(thread_id, SkillSandboxScope):
-            return _join_host_path(root, "subagent_skills_views", thread_id[1:])
+            return _join_host_path(root, "subagent_skills_views", thread_id)
         return _join_host_path(root, "skills_view")
 
     def thread_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
