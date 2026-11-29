@@ -6,8 +6,10 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
 import shlex
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -22,6 +24,7 @@ import requests
 import urllib3
 from blockbuster import BlockBuster
 from kubernetes.client.rest import ApiException
+from support.shell import find_script_bash
 
 
 def test_presence_checks_pod_without_requiring_service_or_access_url(monkeypatch, provisioner_module):
@@ -1745,6 +1748,32 @@ async def test_readme_api_requests_authenticate(monkeypatch: pytest.MonkeyPatch,
             response = await client.request(method, path, headers=sent, content=body)
             # Past the key check, and a request body the endpoint accepts.
             assert response.status_code not in {401, 422}, (method, path, response.text)
+
+
+@pytest.mark.skipif(find_script_bash() is None, reason="bash is required to run the README snippet")
+@pytest.mark.parametrize(
+    ("provisioner_key", "gateway_key", "expected"),
+    [("", "", "provisioner key is empty"), ("readme-key", "", "keys differ"), ("readme-key", "other-key", "keys differ"), ("readme-key", "readme-key", "keys match")],
+    ids=["provisioner-empty", "gateway-empty", "mismatch", "match"],
+)
+def test_readme_key_comparison_does_not_print_the_keys(provisioner_key: str, gateway_key: str, expected: str) -> None:
+    """Operators paste 401 diagnostics into issues, so the README's check reports only whether the keys match."""
+    section = PROVISIONER_README.read_text(encoding="utf-8").split("### Issue: `401 Unauthorized` from `/api/*`", 1)[1]
+    block = section.split("```bash\n", 1)[1].split("```", 1)[0]
+    # `docker exec <container> printenv PROVISIONER_API_KEY` answers with that container's key.
+    stub = 'docker() { case "$2" in deer-flow-provisioner) printf %s "$PROVISIONER_SIDE" ;; deer-flow-gateway) printf %s "$GATEWAY_SIDE" ;; esac; }\n'
+    result = subprocess.run(
+        [find_script_bash(), "-c", stub + block],
+        env={"PATH": os.environ["PATH"], "PROVISIONER_SIDE": provisioner_key, "GATEWAY_SIDE": gateway_key},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+
+    assert result.stdout.strip() == expected
+    for key in filter(None, (provisioner_key, gateway_key)):
+        assert key not in result.stdout + result.stderr
 
 
 @pytest.mark.asyncio

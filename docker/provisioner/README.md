@@ -415,10 +415,14 @@ The provisioner logs `provisioner auth rejected` for each such request.
 - Recreate the containers with `make docker-stop` and `make docker-start`.
   `scripts/docker.sh restart` keeps the environment the containers were created
   with
-- Verify that both containers run with the same value:
+- Verify that both containers run with the same nonempty value. This compares
+  the keys without printing them:
   ```bash
-  docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY
-  docker exec deer-flow-gateway printenv PROVISIONER_API_KEY
+  provisioner_key=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
+  gateway_key=$(docker exec deer-flow-gateway printenv PROVISIONER_API_KEY)
+  if [ -z "$provisioner_key" ]; then echo "provisioner key is empty"
+  elif [ "$provisioner_key" != "$gateway_key" ]; then echo "keys differ"
+  else echo "keys match"; fi
   ```
 
 ### Issue: "Kubeconfig not found"

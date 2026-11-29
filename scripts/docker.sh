@@ -155,30 +155,102 @@ ensure_env_files() {
 # `environment:` entries (defaulting to nginx and to empty) outrank the same keys
 # loaded through env_file and would replace the operator's values. An empty
 # PROVISIONER_API_KEY makes the provisioner reject every /api/* request.
+#
+# Compose parses .env itself: a stub project rendered with --env-file reports
+# each value, so `export KEY=value`, `KEY = value`, quotes and inline comments
+# resolve as they do for env_file and for a direct `--env-file .env` run.
+# Passing --env-file to the real command instead would change every other
+# ${VAR} in the dev compose files as well.
 load_proxy_env_from_dotenv() {
     local env_file="$PROJECT_ROOT/.env"
     local var
-    local line
-    local value
+    local stub
+    local rendered
+    local wanted=()
 
     if [ ! -f "$env_file" ]; then
         return
     fi
 
     for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY; do
-        if [ -z "${!var+x}" ]; then
-            line="$(grep -E "^[[:space:]]*${var}=" "$env_file" | tail -n 1 || true)"
-            if [ -n "$line" ]; then
-                value="${line#*=}"
-                value="${value%$'\r'}"
-                value="${value%\"}"
-                value="${value#\"}"
-                value="${value%\'}"
-                value="${value#\'}"
-                export "${var}=${value}"
-            fi
+        # A dotenv entry spells out its key, so a file that never names the key
+        # cannot set it, and the common case needs no Compose call.
+        if [ -z "${!var+x}" ] && grep -qF -- "$var" "$env_file"; then
+            wanted+=("$var")
         fi
     done
+    if [ "${#wanted[@]}" -eq 0 ]; then
+        return
+    fi
+
+    stub=$'services:\n  probe:\n    image: scratch\n    environment:\n'
+    for var in "${wanted[@]}"; do
+        stub+="      DOTENV_${var}: \${${var}-}"$'\n'
+    done
+    if ! rendered="$(printf '%s' "$stub" | "${COMPOSE_BIN[@]}" --env-file "$env_file" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
+        echo -e "${YELLOW}✗ docker compose could not read $env_file:${NC}" >&2
+        printf '%s\n' "$rendered" >&2
+        exit 1
+    fi
+
+    # An empty value stays unexported: the entries these keys feed use `:-` and
+    # `:+`, which treat empty as unset.
+    for var in "${wanted[@]}"; do
+        if _compose_probe_field "$rendered" "DOTENV_${var}" && [ -n "$_DOTENV_FIELD" ]; then
+            if ! _decode_compose_json_string "$_DOTENV_FIELD"; then
+                echo -e "${YELLOW}✗ ${var} in $env_file contains a control character. Export it in the shell instead.${NC}" >&2
+                exit 1
+            fi
+            export "${var}=${_DOTENV_VALUE}"
+        fi
+    done
+}
+
+# Set _DOTENV_FIELD to the raw JSON string that the stub rendered for one
+# environment entry. `config --format json` prints one entry per line.
+_compose_probe_field() {
+    local rendered="$1"
+    local name="$2"
+    local line
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            "\"$name\": \""*)
+                line="${line#"\"$name\": \""}"
+                line="${line%,}"
+                _DOTENV_FIELD="${line%\"}"
+                return 0
+                ;;
+        esac
+    done <<EOF
+$rendered
+EOF
+    return 1
+}
+
+# Set _DOTENV_VALUE to the decoded JSON string. Go escapes `"`, `\` and the
+# HTML characters `&`, `<`, `>`; any other escape stands for a control
+# character, which no key, proxy or address here holds, so it fails.
+_decode_compose_json_string() {
+    local rest="$1"
+
+    _DOTENV_VALUE=""
+    while [[ "$rest" == *\\* ]]; do
+        _DOTENV_VALUE+="${rest%%\\*}"
+        rest="${rest#*\\}"
+        case "$rest" in
+            \"*) _DOTENV_VALUE+='"' ;;
+            \\*) _DOTENV_VALUE+='\' ;;
+            u0026*) _DOTENV_VALUE+='&'; rest="${rest:4}" ;;
+            u003c*) _DOTENV_VALUE+='<'; rest="${rest:4}" ;;
+            u003e*) _DOTENV_VALUE+='>'; rest="${rest:4}" ;;
+            *) return 1 ;;
+        esac
+        rest="${rest:1}"
+    done
+    _DOTENV_VALUE+="$rest"
 }
 
 detect_sandbox_mode() {

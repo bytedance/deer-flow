@@ -27,6 +27,15 @@ BASH_EXECUTABLE = find_script_bash()
 LOCAL_SANDBOX_CONFIG = "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
 
 
+def _launcher_env(shell_var: str, shell_value: str | None) -> dict[str, str]:
+    """The developer's shell without launcher state, and with ``shell_var`` exported only as given."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("DEER_FLOW_", "COMPOSE_", "AUTH_"))}
+    env.pop(shell_var, None)
+    if shell_value is not None:
+        env[shell_var] = shell_value
+    return env
+
+
 def _render_services_through_docker_start(
     tmp_path: Path,
     env_file: str,
@@ -44,16 +53,17 @@ def _render_services_through_docker_start(
     (tmp_path / "config.yaml").write_text(config_yaml, encoding="utf-8")
     (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
     rendered = tmp_path / "rendered.json"
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("DEER_FLOW_", "COMPOSE_", "AUTH_"))}
-    env.pop(shell_var, None)
-    if shell_value is not None:
-        env[shell_var] = shell_value
+    env = _launcher_env(shell_var, shell_value)
     script = f"""
 source '{REPO_ROOT / "scripts" / "docker.sh"}'
 PROJECT_ROOT='{tmp_path}'
 DOCKER_DIR='{docker_dir}'
 require_compose_version() {{ :; }}
 docker() {{
+    case " $* " in
+        *" up "*) ;;
+        *) command '{DOCKER}' "$@"; return ;;
+    esac
     local args=()
     for arg in "$@"; do
         [ "$arg" = up ] && break
@@ -273,20 +283,39 @@ SHELL_PROVISIONER_KEY = "provisioner-key-from-shell"
         (f"PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", None, DOTENV_PROVISIONER_KEY),
         (f"PROVISIONER_API_KEY='{DOTENV_PROVISIONER_KEY}'\r\n", None, DOTENV_PROVISIONER_KEY),
         (f"PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", SHELL_PROVISIONER_KEY, SHELL_PROVISIONER_KEY),
+        (f"export PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", None, DOTENV_PROVISIONER_KEY),
+        (f"PROVISIONER_API_KEY = {DOTENV_PROVISIONER_KEY}\n", None, DOTENV_PROVISIONER_KEY),
+        (f"PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY} # shared with the gateway\n", None, DOTENV_PROVISIONER_KEY),
+        ("PROVISIONER_API_KEY='a&b<c>\"d\\e'\n", None, 'a&b<c>"d\\e'),
+        (f"# PROVISIONER_API_KEY={DOTENV_PROVISIONER_KEY}\n", None, ""),
     ],
-    ids=["unset", "dotenv", "quoted-crlf", "shell-export-wins"],
+    ids=["unset", "dotenv", "quoted-crlf", "shell-export-wins", "export-prefix", "spaced-equals", "inline-comment", "special-characters", "commented-out"],
 )
 def test_make_docker_start_hands_the_dotenv_provisioner_key_to_both_sides(tmp_path, env_file: str, shell_value: str | None, expected: str):
     """The provisioner rejects every /api/* request while its key is empty, and the Gateway must send the same key.
 
     Both services declare ``PROVISIONER_API_KEY=${PROVISIONER_API_KEY:-}``, which outranks the key their
-    ``env_file`` loads, so the launcher has to hand the checkout .env key to interpolation.
+    ``env_file`` loads, so the launcher has to hand the checkout .env key to interpolation. It must read
+    the file the way Compose does, so the documented direct ``--env-file .env`` command agrees with it.
     """
     services = _render_services_through_docker_start(tmp_path, env_file, shell_value, shell_var="PROVISIONER_API_KEY", config_yaml=PROVISIONER_MODE_CONFIG)
 
     assert "provisioner" in services, "provisioner mode starts the provisioner profile"
     assert services["provisioner"]["environment"]["PROVISIONER_API_KEY"] == expected
     assert services["gateway"]["environment"]["PROVISIONER_API_KEY"] == expected
+
+    direct = subprocess.run(
+        [DOCKER, "compose", "-p", "deer-flow-dev", "-f", "docker/docker-compose-dev.yaml", "--env-file", ".env", "--profile", "provisioner", "config", "--format", "json"],
+        cwd=tmp_path,
+        env={**_launcher_env("PROVISIONER_API_KEY", shell_value), "DEER_FLOW_ROOT": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    direct_services = json.loads(direct.stdout)["services"]
+    assert direct_services["provisioner"]["environment"]["PROVISIONER_API_KEY"] == expected
+    assert direct_services["gateway"]["environment"]["PROVISIONER_API_KEY"] == expected
 
 
 # --- test_compose_default_workers ---
