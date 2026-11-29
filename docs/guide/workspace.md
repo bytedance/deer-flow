@@ -45,6 +45,9 @@ to latest messages** button. Type `>` for new chat, settings and keyboard comman
 Title search is built in. Enable message search with the packaged
 [workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
 Its first search backfills existing history and shows progress while indexing.
+After upgrading the workspace search extension, each user's first message search
+rebuilds any PostgreSQL thread indexes created before concurrent refreshes were
+serialized. This clears duplicate hits even for conversations that have not changed.
 
 ## Chat Archive
 
