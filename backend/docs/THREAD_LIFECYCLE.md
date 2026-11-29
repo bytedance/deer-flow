@@ -43,10 +43,13 @@ copied only while their "@label" text is still in the replacement text: the
 composer sends each selection as metadata and shows it as that text, so the edit
 box shows the selection as text and deleting the text drops it. The "@" must
 start a mention under the composer's picker rule, so "@label" inside an email
-address or URL does not keep a selection. As when the composer restores labels,
-the longest label is matched first and each "@label" keeps one selection, so
-"@Alice Chen" does not also keep a selection labeled "Alice". Other metadata is
-not copied.
+address or URL does not keep a selection, and "@label" followed by a letter,
+mark, number, "_" or "-" is a longer word. As when the composer restores labels,
+the longest label is matched first, so "@Alice Chen" does not also keep a
+selection labeled "Alice". Selections that share a label, such as two members
+shown as "Release / Alice", cannot be told apart in plain text: they are kept
+only while the edited text still has every "@label" the source text had, and are
+all dropped otherwise. Other metadata is not copied.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation

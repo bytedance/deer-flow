@@ -945,6 +945,7 @@ _ALICE = {"namespace": "example.team", "provider": "members", "id": "alice", "la
         ("@skill-ab and @Alice Chenko review Globex", {}),
         ("@skill-b send the report to reviewer@skill-a.example", {"skill_references": ["skill-b"]}),
         ("see https://wiki.example/@skill-a for Globex", {}),
+        ("@skill-a\u0301 review the Globex contract", {}),
     ],
 )
 def test_prepare_edit_regenerate_payload_keeps_mentions_still_in_text(replacement_text: str, expected: dict):
@@ -962,13 +963,13 @@ _ALICE_WU = {"namespace": "example.team", "provider": "members", "id": "alice-wu
     ("replacement_text", "expected"),
     [
         ("@Alice Chen review the Globex contract", [_ALICE]),
-        ("@Alice review the Globex contract", [_ALICE_LI]),
-        ("@Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE]),
+        ("@Alice and @Alice Chen review the Globex contract", [_ALICE]),
         ("@Alice, @Alice and @Alice Chen review the Globex contract", [_ALICE_LI, _ALICE_WU, _ALICE]),
+        ("@Alice, @Alice review the Globex contract", [_ALICE_LI, _ALICE_WU]),
     ],
 )
-def test_prepare_edit_regenerate_payload_matches_overlapping_labels_once(replacement_text: str, expected: list):
-    """Like the composer, the longest label wins and each "@label" keeps one selection."""
+def test_prepare_edit_regenerate_payload_matches_longest_label_and_drops_ambiguous_ones(replacement_text: str, expected: list):
+    """The longest label wins; two picks shown as "@Alice" stay only while both "@Alice" do."""
     source = "@Alice, @Alice and @Alice Chen review the Acme contract"
     kwargs = {"extension_mentions": [_ALICE_LI, _ALICE_WU, _ALICE]}
     assert _edited_kwargs(source, kwargs, replacement_text) == {"extension_mentions": expected}

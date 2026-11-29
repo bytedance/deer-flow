@@ -15,7 +15,9 @@ import asyncio
 import hashlib
 import logging
 import re
+import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -655,12 +657,48 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-def _edited_mention_metadata(source_kwargs: dict[str, Any], replacement_text: str) -> dict[str, Any]:
+# The composer's mention picker opens on an "@" at the start of the text or after
+# one of these characters (mentions/query.ts), so an "@" inside an email
+# address or URL is not a mention.
+_MENTION_AT = re.compile(r"(?<![^\s（(，,。:：])@")
+
+
+def _continues_label(char: str) -> bool:
+    # The composer's right boundary: a letter, mark, number, "_" or "-".
+    return char in "_-" or unicodedata.category(char)[0] in "LMN"
+
+
+def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+    """Count the "@label" spans in text, matching the longest label first.
+
+    Like restoreReferenceLabels in the composer, each span counts once, so
+    "@Alice Chen" is not also a mention of "Alice".
+    """
+    found: Counter[str] = Counter()
+    position = 0
+    for match in _MENTION_AT.finditer(text):
+        if match.start() < position:
+            continue
+        for label in labels:
+            end = match.end() + len(label)
+            if text.startswith(label, match.end()) and (end == len(text) or not _continues_label(text[end])):
+                found[label] += 1
+                position = end
+                break
+    return found
+
+
+def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
     The composer sends each @ selection as metadata and replaces its token
     with readable "@label" text, which is what the edit box shows. Deleting
     that text is how a user drops the selection.
+
+    Selections that share a label, such as two members both shown as
+    "Release / Alice", cannot be told apart in plain text. They are kept only
+    while the edited text still has every "@label" the source text had;
+    otherwise all of them are dropped rather than guessing which one stays.
     """
     skills = source_kwargs.get("skill_references")
     mentions = source_kwargs.get("extension_mentions")
@@ -668,22 +706,13 @@ def _edited_mention_metadata(source_kwargs: dict[str, Any], replacement_text: st
     selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
     if not selections:
         return {}
-    # Like restoreReferenceLabels in the composer: try the longest label first
-    # and give each "@label" span to one selection, so "@Alice Chen" does not
-    # also keep "@Alice". The left boundary is the mention picker's
-    # (mentions/query.ts): an "@" inside an email address or URL is not a mention.
-    labels = sorted({label for _, label, _ in selections}, key=len, reverse=True)
-    pattern = re.compile(rf"(?<![^\s（(，,。:：])@(?:{'|'.join(map(re.escape, labels))})(?![\w-])")
-    remaining = list(enumerate(selections))
-    kept_indexes: set[int] = set()
-    for match in pattern.finditer(replacement_text):
-        label = match.group()[1:]
-        position = next((n for n, (_, (_, candidate, _)) in enumerate(remaining) if candidate == label), None)
-        if position is not None:
-            kept_indexes.add(remaining.pop(position)[0])
+    shared = Counter(label for _, label, _ in selections)
+    labels = sorted(shared, key=len, reverse=True)
+    before = _mentioned_labels(source_text, labels)
+    after = _mentioned_labels(replacement_text, labels)
     kept: dict[str, Any] = {}
-    for index, (key, _, value) in enumerate(selections):
-        if index in kept_indexes:
+    for key, label, value in selections:
+        if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
             kept.setdefault(key, []).append(deepcopy(value))
     return kept
 
@@ -694,7 +723,7 @@ def _clean_human_message_for_edit(message: Any, *, replacement_id: str, replacem
     for key in ("files", "referenced_message_contexts"):
         if key in source_kwargs:
             additional_kwargs[key] = deepcopy(source_kwargs[key])
-    additional_kwargs.update(_edited_mention_metadata(source_kwargs, replacement_text))
+    additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), replacement_text))
 
     clean_message: dict[str, Any] = {
         "type": "human",
