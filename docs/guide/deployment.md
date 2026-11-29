@@ -258,7 +258,19 @@ DeerFlow still uses `Forwarded` / `X-Forwarded-*` headers to recover the browser
 
 > Cancelling a model recovery probe, including while it is queued or waiting to retry, lets the next call check whether the provider has recovered. Cancellation does not count as a provider failure or release another call's active recovery probe.
 >
-> Model retries honor valid provider hints up to 24 hours, including waits longer than the local backoff cap. LLM error handling accepts numeric and HTTP-date `Retry-After` hints. Claude and Codex prefer a valid `retry-after-ms` hint in milliseconds, then check `Retry-After` for seconds (including fractional values) or an HTTP date. Past HTTP-date hints allow immediate retry. When no valid hint fits the 24-hour limit, retries use local backoff.
+> Model retries honor valid provider hints up to 24 hours, including waits
+> longer than the local backoff cap. Past HTTP dates allow immediate retry.
+>
+> In their own retry loops, the Claude and Codex adapters prefer a valid
+> `retry-after-ms` hint in milliseconds and check `Retry-After` if that hint is
+> missing or unusable. `Retry-After` accepts seconds (including fractional
+> values) or an HTTP date. The adapters use local backoff if neither header
+> supplies a usable delay.
+>
+> With `request_admission` enabled, LLM error handling manages retries and uses
+> the first nonempty header in the same order. If the selected hint is
+> unusable, the middleware uses local backoff even when the lower-priority
+> header contains a valid delay.
 >
 > With lease heartbeat enabled, a transient RunStore renewal error is retried only until the last confirmed lease expires; the stale worker then cancels local execution and suppresses checkpoint, completion-hook, delivery-receipt, and thread-status finalization. A remote tool side effect already in flight may still be outside local cancellation.
 >
