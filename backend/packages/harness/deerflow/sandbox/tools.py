@@ -66,6 +66,7 @@ from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
@@ -2198,6 +2199,43 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     return sandbox_thread_id(thread_id, runtime.context or {})
 
 
+def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
+    view = (runtime.context or {}).get(DEFERRED_SKILL_VIEW_KEY)
+    if not isinstance(view, DeferredSkillView):
+        return None
+    if view.scope != _resolve_runtime_thread_id(runtime) or view.user_id != resolve_runtime_user_id(runtime) or view.owner_id != sandbox_lease_owner(runtime.context):
+        raise SandboxRuntimeError("The isolated sandbox scope does not match the execution")
+    return view
+
+
+def _initialize_skill_sandbox(runtime: Runtime, view: DeferredSkillView) -> Sandbox:
+    view.prepare()
+    provider = get_sandbox_provider()
+    sandbox_id = get_sandbox_lease_manager(provider).acquire(view.owner_id, view.scope, user_id=view.user_id)
+    sandbox = provider.get(sandbox_id)
+    if sandbox is None:
+        _rollback_failed_sandbox_lookup(provider, sandbox_id, view.owner_id)
+        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
+    runtime.context["sandbox_id"] = sandbox_id
+    view.sync(provider, sandbox)
+    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+    return sandbox
+
+
+async def _initialize_skill_sandbox_async(runtime: Runtime, view: DeferredSkillView) -> Sandbox:
+    await run_sync_lifecycle_operation(view.prepare)
+    provider = get_sandbox_provider()
+    sandbox_id = await get_sandbox_lease_manager(provider).acquire_async(view.owner_id, view.scope, user_id=view.user_id)
+    sandbox = provider.get(sandbox_id)
+    if sandbox is None:
+        await _rollback_failed_sandbox_lookup_async(provider, sandbox_id, view.owner_id)
+        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
+    runtime.context["sandbox_id"] = sandbox_id
+    await run_sync_lifecycle_operation(view.sync, provider, sandbox)
+    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+    return sandbox
+
+
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     """Ensure sandbox is initialized, acquiring lazily if needed.
 
@@ -2230,6 +2268,10 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             context=runtime.context or {},
             app_config=safe_app_config(),
         )
+
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return _initialize_skill_sandbox(runtime, view)
 
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
@@ -2333,6 +2375,10 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             context=runtime.context or {},
             app_config=await safe_app_config_async(),
         )
+
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return await _initialize_skill_sandbox_async(runtime, view)
 
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.

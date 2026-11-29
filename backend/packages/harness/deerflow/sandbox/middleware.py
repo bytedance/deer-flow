@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, NotRequired, override
 
 from langchain.agents import AgentState
@@ -36,6 +37,7 @@ from deerflow.sandbox.lease import (
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
@@ -110,6 +112,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if not self._isolate_skill_files:
             if isinstance(context, dict):
                 context.pop(SKILL_SANDBOX_SCOPE_KEY, None)
+                context.pop(DEFERRED_SKILL_VIEW_KEY, None)
             return thread_id
         if not isinstance(context, dict) or not thread_id:
             raise SandboxRuntimeError("An isolated sandbox skill view requires a thread ID")
@@ -117,6 +120,19 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         scope = SkillSandboxScope(thread_id, self._available_skills)
         context[SKILL_SANDBOX_SCOPE_KEY] = scope
         return scope
+
+    def _defer_isolated_view(self, state: SandboxMiddlewareState, runtime: Runtime, scope: SkillSandboxScope) -> dict | None:
+        user_id = resolve_runtime_user_id(runtime)
+        owner_id = ensure_sandbox_lease_owner(runtime.context)
+        if owner_id is None:
+            raise SandboxRuntimeError("An isolated sandbox skill view requires an execution owner")
+        runtime.context[DEFERRED_SKILL_VIEW_KEY] = DeferredSkillView(scope, user_id, owner_id, partial(self._prepare_agent_skill_projection, scope, user_id=user_id))
+        # A child may start with the parent's checkpointed sandbox. Drop that
+        # reference before the model or any middleware can use it.
+        runtime.context.pop("sandbox_id", None)
+        if state.get("sandbox") is not None:
+            return {"sandbox": Overwrite(None)}
+        return None
 
     def _prepare_agent_skill_projection(
         self,
@@ -287,6 +303,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return super().before_agent(state, runtime)
+        if isinstance(thread_id, SkillSandboxScope) and self._lazy_init:
+            return self._defer_isolated_view(state, runtime, thread_id)
         if not self._isolate_skill_files:
             self._apply_network_policy_response(state, runtime)
         user_id = resolve_runtime_user_id(runtime)
@@ -408,6 +426,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return await super().abefore_agent(state, runtime)
+        if isinstance(thread_id, SkillSandboxScope) and self._lazy_init:
+            return self._defer_isolated_view(state, runtime, thread_id)
         if not self._isolate_skill_files:
             await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
         user_id = resolve_runtime_user_id(runtime)
@@ -491,7 +511,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         # This deliberately starts but does not await acquisition. The model's
         # first response then overlaps Docker startup; the first sandbox tool
         # claims the same task through ensure_sandbox_initialized_async().
-        if self._lazy_init and state.get("sandbox") is None:
+        if self._lazy_init and not self._isolate_skill_files and state.get("sandbox") is None:
             start_sandbox_prewarm(state, runtime)
         return await super().abefore_model(state, runtime)
 

@@ -64,10 +64,8 @@ Windows. The portable string assertions do not replace it.
 - **Downloads are bounded while reading.** Use `sandbox/download.py`; the smaller
   of the caller limit and the provider limit applies. A size check after the read
   is too late.
-- **Agent skill policy.** A restricted lead keeps its own skill projection.
-  Restricted subagents use a separate sandbox scope keyed by the effective
-  skill allowlist. Map its user data to the original thread and keep its
-  skill mount separate across tool calls, shell commands, and warm reuse.
+- **Skill isolation.** Mount restricted subagents' skills on first use.
+  Keep their mounts separate and map user data to the original thread.
 
 ## Tools
 
