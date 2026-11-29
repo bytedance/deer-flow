@@ -272,9 +272,9 @@ class SubagentBatchRepository:
                 return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
 
             session.add_all(rows)
+            # Both dependency edges and receipt counts need the item rows in the database.
+            await session.flush()
             if dependencies:
-                # Flush item IDs before inserting edges with foreign keys to them.
-                await session.flush()
                 identities = {row.item_key: row.id for row in rows}
                 session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
                 await session.flush()
