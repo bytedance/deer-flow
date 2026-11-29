@@ -467,9 +467,9 @@ export function ArtifactFileDetail({
       <ArtifactHeader className="shrink-0 flex-wrap gap-x-2 gap-y-1 px-2 @lg/artifact:grid @lg/artifact:grid-cols-[minmax(0,1fr)_auto_auto]">
         <div className="flex min-w-0 basis-full items-center gap-1">
           <FileTypeIcon filename={filepath} compact />
-          <ArtifactTitle className="min-w-0" title={filename}>
+          <ArtifactTitle className="min-w-0">
             {isWriteFile ? (
-              <div className="truncate px-2">{filename}</div>
+              <div className="px-2 wrap-anywhere">{filename}</div>
             ) : (
               <Select
                 value={filepath}
@@ -482,7 +482,10 @@ export function ArtifactFileDetail({
                   }
                 }}
               >
-                <SelectTrigger className="max-w-full border-none bg-transparent! shadow-none select-none focus:outline-0 active:outline-0 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate">
+                <SelectTrigger
+                  title={filename}
+                  className="max-w-full border-none bg-transparent! shadow-none select-none focus:outline-0 active:outline-0 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate"
+                >
                   <SelectValue placeholder="Select a file" />
                 </SelectTrigger>
                 <SelectContent className="select-none">

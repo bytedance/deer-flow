@@ -2,7 +2,9 @@ import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
 
-const ARTIFACT_PATH = "/artifact-fixtures/report.html";
+const DRAFT_NAME =
+  "InternationalTechnologyResearchAndIndustryDevelopmentsWeeklyReport.html";
+const ARTIFACT_PATH = `/artifact-fixtures/${DRAFT_NAME}`;
 const THREAD_ID = "00000000-0000-0000-0000-000000003125";
 const REPORT_NAME =
   "AI新闻简报_2026-09-24至27日_全球人工智能行业动态与研究进展精选.md";
@@ -118,6 +120,25 @@ test.describe("Artifacts panel resize", () => {
       .toBeGreaterThan(widthBefore + 100);
   });
 
+  test("the full draft filename wraps in a narrow panel", async ({ page }) => {
+    // The mobile sheet leaves about 280px for the artifact card at this width.
+    await page.setViewportSize({ width: 320, height: 800 });
+    await openArtifact(page);
+    const panel = page.getByRole("dialog", { name: "Artifacts" });
+    const filename = panel.getByText(DRAFT_NAME, { exact: true });
+    const lines = await filename.evaluate((element) => {
+      const text = document.createRange();
+      text.selectNodeContents(element);
+      const lineTops = Array.from(text.getClientRects(), (rect) => rect.top);
+      return new Set(lineTops).size;
+    });
+    expect(lines).toBeGreaterThan(1);
+    await expectFilenameClearOfControls(panel, filename);
+    expect(
+      await filename.evaluate((el) => el.scrollHeight - el.clientHeight),
+    ).toBeLessThanOrEqual(1);
+  });
+
   test("drag-collapse closes the panel and it can be reopened", async ({
     page,
   }) => {
@@ -149,14 +170,14 @@ test.describe("Artifacts panel resize", () => {
 
     const artifactsPanel = page.locator("#artifacts");
     const handle = page.locator('[data-slot="resizable-handle"]');
-    await expect(artifactsPanel.getByText("report.html")).toBeVisible();
+    await expect(artifactsPanel.getByText(DRAFT_NAME)).toBeVisible();
 
     // Cross the collapse threshold, then reverse the same drag before the
     // pointer is released. The final non-zero layout should remain open.
     await dragPanel(handle, 500, -500);
 
     await expect(artifactsPanel).toHaveAttribute("aria-hidden", "false");
-    await expect(artifactsPanel.getByText("report.html")).toBeVisible();
+    await expect(artifactsPanel.getByText(DRAFT_NAME)).toBeVisible();
     await expect(handle).not.toHaveAttribute("data-separator", "disabled");
   });
 
@@ -249,10 +270,10 @@ test.describe("Artifacts panel resize", () => {
   });
 });
 
-async function expectFilenameClearOfControls(panel: Locator) {
-  const filename = panel.getByRole("combobox");
-  await expect(filename).toHaveText(REPORT_NAME);
-
+async function expectFilenameClearOfControls(
+  panel: Locator,
+  filename: Locator,
+) {
   const controls = panel.getByRole("radio").or(panel.getByRole("button"));
   await expect
     .poll(async () => {
@@ -313,6 +334,8 @@ for (const resize of ["divider", "browser"] as const) {
       .click();
     const heading = panel.getByRole("heading", { name: "AI 新闻简报" });
     await expect(heading).toBeVisible();
+    const filename = panel.getByRole("combobox");
+    await expect(filename).toHaveText(REPORT_NAME);
 
     const handle = page.locator('[data-slot="resizable-handle"]');
     await handle.hover();
@@ -325,7 +348,7 @@ for (const resize of ["divider", "browser"] as const) {
     await expect
       .poll(() => panelWidth(panel))
       .toBeLessThan(originalWidth - 100);
-    await expectFilenameClearOfControls(panel);
+    await expectFilenameClearOfControls(panel, filename);
     await panel.getByRole("radio", { name: "View source" }).click();
     await expect(heading).toBeHidden();
     await panel.getByRole("radio", { name: "Preview" }).click();
@@ -339,7 +362,7 @@ for (const resize of ["divider", "browser"] as const) {
     await expect
       .poll(() => panelWidth(panel))
       .toBeGreaterThan(originalWidth - 5);
-    await expectFilenameClearOfControls(panel);
+    await expectFilenameClearOfControls(panel, filename);
     await panel.getByRole("button", { name: "Close", exact: true }).click();
     await expect(panel).toBeHidden();
   });
