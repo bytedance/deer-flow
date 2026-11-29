@@ -18,7 +18,7 @@ from deerflow_extension_api import CompactionEvent, ExtensionData, canonical_has
 from langchain.agents import AgentState
 from langchain.agents.middleware import SummarizationMiddleware
 from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
-from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, get_buffer_string
+from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
 from langchain_core.runnables import RunnableBinding
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
@@ -882,7 +882,16 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if len(messages) == 1:
             return cutoff_index
         candidate = min(left, len(messages) - 1)
-        return max(self._find_safe_cutoff_point(messages, candidate), start)
+        safe = self._find_safe_cutoff_point(messages, candidate)
+        if safe < candidate and self._partial_token_counter(messages[safe:]) > target:
+            # Moving back to the AI message that issued a parallel tool batch keeps
+            # the whole batch, which can exceed the budget again. Cut after the batch.
+            after_batch = candidate
+            while after_batch < len(messages) and isinstance(messages[after_batch], ToolMessage):
+                after_batch += 1
+            if after_batch < len(messages):
+                safe = after_batch
+        return max(safe, start)
 
     def _prepare_compaction(
         self,

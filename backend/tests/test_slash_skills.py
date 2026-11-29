@@ -561,6 +561,37 @@ def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, 
     assert all(message.id != "old-ai" for message in follow_up)
 
 
+def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
+    # The budget search lands inside a parallel tool batch. The safe-cutoff helper
+    # moves back to the AI message that issued the batch, which keeps the whole
+    # batch and still exceeds the budget. The cutoff must move past the batch.
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    summarization = DeerFlowSummarizationMiddleware(
+        model=MagicMock(),
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    messages = [
+        HumanMessage(content="earlier question", id="old-user"),
+        AIMessage(content="", id="batch-ai", tool_calls=[{"name": "echo", "args": {}, "id": "a"}, {"name": "echo", "args": {}, "id": "b"}]),
+        ToolMessage(content="a" * 20_000, tool_call_id="a", id="tool-a"),
+        ToolMessage(content="b" * 9_000, tool_call_id="b", id="tool-b"),
+        HumanMessage(content="q" * 100, id="current-user"),
+    ]
+
+    # Budget 32,000 - 3,000 replayed = 29,000. From the AI message the tail is 29,100.
+    cutoff = summarization._reserve_cutoff_for_replay(messages, 0, 3_000)
+
+    assert cutoff == 4
+    assert summarization._partial_token_counter(messages[cutoff:]) <= 29_000
+
+
 def test_skill_activation_survives_an_empty_response_retry_in_real_agent_graph(monkeypatch, tmp_path):
     # An empty response is not an exception inside this wrap: the handler returns,
     # and LLMErrorHandling raises only after it, outside. The retry must still
