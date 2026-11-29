@@ -5,12 +5,16 @@ the lead agent's first web-search query with the human references associated
 with the same dataset backstory. It reports semantic and lexical similarity.
 Human baselines and retrieval effectiveness are outside this evaluation.
 
-Datasets are caller-supplied and are not distributed with the benchmark. Supply
-`--dataset`, its `--dataset-sha256`, and an immutable `--dataset-revision`; the
-runner verifies the CSV hash and records the revision in run provenance. The
-benchmark README documents the pinned UQV100 source, license metadata and
-reproducible five-reference derivation. Keep source files and derived CSVs
-outside the repository; offline tests use synthetic fixtures only.
+Datasets are caller-supplied and are not distributed with the benchmark. The
+caller downloads the UQV100 query-variations TSV (Figshare article 3180694,
+version 4) and passes it to `prepare.py` with `--input`. `prepare.py` refuses
+any file whose SHA-256 differs from the pinned value before parsing it, then
+derives the five-reference CSV. The runner uses the newest prepared CSV, or the
+one given with `--dataset`. It reads that CSV once, scores the cases from those
+bytes and records their SHA-256 as `dataset_sha256` in run provenance. Compare
+only runs with the same `dataset_sha256`. The benchmark README documents the
+license metadata and the derivation. Keep source files and derived CSVs outside
+the repository; offline tests use synthetic fixtures only.
 
 Capture resumes preparatory tool batches on a fresh thread and stops before
 executing the first batch containing `web_search`. Subagents are disabled so

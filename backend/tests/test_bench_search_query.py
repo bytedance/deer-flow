@@ -325,7 +325,8 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
 
 def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
     dataset = tmp_path / "synthetic.csv"
-    dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
+    scored = b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n"
+    dataset.write_bytes(scored)
     config = tmp_path / "candidate.yaml"
     config.write_bytes(b"models: []\n")
     monkeypatch.setattr(run, "RUNS_DIR", tmp_path / "runs")
@@ -348,6 +349,8 @@ def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
     @contextmanager
     def fake_local_gateway(config_path, home):
         hosted.append((config_path, home))
+        # A prepare.py rerun replaces the dated CSV while the Gateway starts.
+        dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,other|references\n")
         with httpx.Client(base_url="http://gateway.local/api/", transport=httpx.MockTransport(transport)) as client:
             yield client
 
@@ -358,6 +361,10 @@ def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
     provenance = json.loads((output / "summary.json").read_text())["provenance"]
     assert provenance["gateway"] == "in_process"
     assert provenance["runtime_artifacts"] == {"config": {"sha256": hashlib.sha256(b"models: []\n").hexdigest()}}
+    # The hash and the scored references both come from the snapshot read before startup.
+    assert provenance["dataset_sha256"] == hashlib.sha256(scored).hexdigest()
+    with (output / "results.csv").open(encoding="utf-8", newline="") as file:
+        assert [row["reference_count"] for row in csv.DictReader(file)] == ["1"]
 
 
 def test_runs_are_grouped_by_day_beside_the_dataset(tmp_path):
@@ -394,13 +401,41 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
     monkeypatch.setattr("fastapi.testclient.TestClient", FakeTestClient)
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     config = tmp_path / "config.yaml"
-    config.write_text("x")
-    with gateway.local_gateway(config, tmp_path / "home"):
+    config.write_text("models: []\n")
+    home = tmp_path / "home"
+    with gateway.local_gateway(config, home):
         pass
     assert seen["base_url"] == "http://gateway.local/api/"
-    assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(config.resolve()), "DEER_FLOW_HOME": str((tmp_path / "home").resolve())}
-    assert (tmp_path / "home").is_dir()
+    assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str((home / "config.yaml").resolve()), "DEER_FLOW_HOME": str(home.resolve())}
+    assert home.is_dir()
     assert "DEER_FLOW_AUTH_DISABLED" not in gateway.os.environ
+
+
+def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(tmp_path, monkeypatch):
+    from deerflow.config.app_config import AppConfig
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "models: []\n"
+        "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
+        "database:\n  backend: postgres\n  postgres_url: postgresql://u:p@db/deerflow\n  sqlite_dir: .deer-flow/data\n  echo_sql: true\n"
+        "checkpointer:\n  type: sqlite\n  connection_string: .deer-flow/checkpoints.db\n",
+        encoding="utf-8",
+    )
+    paths = []
+    for name in ("baseline", "candidate"):
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        loaded = AppConfig.from_file(str(gateway.isolated_config(config, home)))
+        assert loaded.database.backend == "sqlite"
+        assert loaded.database.postgres_url == ""
+        assert loaded.database.echo_sql is True
+        assert loaded.checkpointer is None
+        paths.append(loaded.database.sqlite_path)
+    assert paths == [str((tmp_path / name / "home" / "data" / "deerflow.db").resolve()) for name in ("baseline", "candidate")]
+    assert str(tmp_path / ".deer-flow") not in " ".join(paths)
+    assert "postgres_url" in config.read_text(encoding="utf-8")
 
 
 def _uqv_tsv(rows):

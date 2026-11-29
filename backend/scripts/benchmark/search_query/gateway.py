@@ -13,6 +13,28 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import yaml
+
+# Database keys that pick where data is stored; the run replaces them with its own SQLite file.
+_STORAGE_KEYS = ("backend", "sqlite_dir", "postgres_url", "postgres_schema")
+
+
+def isolated_config(config: Path, home: Path) -> Path:
+    """Write a copy of *config* whose storage lives under *home*.
+
+    DEER_FLOW_HOME does not move the database: ``database.sqlite_dir`` resolves
+    against the working directory, so every run would otherwise share the normal
+    Gateway's ``deerflow.db``. The copy points the application database and the
+    checkpointer at ``home/data`` and drops the legacy ``checkpointer`` section,
+    which would take precedence for checkpoints. Other database tuning is kept.
+    """
+    data = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
+    database = {key: value for key, value in (data.get("database") or {}).items() if key not in _STORAGE_KEYS}
+    data["database"] = {**database, "backend": "sqlite", "sqlite_dir": str((home / "data").resolve())}
+    data.pop("checkpointer", None)
+    target = home / "config.yaml"
+    target.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return target
 
 
 @contextmanager
@@ -20,11 +42,13 @@ def local_gateway(config: Path, home: Path) -> Iterator[httpx.Client]:
     """Host the production Gateway app in this process.
 
     Authentication is disabled (local mode, refused in production environments),
-    and the runtime home is fresh so memory and threads from earlier runs cannot
-    leak into this one. The variables are restored when the context exits.
+    and the runtime home and database are fresh so memory, threads and
+    checkpoints from earlier runs or the normal Gateway cannot leak into this
+    one. The variables are restored when the context exits.
     """
     home.mkdir(parents=True, exist_ok=True)
-    env = {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(config.resolve()), "DEER_FLOW_HOME": str(home.resolve())}
+    run_config = isolated_config(config, home)
+    env = {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(run_config.resolve()), "DEER_FLOW_HOME": str(home.resolve())}
     with patch.dict(os.environ, env):
         # Import after the environment is set: the app reads it at import and startup.
         from fastapi.testclient import TestClient

@@ -77,7 +77,7 @@ Each run folder (gitignored) contains:
 - `summary.json`: outcome counts, coverage, scored means and provenance.
 - `configuration.json`: case IDs, decision limit, context and provenance.
 - `runtime-NNNN.json`: per-backstory Gateway run IDs, assembly evidence and checkpoint hashes.
-- `home/`: the isolated runtime home of the in-process Gateway.
+- `home/`: the isolated runtime home of the in-process Gateway. It holds `config.yaml`, a copy of `--config` whose database and checkpoints use `home/data/deerflow.db`, so runs never share the normal Gateway database or each other's state.
 
 Provenance records the git revision, a hash of uncommitted changes, dataset and source hashes, encoder revision and package versions. The run aborts if `config.yaml` or `extensions_config.json` change during evaluation.
 

@@ -66,7 +66,12 @@ def latest_dataset(runs_dir: Path | None = None) -> Path:
 
 
 def load_cases(path: Path) -> list[Case]:
-    reader = csv.DictReader(io.StringIO(path.read_bytes().decode("utf-8-sig"), newline=""))
+    return parse_cases(path.read_bytes())
+
+
+def parse_cases(data: bytes) -> list[Case]:
+    """Parse the prepared CSV from bytes the caller already read, so the same snapshot can be hashed."""
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""))
     if not set(COLUMNS).issubset(reader.fieldnames or []):
         raise ValueError(f"Expected CSV columns {COLUMNS}")
     cases = []
@@ -304,7 +309,11 @@ def main() -> int:
         dataset = latest_dataset()
     elif not dataset.is_file():
         raise FileNotFoundError(f"Dataset not found: {dataset}. Run prepare.py first")
-    cases = load_cases(dataset)[: args.limit]
+    # Read the CSV once: prepare.py can replace it while the Gateway starts, and the
+    # recorded hash must describe the references that were actually scored.
+    dataset_bytes = dataset.read_bytes()
+    dataset_sha256 = hashlib.sha256(dataset_bytes).hexdigest()
+    cases = parse_cases(dataset_bytes)[: args.limit]
     output = args.output_dir or run_directory(datetime.now(), args.name)
     if output.exists():
         parser.error(f"Output directory already exists: {output}. Wait a second or pass another --name")
@@ -319,7 +328,7 @@ def main() -> int:
             "uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
             "gateway": "remote" if args.url else "in_process",
             "dataset_path": str(dataset),
-            "dataset_sha256": hashlib.sha256(dataset.read_bytes()).hexdigest(),
+            "dataset_sha256": dataset_sha256,
             "source_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in [Path(__file__), *sorted((HERE / "metrics").glob("*.py"))]},
             "model_selection": args.model or "gateway default",
             "gateway_revision": gateway_revision,
