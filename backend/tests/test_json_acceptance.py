@@ -127,6 +127,32 @@ def check_file(request, tmp_path):
     return check
 
 
+@pytest.mark.parametrize(
+    ("content", "checked", "holds"),
+    [
+        ('{"a.b":null,"城市":true,"extra":0}'.encode(), True, True),
+        ('{"a":{"b":null},"城市":true}'.encode(), True, False),
+        (b"{}", True, False),
+        (b"[]", True, False),
+        (b"{", True, False),
+        pytest.param(b'{"a.b":"' + b"x" * 50_000 + b'"}', False, False, id="over-read-cap"),
+    ],
+)
+def test_json_keys_checks_only_exact_top_level_names(check_file, content, checked, holds):
+    criterion = 'file:report.json json-keys:["a.b","城市"]'
+    assert parse_file_criterion(criterion) == ("file_json_keys", "report.json")
+    leaf = check_file(content, criterion=criterion)["leaves"][0]
+    assert (leaf["checked"], leaf["holds"]) == (checked, holds)
+
+
+@pytest.mark.parametrize("payload", ["", "[]", '[""]', '["a","a"]', '["a",1]', r'["\ud800"]'])
+def test_invalid_json_keys_criteria_are_unverified(check_file, payload):
+    criterion = f"file:report.json json-keys:{payload}"
+    verdict = check_file(b'{"a":null}', criterion=criterion)
+    assert verdict["leaves"][0]["family"] == "file_json_keys"
+    assert verdict["unchecked"] == [criterion]
+
+
 @pytest.mark.parametrize("content", [b"{}", b"[]", b"null", b"true", b"42", b'"text"', b'{"x":1,"x":2}', b"1e400", b"9" * 5000, ' {"城市":"深圳"}\r\n'.encode()])
 def test_valid_json_syntax(check_file, content):
     assert check_file(content)["all_hold"] is True
