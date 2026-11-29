@@ -495,9 +495,10 @@ async def test_memory_event_ids_remain_ordered_when_wall_clock_moves_backwards(b
     await bridge.publish_end(run_id)
 
     events = [entry async for entry in bridge.subscribe(run_id) if entry is not END_SENTINEL]
+    assert [entry.data for entry in events] == [{"step": 0}, {"step": 1}, {"step": 2}]
     assert all(_stream_id_gt(current.id, previous.id) for previous, current in zip(events, events[1:], strict=False))
     replay = [entry async for entry in bridge.subscribe(run_id, last_event_id=events[1].id) if entry is not END_SENTINEL]
-    assert replay == events[2:]
+    assert replay == [events[2]]
 
 
 @pytest.mark.anyio
