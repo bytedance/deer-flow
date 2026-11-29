@@ -638,6 +638,36 @@ class TestRetentionSweep:
 
 
 class TestStartupSweep:
+    @pytest.mark.parametrize("new_catalog_has_project", [False, True], ids=["empty", "different-project"])
+    async def test_startup_sweeps_only_projects_in_current_catalog(self, env, tmp_path, new_catalog_has_project):
+        from fastapi import FastAPI
+
+        from app.gateway.app import _run_startup_trash_sweep
+
+        old_project = await env.projects.create(name="Previous catalog", user_id=_USER)
+        document = await _add(env, old_project["id"], name="keep.txt", data=b"keep")
+        original = original_file_path(env.paths, user_id=_USER, row=document)
+        _age(original, hours=25)
+
+        await close_engine()
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'fresh.db'}", sqlite_dir=str(tmp_path))
+        session_factory = get_session_factory()
+        orphan = None
+        if new_catalog_has_project:
+            project = await ProjectRepository(session_factory).create(name="Current catalog", user_id=_USER)
+            orphan = env.paths.project_documents_dir(_USER, project["id"]) / "stale.bin"
+            orphan.parent.mkdir(parents=True)
+            orphan.write_bytes(b"stale")
+            _age(orphan, hours=25)
+
+        app = FastAPI()
+        app.state.project_document_repo = ProjectDocumentRepository(session_factory)
+        await _run_startup_trash_sweep(app, SimpleNamespace(projects=None))
+
+        assert original.read_bytes() == b"keep"
+        if orphan is not None:
+            assert not orphan.exists()
+
     async def test_startup_hook_sweeps_all_users_with_configured_retention(self, env):
         """§8.3: the lifespan startup trigger runs one sweep over every user
         with the configured retention window."""

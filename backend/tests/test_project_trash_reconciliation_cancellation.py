@@ -14,6 +14,9 @@ class _EmptySweepRepo:
     async def purge_candidates(self, *args, **kwargs):
         return []
 
+    async def list_project_keys_for_sweep(self, *args, **kwargs):
+        return []
+
     async def list_all_for_sweep(self, *args, **kwargs):
         return []
 

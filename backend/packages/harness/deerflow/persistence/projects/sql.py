@@ -600,6 +600,16 @@ class ProjectDocumentRepository:
             result = await session.execute(stmt)
             return [self._row_to_dict(r) for r in result.scalars()]
 
+    async def list_project_keys_for_sweep(self, *, user_id: str | None | _AutoSentinel = AUTO) -> list[tuple[str, str]]:
+        """Return owner/project pairs whose storage this catalog can reconcile."""
+        resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.list_project_keys_for_sweep")
+        stmt = select(ProjectRow.user_id, ProjectRow.id).order_by(ProjectRow.user_id, ProjectRow.id)
+        if resolved_user_id is not None:
+            stmt = stmt.where(ProjectRow.user_id == resolved_user_id)
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            return [(owner, project_id) for owner, project_id in result.tuples()]
+
     async def restore(
         self,
         document_id: str,
