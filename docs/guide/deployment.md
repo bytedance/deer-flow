@@ -49,8 +49,8 @@ The web ingress routes `/api/sandboxes` to the Gateway. If a provisioner
 management client used the web ingress, change its base URL to the
 provisioner's internal address. To use `http://provisioner:8002`, run the
 client on the same Compose network or in the same Kubernetes namespace as
-the provisioner. Continue using the configured API key when provisioner
-authentication is enabled.
+the provisioner. Set a nonempty `PROVISIONER_API_KEY` on the provisioner and
+send that key in the `X-API-Key` header on every management request.
 
 The Gateway and the provisioner compare `PROVISIONER_API_KEY` after stripping surrounding whitespace from the configured value on each side, so a key that arrives with a trailing newline (for example from a Kubernetes Secret created with `kubectl create secret --from-file`) still authenticates; see the [Helm architecture notes](../../deploy/helm/deer-flow/README.md#architecture-notes).
 With `USERDATA_PVC_NAME`, sandbox data, extra mounts and Lark broker credentials share one `user-data` volume with separate `subPath` mounts, avoiding duplicate references to the same claim on NFS CSI drivers.
