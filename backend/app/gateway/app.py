@@ -38,6 +38,7 @@ from app.gateway.routers import (
     im_notification_preferences,
     input_polish,
     integrations,
+    jira_webhooks,
     knowledge,
     mcp,
     mcp_agent_auth,
@@ -1501,6 +1502,8 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
         logger.info("GitHub webhooks route mounted at /api/webhooks/github")
     else:
         logger.warning("GitHub webhooks route NOT mounted: GITHUB_WEBHOOK_SECRET unset and DEER_FLOW_ALLOW_UNVERIFIED_GITHUB_WEBHOOKS not set. /api/webhooks/github will respond 404. Configure either env var to enable the route.")
+
+    jira_webhooks.include_jira_webhook(app)
 
     @app.get("/health", tags=["health"])
     async def health_check() -> dict[str, str]:
