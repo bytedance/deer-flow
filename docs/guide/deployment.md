@@ -148,8 +148,9 @@ without reading or generating secrets.
 Production Docker commands can select a root dotenv profile with
 `DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env make up`. The same file
 feeds Compose interpolation, Gateway/provisioner variables, and deployment
-secret checks. To follow the production logs, pass the same selector to
-`make prod-logs`. Relative profile paths resolve from the checkout root.
+secret checks. To follow the production logs, copy the command from the
+startup banner. It includes the selector when you supply one. Relative
+profile paths resolve from the checkout root.
 `make prod-logs` requires an explicitly selected profile to be a readable
 regular file and reports the path on failure.
 YAML and runtime-state locations remain separate selectors;

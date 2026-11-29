@@ -933,6 +933,59 @@ def _setup_deploy_worktree(tmp_path: Path) -> Path:
     return worktree
 
 
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="repo shell-script tests need Git Bash on Windows")
+@pytest.mark.parametrize("profile_kind", ["default", "empty", "relative", "absolute"])
+def test_deploy_log_hint_reuses_production_profile(tmp_path, profile_kind):
+    worktree = _setup_deploy_worktree(tmp_path)
+    (worktree / "config.yaml").write_text(_sandbox_config(None, "deerflow.sandbox.local:LocalSandboxProvider"), encoding="utf-8", newline="\n")
+    profile = worktree / "stage profiles" / "team's $stage.env"
+    profile.parent.mkdir()
+    profile.write_text("PORT=3026\n", encoding="utf-8", newline="\n")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_args = tmp_path / "compose_args.txt"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        """#!/usr/bin/env sh
+if [ "$1" = compose ] && [ "$2" = version ]; then
+    echo '2.41.0'
+    exit 0
+fi
+printf '%s\\n' "$@" > "$CAPTURE_COMPOSE_ARGS"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    docker.chmod(0o755)
+    env = _isolated_shell_env(tmp_path)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        CAPTURE_COMPOSE_ARGS=str(capture_args),
+        BETTER_AUTH_SECRET="test-secret",
+        DEER_FLOW_INTERNAL_AUTH_TOKEN="test-token",
+        DEER_FLOW_CREDENTIALS_KEY="test-key",
+        UV_EXTRAS="redis",
+    )
+    selectors = {"empty": "", "relative": profile.relative_to(worktree).as_posix(), "absolute": profile.as_posix()}
+    if profile_kind in selectors:
+        env["DEER_FLOW_COMPOSE_ENV_FILE"] = selectors[profile_kind]
+
+    started = subprocess.run([BASH_EXECUTABLE, "./scripts/deploy.sh", "start"], cwd=worktree, env=env, capture_output=True, text=True, check=True, timeout=10)
+    startup_args = capture_args.read_text(encoding="utf-8").splitlines()
+    assert "up" in startup_args
+    (command,) = (line.strip() for line in started.stdout.splitlines() if "make prod-logs" in line)
+    env.pop("DEER_FLOW_COMPOSE_ENV_FILE", None)
+
+    # Replay the printed command in a new shell. The Makefile's prod-logs
+    # recipe delegates to this script, so the test does not need GNU Make.
+    make = 'make() { [ "$#" = 1 ] && [ "$1" = prod-logs ] && bash ./scripts/docker.sh logs --prod; }'
+    subprocess.run([BASH_EXECUTABLE, "-c", f"{make}\n{command}"], cwd=worktree, env=env, check=True, timeout=10)
+    log_args = capture_args.read_text(encoding="utf-8").splitlines()
+    assert log_args[-2:] == ["logs", "-f"]
+    assert log_args[log_args.index("--env-file") + 1] == startup_args[startup_args.index("--env-file") + 1]
+
+
 def test_aio_deploy_socket_preflight_allows_windows_when_docker_reachable(tmp_path):
     """deploy.sh on Windows Git Bash proceeds past preflight when Docker daemon is reachable."""
     worktree = _setup_deploy_worktree(tmp_path)
