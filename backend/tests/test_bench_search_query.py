@@ -3,8 +3,10 @@
 import csv
 import hashlib
 import json
+import os
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -391,6 +393,8 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
         def __init__(self, app, base_url):
             assert app is gateway_app.app
             seen.update(base_url=base_url, env={key: gateway.os.environ.get(key) for key in ("DEER_FLOW_AUTH_DISABLED", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_HOME")})
+            path = Path(seen["env"]["DEER_FLOW_CONFIG_PATH"])
+            seen.update(config_text=path.read_text(encoding="utf-8"), mode=path.stat().st_mode & 0o777, dir_mode=path.parent.stat().st_mode & 0o777)
 
         def __enter__(self):
             return self
@@ -401,14 +405,43 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
     monkeypatch.setattr("fastapi.testclient.TestClient", FakeTestClient)
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     config = tmp_path / "config.yaml"
-    config.write_text("models: []\n")
+    config.write_text("models: []\napi_key: literal-secret\n")
     home = tmp_path / "home"
     with gateway.local_gateway(config, home):
         pass
     assert seen["base_url"] == "http://gateway.local/api/"
-    assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str((home / "config.yaml").resolve()), "DEER_FLOW_HOME": str(home.resolve())}
-    assert home.is_dir()
+    run_config = Path(seen["env"]["DEER_FLOW_CONFIG_PATH"])
+    assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(run_config), "DEER_FLOW_HOME": str(home.resolve())}
+    assert "literal-secret" in seen["config_text"]
+    # The credential-bearing copy stays out of the results directory and is gone after shutdown.
+    assert home.resolve() not in run_config.resolve().parents
+    assert not run_config.parent.exists()
+    assert [path.name for path in home.rglob("*")] == []
+    if os.name == "posix":
+        assert (seen["mode"], seen["dir_mode"]) == (0o600, 0o700)
     assert "DEER_FLOW_AUTH_DISABLED" not in gateway.os.environ
+
+
+def test_local_gateway_removes_the_runtime_config_when_the_run_fails(tmp_path, monkeypatch):
+    seen = []
+
+    class FailingTestClient:
+        def __init__(self, app, base_url):
+            seen.append(Path(gateway.os.environ["DEER_FLOW_CONFIG_PATH"]))
+
+        def __enter__(self):
+            raise RuntimeError("startup failed")
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr("fastapi.testclient.TestClient", FailingTestClient)
+    config = tmp_path / "config.yaml"
+    config.write_text("models: []\n")
+    with pytest.raises(RuntimeError, match="startup failed"):
+        with gateway.local_gateway(config, tmp_path / "home"):
+            pass
+    assert seen and not seen[0].parent.exists()
 
 
 def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(tmp_path, monkeypatch):
@@ -427,7 +460,9 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
     for name in ("baseline", "candidate"):
         home = tmp_path / name / "home"
         home.mkdir(parents=True)
-        loaded = AppConfig.from_file(str(gateway.isolated_config(config, home)))
+        private = tmp_path / name / "private"
+        private.mkdir()
+        loaded = AppConfig.from_file(str(gateway.isolated_config(config, home, private)))
         assert loaded.database.backend == "sqlite"
         assert loaded.database.postgres_url == ""
         assert loaded.database.echo_sql is True

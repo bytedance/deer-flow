@@ -28,6 +28,10 @@ retain the original deployment snapshots privately. The local Git revision
 identifies the runner only. Host evidence supplies effective sampling parameters
 and fingerprints; its keyed fingerprints are comparable within a worker
 lifetime. Retained artifact hashes identify deployments across restarts.
+The in-process Gateway stores its database and checkpoints under the run's
+`home/`, so runs never share the normal Gateway database or each other's state.
+It reads its config from an owner-only temporary copy that is deleted when the
+run ends; only the source config's hash is kept.
 Runtime files contain human/system context, including recalled memory and dates,
 and belong in ignored local directories. See the benchmark README for commands,
 required token scopes, output schemas and reproduction limits.
