@@ -8,10 +8,15 @@ without launching any browser or making extra network requests.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_CHARS = 4096
 
 # Known analytics, advertising, consent, and challenge iframe hosts ignored so
 # ordinary static articles do not emit false-positive escalation hints.
@@ -110,8 +115,50 @@ class FetchEscalationSignals:
         }
 
 
+def coerce_max_chars(
+    value: object,
+    *,
+    provider_name: str = "web_fetch",
+    log: logging.Logger | None = None,
+) -> int:
+    """Coerce the ``max_chars`` output cap; anything but a positive integer keeps the default."""
+    if value is None:
+        return DEFAULT_MAX_CHARS
+
+    max_chars = value
+    if isinstance(value, str) and (digits := value.strip()).isdecimal():
+        try:
+            max_chars = int(digits)
+        except ValueError:
+            max_chars = None  # Python can reject an integer string that exceeds its digit limit.
+    if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0:
+        return max_chars
+
+    (log or logger).warning("%s web_fetch: invalid max_chars %r in config; using %s", provider_name, value, DEFAULT_MAX_CHARS)
+    return DEFAULT_MAX_CHARS
+
+
+def truncate_markdown(markdown: str, max_chars: int) -> str:
+    """Cut to ``max_chars`` and say so, so the model knows the page goes on."""
+    if len(markdown) <= max_chars:
+        return markdown
+    return f"{markdown[:max_chars]}\n\n[web_fetch: truncated to the first {max_chars} of {len(markdown)} characters]"
+
+
 def _host_matches_suffix(host: str, suffix: str) -> bool:
     return host == suffix or host.endswith(f".{suffix}")
+
+
+def _safe_hostname(url: str) -> str:
+    """Extract a lowercase hostname without aborting on malformed URLs."""
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_noise_host(host: str) -> bool:
+    return bool(host) and any(_host_matches_suffix(host, suffix) for suffix in _NOISE_IFRAME_HOST_SUFFIXES)
 
 
 def _parse_px(raw: str | None) -> int | None:
@@ -129,6 +176,7 @@ class _HTMLSignalParser(HTMLParser):
         self._in_executable_script = False
         self._in_noscript = False
         self.script_bytes = 0
+        self.external_script_count = 0
         self.canvas_count = 0
         self.substantive_iframe_count = 0
         self.noise_iframe_count = 0
@@ -147,10 +195,13 @@ class _HTMLSignalParser(HTMLParser):
         if tag_l == "script":
             script_type = attr_map.get("type", "").strip().lower().split(";", 1)[0]
             self._in_executable_script = script_type not in _DATA_SCRIPT_TYPES
-            src = attr_map.get("src", "").lower()
+            src = attr_map.get("src", "").strip()
             if src and self._in_executable_script:
+                src_lower = src.lower()
+                if not _is_noise_host(_safe_hostname(src)):
+                    self.external_script_count += 1
                 for token in _CHART_SCRIPT_URL_TOKENS:
-                    if token in src:
+                    if token in src_lower:
                         self.chart_markers.add(token)
             return
 
@@ -216,8 +267,8 @@ class _HTMLSignalParser(HTMLParser):
             self.noise_iframe_count += 1
             return
 
-        host = (urlsplit(src).hostname or "").lower()
-        if host and any(_host_matches_suffix(host, suffix) for suffix in _NOISE_IFRAME_HOST_SUFFIXES):
+        host = _safe_hostname(src)
+        if _is_noise_host(host):
             self.noise_iframe_count += 1
             return
 
@@ -246,7 +297,7 @@ def analyze_html_for_escalation(
     # tutorials discussing JavaScript do not false-positive.
     if total_chars < 1200 and (parser.noscript_js_warning or any(phrase in low_markdown for phrase in _JS_REQUIRED_PHRASES)):
         reasons.append("js_required_shell")
-    elif parser.spa_roots and total_chars < 800 and parser.script_bytes > 15_000:
+    elif parser.spa_roots and total_chars < 800 and (parser.script_bytes > 15_000 or parser.external_script_count > 0):
         reasons.append("spa_empty_root")
     elif total_chars < 250 and parser.script_bytes > 30_000:
         reasons.append("low_text_heavy_script")

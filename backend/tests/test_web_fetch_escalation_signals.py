@@ -119,6 +119,34 @@ class TestFetchSignalsDetector:
         assert sig2.should_escalate
         assert sig2.reasons == ("spa_empty_root",)
 
+        # Modern Vite/React SPA shells load external module scripts with zero inline script_bytes.
+        ext_spa = '<html><body><div id="root"></div><script type="module" src="/assets/index.js"></script></body></html>'
+        sig3 = analyze_html_for_escalation(ext_spa, "", max_chars=4096)
+        assert sig3.should_escalate
+        assert sig3.reasons == ("spa_empty_root",)
+
+        # A short stub with only an analytics script, or a full SSR page inside an SPA root, must not false-positive.
+        tracker_only = '<html><body><div id="root"><h1>Not found</h1></div><script src="https://www.googletagmanager.com/gtag/js"></script></body></html>'
+        assert not analyze_html_for_escalation(tracker_only, "Not found", max_chars=4096).should_escalate
+
+        ssr_prose = "Server rendered documentation content with detailed analysis. " * 25
+        ssr_page = f'<html><body><div id="__next"><article><p>{ssr_prose}</p></article></div><script type="module" src="/assets/app.js"></script></body></html>'
+        assert not analyze_html_for_escalation(ssr_page, ssr_prose, max_chars=4096).should_escalate
+
+    def test_tolerates_malformed_iframe_and_script_urls_without_aborting(self):
+        html = """
+        <html><body>
+          <iframe src="http://[bad" width="640" height="480"></iframe>
+          <script src="http://[bad"></script>
+          <article><h1>Readable Article</h1><p>This article content must still be returned safely.</p></article>
+        </body></html>
+        """
+        signals = analyze_html_for_escalation(html, "Readable Article. This article content must still be returned safely.", max_chars=4096)
+        assert signals.should_escalate
+        assert signals.reasons == ("embedded_iframes",)
+        assert signals.substantive_iframe_count == 1
+        assert signals.noise_iframe_count == 0
+
     def test_escalation_note_never_echoes_untrusted_urls_or_page_text(self):
         html = '<html><body><iframe src="https://untrusted.example/secret-prompt-injection" width="800" height="600"></iframe></body></html>'
         signals = analyze_html_for_escalation(html, "Short", max_chars=4096)
@@ -135,6 +163,7 @@ class TestFetchSignalsDetector:
         (8000, 8000),
         ("12000", 12000),
         (" 16384 ", 16384),
+        ("８０００", 8000),
         (0, DEFAULT_MAX_CHARS),
         (-50, DEFAULT_MAX_CHARS),
         (True, DEFAULT_MAX_CHARS),
@@ -212,3 +241,24 @@ async def test_jina_web_fetch_emits_escalation_signals_for_dynamic_and_iframe_pa
     meta = normalize_tool_message(msg).additional_kwargs[TOOL_META_KEY]
     assert meta["status"] == "success"
     assert meta["error_type"] is None
+
+
+@pytest.mark.anyio
+async def test_jina_web_fetch_survives_malformed_iframe_url_and_detects_external_spa_shell(monkeypatch):
+    malformed_html = """
+    <html><body>
+      <iframe src="http://[bad" width="600" height="400"></iframe>
+      <article><h1>Preserved Article</h1><p>Malformed iframe src must not discard this extracted article.</p></article>
+    </body></html>
+    """
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=malformed_html, request=request))
+    msg_malformed = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-4", "args": {"url": "https://example.com/malformed"}})
+    assert "Malformed iframe src must not discard this extracted article." in msg_malformed.content
+    assert "embedded_iframes" in msg_malformed.content
+    assert msg_malformed.artifact["deerflow_fetch_signals"]["substantive_iframe_count"] == 1
+
+    spa_html = '<html><body><div id="root"></div><script type="module" src="/assets/index.js"></script></body></html>'
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=spa_html, request=request))
+    msg_spa = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-5", "args": {"url": "https://example.com/spa"}})
+    assert "spa_empty_root" in msg_spa.content
+    assert msg_spa.artifact["deerflow_fetch_signals"]["reasons"] == ["spa_empty_root"]

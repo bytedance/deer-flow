@@ -229,7 +229,11 @@ class ReadabilityExtractor:
                     exc_info=True,
                 )
         if article is None:
-            article = simple_json_from_html_string(html, use_readability=False)
+            try:
+                article = simple_json_from_html_string(html, use_readability=False)
+            except IndexError:
+                # readabilipy + bs4>=4.13 can raise IndexError when stripping empty SPA shells leaves an empty tree.
+                article = {}
 
         html_content = article.get("content")
         if not html_content or not str(html_content).strip():

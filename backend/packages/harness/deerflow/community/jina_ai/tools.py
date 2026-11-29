@@ -3,7 +3,14 @@ import logging
 
 from langchain.tools import tool
 
-from deerflow.community.fetch_signals import FetchEscalationSignals, analyze_html_for_escalation, format_escalation_note
+from deerflow.community.fetch_signals import (
+    DEFAULT_MAX_CHARS,
+    FetchEscalationSignals,
+    analyze_html_for_escalation,
+    coerce_max_chars,
+    format_escalation_note,
+    truncate_markdown,
+)
 from deerflow.community.jina_ai.jina_client import JinaClient, JinaHTTPFailure
 from deerflow.community.url_safety import validate_hosted_fetch_url
 from deerflow.config import get_app_config
@@ -11,8 +18,6 @@ from deerflow.utils.readability import ReadabilityExtractor
 
 logger = logging.getLogger(__name__)
 readability_extractor = ReadabilityExtractor()
-
-DEFAULT_MAX_CHARS = 4096
 
 
 def _coerce_bool(value: object, default: bool) -> bool:
@@ -48,35 +53,14 @@ def _coerce_proxy(value: object) -> str | None:
 
 
 def _coerce_max_chars(value: object) -> int:
-    """Coerce the ``max_chars`` output cap; anything but a positive integer keeps the default."""
-    if value is None:
-        return DEFAULT_MAX_CHARS
-
-    max_chars = value
-    if isinstance(value, str) and (digits := value.strip()).isascii() and digits.isdecimal():
-        try:
-            max_chars = int(digits)
-        except ValueError:
-            max_chars = None
-    if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0:
-        return max_chars
-
-    logger.warning("Jina web_fetch: invalid max_chars %r in config; using %s", value, DEFAULT_MAX_CHARS)
-    return DEFAULT_MAX_CHARS
-
-
-def _truncate_markdown(markdown: str, max_chars: int) -> str:
-    """Cut to ``max_chars`` and append a truncation note so the model knows more text exists."""
-    if len(markdown) <= max_chars:
-        return markdown
-    return f"{markdown[:max_chars]}\n\n[web_fetch: truncated to the first {max_chars} of {len(markdown)} characters]"
+    return coerce_max_chars(value, provider_name="Jina", log=logger)
 
 
 def _extract_and_analyze(html_content: str, url: str, max_chars: int) -> tuple[str, FetchEscalationSignals]:
     article = readability_extractor.extract_article(html_content, url=url)
     markdown = article.to_markdown()
     signals = analyze_html_for_escalation(html_content, markdown, max_chars=max_chars)
-    output = _truncate_markdown(markdown, max_chars) + format_escalation_note(signals)
+    output = truncate_markdown(markdown, max_chars) + format_escalation_note(signals)
     return output, signals
 
 
