@@ -15,13 +15,15 @@ import queue
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import pytest
+import uvicorn
 from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -1143,3 +1145,207 @@ def test_cancel_rollback_restores_pre_run_checkpoint(isolated_app):
         # Admission canonicalizes messages; rollback must restore that exact
         # checkpoint, including normalized message metadata.
         assert after.json()["values"]["messages"] == before.json()["values"]["messages"]
+
+
+# ---------------------------------------------------------------------------
+# Client disconnects through the real middleware stack
+# ---------------------------------------------------------------------------
+#
+# TestClient and httpx.ASGITransport cannot drop a connection mid-request, so
+# these tests serve the real ``create_app()`` (lifespan, AuthMiddleware,
+# CSRFMiddleware) with uvicorn on a socket. A client read timeout closes the
+# socket, and uvicorn reports ``http.disconnect`` exactly as it would for a
+# browser, SDK or proxy that gave up.
+
+
+@contextmanager
+def _live_gateway(app):
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while not server.started:
+        assert thread.is_alive() and time.monotonic() < deadline, "uvicorn test server did not start"
+        time.sleep(0.05)
+    base_url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+    try:
+        with httpx.Client(base_url=base_url, headers={"Origin": base_url}, timeout=10.0) as client:
+            yield client
+    finally:
+        server.should_exit = True
+        thread.join(30)
+
+
+def _post_until_client_gives_up(client, path: str, body: dict[str, Any], csrf_token: str) -> None:
+    """POST and drop the connection after one second without a response."""
+    with pytest.raises(httpx.ReadTimeout):
+        client.post(path, json=body, headers={"X-CSRF-Token": csrf_token}, timeout=httpx.Timeout(10.0, read=1.0))
+
+
+@contextmanager
+def _recorded_wait_outcomes():
+    """Record what each ``/wait`` handler's completion wait returned."""
+    from app.gateway import services
+    from app.gateway.routers import runs as runs_router
+    from app.gateway.routers import thread_runs
+
+    outcomes: list[bool] = []
+    wait_for_run_completion = services.wait_for_run_completion
+
+    async def recording(*args, **kwargs):
+        completed = await wait_for_run_completion(*args, **kwargs)
+        outcomes.append(completed)
+        return completed
+
+    with patch.object(thread_runs, "wait_for_run_completion", recording), patch.object(runs_router, "wait_for_run_completion", recording):
+        yield outcomes
+
+
+def _wait_for_idle_thread(client, thread_id: str, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while client.get(f"/api/threads/{thread_id}").json()["status"] != "idle":
+        assert time.monotonic() < deadline, f"thread {thread_id} did not become idle"
+        time.sleep(0.05)
+
+
+def _post_backing_off_conflicts(client, path: str, body: dict[str, Any], csrf_token: str, *, timeout: float = 5.0):
+    """POST like a client that retries 409 while a cancelled run finalizes.
+
+    A cancelled run reads ``interrupted`` before its worker finishes
+    finalizing, and admission still counts it until then.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        response = client.post(path, json=body, headers={"X-CSRF-Token": csrf_token})
+        if response.status_code != 409 or time.monotonic() >= deadline:
+            return response
+        time.sleep(0.05)
+
+
+def _only_run_id(client, thread_id: str) -> str:
+    runs = client.get(f"/api/threads/{thread_id}/runs")
+    assert runs.status_code == 200, runs.text
+    assert len(runs.json()) == 1, runs.json()
+    return runs.json()[0]["run_id"]
+
+
+@pytest.mark.parametrize("route", ["thread", "stateless"])
+@pytest.mark.parametrize("on_disconnect", [None, "cancel", "continue"])
+def test_wait_client_disconnect_applies_on_disconnect(isolated_app, route, on_disconnect):
+    """/runs/wait must honour on_disconnect when the client drops the connection."""
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Wait disconnect", answer="unused", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _recorded_wait_outcomes() as outcomes,
+        _live_gateway(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email=f"wait-disconnect-{route}-{on_disconnect}@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        body = _run_body(**({"on_disconnect": on_disconnect} if on_disconnect else {}))
+        if route == "thread":
+            path = f"/api/threads/{thread_id}/runs/wait"
+        else:
+            path = "/api/runs/wait"
+            body["config"]["configurable"] = {"thread_id": thread_id}
+
+        _post_until_client_gives_up(client, path, body, csrf_token)
+        assert controller.started.is_set(), "fake agent never started"
+        run_id = _only_run_id(client, thread_id)
+
+        if on_disconnect == "continue":
+            assert not controller.cancelled.wait(1.0), "on_disconnect=continue must keep the run going"
+            assert _wait_for_status(client, thread_id, run_id, "running")["status"] == "running"
+            controller.release.set()
+            assert _wait_for_status(client, thread_id, run_id, "success")["status"] == "success"
+        else:
+            # The default policy is cancel.
+            assert controller.cancelled.wait(5), "client disconnect did not cancel the run"
+            assert _wait_for_status(client, thread_id, run_id, "interrupted")["status"] == "interrupted"
+            _wait_for_idle_thread(client, thread_id)
+
+    # The handler saw the disconnect instead of waiting for the run to end.
+    assert outcomes == [False]
+
+
+def test_wait_retry_after_client_disconnect_is_admitted(isolated_app):
+    """A client that timed out can retry on the same thread once the cancelled run finalizes."""
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Wait retry", answer="Retried answer", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _live_gateway(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="wait-retry-e2e@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        path = f"/api/threads/{thread_id}/runs/wait"
+
+        _post_until_client_gives_up(client, path, _run_body(), csrf_token)
+        first_run_id = _only_run_id(client, thread_id)
+        assert controller.cancelled.wait(5), "client disconnect did not cancel the run"
+        _wait_for_status(client, thread_id, first_run_id, "interrupted")
+
+        controller.release.set()
+        retried = _post_backing_off_conflicts(client, path, _run_body(), csrf_token)
+        assert retried.status_code == 200, retried.text
+        statuses = sorted(run["status"] for run in client.get(f"/api/threads/{thread_id}/runs").json())
+        assert statuses == ["interrupted", "success"]
+
+
+def test_wait_run_finishing_before_disconnect_is_not_cancelled(isolated_app):
+    """A run that ends before the client leaves keeps its result."""
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Wait finished", answer="Finished answer")
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _live_gateway(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="wait-finished-e2e@example.com")
+        thread_id = _create_thread(client, csrf_token)
+
+        response = client.post(f"/api/threads/{thread_id}/runs/wait", json=_run_body(), headers={"X-CSRF-Token": csrf_token})
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"][-1]["content"] == "Finished answer"
+        run_id = _only_run_id(client, thread_id)
+
+    assert not controller.cancelled.is_set()
+    assert run_id
+
+
+def test_stream_disconnect_cancels_creator_but_not_join(isolated_app):
+    """The streaming paths keep their policy through the middleware stack."""
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Stream disconnect", answer="unused", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _live_gateway(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="stream-disconnect-e2e@example.com")
+        headers = {"X-CSRF-Token": csrf_token}
+
+        # An observer leaving a join must not cancel the run.
+        joined_thread = _create_thread(client, csrf_token)
+        created = client.post(f"/api/threads/{joined_thread}/runs", json=_run_body(), headers=headers)
+        assert created.status_code == 200, created.text
+        joined_run = created.json()["run_id"]
+        assert controller.checkpoint_written.wait(5), "fake agent never wrote checkpoint"
+        with client.stream("GET", f"/api/threads/{joined_thread}/runs/{joined_run}/join") as joined:
+            assert joined.status_code == 200
+            next(joined.iter_bytes())
+        assert not controller.cancelled.wait(1.0), "a join disconnect cancelled the run"
+        assert _wait_for_status(client, joined_thread, joined_run, "running")["status"] == "running"
+
+        # The creator leaving its own stream cancels by default.
+        streamed_thread = _create_thread(client, csrf_token)
+        with client.stream("POST", f"/api/threads/{streamed_thread}/runs/stream", json=_run_body(), headers=headers) as streamed:
+            assert streamed.status_code == 200
+            next(streamed.iter_bytes())
+        streamed_run = _only_run_id(client, streamed_thread)
+        assert _wait_for_status(client, streamed_thread, streamed_run, "interrupted")["status"] == "interrupted"
+
+        controller.release.set()
+        assert _wait_for_status(client, joined_thread, joined_run, "success")["status"] == "success"

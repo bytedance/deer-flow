@@ -3680,6 +3680,106 @@ def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     return result
 
 
+async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
+    """Return once the ASGI server delivers ``http.disconnect`` for *request*.
+
+    ``Request.is_disconnected()`` only peeks at the receive channel. Behind
+    ``BaseHTTPMiddleware`` (``AuthMiddleware``, ``CSRFMiddleware``) that peek
+    never sees the disconnect, so a non-streaming handler has to block on
+    ``receive()``. Any request body still unread is discarded here: no caller
+    reads the body after it starts waiting, and nothing else consumes this
+    channel while it waits.
+
+    *stop* ends the loop after the current message. Cancellation alone is not
+    enough: the middleware's ``receive`` runs in an anyio task group that
+    cancels its own scope when a message arrives, and a task cancellation
+    landing at that moment is absorbed as the scope's own.
+    """
+    while not stop.is_set():
+        if (await request.receive())["type"] == "http.disconnect":
+            return
+
+
+async def _stop_helper_tasks(*tasks: asyncio.Future) -> None:
+    """Cancel *tasks* and return only after each has finished.
+
+    The cancel is repeated until each task ends, because a layer under
+    ``receive()`` can absorb one cancellation and block again in the same
+    call. Caller cancellation that arrives meanwhile (anyio level
+    cancellation repeats it at every await) is held until the helpers are
+    done and then re-raised, so no watcher or bridge subscription outlives
+    the request. Outcomes are retrieved to avoid "exception never retrieved".
+    """
+    caller_cancelled: asyncio.CancelledError | None = None
+    while pending := [task for task in tasks if not task.done()]:
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.wait(pending, timeout=0.05)
+        except asyncio.CancelledError as exc:
+            caller_cancelled = exc
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+    if caller_cancelled is not None:
+        raise caller_cancelled
+
+
+async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_mgr: RunManager) -> bool:
+    """Consume the run's bridge until it reaches a terminal state; return True.
+
+    Raises:
+        RuntimeError: The bridge subscription ended without a terminal event.
+        Other bridge failures propagate unchanged.
+    """
+    resume_from_event_id: str | None = None
+    expired_heartbeat_seen = False
+    while True:
+        gap_seen = False
+        entries = bridge.subscribe(record.run_id, last_event_id=resume_from_event_id)
+        try:
+            async for entry in entries:
+                if entry is END_SENTINEL:
+                    return True
+                if isinstance(entry, StreamGap):
+                    # The wait API only needs terminal completion, not a complete
+                    # event replay. Resume at the retained tail rather than
+                    # treating a bridge gap as a client disconnect.
+                    if entry.latest_available_event_id is None:
+                        current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
+                        if current is not None and await _terminal_record_stream_missing(bridge, current):
+                            return True
+                    resume_from_event_id = entry.latest_available_event_id
+                    gap_seen = True
+                    break
+                if entry is HEARTBEAT_SENTINEL:
+                    completion_reason = await _orphan_recovery_observed_after_heartbeat(
+                        record,
+                        run_mgr,
+                        bridge,
+                    )
+                    if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
+                        if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
+                            bridge,
+                            record.run_id,
+                        ):
+                            expired_heartbeat_seen = False
+                            continue
+                        return True
+                    expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
+                else:
+                    expired_heartbeat_seen = False
+                # Heartbeats and regular events: keep waiting for END_SENTINEL.
+        finally:
+            # Close the subscription now rather than leaving it to the event
+            # loop's async-generator finalizer after this task is gone.
+            aclose = getattr(entries, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        if not gap_seen:
+            raise RuntimeError("stream bridge subscription ended before a terminal event")
+
+
 async def wait_for_run_completion(
     bridge: StreamBridge,
     record: RunRecord,
@@ -3701,83 +3801,63 @@ async def wait_for_run_completion(
     serialize whatever checkpoint happened to exist — masking a half-finished
     run as a normal completion (issue #3265).
 
-    This helper consumes the same bridge that ``sse_consumer`` does so the
-    wait path shares its disconnect semantics: each wake-up polls
-    ``request.is_disconnected()``; on a real disconnect it cancels the
-    background run when ``record.on_disconnect`` is ``cancel``.  The bridge's
-    heartbeat sentinels guarantee at least one wake-up per
-    ``heartbeat_interval`` even when the agent emits no events for a while.
+    The bridge is consumed in one task while a second task blocks on the
+    request's ASGI ``receive`` channel. Whichever finishes first decides:
+
+    - The run reaches a terminal state first (or both at once): return
+      ``True`` and apply no disconnect policy.
+    - ``http.disconnect`` arrives first, or the request task is cancelled:
+      return ``False`` (or re-raise the cancellation). The run is cancelled
+      once when ``record.on_disconnect`` is ``cancel``, it is still pending
+      or running, and this worker owns it. ``continue`` leaves it running.
+      A ``store_only`` handle is never cancelled here, matching
+      ``sse_consumer``: it observes another request's run, and the
+      cancel-then-wait callers have already requested cancellation.
+
+    Both helper tasks are stopped before this function returns.
 
     Returns:
         ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
-        state), ``False`` when the loop exited because the client
-        disconnected.  Callers must skip checkpoint serialization on
-        ``False`` so a partial checkpoint is not returned as a normal
-        response.
+        state), ``False`` when the client disconnected first.  Callers must
+        skip checkpoint serialization on ``False`` so a partial checkpoint
+        is not returned as a normal response.
 
     Raises:
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    completed = False
-    disconnect_observed = False
     if await _terminal_record_stream_missing(bridge, record):
         return True
 
-    resume_from_event_id: str | None = None
-    expired_heartbeat_seen = False
+    completed = False
+    disconnect_observed = False
+    stop_watching = asyncio.Event()
+    consumer = asyncio.ensure_future(_consume_until_terminal(bridge, record, run_mgr))
+    watcher = asyncio.ensure_future(_wait_for_client_disconnect(request, stop_watching))
+    waiting: set[asyncio.Future] = {consumer, watcher}
     try:
         while True:
-            gap_seen = False
-            async for entry in bridge.subscribe(record.run_id, last_event_id=resume_from_event_id):
-                # END_SENTINEL means the run reached a terminal state; honour it
-                # even if the client just disconnected so the caller still serializes
-                # the real final checkpoint.
-                if entry is END_SENTINEL:
-                    completed = True
-                    return True
-                if isinstance(entry, StreamGap):
-                    # The wait API only needs terminal completion, not a complete
-                    # event replay. Resume at the retained tail rather than
-                    # treating a bridge gap as a client disconnect.
-                    if entry.latest_available_event_id is None:
-                        current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
-                        if current is not None and await _terminal_record_stream_missing(bridge, current):
-                            completed = True
-                            return True
-                    resume_from_event_id = entry.latest_available_event_id
-                    gap_seen = True
-                    break
-                if entry is HEARTBEAT_SENTINEL:
-                    completion_reason = await _orphan_recovery_observed_after_heartbeat(
-                        record,
-                        run_mgr,
-                        bridge,
-                    )
-                    if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
-                        if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
-                            bridge,
-                            record.run_id,
-                        ):
-                            expired_heartbeat_seen = False
-                            continue
-                        completed = True
-                        return True
-                    expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
-                else:
-                    expired_heartbeat_seen = False
-                if await request.is_disconnected():
-                    disconnect_observed = True
-                    return False
-                # Heartbeats and regular events: keep waiting for END_SENTINEL.
-            if not gap_seen:
-                raise RuntimeError("stream bridge subscription ended before a terminal event")
+            done, _pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if consumer in done:
+                completed = consumer.result()
+                return completed
+            if not watcher.cancelled() and watcher.exception() is None:
+                disconnect_observed = True
+                return False
+            # A request that cannot be watched is not a disconnect; keep
+            # waiting for the run instead of failing the response.
+            logger.warning("Run %s: cannot watch the wait request for disconnects: %r", record.run_id, "cancelled" if watcher.cancelled() else watcher.exception())
+            waiting = {consumer}
     except asyncio.CancelledError:
         # Request-task cancellation is the non-streaming equivalent of
         # Starlette closing an SSE response generator.
         disconnect_observed = True
         raise
     finally:
-        if disconnect_observed and not completed and record.status in (RunStatus.pending, RunStatus.running):
-            if record.on_disconnect == DisconnectMode.cancel:
-                await await_drained(run_mgr.cancel(record.run_id))
+        stop_watching.set()
+        try:
+            await _stop_helper_tasks(consumer, watcher)
+        finally:
+            if disconnect_observed and not completed and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
+                if record.on_disconnect == DisconnectMode.cancel:
+                    await await_drained(run_mgr.cancel(record.run_id))
