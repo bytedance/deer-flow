@@ -75,6 +75,32 @@ def _existing_regular_file_head(path: str) -> bytes:
             os.close(fd)
 
 
+def _open_regular_file(path: str, flags: int) -> int:
+    """Give ``open`` a checked regular-file descriptor without waiting on FIFOs.
+
+    ``open()`` on a FIFO blocks in the kernel until the other end connects,
+    which pins the calling thread forever; ``O_NONBLOCK`` keeps the open
+    itself from waiting. The handle is checked with ``fstat`` before any read,
+    so the check and the read use the same descriptor. On POSIX a directory
+    keeps raising ``IsADirectoryError`` so the tools keep their existing
+    message; on Windows ``os.open`` rejects it first with ``PermissionError``,
+    as ``open()`` did. Other special files raise ``EINVAL``, except a device
+    the OS refuses to open, which fails with its own error.
+    """
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    try:
+        file_mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(file_mode):
+            raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
+        if not stat.S_ISREG(file_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", path)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
+
+
 def _content_path_translation_applies(path: str, content: str, *, append: bool, resolved_path: str) -> bool:
     """Whether container paths inside ``content`` are translated to host paths.
 
@@ -1337,7 +1363,7 @@ class LocalSandbox(Sandbox):
             # Reject oversized files before reading and cap reads in case the
             # file grows. The read-before-write gate relies on EFBIG here.
             check_size(os.path.getsize(resolved_path))
-            with open(resolved_path, "rb") as f:
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 if should_slice:
                     start = max(start_line or 1, 1)
                     selected: list[str] = []
@@ -1388,7 +1414,7 @@ class LocalSandbox(Sandbox):
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            with open(resolved_path, "rb") as f:
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)

@@ -72,6 +72,8 @@ Windows. The portable string assertions do not replace it.
 
 - Agent shell commands require a separate execution provider. The local provider
   serves workspace file operations.
+- Reads open only regular files; a FIFO open would block forever.
+  `write_file(append=True)` is the exception.
 - Tool execution depends on operational arguments only. The `description`
   argument is a progress label and may be empty.
 - Preserve subprocess working directory handling for direct `LocalSandbox`
