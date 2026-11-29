@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import stat
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -427,6 +429,45 @@ class TestLifecycleCycles:
 
 
 class TestRetentionSweep:
+    @pytest.mark.parametrize("copy_project", [False, True], ids=["empty-database", "snapshot-before-upload"])
+    async def test_sweep_from_another_database_preserves_published_files(self, env, tmp_path, copy_project):
+        project = await env.projects.create(name="P", user_id=_USER)
+        other_db = tmp_path / "other.db"
+        if copy_project:
+            with closing(sqlite3.connect(tmp_path / "test.db")) as source, closing(sqlite3.connect(other_db)) as snapshot:
+                source.backup(snapshot)
+
+        row = await _add(env, project["id"], name="notes.txt", data=b"original")
+        original = original_file_path(env.paths, user_id=_USER, row=row)
+        derived = converted_markdown_path(env.paths, user_id=_USER, row=row)
+        derived.parent.mkdir(parents=True)
+        derived.write_bytes(b"converted")
+
+        await close_engine()
+        await init_engine("sqlite", url=f"sqlite+aiosqlite:///{other_db}", sqlite_dir=str(tmp_path))
+        docs = ProjectDocumentRepository(get_session_factory())
+        assert await docs.get(row["id"], include_trashed=True, user_id=_USER) is None
+        await run_trash_retention_sweep(docs, env.paths, retention_days=30, user_id=None, now=datetime.now(UTC) + timedelta(days=2))
+
+        assert original.read_bytes() == b"original"
+        assert derived.read_bytes() == b"converted"
+
+    async def test_deleted_project_sweep_collects_only_its_expired_staging(self, env):
+        project = await env.projects.create(name="P", user_id=_USER)
+        upload = await stage_document_bytes(env.paths, user_id=_USER, project_id=project["id"], chunks=[b"unfinished"], max_bytes=100)
+        documents = env.paths.project_documents_dir(_USER, project["id"])
+        stray = documents / "untracked.bin"
+        stray.write_bytes(b"keep")
+        assert await env.projects.delete(project["id"], user_id=_USER)
+        now = datetime.now(UTC) + timedelta(days=2)
+
+        await run_trash_retention_sweep(env.docs, env.paths, retention_days=30, user_id="another-user", now=now)
+        assert upload.staging_path.is_file()
+        report = await run_trash_retention_sweep(env.docs, env.paths, retention_days=30, user_id=_USER, now=now)
+        assert report.staging_removed == 1
+        assert not upload.staging_path.exists()
+        assert stray.read_bytes() == b"keep"
+
     async def test_expired_rows_purged_with_files_fresh_rows_untouched(self, env):
         project = await env.projects.create(name="P", user_id=_USER)
         expired = await _add(env, project["id"], name="old.txt", data=b"old")
