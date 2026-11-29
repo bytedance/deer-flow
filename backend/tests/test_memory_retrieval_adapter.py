@@ -430,8 +430,10 @@ class _FailingConnection:
 
     def __init__(self, error: sqlite3.Error) -> None:
         self._error = error
+        self.calls = 0
 
     def execute(self, *_args: object, **_kwargs: object) -> None:
+        self.calls += 1
         raise self._error
 
     def close(self) -> None:
@@ -594,6 +596,39 @@ def test_unknown_non_ascii_or_digit_column_still_downgrades_to_the_tokenized_ret
 
         assert [item["id"] for item in results] == ["zh-weather"]
     finally:
+        engine.close()
+
+
+def test_dotted_query_field_falls_back_to_tokenized_search(tmp_path: Path) -> None:
+    """``"notes.category":x`` is a query field, not proof that the index drifted.
+
+    SQLite reports the unknown quoted field with the schema column name after
+    the dot, so classifying it as drift skips the tokenized retry and loses the
+    match.
+    """
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    try:
+        engine.index_fact("zh-weather", "上海天气不错", scope_user='"alice"', scope_agent='"agent-a"')
+
+        results = engine.search('"notes.category":上海 OR 天气', scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert [item["id"] for item in results] == ["zh-weather"]
+    finally:
+        engine.close()
+
+
+def test_schema_drift_still_raises_after_the_tokenized_retry(tmp_path: Path) -> None:
+    """A column the index genuinely lacks fails the retry too, so drift surfaces."""
+    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
+    original_connection = engine._conn
+    failing = _FailingConnection(sqlite3.OperationalError("no such column: scope_user"))
+    engine._conn = failing  # type: ignore[assignment]
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="schema is stale"):
+            engine.search('"alpha" OR beta', scope_user='"alice"', scope_agent='"agent-a"')
+        assert failing.calls == 2
+    finally:
+        engine._conn = original_connection
         engine.close()
 
 

@@ -454,7 +454,27 @@ class FTS5Retrieval:
         )
 
         # Try search
-        results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k)
+        try:
+            results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k)
+        except sqlite3.OperationalError as e:
+            # A missing schema column is ambiguous on an advanced query: SQLite
+            # reports an unknown field filter (``notes.category:alpha``) the same
+            # way as a stale index, and stripping the qualifier leaves a name that
+            # is a real index column. Try the tokenized form first; a genuinely
+            # missing column fails that retry too, and its error is what surfaces.
+            missing = _missing_column(e)
+            fallback = _build_fallback_query(query) if strategy == "advanced" else ""
+            if missing is None or not fallback or fallback == fts5_query:
+                raise
+            logger.debug(
+                "FTS5Retrieval.search: missing column %r may be a query field, retrying with tokenized fts5_query=%r",
+                missing,
+                fallback,
+            )
+            results = self._execute_search(fallback, scope_user, scope_agent, category, top_k)
+            if results is None:
+                return []
+            return results
         if results is not None:
             logger.debug(
                 "FTS5Retrieval.search: strategy=%r returned %d results in %.1fms",
