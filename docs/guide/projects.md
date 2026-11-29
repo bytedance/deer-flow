@@ -153,6 +153,18 @@ If the retention configuration cannot be read, automatic cleanup is deferred
 and the trash listing remains available. Cleanup resumes with the current
 configured retention window once the configuration is readable again.
 
+The Gateway removes temporary uploads from `.staging` after 24 hours, including
+for deleted projects. A fresh or older SQLite database can share the same data
+directory and lack records for documents that still exist. The storage scan
+therefore preserves original and converted files in published document
+directories. If an upload crashes after placing its original but before the
+database commit, that directory can remain on disk.
+
+Trash expiration still uses the state in the connected database. To use the
+same projects and trash history from multiple working directories, set
+`database.sqlite_dir` to the absolute directory containing the original
+`deerflow.db`.
+
 Permanently deleting read-only documents also works on Windows. A file that is
 already missing does not block deletion; other filesystem errors keep the entry
 in Trash for retry. Permissions on symlink targets are preserved.
