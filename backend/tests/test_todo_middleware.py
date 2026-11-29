@@ -2127,6 +2127,30 @@ class TestRunScopedReminderCleanup:
         assert mw._completion_reminder_count_for_runtime(stale_runtime) == 0
         assert mw._completion_reminder_count_for_runtime(current_runtime) == 1
 
+    def test_embedded_runs_scope_reminders_by_config_thread_and_execution_run(self, monkeypatch):
+        """An SDK run supplies only configurable.thread_id; reminders must not cross threads or runs."""
+        import deerflow.agents.middlewares.todo_middleware as todo_module
+
+        mw = TodoMiddleware()
+        config = {"configurable": {"thread_id": "thread-a"}}
+        monkeypatch.setattr(todo_module, "get_config", lambda: config)
+        first = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        other_thread = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-b"))
+
+        state = {"messages": [_ai_no_tool_calls()], "todos": _incomplete_todos()}
+        assert mw.after_model(state, first) is not None
+
+        # A different SDK thread must not drain the queued reminder.
+        config["configurable"]["thread_id"] = "thread-b"
+        assert mw._drain_completion_reminders(other_thread) == []
+
+        # Neither must another run of the same thread.
+        next_run = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a2"))
+        assert mw._drain_completion_reminders(next_run) == []
+
+        config["configurable"]["thread_id"] = "thread-a"
+        assert mw._drain_completion_reminders(first)
+
 
 class TestAwrapModelCall:
     def test_async_no_pending_reminder_still_injects_todo_system_prompt(self):

@@ -32,6 +32,7 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langgraph.config import get_config
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel
@@ -756,14 +757,27 @@ class TodoMiddleware(TodoListMiddleware):
 
     @staticmethod
     def _get_thread_id(runtime: Runtime) -> str:
+        """Resolve the current thread from runtime context or LangGraph config.
+
+        An embedded graph can supply only ``configurable.thread_id``; a shared
+        ``default`` key would let one SDK thread drain another's reminder.
+        """
         context = getattr(runtime, "context", None)
         thread_id = context.get("thread_id") if context else None
+        if not thread_id:
+            try:
+                thread_id = get_config().get("configurable", {}).get("thread_id")
+            except RuntimeError:
+                thread_id = None
         return str(thread_id) if thread_id else "default"
 
     @staticmethod
     def _get_run_id(runtime: Runtime) -> str:
         context = getattr(runtime, "context", None)
         run_id = context.get("run_id") if context else None
+        if not run_id:
+            execution_info = getattr(runtime, "execution_info", None)
+            run_id = getattr(execution_info, "run_id", None)
         return str(run_id) if run_id else "default"
 
     def _pending_key(self, runtime: Runtime) -> tuple[str, str]:
