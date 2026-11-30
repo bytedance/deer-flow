@@ -95,7 +95,10 @@ def test_ordinary_tasks_quotes_and_conditional_text_are_not_controls(text):
         "Use a Bayesian model to estimate customer churn",
         "Use an ARIMA model to forecast next month's revenue",
         "Use a Monte Carlo model to price the option",
+        "Use the Monte Carlo model to price the option",
+        "Use the Monte Carlo model from the attachment to price the option",
         "用回归模型分析这些销售数据",
+        "这次用蒙特卡洛模型帮我算一下",
     ],
 )
 def test_model_as_a_common_noun_stays_task_text(text):

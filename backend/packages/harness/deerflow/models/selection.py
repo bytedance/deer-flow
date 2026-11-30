@@ -25,6 +25,20 @@ _NON_MODEL_VERSION = re.compile(
     re.IGNORECASE,
 )
 
+# Analytical and statistical methods read as task wording even when a definite
+# article and a two-word capitalised name make them look like a product tier:
+# "the Monte Carlo model", "the Gaussian mixture model". Without this the
+# definite form interrupts the task, and once a model is picked the method
+# wording is dropped from the submitted text.
+_METHOD_TERMS = re.compile(
+    r"\b(?:monte\s+carlo|bayesian|arima|sarima|markov|kalman|gaussian|newtonian|"
+    r"eulerian|fourier|lagrangian|regression|random\s+forest|gradient\s+boosting|"
+    r"neural\s+network|hidden\s+markov|finite\s+element|mixed\s+effects|"
+    r"linear\s+programming|simulation)\b"
+    r"|贝叶斯|马尔可夫|卡尔曼|高斯|蒙特卡洛|蒙特卡罗|回归模型|傅里叶",
+    re.IGNORECASE,
+)
+
 _PATTERNS = (
     ("conversation", r"^(?:请)?(?:以后|今后|接下来)(?:这个对话|这段对话|这里)?(?:都|一直|默认)?(?:用|使用|改用|换成)\s*(.+?)(?:模型)?(?:[，。：:]|$)"),
     ("conversation", r"^(?:please\s+)?from now on\s+use\s+(.+?)(?:[,:]|$)"),
@@ -70,13 +84,17 @@ def _names_a_model(query: str, scope: ModelScope | None) -> bool:
     appears, and so is a two-word capitalised name ("Claude Sonnet",
     "Gemini Flash"). Statistical wording is not: the broad "use … to …" grammar
     reads "a Bayesian model", "an ARIMA model" and "a Monte Carlo model" as
-    task text, and the indefinite article marks them as common nouns. A single
-    capitalised word stays text too unless the request is scoped to this turn or
-    the conversation ("for this turn", "这次用", "以后"); no grammar separates
+    task text, and the indefinite article marks them as common nouns. A
+    definite method phrase is task text too ("the Monte Carlo model"), which no
+    article or grammar reveals, so those terms are listed. A single capitalised
+    word stays text unless the request is scoped to this turn or the
+    conversation ("for this turn", "这次用", "以后"); no grammar separates
     "the Bayesian model" from "the Claude model", so the scoped form is where a
     bare name counts.
     """
     if not re.search(r"\bmodels?\b|模型", query, re.IGNORECASE):
+        return False
+    if _METHOD_TERMS.search(query):
         return False
     if re.search(r"[A-Za-z][A-Za-z0-9._\-]*\d", query):
         return True
