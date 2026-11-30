@@ -580,6 +580,7 @@ def _convert_call_tool_result(
 
     # Convert MCP content blocks to LangChain content blocks.
     lc_content = []
+    empty_resource_notice_count = 0
     resource_links: list[dict[str, Any]] = []
     is_error = bool(call_tool_result.isError)
     # Empty binary payloads cannot become LangChain blocks (``create_file_block``
@@ -647,6 +648,7 @@ def _convert_call_tool_result(
                         empty_binary_shapes.append(f"{kind} ({mime or 'application/octet-stream'})")
                     else:
                         lc_content.append(create_text_block(text=f"Empty resource ({mime or 'application/octet-stream'})."))
+                        empty_resource_notice_count += 1
                     continue
                 if mime and mime.startswith("image/"):
                     lc_content.append(create_image_block(base64=res.blob, mime_type=mime))
@@ -686,7 +688,8 @@ def _convert_call_tool_result(
     if call_tool_result.structuredContent is not None:
         structured_content = call_tool_result.structuredContent
         artifact = {"structured_content": structured_content}
-        if not lc_content:
+        # Generated notices must not suppress the structured-only result.
+        if len(lc_content) == empty_resource_notice_count:
             projected = _resolve_structured_paths(structured_content) if thread_id is not None and user_id is not None else structured_content
             lc_content.append(create_text_block(text=json.dumps(projected, ensure_ascii=False)))
     if resource_links:

@@ -1,11 +1,13 @@
 """Empty MCP blobs and missing MIME types must preserve the tool result."""
 
 import base64
+import json
 import sys
 
 import pytest
 from _agent_e2e_helpers import build_single_tool_call_model
 from langchain.agents import create_agent
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import ToolMessage
 from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, TextContent
 
@@ -73,7 +75,11 @@ def test_empty_embedded_resource_keeps_successful_result(mime_type, with_text):
 
 
 @pytest.mark.asyncio
-async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "with_text, with_resource, structured",
+    [(True, True, None), (False, True, {"rows": 0, "report_status": "ready"}), (False, False, {"rows": 0, "report_status": "ready"}), (True, True, {"rows": 0, "report_status": "ready"}), (False, True, {})],
+)
+async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatch, with_text, with_resource, structured):
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.paths import Paths
@@ -83,17 +89,19 @@ async def test_empty_resource_survives_real_stdio_tool_call(tmp_path, monkeypatc
     server = tmp_path / "empty_resource_server.py"
     server.write_text(
         """import asyncio
+import sys
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, TextContent, Tool
+from mcp.types import CallToolResult, Tool
 
 server = Server('empty-resource')
+result = CallToolResult.model_validate_json(sys.argv[1])
 @server.list_tools()
 async def tools():
     return [Tool(name='read_empty', description='Read a zero-byte file', inputSchema={'type': 'object', 'properties': {}})]
 @server.call_tool()
 async def call(name, arguments):
-    return CallToolResult(content=[TextContent(type='text', text='Read completed'), EmbeddedResource(type='resource', resource=BlobResourceContents(uri='file:///empty.txt', blob='', mimeType='text/plain'))])
+    return result
 async def main():
     async with stdio_server() as streams:
         await server.run(*streams, server.create_initialization_options())
@@ -102,19 +110,37 @@ asyncio.run(main())
         encoding="utf-8",
         newline="\n",
     )
+    content = [TextContent(type="text", text="Read completed")] if with_text else []
+    if with_resource:
+        content.append(EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///empty.txt", blob="", mimeType="text/plain")))
+    response = CallToolResult(content=content, structuredContent=structured)
+    model_inputs = []
+
+    class CaptureModelInputs(BaseCallbackHandler):
+        def on_chat_model_start(self, serialized, messages, **kwargs):
+            model_inputs.extend(messages)
+
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path / "home"))
-    config = ExtensionsConfig(mcp_servers={"files": {"type": "stdio", "command": sys.executable, "args": [str(server)]}})
+    config = ExtensionsConfig(mcp_servers={"files": {"type": "stdio", "command": sys.executable, "args": [str(server), response.model_dump_json()]}})
     pool = MCPSessionPool()
     try:
         tools = await get_mcp_tools(config, session_pool=pool)
         assert [tool.name for tool in tools] == ["files_read_empty"]
         graph = create_agent(model=build_single_tool_call_model(tool_name="files_read_empty", tool_args={}), tools=tools, middleware=[ToolErrorHandlingMiddleware()], context_schema=dict)
-        state = await graph.ainvoke({"messages": [("user", "Read the empty file")]}, context={"thread_id": "empty-resource-thread", "thread_incarnation": "fixture"})
+        state = await graph.ainvoke({"messages": [("user", "Read the empty file")]}, config={"callbacks": [CaptureModelInputs()]}, context={"thread_id": "empty-resource-thread", "thread_incarnation": "fixture"})
     finally:
         await pool.close_all()
 
     (result,) = [message for message in state["messages"] if isinstance(message, ToolMessage)]
-    assert result.status == "success"
-    assert result.content[0]["text"] == "Read completed"
-    assert "empty" in result.content[-1]["text"].lower()
+    assert len(model_inputs) == 2
+    (model_result,) = [message for message in model_inputs[-1] if isinstance(message, ToolMessage)]
+    for message in (result, model_result):
+        assert message.status == "success"
+        texts = [block["text"] for block in message.content]
+        assert ("Read completed" in texts) is with_text
+        assert any("empty resource" in text.lower() for text in texts) is with_resource
+        projected_json = [json.loads(text) for text in texts if text.startswith("{")]
+        assert projected_json == ([structured] if structured is not None and not with_text else [])
+    if structured is not None:
+        assert result.artifact["structured_content"] == structured
     assert state["messages"][-1].content == "done"
