@@ -117,7 +117,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
@@ -2299,8 +2299,8 @@ def _message_additional_kwargs(message: Any) -> Mapping[str, Any]:
     return {}
 
 
-def _is_scope_source_human_message(message: Any) -> bool:
-    """Return whether a checkpoint message can originate a recovered scope."""
+def _is_checkpoint_user_message(message: Any) -> bool:
+    """Return whether a checkpoint message is a user-authored turn."""
     if isinstance(message, HumanMessage):
         return is_genuine_user_message(message)
     if not isinstance(message, Mapping):
@@ -2347,14 +2347,14 @@ async def _recover_run_knowledge_scope(
         )
         if target_index is not None:
             source = next(
-                (message for message in reversed(messages[:target_index]) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages[:target_index]) if _is_checkpoint_user_message(message)),
                 None,
             )
         else:
             # Interrupted assistant output may never reach a checkpoint. Its
             # source is still the terminal HumanMessage of the latest state.
             source = next(
-                (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
                 None,
             )
         if source is None:
@@ -2364,7 +2364,7 @@ async def _recover_run_knowledge_scope(
             )
     else:
         source = next(
-            (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+            (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
             None,
         )
     if source is None:
@@ -2915,8 +2915,31 @@ async def start_run(
         if project_context is not None:
             from app.gateway.project_rules import pin_project_rules
 
+            async def read_checkpoint_query() -> str:
+                configurable = config.get("configurable") or {}
+                source_accessor, source_config = await build_thread_checkpoint_state_accessor(
+                    request,
+                    thread_id=thread_id,
+                    checkpoint_id=configurable.get("checkpoint_id"),
+                    checkpoint_ns=configurable.get("checkpoint_ns") or "",
+                )
+                source = await source_accessor.aget(source_config)
+                values = getattr(source, "values", None)
+                messages = values.get("messages") if isinstance(values, Mapping) else None
+                if not isinstance(messages, list):
+                    return ""
+                current = next((message for message in reversed(messages) if _is_checkpoint_user_message(message)), None)
+                return message_to_text(current)
+
             present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
-            await pin_project_rules(project_context, present_messages, request, owner_user_id or (str(user.id) if user is not None else None))
+            await pin_project_rules(
+                project_context,
+                present_messages,
+                request,
+                owner_user_id or (str(user.id) if user is not None else None),
+                checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) else None,
+                scheduled_owner=internal_owner_user if is_internal_caller and admitted_origin == "scheduled" else None,
+            )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
 
         async def run_after_metadata(record: RunRecord) -> None:

@@ -370,13 +370,13 @@ def test_user_commit_failure_remains_retryable_before_project_apply(repo, tmp_pa
     assert metrics[-1]["project_memory_apply_success"] is True
 
 
-def _confirmed_rule_evidence(repo, seq=1):
+def _confirmed_rule_evidence(repo, seq=1, *, thread_id="t1"):
     from deerflow.projects.rules import thread_version
 
     with repo._sf() as session:
-        thread = session.get(ThreadMetaRow, "t1")
+        thread = session.get(ThreadMetaRow, thread_id)
         return {
-            "thread_id": "t1",
+            "thread_id": thread_id,
             "thread_version": thread_version(thread.incarnation, thread.created_at),
             "message_seq": seq,
             "offset": 0,
@@ -422,6 +422,9 @@ def test_extraction_cannot_publish_replacement_for_tracked_rule(repo):
     assert repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence, successor_text=successor) == confirmed
     with pytest.raises(ValueError, match="different decision"):
         repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence, successor_text="Renew badges online")
+    with pytest.raises(ValueError, match="different decision"):
+        repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence)
+    assert repo.get("p1", "u1") == confirmed
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
@@ -469,6 +472,7 @@ def test_withdrawal_gap_and_chained_rule_versions(repo):
     old, second, third = [f["id"] for f in repo.get("p1", "u1")["facts"]]
     first = _confirmed_rule_evidence(repo, 1)
     state = repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=first)
+    assert repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=first) == state
     assert "successor_id" in state["rule_versions"][old]["retirement"]
     assert state["rule_versions"][old]["retirement"]["successor_id"] is None
     gap = resolve_version(state["rule_versions"], old, date(2024, 2, 2))
@@ -483,6 +487,105 @@ def test_withdrawal_gap_and_chained_rule_versions(repo):
     assert resolve_version(versions, old, None).status == "unavailable"
     with pytest.raises(ValueError, match="different decision"):
         repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=first, successor_id=third)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late_successor", [False, True], ids=["withdrawn", "withdrawal-gap"])
+async def test_chained_withdrawal_cites_the_final_decision(repo, monkeypatch, late_successor):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.gateway import project_rules
+
+    apply(repo, [fact("Legacybadge at the main desk"), fact("Access card renewal at the west desk"), fact("Credentials issued through the portal")])
+    old, second, third = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    replaced, withdrawn, restored = [_confirmed_rule_evidence(repo, seq) for seq in (1, 2, 3)]
+    repo.retire_rule("p1", "u1", old, effective_on=date(2024, 1, 1), evidence=replaced, successor_id=second)
+    repo.retire_rule("p1", "u1", second, effective_on=date(2024, 2, 1), evidence=withdrawn)
+    if late_successor:
+        repo.retire_rule("p1", "u1", second, effective_on=date(2024, 3, 1), evidence=restored, successor_id=third)
+
+    quotes = {1: "Switch from badge renewals to access cards.", 2: "West desk renewal is withdrawn.", 3: "Move renewal to the portal."}
+
+    class Sources:
+        def __init__(self, *_):
+            pass
+
+        async def version(self, thread_id):
+            assert thread_id == replaced["thread_id"]
+            return replaced["thread_version"]
+
+        async def quote(self, reference):
+            return quotes[reference["message_seq"]]
+
+    monkeypatch.setattr(project_rules, "ProjectRuleSources", Sources)
+    auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
+    snapshot = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+    request = SimpleNamespace(state=SimpleNamespace(auth=auth))
+    await project_rules.pin_project_rules(snapshot, [HumanMessage(content="Legacybadge as of 2024-02-15")], request, "u1")
+    assert f"Withdrawn (no effective successor): {quotes[2]}" in snapshot["rules"]
+    assert quotes[1] not in snapshot["rules"]
+    assert quotes[3] not in snapshot["rules"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+async def test_confirmed_excerpt_uses_its_source_with_an_identical_older_fact(repo, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.gateway import project_rules
+    from deerflow.projects.context import render_project_block
+
+    with repo._sf() as session:
+        session.add_all(ThreadMetaRow(thread_id=thread_id, user_id="u1", project_id="p1") for thread_id in ("t2", "t3"))
+        session.commit()
+    apply(repo, [fact("Legacybadge at the main desk"), fact("Export CSV")])
+    successor_text = "Access cards at the west desk"
+    repo.apply("p1", "u1", "t3", 0, {"newFacts": [fact(successor_text)]})
+    old, ordinary, stale = repo.get("p1", "u1")["facts"]
+    with repo._sf() as session:
+        session.delete(session.get(ThreadMetaRow, "t3"))
+        session.commit()
+
+    source = _confirmed_rule_evidence(repo, thread_id="t2")
+    day = date(2024, 1, 1)
+    state = repo.retire_rule("p1", "u1", old["id"], effective_on=day, evidence=source, successor_text=successor_text)
+    successor_id = state["rule_versions"][old["id"]]["retirement"]["successor_id"]
+    successor = state["rule_versions"][successor_id]
+    assert successor_id != stale["id"]
+    assert successor["source_thread_id"] == source["thread_id"]
+    assert successor["source_version"] == source["thread_version"]
+    assert {item["id"] for item in state["facts"]} == {ordinary["id"], stale["id"]}
+
+    sources = {"t1": _confirmed_rule_evidence(repo)["thread_version"], "t2": source["thread_version"]}
+
+    class Sources:
+        def __init__(self, *_):
+            pass
+
+        async def version(self, thread_id):
+            return sources.get(thread_id)
+
+        async def quote(self, reference):
+            assert reference == source
+            return successor_text
+
+    monkeypatch.setattr(project_rules, "ProjectRuleSources", Sources)
+    auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
+    request = SimpleNamespace(state=SimpleNamespace(auth=auth))
+    messages = [HumanMessage(content=successor_text)]
+    available = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+    await project_rules.pin_project_rules(available, messages, request, "u1")
+    assert f"Effective rule {successor_id}: {successor_text}" in available["rules"]
+
+    sources.pop("t2")
+    unavailable = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+    await project_rules.pin_project_rules(unavailable, messages, request, "u1")
+    block = render_project_block(unavailable)
+    assert successor_text not in block
+    assert "Unavailable: the matching rule" in block
+    assert available["memory"]["facts"] == [ordinary]
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)

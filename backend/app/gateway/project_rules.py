@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Awaitable, Callable
 
 from fastapi import Request
 
+from app.gateway import authz
+from app.gateway.auth.models import User
 from app.gateway.conversation_reader import read_visible_message_page
 from app.gateway.deps import get_run_event_store, get_run_manager, get_thread_store
 from deerflow.agents.middlewares.message_utils import latest_genuine_user_message
@@ -79,22 +82,44 @@ class ProjectRuleSources:
         return quote if hashlib.sha256(quote.encode()).hexdigest() == reference["digest"] else None
 
 
-async def pin_project_rules(snapshot: dict, messages: list, request: Request, user_id: str | None) -> None:
+async def pin_project_rules(
+    snapshot: dict,
+    messages: list,
+    request: Request,
+    user_id: str | None,
+    *,
+    checkpoint_query: Callable[[], Awaitable[str]] | None = None,
+    scheduled_owner: User | None = None,
+) -> None:
     """Pin two resolved candidates and exclude the version archive from run context."""
     memory = snapshot.get("memory") or {}
     versions = memory.pop(RULE_VERSIONS, {})
     if not versions:
         return
+    # A copy stored before confirmation must not bypass the version's
+    # date resolution or source checks as an ordinary project fact.
+    confirmed_texts = {version["content"] for version in versions.values()}
+    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions and fact["content"] not in confirmed_texts]
     search_state = {**memory, RULE_VERSIONS: versions}
-    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions]
-    auth = getattr(request.state, "auth", None)
-    current = latest_genuine_user_message(messages)
-    if current is None or user_id is None or auth is None or str(getattr(getattr(auth, "user", None), "id", "")) != user_id or not auth.has_permission("runs", "read"):
+    if user_id is None:
         return
 
-    sources = ProjectRuleSources(request, snapshot["project_id"], user_id)
     try:
-        hits, as_of = await run_assembly(rule_candidates, search_state, message_to_text(current))
+        if scheduled_owner is not None:
+            if str(scheduled_owner.id) != user_id or "runs:read" not in await authz.resolve_route_permissions(scheduled_owner, is_internal=False):
+                return
+        else:
+            auth = getattr(request.state, "auth", None)
+            if auth is None or str(getattr(getattr(auth, "user", None), "id", "")) != user_id or not auth.has_permission("runs", "read"):
+                return
+
+        current = latest_genuine_user_message(messages)
+        query = await checkpoint_query() if current is None and checkpoint_query is not None else message_to_text(current)
+        if not query:
+            return
+
+        sources = ProjectRuleSources(request, snapshot["project_id"], user_id)
+        hits, as_of = await run_assembly(rule_candidates, search_state, query)
         lines = []
         for rank, seed in enumerate(hits):
             if seed not in versions:
@@ -114,7 +139,8 @@ async def pin_project_rules(snapshot: dict, messages: list, request: Request, us
             if not visible or any(quote is None for quote in quotes):
                 status = "Unavailable: the matching rule cannot be established from accessible sources."
             elif resolved.status == "withdrawn":
-                status = f"Withdrawn (no effective successor): {quotes[0]}"
+                withdrawal_quote = quotes[len(resolved.evidence) - 1]
+                status = f"Withdrawn (no effective successor): {withdrawal_quote}"
             else:
                 line = f"Effective rule {resolved.version_id}: {version['content']}"
                 if introduction is not None:

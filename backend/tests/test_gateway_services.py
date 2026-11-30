@@ -3334,7 +3334,7 @@ def test_inject_authenticated_user_context_strips_internal_spoofed_attribution()
     assert "oauth_id" not in config["context"]
 
 
-async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
+async def _seed_generic_resume_checkpoint(checkpointer, thread_id, *, prompt="start"):
     from langchain_core.messages import HumanMessage
     from langgraph.graph import MessagesState, StateGraph
     from langgraph.types import interrupt
@@ -3349,7 +3349,7 @@ async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
     builder.set_finish_point("answer")
     graph = builder.compile(checkpointer=checkpointer)
     await graph.ainvoke(
-        {"messages": [HumanMessage(content="start")]},
+        {"messages": [HumanMessage(content=prompt)]},
         {"configurable": {"thread_id": thread_id}},
     )
 
@@ -4411,6 +4411,76 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
         "instructions": "Prefer boring solutions.",
         "memory": {"enabled": True, "revision": 0, "facts": []},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_point", "can_read"),
+    [("resume", True), ("selected-checkpoint", True), ("scheduled", True), ("scheduled", False)],
+    ids=["approval-resume", "null-input-history", "scheduled-owner-allowed", "scheduled-owner-denied"],
+)
+async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, can_read):
+    from unittest.mock import AsyncMock, patch
+
+    from langchain_core.messages import HumanMessage
+
+    from app.gateway.authz import AuthContext
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import launch_scheduled_thread_run, start_run
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    request, _, _ = _make_start_run_persistence_context()
+    owner = SimpleNamespace(id="u1", system_role="user")
+    request.state = SimpleNamespace(auth_source="session", user=owner, auth=AuthContext(owner, ["runs:read"]))
+    thread_id = "project-rule-admission"
+    prompt = "Apply the BadgeDesk rule as of 2024-01-15"
+    checkpoint = request.app.state.checkpointer
+    body = None
+    if entry_point == "resume":
+        await _seed_generic_resume_checkpoint(checkpoint, thread_id, prompt=prompt)
+        body = RunCreateRequest(command={"resume": "continue"})
+    elif entry_point == "selected-checkpoint":
+        accessor = CheckpointStateAccessor.bind(build_state_mutation_graph("seed", "full"), checkpoint, mode="full")
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        selected = await accessor.aupdate(config, {"messages": [HumanMessage(content=prompt)]}, as_node="seed")
+        await accessor.aupdate(config, {"messages": [HumanMessage(content="Check unrelated material today")]}, as_node="seed")
+        body = RunCreateRequest(input=None, checkpoint_id=selected["configurable"]["checkpoint_id"])
+
+    rule = {"id": "badge", "content": "BadgeDesk renewal is at the east desk.", "source_thread_id": thread_id, "source_version": "visible", "starts_on": None}
+    project = {"project_id": "p1", "memory": {"enabled": True, "facts": [rule], "rule_versions": {rule["id"]: rule}}}
+    permissions = AsyncMock(return_value=["runs:read"] if can_read else [])
+    captured = {}
+
+    async def fake_run_agent(*_args, **kwargs):
+        captured.update(kwargs["config"]["context"][PROJECT_CONTEXT_KEY])
+
+    with (
+        patch("app.gateway.services.resolve_project_context", new=AsyncMock(return_value=project)),
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+        patch("app.gateway.services.resolve_trusted_internal_owner_for_attribution", new=AsyncMock(return_value=owner)),
+        patch("app.gateway.authz.resolve_route_permissions", new=permissions),
+        patch("app.gateway.project_rules.ProjectRuleSources.version", new=AsyncMock(return_value="visible")),
+    ):
+        if entry_point == "scheduled":
+            run = await launch_scheduled_thread_run(thread_id=thread_id, assistant_id="lead_agent", prompt=prompt, app=request.app, owner_user_id=owner.id)
+            record = await request.app.state.run_manager.get(run["run_id"], user_id=owner.id)
+            assert record is not None and record.task is not None
+            await record.task
+            permissions.assert_awaited_once_with(owner, is_internal=False)
+        else:
+            record = await start_run(body, thread_id, request)
+            await record.task
+            permissions.assert_not_awaited()
+
+    assert "rule_versions" not in captured["memory"]
+    if can_read:
+        assert "Project rule lookup for 2024-01-15." in captured["rules"]
+        assert f"Effective rule badge: {rule['content']}" in captured["rules"]
+    else:
+        assert "rules" not in captured
+        assert captured["memory"]["facts"] == []
 
 
 def test_start_run_project_resolution_failure_degrades_to_unassigned(_stub_app_config, caplog):

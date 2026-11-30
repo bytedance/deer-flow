@@ -192,9 +192,9 @@ class ProjectMemoryRepository:
             previous = (old or {}).get("retirement")
             day = effective_on.isoformat()
             if previous:
-                if not replacing and previous["on"] == day and previous["evidence"] == evidence:
-                    return state
                 previous_id = previous.get("successor_id")
+                if not replacing and previous_id is None and previous["on"] == day and previous["evidence"] == evidence:
+                    return state
                 successor = versions.get(previous_id)
                 same_successor = successor and (successor["content"] == successor_text if successor_text is not None else previous_id == successor_id)
                 if same_successor and successor["starts_on"] == day and successor["introduction"] == evidence:
@@ -204,7 +204,10 @@ class ProjectMemoryRepository:
             if old is None and fact_id not in active:
                 return None
             if successor_text is not None:
-                successor_id = next((item["id"] for item in state["facts"] if item["id"] not in versions and item["content"] == successor_text), None)
+                successor_id = next(
+                    (item["id"] for item in state["facts"] if item["id"] not in versions and item["source_thread_id"] == evidence["thread_id"] and item["content"] == successor_text),
+                    None,
+                )
             if successor_id is not None and (successor_id == fact_id or successor_id in versions or successor_id not in active):
                 raise ValueError("Select a distinct, active successor from the same project.")
             if old is not None and day < (old["starts_on"] or ""):

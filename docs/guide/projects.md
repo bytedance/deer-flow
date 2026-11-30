@@ -95,6 +95,9 @@ asks for the rule in effect `as of YYYY-MM-DD`, `截至 YYYY-MM-DD`, or
 current UTC day. With an unknown initial effective date, the initial version
 covers the period before its first recorded retirement.
 
+Resumed runs recover the active turn's requested date from the selected
+checkpoint. Scheduled runs use the owner's current permission to read runs.
+
 For a new run, the highest-ranked withdrawn or unavailable rule produces a
 status and any accessible withdrawal evidence. The lookup stops before it can
 supply values from a different rule. Moving or deleting a source thread makes
