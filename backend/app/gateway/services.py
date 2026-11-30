@@ -3730,6 +3730,12 @@ async def wait_for_run_completion(
         while True:
             gap_seen = False
             async for entry in bridge.subscribe(record.run_id, last_event_id=resume_from_event_id):
+                # Check for client disconnect at the START of each iteration, like sse_consumer does.
+                # This ensures disconnect is detected as early as possible, even during long gaps between events.
+                if await request.is_disconnected():
+                    disconnect_observed = True
+                    return False
+
                 # END_SENTINEL means the run reached a terminal state; honour it
                 # even if the client just disconnected so the caller still serializes
                 # the real final checkpoint.
@@ -3747,6 +3753,10 @@ async def wait_for_run_completion(
                             return True
                     resume_from_event_id = entry.latest_available_event_id
                     gap_seen = True
+                    # Check for disconnect during gap handling as well
+                    if await request.is_disconnected():
+                        disconnect_observed = True
+                        return False
                     break
                 if entry is HEARTBEAT_SENTINEL:
                     completion_reason = await _orphan_recovery_observed_after_heartbeat(
@@ -3766,9 +3776,6 @@ async def wait_for_run_completion(
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
                     expired_heartbeat_seen = False
-                if await request.is_disconnected():
-                    disconnect_observed = True
-                    return False
                 # Heartbeats and regular events: keep waiting for END_SENTINEL.
             if not gap_seen:
                 raise RuntimeError("stream bridge subscription ended before a terminal event")
