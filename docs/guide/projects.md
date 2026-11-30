@@ -87,6 +87,14 @@ adjacent procedure or an exception with narrower conditions.
    exact excerpt of the decision quote. The response returns the confirmed
    `successor_fact_id`. Omit both successor fields for a withdrawal.
 
+After a reload, owners with `runs:read` can use
+`GET /api/projects/{project_id}/memory` to find a retained rule by its text
+and ID, even after it leaves the working set. `retained_rules` reports active,
+withdrawn and superseded versions, their dates and recorded successor IDs. Text
+is null when its sources cannot be verified. Active rules come first. The
+default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
+`next_rules_offset` as `rules_offset` to fetch another page.
+
 The Gateway stores approved versions and their sources alongside the project's
 working set. A later decision can attach a successor to a withdrawal while
 preserving the interval during which the old rule was unavailable. A lookup
@@ -101,8 +109,10 @@ checkpoint. Clarification replies use the originating task and the user's
 answers, including the latest explicit date. Scheduled runs use the owner's
 current permission to read runs.
 
-For a new run, the highest-ranked withdrawn or unavailable rule produces a
-status and any accessible withdrawal evidence. The lookup stops before it can
+New runs select at most two distinct rules. Historical wording participates
+in ranking, and versions in the same chain share a place. The highest-ranked
+withdrawn or unavailable rule produces a status and any accessible withdrawal
+evidence. The lookup stops before it can
 supply values from a different rule. Moving or deleting a source thread makes
 the corresponding evidence unavailable to later runs. Deleting the project
 memory fact by its ID also removes its retained version. Project memory

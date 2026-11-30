@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 
 from fastapi import Request
 
@@ -82,6 +82,25 @@ class ProjectRuleSources:
         return quote if hashlib.sha256(quote.encode()).hexdigest() == reference["digest"] else None
 
 
+def can_read_rule_sources(request: Request, user_id: str | None) -> bool:
+    auth = getattr(getattr(request, "state", None), "auth", None)
+    owner = getattr(auth, "user", None)
+    return owner is not None and str(owner.id) == user_id and auth.has_permission("runs", "read")
+
+
+async def visible_rule_quotes(sources: ProjectRuleSources, versions: Iterable[dict], references: Iterable[RuleEvidence]) -> list[str] | None:
+    for version in versions:
+        if await sources.version(version["source_thread_id"]) != version["source_version"]:
+            return None
+    quotes = []
+    for reference in references:
+        quote = await sources.quote(reference)
+        if quote is None:
+            return None
+        quotes.append(quote)
+    return quotes
+
+
 async def pin_project_rules(
     snapshot: dict,
     messages: list,
@@ -108,10 +127,8 @@ async def pin_project_rules(
         if scheduled_owner is not None:
             if str(scheduled_owner.id) != user_id or "runs:read" not in await authz.resolve_route_permissions(scheduled_owner, is_internal=False):
                 return
-        else:
-            auth = getattr(request.state, "auth", None)
-            if auth is None or str(getattr(getattr(auth, "user", None), "id", "")) != user_id or not auth.has_permission("runs", "read"):
-                return
+        elif not can_read_rule_sources(request, user_id):
+            return
 
         query = await checkpoint_query() if checkpoint_query is not None else message_to_text(latest_genuine_user_message(messages))
         if not query:
@@ -124,18 +141,12 @@ async def pin_project_rules(
             if seed not in versions:
                 continue
             resolved = resolve_version(versions, seed, as_of)
-            visible = resolved.status != "unavailable"
-            for key in dict.fromkeys(resolved.path):
-                version = versions[key]
-                if await sources.version(version["source_thread_id"]) != version["source_version"]:
-                    visible = False
-                    break
-
             version = versions.get(resolved.version_id, {})
             introduction = version.get("introduction")
             references = (*resolved.evidence, introduction) if introduction else resolved.evidence
-            quotes = [await sources.quote(reference) for reference in references] if visible else []
-            if not visible or any(quote is None for quote in quotes):
+            path_versions = (versions[key] for key in dict.fromkeys(resolved.path))
+            quotes = await visible_rule_quotes(sources, path_versions, references) if resolved.status != "unavailable" else None
+            if quotes is None:
                 status = "Unavailable: the matching rule cannot be established from accessible sources."
             elif resolved.status == "withdrawn":
                 withdrawal_quote = quotes[references.index(version["retirement"]["evidence"])]

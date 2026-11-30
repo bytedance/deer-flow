@@ -30,6 +30,22 @@ def thread_version(incarnation: str | None, created_at: datetime | str | None) -
     return incarnation or coerce_iso(created_at)
 
 
+def _rule_chains(versions: dict) -> tuple[dict[str, str], int]:
+    """Identify aliases before choosing seeds, without changing their lexical scores."""
+    successors = {key: (version.get("retirement") or {}).get("successor_id") for key, version in versions.items()}
+    roots = {}
+    longest = 1
+    for root in versions.keys() - set(successors.values()):
+        key = root
+        length = 0
+        while key in versions and key not in roots:
+            roots[key] = root
+            length += 1
+            key = successors[key]
+        longest = max(longest, length)
+    return roots, longest
+
+
 def rule_candidates(memory: dict, query: str | list[str]) -> tuple[list[str], date | None]:
     """Search the original rule texts, including the terms used before retirement."""
     from deerflow.agents.memory.backends.deermem.deermem.core.retrieval import FTS5Retrieval
@@ -48,8 +64,9 @@ def rule_candidates(memory: dict, query: str | list[str]) -> tuple[list[str], da
     except ValueError:
         as_of = None
 
+    versions = memory[RULE_VERSIONS]
     facts = {fact["id"]: fact["content"] for fact in memory["facts"] if fact.get("id")}
-    facts.update({key: fact["content"] for key, fact in memory[RULE_VERSIONS].items()})
+    facts.update({key: fact["content"] for key, fact in versions.items()})
     query = "\n".join(_AS_OF.sub("", part) for part in parts)
     # A transient, project-local index. Equal timestamps keep version selection
     # out of lexical ranking. Resolution below uses only confirmed transitions.
@@ -57,7 +74,16 @@ def rule_candidates(memory: dict, query: str | list[str]) -> tuple[list[str], da
     index = FTS5Retrieval()
     try:
         index.rebuild_from_facts([{"id": key, "content": text, "createdAt": created} for key, text in facts.items()])
-        return [hit["id"] for hit in index.search(query, top_k=2)], as_of
+        roots, longest = _rule_chains(versions)
+        # Even if the longest chain fills the first ranks, one more hit
+        # reaches the next distinct rule. Keep the best original evidence path.
+        first_hits = {}
+        for hit in index.search(query, top_k=longest + 1):
+            seed = hit["id"]
+            first_hits.setdefault(roots.get(seed, seed), seed)
+            if len(first_hits) == 2:
+                break
+        return list(first_hits.values()), as_of
     finally:
         index.close()
 

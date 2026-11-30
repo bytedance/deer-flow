@@ -233,6 +233,47 @@ def test_http_actions_and_owner_permissions(repo, memory_app):
         assert client.delete(path + f"/{item['id']}", headers=headers).status_code == 404
 
 
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from app.gateway.project_rules import ProjectRuleSources
+
+    headers = {"x-test-user": "u1"}
+    path = "/api/projects/p1/memory"
+    excerpt = "File returns at the west depot"
+    apply(repo, [fact("File returns at the east depot")])
+    source = _confirmed_rule_evidence(repo)
+    monkeypatch.setattr(ProjectRuleSources, "version", AsyncMock(return_value=source["thread_version"]))
+    message = AsyncMock(return_value=excerpt)
+    monkeypatch.setattr(ProjectRuleSources, "message", message)
+    with TestClient(memory_app) as first:
+        old = first.get(path, headers=headers).json()["facts"][0]["id"]
+        decision = {"operation": "retire", "effective_on": "2024-03-01", "source_thread_id": "t1", "source_message_seq": 1, "source_quote": excerpt, "successor_text": excerpt}
+        assert first.put(f"{path}/{old}/lifecycle", headers=headers, json=decision).status_code == 200
+
+    with TestClient(memory_app) as fresh:
+        page = fresh.get(path, headers=headers, params={"rules_limit": 1}).json()
+        assert page["facts"] == []
+        (active,) = page["retained_rules"]
+        assert active["content"] == excerpt and active["state"] == "active"
+        next_page = fresh.get(path, headers=headers, params={"rules_offset": page["next_rules_offset"], "rules_limit": 1}).json()
+        (replaced,) = next_page["retained_rules"]
+        assert (replaced["id"], replaced["state"], replaced["successor_fact_id"]) == (old, "superseded", active["id"])
+        assert next_page["next_rules_offset"] is None
+        assert fresh.get(path, headers={"x-test-user": "u2"}).status_code == 404
+        assert fresh.get(path, headers={**headers, "x-test-permissions": "projects:read"}).json()["retained_rules"] == []
+
+        message.return_value = None
+        hidden = fresh.get(path, headers=headers).json()["retained_rules"]
+        assert {row["id"] for row in hidden} == {old, active["id"]}
+        assert all(row["content"] is None for row in hidden)
+        assert fresh.delete(f"{path}/{active['id']}", headers=headers).status_code == 200
+        assert [row["id"] for row in fresh.get(path, headers=headers).json()["retained_rules"]] == [old]
+
+
 @pytest.mark.anyio
 async def test_stale_instruction_patch_after_promotion_preserves_both_edits(repo, memory_app):
     from httpx import ASGITransport, AsyncClient
@@ -368,6 +409,22 @@ def test_user_commit_failure_remains_retryable_before_project_apply(repo, tmp_pa
     assert model.invoke.call_count == 2
     assert project_apply.call_count == 1
     assert metrics[-1]["project_memory_apply_success"] is True
+
+
+def test_lookup_budget_counts_distinct_rules_after_lexical_ranking(repo):
+    from datetime import date
+
+    from deerflow.projects.rules import resolve_version, rule_candidates
+
+    depots = [fact(f"Equipment returns depot at {place}") for place in ("East", "West", "North")]
+    apply(repo, [*depots, fact("Complete an inspection form for every equipment return and keep an inventory copy of the completed paperwork.")])
+    old, middle, current, form = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=_confirmed_rule_evidence(repo), successor_id=middle)
+    repo.retire_rule("p1", "u1", middle, effective_on=date(2024, 3, 1), evidence=_confirmed_rule_evidence(repo, 2), successor_id=current)
+    state = repo.track_rule("p1", "u1", form)
+    hits, day = rule_candidates(state, "equipment returns as of 2024-05-01")
+    assert [resolve_version(state["rule_versions"], hit, day).version_id for hit in hits] == [current, form]
+    assert rule_candidates(state, "East")[0] == [old]
 
 
 def _confirmed_rule_evidence(repo, seq=1, *, thread_id="t1"):

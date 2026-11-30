@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from datetime import date
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config, get_project_repo, get_thread_store
 from app.gateway.persistent_writes import run_drained_write
-from app.gateway.project_rules import ProjectRuleSources
+from app.gateway.project_rules import ProjectRuleSources, can_read_rule_sources, visible_rule_quotes
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.projects_config import ProjectsConfig
 from deerflow.persistence.projects import ProjectInstructionsConflictError
@@ -68,6 +68,20 @@ class ProjectMemoryResponse(BaseModel):
     max_facts: int = MAX_FACTS
 
 
+class RetainedProjectRule(BaseModel):
+    id: str
+    state: Literal["active", "withdrawn", "superseded"]
+    content: str | None
+    effective_on: date | None
+    retired_on: date | None
+    successor_fact_id: str | None
+
+
+class ProjectMemoryReadResponse(ProjectMemoryResponse):
+    retained_rules: list[RetainedProjectRule] = Field(default_factory=list)
+    next_rules_offset: int | None = None
+
+
 class ProjectMemoryPatch(BaseModel):
     enabled: bool
 
@@ -93,10 +107,51 @@ async def _memory_call(method: str, project_id: str, *args, **kwargs):
     return result
 
 
-@router.get("/{project_id}/memory", response_model=ProjectMemoryResponse)
+@router.get("/{project_id}/memory", response_model=ProjectMemoryReadResponse)
 @require_permission("projects", "read")
-async def get_project_memory(project_id: str, request: Request) -> ProjectMemoryResponse:
-    return ProjectMemoryResponse(**await _memory_call("get", project_id))
+async def get_project_memory(
+    project_id: str,
+    request: Request,
+    rules_limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    rules_offset: Annotated[int, Query(ge=0)] = 0,
+) -> ProjectMemoryReadResponse:
+    memory = await _memory_call("get", project_id)
+    result = ProjectMemoryReadResponse(enabled=memory["enabled"], facts=memory["facts"])
+    versions = memory.get(RULE_VERSIONS, {})
+    user_id = get_effective_user_id()
+    if not versions or not can_read_rule_sources(request, user_id):
+        return result
+
+    ordered = sorted(versions, key=lambda key: (bool(versions[key].get("retirement")), key))
+    end = rules_offset + rules_limit
+    if end < len(ordered):
+        result.next_rules_offset = end
+    sources = ProjectRuleSources(request, project_id, user_id)
+    for key in ordered[rules_offset:end]:
+        version = versions[key]
+        retirement = version.get("retirement") or {}
+        successor = retirement.get("successor_id")
+        state = "active"
+        if retirement:
+            state = "superseded" if successor is not None else "withdrawn"
+        references = [ref for ref in (version.get("introduction"), retirement.get("evidence")) if ref is not None]
+        content = None
+        try:
+            if await visible_rule_quotes(sources, [version], references) is not None:
+                content = version["content"]
+        except Exception as exc:
+            logger.warning("Could not read retained rule sources (%s)", type(exc).__name__)
+        result.retained_rules.append(
+            RetainedProjectRule(
+                id=key,
+                state=state,
+                content=content,
+                effective_on=version.get("starts_on"),
+                retired_on=retirement.get("on"),
+                successor_fact_id=successor,
+            )
+        )
+    return result
 
 
 @router.patch("/{project_id}/memory", response_model=ProjectMemoryResponse)
@@ -157,9 +212,8 @@ class ProjectRuleLifecycleResponse(ProjectMemoryResponse):
 @router.put("/{project_id}/memory/{fact_id}/lifecycle", response_model=ProjectRuleLifecycleResponse)
 @require_permission("projects", "write")
 async def update_project_rule(project_id: str, fact_id: str, body: TrackProjectRule | ProjectRuleRetirement, request: Request) -> ProjectRuleLifecycleResponse:
-    auth = request.state.auth
     user_id = get_effective_user_id()
-    if str(auth.user.id) != user_id or not auth.has_permission("runs", "read"):
+    if not can_read_rule_sources(request, user_id):
         raise HTTPException(status_code=403, detail="Permission denied: runs:read")
     try:
         if isinstance(body, TrackProjectRule):
