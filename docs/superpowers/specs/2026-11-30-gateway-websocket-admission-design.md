@@ -1,16 +1,16 @@
 # Gateway 对线程 WebSocket 的连接校验
 
-状态为提案。首个使用方是 Browser Live，后续使用场景见 [Computer Use RFC #8722](https://github.com/bytedance/deer-flow/issues/8722)。实施步骤见[配套计划](../plans/2026-11-30-gateway-websocket-admission.md)。
+Browser Live 使用 [Gateway 线程流校验器](../../../backend/app/gateway/stream_auth.py)。桌面流是 [Computer Use RFC #8722](https://github.com/bytedance/deer-flow/issues/8722) 提出的后续使用场景。实施步骤见[配套计划](../plans/2026-11-30-gateway-websocket-admission.md)。
 
 ## 要解决的问题
 
-Browser Live 的 WebSocket 握手走不到 Gateway 的 HTTP 认证和 CSRF 中间件。目前由浏览器路由解析登录会话、检查网页来源、核对线程写权限和所有者。历史上，线程写权限与停用账号的处理都曾需要专门更新这个入口。Computer Use 提议增加第二个可以接收用户输入的桌面流。两个入口应沿用同一套登录和授权判定。[Browser Live 实现](../../../backend/app/gateway/routers/browser.py) · [写权限修复 #5621](https://github.com/bytedance/deer-flow/pull/5621) · [账号停用 #6566](https://github.com/bytedance/deer-flow/pull/6566)
+Browser Live 的 WebSocket 握手走不到 Gateway 的 HTTP 认证和 CSRF 中间件。迁移前，由浏览器路由解析登录会话、检查网页来源、核对线程写权限和所有者。历史上，线程写权限与停用账号的处理都曾需要专门更新这个入口。Computer Use 提议增加第二个可以接收用户输入的桌面流。两个入口应沿用同一套登录和授权判定。[Browser Live 实现](../../../backend/app/gateway/routers/browser.py) · [写权限修复 #5621](https://github.com/bytedance/deer-flow/pull/5621) · [账号停用 #6566](https://github.com/bytedance/deer-flow/pull/6566)
 
 ## 连接时序
 
 两张图中的四项校验都按顺序执行，遇到第一项拒绝就结束握手。
 
-### 当前 · Browser Live 路由负责校验
+### 迁移前 · Browser Live 路由负责校验
 
 ```mermaid
 sequenceDiagram
@@ -31,7 +31,7 @@ sequenceDiagram
     end
 ```
 
-### 预期 · Gateway 统一校验，功能路由接受连接
+### 迁移后 · Gateway 统一校验，功能路由接受连接
 
 每次请求只进入一个功能路由。路由通过 Gateway 进程内的函数调用完成校验。Browser Live 首先迁移，图中最后的桌面输入属于 #8722 后续接入场景。
 
@@ -63,7 +63,7 @@ sequenceDiagram
 
 ## 接口与责任
 
-在 `backend/app/gateway/stream_auth.py` 提供 Gateway 内部函数 `authorize_owned_thread_stream(websocket, thread_id, *, required_permission) -> User | None`。路由在握手开始时传入经过 FastAPI 校验的 `ThreadId` 和服务端选定的权限。函数批准时返回用户，连接仍处于待接受状态。对于下表列出的拒绝，它调用一次 `websocket.close(code=...)` 并返回 `None`，路由随即结束。
+Gateway 内部函数 `authorize_owned_thread_stream(websocket, thread_id, *, required_permission)` 接收经过 FastAPI 校验的 `ThreadId` 和服务端选定的权限。函数批准时返回已登录的 `User` 或 auth-disabled 模式已有的合成用户（`SimpleNamespace`），连接仍处于待接受状态。对于下表列出的拒绝，它调用一次 `websocket.close(code=...)` 并返回 `None`，路由随即结束。
 
 ```python
 user = await authorize_owned_thread_stream(websocket, thread_id, required_permission=Permissions.THREADS_WRITE)
