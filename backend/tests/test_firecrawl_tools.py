@@ -1,8 +1,11 @@
 """Unit tests for the Firecrawl community tools."""
 
+import asyncio
 import ipaddress
 import json
 import logging
+import ssl
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -328,6 +331,78 @@ class TestPerCallClientTeardown:
         result = await web_search_tool.ainvoke({"query": "test query"})
 
         assert result == "[]"
+
+
+class TestFirecrawlClientConstruction:
+    @patch("deerflow.community.firecrawl.tools.get_app_config")
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("anyio_backend", ["asyncio"], indirect=True)
+    async def test_search_constructs_client_off_event_loop(self, mock_get_app_config, anyio_backend, monkeypatch):
+        mock_get_app_config.return_value.get_tool_config.return_value = None
+        monkeypatch.setenv("FIRECRAWL_API_KEY", "offline-test-key")
+        from firecrawl.v2.client_async import AsyncFirecrawlClient
+
+        original_load = ssl.SSLContext.load_verify_locations
+        tls_load_threads = []
+        loop_thread = threading.get_ident()
+
+        def record_tls_load(self, *args, **kwargs):
+            tls_load_threads.append(threading.get_ident())
+            return original_load(self, *args, **kwargs)
+
+        async def fake_search(self, *args, **kwargs):
+            return SimpleNamespace(web=[])
+
+        from deerflow.community.firecrawl.tools import web_search_tool
+
+        with (
+            patch.object(ssl.SSLContext, "load_verify_locations", record_tls_load),
+            patch.object(AsyncFirecrawlClient, "search", fake_search),
+        ):
+            result = await web_search_tool.ainvoke({"query": "test query"})
+
+        assert result == "[]"
+        assert tls_load_threads
+        assert all(thread_id != loop_thread for thread_id in tls_load_threads)
+
+    @patch("deerflow.community.firecrawl.tools.AsyncFirecrawlApp")
+    @patch("deerflow.community.firecrawl.tools.get_app_config")
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("anyio_backend", ["asyncio"], indirect=True)
+    async def test_cancellation_waits_for_client_creation_and_closes_it(self, mock_get_app_config, mock_firecrawl_cls, anyio_backend):
+        mock_get_app_config.return_value.get_tool_config.return_value = None
+        constructor_started = threading.Event()
+        release_constructor = threading.Event()
+        client = MagicMock()
+        client._v2_client.async_http_client.close = AsyncMock()
+        constructor_threads = []
+
+        def construct_client(**kwargs):
+            constructor_threads.append(threading.get_ident())
+            constructor_started.set()
+            if not release_constructor.wait(timeout=10):
+                raise TimeoutError("test did not release the client constructor")
+            return client
+
+        mock_firecrawl_cls.side_effect = construct_client
+
+        from deerflow.community.firecrawl.tools import web_search_tool
+
+        task = asyncio.create_task(web_search_tool.ainvoke({"query": "test query"}))
+        try:
+            assert await asyncio.to_thread(constructor_started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release_constructor.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert constructor_threads
+        assert all(thread_id != threading.get_ident() for thread_id in constructor_threads)
+        client._v2_client.async_http_client.close.assert_awaited_once()
 
 
 class TestFirecrawlBackendIsolation:

@@ -96,6 +96,25 @@ def _get_firecrawl_client(
     return AsyncFirecrawlApp(**kwargs)  # type: ignore[arg-type]
 
 
+async def _get_firecrawl_client_async(
+    tool_name: str = "web_search",
+    *,
+    cfg: dict | None = None,
+    api_url: str | None = None,
+) -> AsyncFirecrawlApp:
+    """Construct Firecrawl's client off-loop and close it if construction is cancelled."""
+    construction = asyncio.create_task(asyncio.to_thread(_get_firecrawl_client, tool_name, cfg=cfg, api_url=api_url))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError as cancelled:
+        try:
+            client = await asyncio.shield(construction)
+        except BaseException:
+            raise cancelled
+        await _aclose_firecrawl_client(client)
+        raise cancelled
+
+
 @tool("web_search", parse_docstring=True)
 async def web_search_tool(query: str) -> str:
     """Search the web.
@@ -110,7 +129,7 @@ async def web_search_tool(query: str) -> str:
         cfg = await asyncio.to_thread(_get_tool_config_extra, "web_search")
         max_results = coerce_max_results(cfg.get("max_results", DEFAULT_MAX_RESULTS), provider="Firecrawl", logger=logger)
 
-        client = _get_firecrawl_client("web_search", cfg=cfg)
+        client = await _get_firecrawl_client_async("web_search", cfg=cfg)
         result = await client.search(query, limit=max_results)
 
         # result.web contains list of SearchResultWeb objects
@@ -156,7 +175,7 @@ async def web_fetch_tool(url: str) -> str:
             backend_error = await asyncio.to_thread(_validate_backend_base_url, cfg, api_url)
             if backend_error:
                 return backend_error
-        client = _get_firecrawl_client("web_fetch", cfg=cfg, api_url=api_url)
+        client = await _get_firecrawl_client_async("web_fetch", cfg=cfg, api_url=api_url)
         result = await client.scrape(url, formats=["markdown"])
 
         markdown_content = result.markdown or ""
