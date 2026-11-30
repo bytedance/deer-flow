@@ -16,7 +16,7 @@ from deerflow_extension_api import (
 )
 from langchain_core.messages import AIMessage
 
-from deerflow.extensions.gateway import start_services, stop_services
+from deerflow.extensions.gateway import drain_model_invocation_services, start_services, stop_services
 from deerflow.extensions.loader import ExtensionSpec, load_extensions
 
 
@@ -180,13 +180,63 @@ async def test_start_failure_revokes_only_failed_service(host):
             await super().start(deps)
             raise ValueError("broken")
 
+        async def drain_before_model_revocation(self):
+            pytest.fail("A failed service must not receive a model drain")
+
     instances = iter([Broken(), Service()])
     loaded, services, diagnostics = await host.start([GRANT], services_per_install=2, service_type=instances.__next__)
     assert len(diagnostics) == 1
     with pytest.raises(ModelInvocationUnavailable):
         await services[0].deps.model_invoker.invoke(request())
     assert (await services[1].deps.model_invoker.invoke(request())).content == '{"label":"positive"}'
+    assert not await drain_model_invocation_services(loaded.services)
     await stop_services(loaded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["exception", "timeout", "ungranted"])
+async def test_opt_in_drain_cannot_retain_model_authority_during_stop(host, monkeypatch, mode):
+    from deerflow.extensions import model_access
+
+    if mode == "timeout":
+        monkeypatch.setattr(model_access, "_MODEL_DRAIN_TIMEOUT_SECONDS", 0)
+    events = []
+    release_drain, ignored_cancellation = asyncio.Event(), asyncio.Event()
+
+    class Drainable(Service):
+        async def drain_before_model_revocation(self):
+            events.append("drain")
+            if mode == "exception":
+                raise ValueError("synthetic drain failure")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                with pytest.raises(ModelInvocationUnavailable):
+                    await self.deps.model_invoker.invoke(request())
+                ignored_cancellation.set()
+                # A misbehaving hook must not keep the invoker or block stop.
+                await release_drain.wait()
+
+        async def stop(self):
+            events.append("stop")
+            if mode == "ungranted":
+                assert self.deps.model_invoker is None
+            else:
+                with pytest.raises(ModelInvocationUnavailable):
+                    await self.deps.model_invoker.invoke(request())
+
+    loaded, _, start_diagnostics = await host.start([None if mode == "ungranted" else GRANT], service_type=Drainable)
+    assert not start_diagnostics
+    try:
+        diagnostics = await asyncio.wait_for(drain_model_invocation_services(loaded.services), timeout=2)
+        assert [diagnostic.level for diagnostic in diagnostics] == ({"exception": ["error"], "timeout": ["warning"], "ungranted": []}[mode])
+        assert not await stop_services(loaded)
+        assert events == (["stop"] if mode == "ungranted" else ["drain", "stop"])
+        if mode == "timeout":
+            await asyncio.wait_for(ignored_cancellation.wait(), timeout=2)
+    finally:
+        release_drain.set()
+    host.factory.assert_not_called()
 
 
 @pytest.mark.asyncio

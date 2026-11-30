@@ -49,6 +49,7 @@ from deerflow_extension_api.contracts import (
 )
 from deerflow_extension_api.host_capabilities import HostCapabilityError
 from deerflow_extension_api.model_invocation import (
+    ModelInvocationDrain,
     ModelInvocationError,
     ModelInvocationFailed,
     ModelInvocationRequest,
@@ -116,6 +117,7 @@ __all__ = [
     "ExecutionFence",
     "require_agent_runs",
     "resolve_agent_runs",
+    "ModelInvocationDrain",
     "ModelInvocationError",
     "ModelInvocationFailed",
     "ModelInvocationRequest",

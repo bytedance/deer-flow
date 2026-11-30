@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -663,6 +664,31 @@ async def start_services(
             message = f"service start() failed; continuing without it: {exc}"
             diagnostics.append(Diagnostic.error(source, message))
             logger.exception("Extension %s: %s", source, message)
+    return diagnostics
+
+
+async def drain_model_invocation_services(service_entries: Sequence[tuple[str, Any]]) -> list[Diagnostic]:
+    """Graceful phase only; actual stop always follows through the exit stack."""
+    diagnostics: list[Diagnostic] = []
+    for source, service in reversed(service_entries):
+        if not isinstance(service, ModelInvocationService):
+            continue
+        cancellation_count = _cancellation_count()
+        try:
+            if not await service.drain_before_stop():
+                message = "model invocation drain timed out; stopping service"
+                diagnostics.append(Diagnostic.warning(source, message))
+                logger.warning("Extension %s: %s", source, message)
+        except asyncio.CancelledError:
+            if _cancellation_count() > cancellation_count:
+                raise
+            message = "model invocation drain raised CancelledError; stopping service"
+            diagnostics.append(Diagnostic.error(source, message))
+            logger.error("Extension %s: %s", source, message)
+        except Exception as exc:
+            message = f"model invocation drain failed ({type(exc).__name__}); stopping service"
+            diagnostics.append(Diagnostic.error(source, message))
+            logger.error("Extension %s: %s", source, message)
     return diagnostics
 
 

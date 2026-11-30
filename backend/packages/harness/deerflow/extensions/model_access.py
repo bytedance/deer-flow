@@ -6,7 +6,10 @@ import asyncio
 from dataclasses import replace
 from typing import Any
 
+from deerflow_extension_api import ModelInvocationDrain
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_MODEL_DRAIN_TIMEOUT_SECONDS = 5
 
 
 class ModelInvocationGrant(BaseModel):
@@ -75,6 +78,8 @@ class ModelInvocationService:
         self.service = service
         self.scope = scope
         self.invoker = None
+        self._started = False
+        self._drain_task: asyncio.Task[None] | None = None
 
     async def start(self, deps):
         raise RuntimeError("Granted services must be started through the host lifecycle")
@@ -85,10 +90,42 @@ class ModelInvocationService:
             await self.service.start(replace(deps, model_invoker=self.invoker))
         except BaseException:
             # Includes host cancellation: start() may already have spawned calls.
-            self.invoker.close()
+            self._revoke()
             raise
+        self._started = True
+
+    def _revoke(self) -> None:
+        self._started = False
+        invoker, self.invoker = self.invoker, None
+        if invoker is not None:
+            invoker.close()
+
+    async def drain_before_stop(self) -> bool:
+        """Return False if an opted-in service used up its grace period."""
+        if not self._started or not isinstance(self.service, ModelInvocationDrain):
+            return True
+        drain = None
+        try:
+            drain = asyncio.create_task(self.service.drain_before_model_revocation())
+            self._drain_task = drain
+            drain.add_done_callback(self._drain_finished)
+            done, _ = await asyncio.wait((drain,), timeout=_MODEL_DRAIN_TIMEOUT_SECONDS)
+            if not done:
+                return False
+            drain.result()
+            return True
+        finally:
+            self._revoke()
+            # Do not wait past the budget for a hook that suppresses cancellation.
+            if drain is not None and not drain.done():
+                drain.cancel()
+
+    def _drain_finished(self, task: asyncio.Task[None]) -> None:
+        if self._drain_task is task:
+            self._drain_task = None
+        if not task.cancelled():
+            task.exception()  # Consume any late failure after the drain was abandoned.
 
     async def stop(self):
-        if self.invoker is not None:
-            self.invoker.close()
+        self._revoke()
         await self.service.stop()

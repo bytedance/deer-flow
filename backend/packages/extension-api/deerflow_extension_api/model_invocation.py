@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 
 class ModelInvocationError(RuntimeError):
@@ -68,3 +68,17 @@ class ModelInvoker(Protocol):
         (including time waiting for host capacity) raises ModelInvocationFailed.
         """
         raise ModelInvocationUnavailable("Model invocation is not supported by this host")
+
+
+@runtime_checkable
+class ModelInvocationDrain(Protocol):
+    """Optional graceful drain for a service with an already granted invoker."""
+
+    async def drain_before_model_revocation(self) -> None:
+        """Stop admitting work before awaiting already accepted work.
+
+        Let cancellation propagate. The host stops waiting at its deadline and
+        revokes the invoker before actual stop, even after failure or cancellation.
+        Implement stop() without assuming this hook ran or the invoker is live.
+        """
+        ...

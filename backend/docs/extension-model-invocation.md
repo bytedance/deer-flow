@@ -40,6 +40,14 @@ restart. Startup failure revokes that service's handle. Shutdown revokes retaine
 handles and cancels callers before invoking its `stop()` method. Already-running
 provider work retains its budget until it actually finishes; its result is discarded.
 
+On graceful Gateway shutdown, a granted service can opt into a five-second
+pre-stop phase by implementing `ModelInvocationDrain`. Its
+`drain_before_model_revocation()` hook must stop admitting work before its first
+await and let already accepted work finish. The host revokes the invoker when the
+hook ends or the budget expires, and `stop()` still runs with a revoked invoker.
+The hook does not run after failed startup or exceptional Gateway exit. `stop()`
+must work when the hook did not run or was cancelled.
+
 This capability follows the trusted extension model: installed Python code already
 runs with Gateway privileges. It is not a sandbox or a per-user authorization API.
 A service exposing an HTTP route must authorize callers and their input itself.

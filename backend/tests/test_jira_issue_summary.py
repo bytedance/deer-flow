@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,10 +15,16 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from deerflow_extension_api import ModelInvocationRequest, ModelInvocationUnavailable, ModelMessage
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.gateway.app as gateway
+from app.gateway.deps import langgraph_runtime
+from deerflow.config.app_config import AppConfig
+from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.extensions import get_loaded_extensions, set_loaded_extensions
 from deerflow.extensions.gateway import start_services, stop_services
 from deerflow.extensions.loader import ExtensionSpec
@@ -132,8 +138,9 @@ class _FakeJira:
     comment_body: dict = field(default_factory=lambda: _doc(_mention()))
     canonical_visibility: dict | None = None
     post_times_out: bool = False
+    before_comment_read: Callable[[], Awaitable[None]] | None = None
 
-    def respond(self, request: httpx.Request) -> httpx.Response:
+    async def respond(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
         assert request.url.host == "test-workbench.atlassian.net"
         assert request.headers.get("authorization", "").startswith("Basic ")
@@ -158,6 +165,8 @@ class _FakeJira:
         if request.method == "GET" and request.url.path == PROJECT_PATH:
             return httpx.Response(200, json=self.project_details)
         if request.method == "GET" and request.url.path == COMMENT_PATH:
+            if self.before_comment_read is not None:
+                await self.before_comment_read()
             return httpx.Response(
                 200,
                 json={
@@ -260,6 +269,98 @@ async def test_signed_bot_mention_posts_one_summary_to_same_issue_even_on_redeli
             }
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["drains", "times-out", "cancelled", "runtime-error"])
+async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(integration_app, monkeypatch, tmp_path, outcome):
+    from deerflow.extensions import model_access
+
+    app, jira, summarize = integration_app
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.delenv("DEER_FLOW_CREDENTIALS_KEY", raising=False)
+    config = AppConfig(
+        database=DatabaseConfig(backend="memory"),
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        models=[ModelConfig(name="synthetic-model", model="fake", use="langchain_core.language_models.fake_chat_models:FakeListChatModel")],
+    )
+    if outcome == "times-out":
+        monkeypatch.setattr(model_access, "_MODEL_DRAIN_TIMEOUT_SECONDS", 0)
+    ((_, adapter),) = app.state.extensions.services
+    runtime_started, shutdown_requested = asyncio.Event(), asyncio.Event()
+    comment_started, release_comment = asyncio.Event(), asyncio.Event()
+    drain_started, comment_cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hold_comment_read():
+        comment_started.set()
+        try:
+            await release_comment.wait()
+        except asyncio.CancelledError:
+            comment_cancelled.set()
+            raise
+
+    wait_idle = adapter.service.wait_idle
+
+    async def observe_drain():
+        drain_started.set()
+        await wait_idle()
+
+    jira.before_comment_read = hold_comment_read
+    monkeypatch.setattr(adapter.service, "wait_idle", observe_drain)
+
+    async def run_gateway_runtime():
+        # This is the real app-scoped startup/teardown, not the lightweight
+        # lifespan used by the other webhook tests.
+        async with langgraph_runtime(app, config):
+            runtime_started.set()
+            await shutdown_requested.wait()
+            if outcome == "runtime-error":
+                raise RuntimeError("synthetic Gateway failure")
+
+    runtime = asyncio.create_task(run_gateway_runtime())
+    expected_error = RuntimeError if outcome == "runtime-error" else asyncio.CancelledError if outcome == "cancelled" else None
+    requested_shutdown = False
+    try:
+        await asyncio.wait_for(runtime_started.wait(), timeout=5)
+        invoker = adapter.invoker
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+            assert (await client.post(WEBHOOK_PATH, **_signed_request(_event()))).status_code == 202
+            await asyncio.wait_for(comment_started.wait(), timeout=2)
+            requested_shutdown = True
+            shutdown_requested.set()
+            if outcome == "runtime-error":
+                await asyncio.wait_for(comment_cancelled.wait(), timeout=2)
+                assert not drain_started.is_set()
+            else:
+                await asyncio.wait_for(drain_started.wait(), timeout=2)
+            another = _event()
+            another["comment"]["id"] = "20003"
+            assert (await client.post(WEBHOOK_PATH, **_signed_request(another))).status_code == 503
+            if outcome == "drains":
+                release_comment.set()
+            else:
+                if outcome == "cancelled":
+                    runtime.cancel()
+                await asyncio.wait_for(comment_cancelled.wait(), timeout=2)
+    finally:
+        release_comment.set()
+        shutdown_requested.set()
+        if expected_error is not None and requested_shutdown:
+            with pytest.raises(expected_error):
+                await asyncio.wait_for(runtime, timeout=8)
+        else:
+            await asyncio.wait_for(runtime, timeout=8)
+
+    with pytest.raises(ModelInvocationUnavailable):
+        await invoker.invoke(ModelInvocationRequest(messages=[ModelMessage("user", "This call must not reach the model")], model_role="summary"))
+    if outcome == "drains":
+        assert jira.requests == [("GET", ISSUE_PATH), ("GET", COMMENT_PATH), ("POST", ISSUE_PATH + "/comment")]
+        summarize.assert_awaited_once()
+        assert len(jira.posts) == 1
+    else:
+        assert jira.requests == [("GET", ISSUE_PATH), ("GET", COMMENT_PATH)]
+        summarize.assert_not_awaited()
+        assert jira.posts == []
 
 
 @pytest.mark.asyncio

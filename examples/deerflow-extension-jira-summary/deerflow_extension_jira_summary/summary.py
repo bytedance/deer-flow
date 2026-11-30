@@ -177,6 +177,7 @@ class JiraIssueSummaries:
         self.config = config
         self._client: httpx.AsyncClient | None = None
         self._worker: asyncio.Task[None] | None = None
+        self._accepting = False
         self._pending: asyncio.Queue[JiraMention] = asyncio.Queue(maxsize=_MAX_PENDING)
         self._recent: OrderedDict[tuple[str, str], float] = OrderedDict()
 
@@ -189,19 +190,22 @@ class JiraIssueSummaries:
         # HTTPX may read the local TLS trust store while constructing a client.
         self._client = await asyncio.to_thread(create_jira_client, self.config)
         self._worker = asyncio.create_task(self._run(self._client, model), name="jira-issue-summaries")
+        self._accepting = True
+
+    async def drain_before_model_revocation(self) -> None:
+        self._accepting = False
+        if self._worker is not None:
+            await self.wait_idle()
 
     async def stop(self) -> None:
+        self._accepting = False
         worker, self._worker = self._worker, None
         client, self._client = self._client, None
         try:
             if worker is not None:
-                try:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(self.wait_idle(), timeout=5)
-                finally:
-                    worker.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await worker
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
         finally:
             if client is not None:
                 await client.aclose()
@@ -230,7 +234,7 @@ class JiraIssueSummaries:
         event = parse_jira_event(payload, self.config)
         if event is None:
             return SignedWebhookResponse(body={"queued": False})
-        if self._worker is None or self._worker.done():
+        if not self._accepting or self._worker is None or self._worker.done():
             return SignedWebhookResponse(503, {"detail": "Jira issue summary worker unavailable"})
         try:
             queued = self._enqueue(event)

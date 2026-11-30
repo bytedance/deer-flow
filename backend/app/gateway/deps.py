@@ -1052,7 +1052,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # once and close over the same object for teardown; the process-wide
         # singleton may be replaced by another app/test before shutdown.
         from deerflow.extensions import EMPTY_EXTENSIONS, record_runtime_diagnostics
-        from deerflow.extensions.gateway import start_services, stop_services
+        from deerflow.extensions.gateway import drain_model_invocation_services, start_services, stop_services
 
         extensions = getattr(app.state, "extensions", EMPTY_EXTENSIONS)
         from deerflow.extensions.host_capabilities import HostCapabilities
@@ -1232,6 +1232,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                             ),
                         ),
                     )
+
+        # Only normal shutdown drains opted-in extension work while its model
+        # grant is still usable. Startup failure/cancellation jumps straight to
+        # the exit stack, whose actual stop always revokes grants before cleanup.
+        if attempted_services:
+            record_runtime_diagnostics(await drain_model_invocation_services(attempted_services))
 
 
 # ---------------------------------------------------------------------------

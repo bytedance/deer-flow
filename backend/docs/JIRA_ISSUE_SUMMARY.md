@@ -36,6 +36,11 @@ projects, and the bot's own comments.
              summary: configured-model-name
    ```
 
+   Choose a model for `summary` whose response contains only text and is valid,
+   bare JSON, for example `{"summary":"In progress; awaiting QA."}`. Do not use
+   a model that adds reasoning/thinking blocks, Markdown fences or explanatory
+   text around the JSON. Responses that fail validation do not post a Jira comment.
+
 2. Create a dedicated bot account. Give it Jira's Browse Projects and Add
    Comments permissions only in the intended project. Create an
    [API token](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/)
@@ -67,7 +72,9 @@ even when Gateway session authentication is disabled.
 
 The webhook acknowledges queue admission, not successful delivery. The
 bounded queue and duplicate tracking are process-local; a restart can drop
-queued work or forget recent deliveries. The Gateway refuses admission in
+queued work or forget recent deliveries. On graceful shutdown, the worker stops
+accepting deliveries and has up to five seconds to finish accepted work before
+its model grant is revoked. The Gateway refuses admission in
 declared multi-process deployments. When a reply fails with an uncertain
 outcome, DeerFlow does not automatically retry the comment POST. Check the
 issue before asking the bot again.
