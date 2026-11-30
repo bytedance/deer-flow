@@ -2089,6 +2089,30 @@ def test_delete_uploaded_file_leaves_mounted_sandboxes_alone(tmp_path):
     provider.delete_thread_upload.assert_not_called()
 
 
+def test_delete_uploaded_file_forwards_the_stored_name_on_a_case_insensitive_filesystem(tmp_path, monkeypatch):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "Report.txt").write_bytes(b"report")
+    real_lstat = Path.lstat
+
+    def case_insensitive_lstat(self, *args, **kwargs):
+        # The request spelling resolves to the stored entry, as on macOS or Windows.
+        if self.name == "report.txt":
+            self = self.with_name("Report.txt")
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", case_insensitive_lstat)
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted Report.txt"}
+    assert not (thread_uploads_dir / "Report.txt").exists()
+    # The case-sensitive remote copy is removed under its published name.
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "Report.txt")
+
+
 def test_delete_uploaded_file_succeeds_when_the_sandbox_copy_cannot_be_dropped(tmp_path, caplog):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

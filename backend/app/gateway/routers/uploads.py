@@ -371,11 +371,27 @@ def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
     return result
 
 
+def _stored_upload_name(uploads_dir: Path, filename: str) -> str:
+    """The directory entry *filename* resolves to.
+
+    On a case-insensitive Gateway filesystem a request can name an upload with
+    another spelling; the remote copy is stored under the published name.
+    """
+    try:
+        target = (uploads_dir / filename).lstat()
+        with os.scandir(uploads_dir) as entries:
+            matches = [entry.name for entry in entries if os.path.samestat(entry.stat(follow_symlinks=False), target)]
+    except OSError:
+        return filename
+    return matches[0] if len(matches) == 1 and filename not in matches else filename
+
+
 def _delete_uploaded_file_for_thread(thread_id: str, filename: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
     if not uploads_dir.is_dir():
         return delete_file_safe(uploads_dir, filename)
     with _upload_copy_lock(uploads_dir):
+        filename = _stored_upload_name(uploads_dir, filename)
         result = delete_file_safe(uploads_dir, filename)
         # A replacement can claim the name after unlink. Its remote sync waits
         # until cleanup of the previous copy finishes.
