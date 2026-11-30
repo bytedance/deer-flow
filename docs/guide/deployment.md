@@ -41,6 +41,18 @@ make docker-logs    # View logs
 ```
 
 `make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: deerflow.community.aio_sandbox:AioSandboxProvider` with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
+
+When using the provisioner bundled with Compose or Helm, set
+`sandbox.provisioner_url` to its internal address, `http://provisioner:8002`.
+
+The web ingress routes `/api/sandboxes` to the Gateway. If a provisioner
+management client used the web ingress, change its base URL to the
+provisioner's internal address. To use `http://provisioner:8002`, run the
+client on the same Compose network or in the same Kubernetes namespace as
+the provisioner. Set a nonempty `PROVISIONER_API_KEY` on the provisioner and
+send that key in the `X-API-Key` header on every management request.
+
+Provisioner mode needs `PROVISIONER_API_KEY` in the root `.env` and `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` in `config.yaml`: the provisioner answers `401` to every `/api/*` request without a matching key, and an empty key matches nothing. `make docker-start` hands the `.env` value to Compose interpolation; direct Compose users pass the root `.env` with `--env-file` or export the key, because the services' `environment:` entry would otherwise replace it with an empty value.
 The Gateway and the provisioner compare `PROVISIONER_API_KEY` after stripping surrounding whitespace from the configured value on each side, so a key that arrives with a trailing newline (for example from a Kubernetes Secret created with `kubectl create secret --from-file`) still authenticates; see the [Helm architecture notes](../../deploy/helm/deer-flow/README.md#architecture-notes).
 With `USERDATA_PVC_NAME`, sandbox data, extra mounts and Lark broker credentials share one `user-data` volume with separate `subPath` mounts, avoiding duplicate references to the same claim on NFS CSI drivers.
 
@@ -539,6 +551,34 @@ Gateway runs automatically enforce native delivery for artifacts created or modi
 Thread-scoped `runs.wait()` calls that finish with `status: error` report the current run error instead of an earlier answer. The asynchronous Python LangGraph SDK raises by default; pass `raise_error=False` to inspect the returned status and error.
 
 DeerFlow's built-in custom events are available through both LangGraph streaming interfaces: native clients can continue subscribing to `stream_mode="custom"`, while callback-based integrations can consume the same payloads as `on_custom_event` records from `astream_events(version="v2")`. The callback event name matches the payload's `type` field.
+
+## Helm Service names
+
+Bundled PostgreSQL and Redis share a name between each Service and its StatefulSet.
+The chart shortens names over 52 characters to leave room for the Pod ordinal and
+the controller revision hash. The rendered Service name is the host in the
+chart-generated connection URL. When a bundled Service is renamed, Helm also
+updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
+
+Before upgrading a persistent installation, compare the StatefulSet names in
+`helm get manifest` with those in `helm template` for the same release, namespace
+and values. If the release was uninstalled, its data PVCs are retained by default.
+Before reinstalling with the same release name, list the PVCs in the workload
+namespace and compare them with the claim the first replica will request,
+`data-<new-name>-0`.
+
+If the name changes, restore the data from `data-<old-name>-0` into a PVC with
+the new name in the same namespace. For a running database, quiesce writes
+before taking a backup, or scale the old StatefulSet to zero and wait for its
+Pod to stop before taking a volume snapshot. Keep the old writer stopped during
+cutover and retain the old claim until you verify the data. Update the Service
+hostname in any connection URL you supply yourself. For bundled PostgreSQL,
+reuse the retained database's credentials on reinstall.
+
+Connected installs and upgrades stop if the old claim exists and the new claim is
+missing. This includes `helm upgrade --install` after the release record is gone.
+For client-side or GitOps rendering, check the two claim names in the cluster
+before applying the manifests.
 
 ## Docker Production Deployment
 

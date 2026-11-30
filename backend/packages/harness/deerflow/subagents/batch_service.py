@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import socket
 import uuid
@@ -18,7 +20,7 @@ from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BatchSubmitRequest
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -44,6 +46,30 @@ _BROWSER_EVIDENCE_FIELDS = (
     "document_name",
     "text",
 )
+
+
+def _submission_digest(request: BatchSubmitRequest) -> str:
+    """Fingerprint requested work independently of run metadata and service defaults."""
+    payload = {
+        "title": request.title,
+        "subagent_type": request.subagent_type,
+        "items": [
+            {
+                "key": item["key"],
+                "prompt": item["prompt"],
+                "acceptance_criteria": item.get("acceptance_criteria") or [],
+                "depends_on": item.get("depends_on") or [],
+            }
+            for item in request.items
+        ],
+        "max_live_items": request.max_live_items,
+        "max_running_items": request.max_running_items,
+        "continuation": request.continuation,
+    }
+    digest = hashlib.sha256()
+    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
@@ -314,6 +340,23 @@ class SubagentBatchService:
             )
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
+        continuation = None
+        if request.continuation:
+            if self._prepare_continuation is None or self._dispatch_continuation is None:
+                raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
+            continuation = await self._prepare_continuation(request)
+
+        execution_spec = request.execution_spec
+        if request.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
+            digest = await run_assembly(_submission_digest, request)
+            # The existing execution snapshot carries the fingerprint through SDK adapters.
+            execution_spec = {**execution_spec, BATCH_SUBMISSION_DIGEST_KEY: digest}
+            find_submission = getattr(self._repository, "find_submission", None)
+            if callable(find_submission):
+                existing = await find_submission(user_id=request.user_id, thread_id=request.thread_id, submission_key=request.submission_key, digest=digest)
+                if existing is not None:
+                    return existing
+
         total = len(request.items)
         if total < 1 or total > self._config.max_items_per_batch:
             raise ValueError(f"Batch item count must be between 1 and {self._config.max_items_per_batch}")
@@ -328,11 +371,6 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
-        continuation = None
-        if request.continuation:
-            if self._prepare_continuation is None or self._dispatch_continuation is None:
-                raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
-            continuation = await self._prepare_continuation(request)
         return await self._repository.create_batch(
             batch_id=f"subagent-batch-{uuid.uuid4().hex}",
             user_id=request.user_id,
@@ -346,7 +384,7 @@ class SubagentBatchService:
             max_live_items=max_live,
             max_running_items=max_running,
             max_attempts=self._config.max_attempts,
-            execution_spec=request.execution_spec,
+            execution_spec=execution_spec,
             **({"continuation": continuation} if continuation is not None else {}),
         )
 
