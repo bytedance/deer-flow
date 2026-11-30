@@ -8,10 +8,12 @@ import {
   useDroppable,
   useSensor,
   useSensors,
+  type ClientRect,
   type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type UniqueIdentifier,
 } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -62,32 +64,52 @@ import { cn } from "@/lib/utils";
 
 import { NAV_ITEMS, type NavItemDefinition } from "./nav-registry";
 
+function pointInRect(
+  point: { x: number; y: number },
+  rect: { left: number; right: number; top: number; bottom: number },
+): boolean {
+  return (
+    point.x >= rect.left &&
+    point.x <= rect.right &&
+    point.y >= rect.top &&
+    point.y <= rect.bottom
+  );
+}
+
 // Pointer drops only count inside the two group lists. closestCenter on its
 // own always returns the nearest measured droppable, so releasing on the
-// dialog backdrop would still target a row and save the move. Keyboard drags
-// carry no pointer coordinates; they keep the full closestCenter so the arrow
-// keys can still cross groups.
+// dialog backdrop would still target a row and save the move. Inside a group
+// the row under the pointer wins over the enclosing group: the group's center
+// can be nearer than a row's center near the row's far edge. Space between
+// rows maps to the insertion position the pointer's height implies, so a drop
+// in the padding (or on the locked New chat row) lands next to the pointer
+// instead of at the end; past the last row the group itself appends. Keyboard
+// drags carry no pointer coordinates; they keep the full closestCenter so the
+// arrow keys can still cross groups.
 export const groupBoundedCollision: CollisionDetection = (args) => {
   const pointer = args.pointerCoordinates;
   if (!pointer) return closestCenter(args);
   const group = (["primary", "more"] as const).find((id) => {
     const rect = args.droppableRects.get(id);
-    return (
-      rect != null &&
-      pointer.x >= rect.left &&
-      pointer.x <= rect.right &&
-      pointer.y >= rect.top &&
-      pointer.y <= rect.bottom
-    );
+    return rect != null && pointInRect(pointer, rect);
   });
   if (!group) return [];
-  return closestCenter({
-    ...args,
-    droppableContainers: args.droppableContainers.filter(
-      (container) =>
-        container.id === group || container.data.current?.group === group,
-    ),
-  });
+  const rows: { id: UniqueIdentifier; rect: ClientRect }[] = [];
+  for (const container of args.droppableContainers) {
+    if (container.data.current?.group !== group) continue;
+    const rect = args.droppableRects.get(container.id);
+    if (rect) rows.push({ id: container.id, rect });
+  }
+  rows.sort((a, b) => a.rect.top - b.rect.top);
+  const containing = rows.find((row) => pointInRect(pointer, row.rect));
+  if (containing) return [{ id: containing.id }];
+  // The first row whose midpoint is below the pointer receives the drop.
+  // Past the last midpoint, or with no rows at all, the group appends.
+  const index = rows.filter(
+    (row) => (row.rect.top + row.rect.bottom) / 2 < pointer.y,
+  ).length;
+  const next = rows[index];
+  return next ? [{ id: next.id }] : [{ id: group }];
 };
 
 function SortableRow({
@@ -466,9 +488,15 @@ function CustomizeDialogBody({
     // Same-group: dnd-kit only moved the row visually; apply the final order.
     const overId = String(over.id);
     const overGroup = targetGroupOf(over);
-    if (!overGroup || overId === overGroup) return;
-    const baseList = overGroup === "primary" ? current.primary : current.more;
-    const overIndex = baseList.indexOf(overId);
+    if (!overGroup) return;
+    // Released over the group itself (its padding below the last row):
+    // append to the end of that group.
+    const overIndex =
+      overId === overGroup
+        ? undefined
+        : (overGroup === "primary" ? current.primary : current.more).indexOf(
+            overId,
+          );
     if (overIndex === -1) return;
     const next = moveNavItem(
       { version: 1, primary: current.primary, more: current.more },

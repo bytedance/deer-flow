@@ -50,6 +50,16 @@ async function openCustomizeDialog(page: Page) {
   await page.getByRole("menuitem", { name: "Customize menu" }).click();
   const dialog = customizeDialog(page);
   await expect(dialog).toBeVisible();
+  // The dialog fades and scales in for 200ms. A drop target measured while it
+  // is still moving no longer fits the settled layout, so a release meant for
+  // a group can land just outside it and be cancelled.
+  await dialog.evaluate(async (element) => {
+    await Promise.allSettled(
+      element
+        .getAnimations({ subtree: true })
+        .map((animation) => animation.finished),
+    );
+  });
   return dialog;
 }
 
@@ -75,12 +85,14 @@ async function dragByHandle(
 }
 
 test.describe("sidebar customization", () => {
-  test("keeps chats first and puts More last by default", async ({ page }) => {
+  test("keeps the shipped order and puts More last by default", async ({
+    page,
+  }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
 
-    await expect(navButtons(page).first()).toContainText("Chats");
-    await expect(navButtons(page).nth(1)).toContainText("Search");
+    await expect(navButtons(page).first()).toContainText("Search");
+    await expect(navButtons(page).nth(1)).toContainText("Chats");
     await expect(navButtons(page).last()).toContainText("More");
   });
 
@@ -89,7 +101,7 @@ test.describe("sidebar customization", () => {
   }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
     await dragByHandle(
@@ -106,7 +118,7 @@ test.describe("sidebar customization", () => {
     expect(await navLabels(page)).not.toContain("Token usage");
 
     await page.reload();
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     await sidebar(page)
@@ -121,7 +133,7 @@ test.describe("sidebar customization", () => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     const dialog = await openCustomizeDialog(page);
@@ -142,7 +154,7 @@ test.describe("sidebar customization", () => {
   test("reorders entries inside the menu group", async ({ page }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
     await dragByHandle(
@@ -156,9 +168,9 @@ test.describe("sidebar customization", () => {
     await expect
       .poll(() => navLabels(page))
       .toEqual([
-        "Chats",
         "Capability Center",
         "Search",
+        "Chats",
         "Agents",
         "Scheduled tasks",
         "Token usage",
@@ -170,7 +182,7 @@ test.describe("sidebar customization", () => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     await sidebar(page)
@@ -189,7 +201,7 @@ test.describe("sidebar customization", () => {
     });
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Scheduled tasks");
 
     await sidebar(page)
@@ -213,7 +225,7 @@ test.describe("sidebar customization", () => {
       features: { agentsApiEnabled: false },
     });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Agents");
 
     await sidebar(page)
@@ -240,7 +252,7 @@ test.describe("sidebar customization", () => {
       features: { agentsApiEnabled: false },
     });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
     const agents = dialog.getByText("Agents", { exact: true });
@@ -257,7 +269,7 @@ test.describe("sidebar customization", () => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     const dialog = await openCustomizeDialog(page);
@@ -272,9 +284,9 @@ test.describe("sidebar customization", () => {
     await expect
       .poll(() => navLabels(page))
       .toEqual([
+        "Search",
         "Token usage",
         "Chats",
-        "Search",
         "Agents",
         "Scheduled tasks",
         "Capability Center",
@@ -288,7 +300,7 @@ test.describe("sidebar customization", () => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     const dialog = await openCustomizeDialog(page);
@@ -320,7 +332,7 @@ test.describe("sidebar customization", () => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     await expect.poll(() => navLabels(page)).not.toContain("Token usage");
 
     const dialog = await openCustomizeDialog(page);
@@ -344,7 +356,7 @@ test.describe("sidebar customization", () => {
   test("cancels a pointer drop outside the menu groups", async ({ page }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
     const handle = dialog.getByRole("button", { name: "Reorder Chats" });
@@ -383,10 +395,10 @@ test.describe("sidebar customization", () => {
 
     // The cancelled drop is not persisted: a reload keeps the shipped order.
     await page.reload();
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
     expect(await navLabels(page)).toEqual([
-      "Chats",
       "Search",
+      "Chats",
       "Agents",
       "Scheduled tasks",
       "Token usage",
@@ -395,10 +407,72 @@ test.describe("sidebar customization", () => {
     ]);
   });
 
+  test("drops onto the row under the pointer, not the enclosing group", async ({
+    page,
+  }) => {
+    await seedLayout(page, {
+      version: 1,
+      primary: ["search", "chats", "scheduled-tasks", "capabilities"],
+      more: ["usage", "agents"],
+    });
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const dialog = await openCustomizeDialog(page);
+    const moreGroup = dialog.locator('[data-group="more"]');
+    const usageRow = moreGroup
+      .getByRole("listitem")
+      .filter({ hasText: "Token usage" });
+    const handle = dialog.getByRole("button", { name: "Reorder Chats" });
+    const handleBox = await handle.boundingBox();
+    const usageBox = await usageRow.boundingBox();
+    if (!handleBox || !usageBox)
+      throw new Error("drag source or target is not visible");
+
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2,
+      handleBox.y + handleBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2 + 12,
+      handleBox.y + handleBox.height / 2 + 12,
+      { steps: 4 },
+    );
+    // The lower part of Token usage is inside the row but nearer the More
+    // group's center: a nearest-droppable check would pick the group and
+    // append Chats after Agents.
+    await page.mouse.move(
+      usageBox.x + usageBox.width / 2,
+      usageBox.y + usageBox.height - 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(moreGroup.getByRole("listitem")).toHaveText([
+      "Chats",
+      "Token usage",
+      "Agents",
+    ]);
+
+    // The drop is saved in the row's position, not at the end of the group.
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+    await sidebar(page)
+      .getByRole("button", { name: "More", exact: true })
+      .click();
+    await expect(page.getByRole("menuitem").nth(0)).toContainText("Chats");
+    await expect(page.getByRole("menuitem").nth(1)).toContainText(
+      "Token usage",
+    );
+    await expect(page.getByRole("menuitem").nth(2)).toContainText("Agents");
+  });
+
   test("keeps keyboard focus on the moved row", async ({ page }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
     await dialog.getByRole("button", { name: "Move Chats to More" }).focus();
@@ -422,7 +496,7 @@ test.describe("sidebar customization", () => {
   }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");
-    await expect(navButtons(page).first()).toContainText("Chats");
+    await expect(navButtons(page).first()).toContainText("Search");
 
     // The shared helper clicks the More menu; what this test covers is where
     // focus lands after dismissal.

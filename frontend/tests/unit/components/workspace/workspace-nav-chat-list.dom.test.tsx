@@ -94,12 +94,12 @@ afterEach(() => {
   rs.resetAllMocks();
 });
 
-test("renders chats first, then the registry order, then More", () => {
+test("renders the shipped order, then More", () => {
   renderNav();
 
   expect(menuLabels()).toEqual([
-    enUS.sidebar.chats,
     enUS.workspaceSearch.open,
+    enUS.sidebar.chats,
     enUS.sidebar.agents,
     enUS.sidebar.scheduledTasks,
     enUS.capabilities.title,
@@ -118,8 +118,8 @@ test("shows token usage for a reader with runs:read", () => {
   renderNav();
 
   expect(menuLabels()).toEqual([
-    enUS.sidebar.chats,
     enUS.workspaceSearch.open,
+    enUS.sidebar.chats,
     enUS.sidebar.agents,
     enUS.sidebar.scheduledTasks,
     enUS.usage.title,
@@ -228,8 +228,8 @@ test("ignores unknown keys from an older or newer layout", () => {
   renderNav();
 
   expect(menuLabels()).toEqual([
-    enUS.sidebar.chats,
     enUS.workspaceSearch.open,
+    enUS.sidebar.chats,
     enUS.sidebar.agents,
     enUS.sidebar.scheduledTasks,
     enUS.capabilities.title,

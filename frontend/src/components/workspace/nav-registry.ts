@@ -63,10 +63,19 @@ export const NAV_ITEMS: readonly NavItemDefinition[] = [
     },
   },
   {
-    key: "chats",
+    key: "search",
     configurable: true,
     defaultGroup: "primary",
     order: 0,
+    label: (t) => t.workspaceSearch.open,
+    icon: SearchIcon,
+    target: { kind: "search" },
+  },
+  {
+    key: "chats",
+    configurable: true,
+    defaultGroup: "primary",
+    order: 10,
     label: (t) => t.sidebar.chats,
     icon: MessagesSquare,
     target: {
@@ -74,15 +83,6 @@ export const NAV_ITEMS: readonly NavItemDefinition[] = [
       href: "/workspace/chats",
       matches: (pathname) => pathname === "/workspace/chats",
     },
-  },
-  {
-    key: "search",
-    configurable: true,
-    defaultGroup: "primary",
-    order: 10,
-    label: (t) => t.workspaceSearch.open,
-    icon: SearchIcon,
-    target: { kind: "search" },
   },
   {
     key: "agents",

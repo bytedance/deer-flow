@@ -117,7 +117,7 @@ test("moves an entry into More and persists the layout", () => {
 
   expect(mocks.setSettings).toHaveBeenCalledWith("navLayout", {
     version: 1,
-    primary: ["chats", "search", "agents", "scheduled-tasks", "capabilities"],
+    primary: ["search", "chats", "agents", "scheduled-tasks", "capabilities"],
     more: ["usage"],
   });
   expect(within(group("more")).getByText(enUS.usage.title)).toBeTruthy();
@@ -144,8 +144,8 @@ test("moves an entry back to the menu at the end and persists", () => {
   expect(mocks.setSettings).toHaveBeenCalledWith("navLayout", {
     version: 1,
     primary: [
-      "chats",
       "search",
+      "chats",
       "agents",
       "scheduled-tasks",
       "capabilities",
@@ -195,7 +195,7 @@ test("keeps a disabled entry visible and movable", () => {
 
   expect(mocks.setSettings).toHaveBeenCalledWith("navLayout", {
     version: 1,
-    primary: ["chats", "search", "scheduled-tasks", "usage", "capabilities"],
+    primary: ["search", "chats", "scheduled-tasks", "usage", "capabilities"],
     more: ["agents"],
   });
   expect(within(group("more")).getByText(enUS.sidebar.agents)).toBeTruthy();
@@ -258,7 +258,7 @@ test("keeps a hidden entry in the saved layout when moving another row", () => {
 
   expect(mocks.setSettings).toHaveBeenCalledWith("navLayout", {
     version: 1,
-    primary: ["chats", "usage", "search", "scheduled-tasks", "capabilities"],
+    primary: ["usage", "search", "chats", "scheduled-tasks", "capabilities"],
     more: ["agents"],
   });
 });
@@ -307,23 +307,84 @@ function collisionArgs(
   } as unknown as CollisionArgs;
 }
 
+// More holds two rows from the reviewer's probe: usage 104-144 and agents
+// 150-190. The collision rect tracks the pointer (center y 142), so its
+// distance to the More center (150) is 8 and to the usage center (124) is 18:
+// closestCenter alone would pick the group.
+function twoRowCollisionArgs(pointerCoordinates: { x: number; y: number }) {
+  return {
+    active: { id: "chats" },
+    collisionRect: rect(0, 122, 300, 40),
+    droppableRects: new Map([
+      ["primary", rect(0, 0, 300, 80)],
+      ["more", rect(0, 100, 300, 100)],
+      ["chats", rect(0, 0, 300, 40)],
+      ["usage", rect(0, 104, 300, 40)],
+      ["agents", rect(0, 150, 300, 40)],
+    ]),
+    droppableContainers: [
+      droppable("primary"),
+      droppable("more"),
+      droppable("chats", "primary"),
+      droppable("usage", "more"),
+      droppable("agents", "more"),
+    ],
+    pointerCoordinates,
+  } as unknown as CollisionArgs;
+}
+
 test("cancels a pointer release outside both groups", () => {
   expect(groupBoundedCollision(collisionArgs({ x: 330, y: 360 }))).toEqual([]);
 });
 
 test("keeps keyboard drags on closestCenter", () => {
   const args = collisionArgs(null);
-  expect(
-    groupBoundedCollision(args).map((collision) => collision.id),
-  ).toEqual(closestCenter(args).map((collision) => collision.id));
+  expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual(
+    closestCenter(args).map((collision) => collision.id),
+  );
 });
 
-test("restricts a pointer drop to the group under the pointer", () => {
+test("targets the row under the pointer", () => {
   const ids = groupBoundedCollision(collisionArgs({ x: 150, y: 120 })).map(
     (collision) => collision.id,
   );
 
-  expect(ids).toContain("chats");
-  expect(ids).not.toContain("usage");
-  expect(ids).not.toContain("more");
+  expect(ids).toEqual(["chats"]);
+});
+
+test("prefers the row under the pointer over its enclosing group", () => {
+  const ids = groupBoundedCollision(
+    twoRowCollisionArgs({ x: 150, y: 142 }),
+  ).map((collision) => collision.id);
+
+  expect(ids).toEqual(["usage"]);
+});
+
+test("inserts above the first row when the pointer is in the top padding", () => {
+  // Inside the More group (starts at 100) but above the first row (104).
+  const ids = groupBoundedCollision(
+    twoRowCollisionArgs({ x: 150, y: 101 }),
+  ).map((collision) => collision.id);
+
+  expect(ids).toEqual(["usage"]);
+});
+
+test("appends past the last row through the group", () => {
+  // Below the last row's midpoint but still inside the More group.
+  const ids = groupBoundedCollision(
+    twoRowCollisionArgs({ x: 150, y: 195 }),
+  ).map((collision) => collision.id);
+
+  expect(ids).toEqual(["more"]);
+});
+
+test("targets an empty group", () => {
+  const args = collisionArgs({ x: 150, y: 360 });
+  args.droppableContainers = args.droppableContainers.filter(
+    (container) => container.id !== "usage",
+  );
+
+  expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual([
+    "more",
+  ]);
 });

@@ -44,13 +44,13 @@ export interface NavLayout {
 
 /**
  * Fixed items (New chat) are not stored here; the resolver always pins them.
- * The rest follows the shipped product order, with Chats first.
+ * The rest follows the shipped product order, where Search precedes Chats.
  */
 export const DEFAULT_NAV_LAYOUT: NavLayout = {
   version: 1,
   primary: [
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",

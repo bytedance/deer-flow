@@ -29,13 +29,13 @@ const items: NavItemShape[] = [
     key: "chats",
     configurable: true,
     defaultGroup: "primary",
-    order: 0,
+    order: 10,
   },
   {
     key: "search",
     configurable: true,
     defaultGroup: "primary",
-    order: 10,
+    order: 0,
   },
   {
     key: "agents",
@@ -72,8 +72,8 @@ test("the default layout pins new chat first and keeps the shipped product order
 
   expect(keys(primary)).toEqual([
     "new-chat",
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -113,8 +113,8 @@ test("unknown keys are ignored instead of breaking the layout", () => {
 
   expect(keys(primary)).toEqual([
     "new-chat",
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -130,8 +130,8 @@ test("items missing from the layout are inserted at their default order", () => 
 
   expect(keys(primary)).toEqual([
     "new-chat",
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -181,8 +181,8 @@ test("a disabled item stays visible and follows the saved layout", () => {
 
   expect(keys(primary)).toEqual([
     "new-chat",
-    "chats",
     "search",
+    "chats",
     "scheduled-tasks",
     "usage",
     "capabilities",

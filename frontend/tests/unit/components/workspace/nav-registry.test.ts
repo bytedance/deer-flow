@@ -19,8 +19,8 @@ function ctx(overrides: Partial<NavGateContext> = {}): NavGateContext {
 test("registry defines the shipped menu in order", () => {
   expect(NAV_ITEMS.map((item) => item.key)).toEqual([
     "new-chat",
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",
@@ -54,8 +54,8 @@ test("search and the page entries are configurable", () => {
   expect(
     NAV_ITEMS.filter((item) => item.configurable).map((item) => item.key),
   ).toEqual([
-    "chats",
     "search",
+    "chats",
     "agents",
     "scheduled-tasks",
     "usage",

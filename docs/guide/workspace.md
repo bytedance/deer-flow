@@ -48,8 +48,9 @@ where it will land. Releasing the pointer outside both groups cancels the drag.
 The arrow button on each row moves an entry between the two
 groups without dragging, and the dialog saves every change immediately.
 
-**New chat** sits above the main menu and cannot be moved; **Chats** is an
-ordinary entry, first by default. Entries the current user cannot see, such as
+**New chat** sits above the main menu and cannot be moved; **Search** and
+**Chats** are ordinary entries in the shipped order, Search first. Entries the
+current user cannot see, such as
 **Token usage** without `runs:read`, are not offered in the dialog. An entry
 whose feature is switched off, such as **Agents** when the agents API is
 disabled, stays visible and can be rearranged, but remains inert and is greyed
