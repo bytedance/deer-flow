@@ -136,15 +136,21 @@ NC='\033[0m'
 # DEER_FLOW_COMPOSE_ENV_FILE selector, and exported absolute so the script and
 # the mounts name one location (Compose would root it at docker/).
 
-# Print the value Compose interpolates for one key, read from the JSON
-# rendering of a stub project. The YAML rendering may quote a value, and a path
-# is used verbatim. Go escapes `"`, `\` and `&`, `<`, `>`; any other escape is a
-# control character, which no path here may hold.
+# Set _DOTENV_PATH to the value Compose interpolates for one key, read from the
+# JSON rendering of a stub project: the YAML rendering may quote a value, and a
+# path is used verbatim. `config` writes every `$` as `$$` so its output stays
+# literal, and the JSON string escapes `"`, `\`, `&`, `<`, `>`, control
+# characters and U+2028/U+2029. Undo both, so the path is the one a direct
+# `--env-file` run mounts. A NUL, which no environment variable can hold, fails.
+# The function sets a variable instead of printing, because command
+# substitution would drop a trailing newline.
 compose_dotenv_path() {
     local key="$1"
+    local dollar='$'
     local rendered=""
     local rest=""
-    local value=""
+    local char=""
+    local code=""
 
     if ! rendered="$(printf 'services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${%s}\n' "$key" \
         | docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
@@ -153,23 +159,49 @@ compose_dotenv_path() {
         exit 1
     fi
     rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
+    rest="${rest//"$dollar$dollar"/$dollar}"
+
+    _DOTENV_PATH=""
     while [[ "$rest" == *\\* ]]; do
-        value+="${rest%%\\*}"
+        _DOTENV_PATH+="${rest%%\\*}"
         rest="${rest#*\\}"
-        case "$rest" in
-            \"*) value+='"' ;;
-            \\*) value+='\' ;;
-            u0026*) value+='&'; rest="${rest:4}" ;;
-            u003c*) value+='<'; rest="${rest:4}" ;;
-            u003e*) value+='>'; rest="${rest:4}" ;;
+        char="${rest:0:1}"
+        rest="${rest:1}"
+        case "$char" in
+            \" | \\ | /) _DOTENV_PATH+="$char" ;;
+            b) _DOTENV_PATH+=$'\b' ;;
+            f) _DOTENV_PATH+=$'\f' ;;
+            n) _DOTENV_PATH+=$'\n' ;;
+            r) _DOTENV_PATH+=$'\r' ;;
+            t) _DOTENV_PATH+=$'\t' ;;
+            u)
+                code="${rest:0:4}"
+                rest="${rest:4}"
+                # NUL and lone UTF-16 surrogates have no byte form to export.
+                if [[ "$code" != [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f] ]] || [ "$((16#$code))" -eq 0 ] \
+                    || { [ "$((16#$code))" -ge 55296 ] && [ "$((16#$code))" -le 57343 ]; }; then
+                    echo -e "${RED}✗ $key in $ENV_FILE contains a NUL character.${NC}" >&2
+                    exit 1
+                fi
+                code=$((16#$code))
+                # Encode the code point as UTF-8 through octal printf escapes,
+                # which Bash 3.2 supports where `\u` does not.
+                if [ "$code" -lt 128 ]; then
+                    printf -v char "\\$(printf '%03o' "$code")"
+                elif [ "$code" -lt 2048 ]; then
+                    printf -v char "\\$(printf '%03o' $((192 | code >> 6)))\\$(printf '%03o' $((128 | code & 63)))"
+                else
+                    printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
+                fi
+                _DOTENV_PATH+="$char"
+                ;;
             *)
-                echo -e "${RED}✗ $key in $ENV_FILE contains a control character.${NC}" >&2
+                echo -e "${RED}✗ docker compose rendered $key with an escape this script cannot read: \\$char${NC}" >&2
                 exit 1
                 ;;
         esac
-        rest="${rest:1}"
     done
-    printf '%s' "$value$rest"
+    _DOTENV_PATH+="$rest"
 }
 
 resolve_runtime_path() {
@@ -179,8 +211,8 @@ resolve_runtime_path() {
     # A dotenv entry spells out its key, so a file that never names the key
     # cannot set it, and the common case needs no Compose call.
     if [ -z "$value" ] && [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE"; then
-        # The probe runs in a subshell, so its exit 1 must be re-raised here.
-        value="$(compose_dotenv_path "$key")" || exit 1
+        compose_dotenv_path "$key"
+        value="$_DOTENV_PATH"
     fi
     value="${value:-$2}"
     if command -v cygpath >/dev/null 2>&1; then

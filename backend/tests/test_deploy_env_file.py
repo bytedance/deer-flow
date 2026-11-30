@@ -290,10 +290,15 @@ def _render_deploy_start(tmp_path: Path, worktree: Path, *, shell_env: dict[str,
     return result, project, (up_args.read_text(encoding="utf-8").splitlines() if up_args.exists() else []), (calls.read_text(encoding="utf-8").splitlines() if calls.exists() else [])
 
 
+def _resolved(rendered: str) -> str:
+    """The value Compose uses: ``config`` output writes each literal ``$`` as ``$$``."""
+    return rendered.replace("$$", "$")
+
+
 def _mounted_locations(project: dict) -> dict[str, str]:
     """Host paths the production project uses for the three runtime locations."""
     gateway = project["services"]["gateway"]
-    sources = {volume["target"]: volume["source"] for volume in gateway["volumes"]}
+    sources = {volume["target"]: _resolved(volume["source"]) for volume in gateway["volumes"]}
     return {
         "DEER_FLOW_HOME": sources["/app/backend/.deer-flow"],
         "DEER_FLOW_CONFIG_PATH": sources["/app/backend/config.yaml"],
@@ -309,8 +314,8 @@ def _assert_stack_uses(project: dict, up_args: list[str], locations: dict[str, P
     for key, mounted in _mounted_locations(project).items():
         assert _same_path(mounted, locations[key]), (key, mounted)
     home = locations["DEER_FLOW_HOME"]
-    assert _same_path(project["services"]["gateway"]["environment"]["DEER_FLOW_HOST_BASE_DIR"], home)
-    assert _same_path(project["services"]["provisioner"]["environment"]["THREADS_HOST_PATH"], home / "threads")
+    assert _same_path(_resolved(project["services"]["gateway"]["environment"]["DEER_FLOW_HOST_BASE_DIR"]), home)
+    assert _same_path(_resolved(project["services"]["provisioner"]["environment"]["THREADS_HOST_PATH"]), home / "threads")
     # Sandbox detection read the operator's config, which selects provisioner mode.
     assert "provisioner" in up_args[up_args.index("up") + 1 :]
     # Secrets were persisted in the home the stack mounts, not in the checkout.
@@ -324,6 +329,13 @@ def _dotenv_lines(locations: dict[str, Path], spelling: str) -> str:
     home, config, extensions = (locations[key].as_posix() for key in PATH_KEYS)
     if spelling == "plain":
         return f"DEER_FLOW_HOME={home}\nDEER_FLOW_CONFIG_PATH={config}\nDEER_FLOW_EXTENSIONS_CONFIG_PATH={extensions}\n"
+    if spelling == "single-quoted":
+        # Literal: Compose does not interpolate `$` inside single quotes.
+        return f"DEER_FLOW_HOME='{home}'\nDEER_FLOW_CONFIG_PATH='{config}'\nDEER_FLOW_EXTENSIONS_CONFIG_PATH='{extensions}'\n"
+    if spelling == "escaped":
+        # Double quotes decode `\t`, which Compose's JSON output escapes again.
+        home, config, extensions = (path.replace("\t", "\\t") for path in (home, config, extensions))
+        return f'DEER_FLOW_HOME="{home}"\nDEER_FLOW_CONFIG_PATH="{config}"\nDEER_FLOW_EXTENSIONS_CONFIG_PATH="{extensions}"\n'
     # Forms a KEY=VALUE grep misreads: an export prefix with spaces and an
     # inline comment, a colon, and interpolation of an earlier line.
     return f"export DEER_FLOW_HOME = '{home}' # runtime home\nDEER_FLOW_CONFIG_PATH: \"{config}\"\nEXTENSIONS_DIR={extensions.rsplit('/', 1)[0]}\nDEER_FLOW_EXTENSIONS_CONFIG_PATH=${{EXTENSIONS_DIR}}/extensions_config.json\n"
@@ -344,8 +356,10 @@ def _render_directly(env_file: Path, worktree: Path) -> dict:
         ("selected", "plain", "operator"),
         ("default", "compose-forms", "operator"),
         ("default", "plain", "operator dir & <long> name that runs well past eighty columns of rendered yaml"),
+        ("default", "single-quoted", "operator $HOME $$ dir"),
+        pytest.param("default", "escaped", "operator\ttab dir", marks=pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot hold a tab")),
     ],
-    ids=["root-env", "selected-profile", "compose-forms", "special-characters"],
+    ids=["root-env", "selected-profile", "compose-forms", "special-characters", "literal-dollars", "json-escaped-characters"],
 )
 def test_deploy_takes_runtime_paths_from_the_env_file(tmp_path, selection, spelling, location_dir):
     """Compose mounts what the env file names, so the script must create, seed and fill the same locations."""
@@ -408,16 +422,3 @@ def test_deploy_falls_back_to_the_checkout_defaults(tmp_path, dotenv):
     # The secret probes still run; a path probe runs only for a file that names the key.
     probes = [call for call in calls if " config" in call and " up" not in call]
     assert len(probes) == len(deploy_secret_tests.SECRETS) + (1 if "DEER_FLOW_HOME" in dotenv else 0), calls
-
-
-def test_deploy_rejects_a_path_with_a_control_character_before_starting(tmp_path):
-    worktree = _worktree(tmp_path)
-    (worktree / ".env").write_text('DEER_FLOW_HOME="operator\thome"\n', encoding="utf-8")
-
-    result, project, up_args, _ = _render_deploy_start(tmp_path, worktree, check=False)
-
-    assert result.returncode != 0
-    assert "DEER_FLOW_HOME" in result.stderr
-    assert "control character" in result.stderr
-    assert project is None
-    assert not up_args
