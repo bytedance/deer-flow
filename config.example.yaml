@@ -459,12 +459,12 @@ models:
   #   context_window: 200000    # Total prompt + completion capacity
   #   supports_vision: true
 
-  # Example: Google Gemini model (native SDK, no thinking support)
-  # - name: gemini-2.5-pro
-  #   display_name: Gemini 2.5 Pro
+  # Example: Google Gemini model (native SDK)
+  # - name: gemini-3.8-flash
+  #   display_name: Gemini 3.8 Flash
   #   use: langchain_google_genai:ChatGoogleGenerativeAI
-  #   model: gemini-2.5-pro
-  #   gemini_api_key: $GEMINI_API_KEY
+  #   model: gemini-3.8-flash
+  #   api_key: $GEMINI_API_KEY
   #   timeout: 600.0
   #   max_retries: 2
   #   max_tokens: 8192

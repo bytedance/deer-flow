@@ -49,8 +49,8 @@ def run_llm_step(step_label: str = "Step 1/3") -> LLMStepResult:
     if provider.base_url_prompt:
         print_header(f"{step_label} · Connection details")
         base_url = ask_text(provider.base_url_prompt, default=base_url or "", required=True)
-        if provider.model_prompt:
-            model_name = ask_text(provider.model_prompt, default=model_name)
+    if provider.model_prompt:
+        model_name = ask_text(provider.model_prompt, default=model_name)
 
     if provider.ask_thinking_support:
         print_header(f"{step_label} · Model capabilities")
