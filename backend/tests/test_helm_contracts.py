@@ -172,6 +172,8 @@ def test_bundled_names_fit_generated_pod_fields_and_match_connection_urls(compon
         ref = _secret_ref(_container(documents, "gateway"), url_env)
         assert ref["name"] == secret["metadata"]["name"] == release + suffix
         assert urlsplit(secret["stringData"][ref["key"]]).hostname == name
+        annotations = _gateway_deployment(documents)["spec"]["template"]["metadata"]["annotations"]
+        assert annotations[f"deerflow.tech/{component}-service"] == name
         names[release] = name
 
     assert names[boundary] == boundary + suffix

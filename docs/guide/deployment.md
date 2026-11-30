@@ -514,7 +514,8 @@ DeerFlow's built-in custom events are available through both LangGraph streaming
 Bundled PostgreSQL and Redis share a name between each Service and its StatefulSet.
 The chart shortens names over 52 characters to leave room for the Pod ordinal and
 the controller revision hash. The rendered Service name is the host in the
-chart-generated connection URL.
+chart-generated connection URL. When a bundled Service is renamed, Helm also
+updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
 
 Before upgrading a persistent installation, compare the StatefulSet names in
 `helm get manifest` with those in `helm template` for the same release, namespace
