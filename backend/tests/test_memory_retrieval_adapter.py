@@ -430,10 +430,8 @@ class _FailingConnection:
 
     def __init__(self, error: sqlite3.Error) -> None:
         self._error = error
-        self.calls = 0
 
     def execute(self, *_args: object, **_kwargs: object) -> None:
-        self.calls += 1
         raise self._error
 
     def close(self) -> None:
@@ -617,16 +615,60 @@ def test_dotted_query_field_falls_back_to_tokenized_search(tmp_path: Path) -> No
         engine.close()
 
 
+class _RecordingConnection:
+    """Delegates to a real connection and records the MATCH expressions."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.queries: list[str] = []
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Cursor:
+        if params:
+            self.queries.append(str(params[0]))
+        return self._connection.execute(sql, params)
+
+    def close(self) -> None:
+        pass
+
+
 def test_schema_drift_still_raises_after_the_tokenized_retry(tmp_path: Path) -> None:
-    """A column the index genuinely lacks fails the retry too, so drift surfaces."""
+    """A column the index genuinely lacks fails the retry too, so drift surfaces.
+
+    Uses a real older FTS5 schema (no ``scope_user``), so the message the caller
+    sees carries SQLite's own diagnostic; the delegating connection records the
+    attempted MATCH expressions to show both forms ran.
+    """
     engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
     original_connection = engine._conn
-    failing = _FailingConnection(sqlite3.OperationalError("no such column: scope_user"))
-    engine._conn = failing  # type: ignore[assignment]
     try:
-        with pytest.raises(sqlite3.OperationalError, match="schema is stale"):
+        engine._conn.execute("DROP TABLE memory_fts")
+        engine._conn.execute(
+            """
+            CREATE VIRTUAL TABLE memory_fts USING fts5(
+                doc_id UNINDEXED,
+                content,
+                raw_content UNINDEXED,
+                category UNINDEXED,
+                scope_agent UNINDEXED,
+                created_at UNINDEXED,
+                confidence UNINDEXED,
+                source UNINDEXED,
+                fact_json UNINDEXED,
+                tokenize='unicode61'
+            )
+            """
+        )
+        recording = _RecordingConnection(engine._conn)
+        engine._conn = recording  # type: ignore[assignment]
+
+        with pytest.raises(sqlite3.OperationalError, match="no such column: scope_user") as excinfo:
             engine.search('"alpha" OR beta', scope_user='"alice"', scope_agent='"agent-a"')
-        assert failing.calls == 2
+
+        assert "schema is stale" in str(excinfo.value)
+        assert recording.queries[0] == '"alpha" OR beta'
+        assert len(recording.queries) == 2
+        assert recording.queries[1] != recording.queries[0]
+        assert '"beta"' in recording.queries[1]
     finally:
         engine._conn = original_connection
         engine.close()
