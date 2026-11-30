@@ -551,6 +551,34 @@ Thread-scoped `runs.wait()` calls that finish with `status: error` report the cu
 
 DeerFlow's built-in custom events are available through both LangGraph streaming interfaces: native clients can continue subscribing to `stream_mode="custom"`, while callback-based integrations can consume the same payloads as `on_custom_event` records from `astream_events(version="v2")`. The callback event name matches the payload's `type` field.
 
+## Helm Service names
+
+Bundled PostgreSQL and Redis share a name between each Service and its StatefulSet.
+The chart shortens names over 52 characters to leave room for the Pod ordinal and
+the controller revision hash. The rendered Service name is the host in the
+chart-generated connection URL. When a bundled Service is renamed, Helm also
+updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
+
+Before upgrading a persistent installation, compare the StatefulSet names in
+`helm get manifest` with those in `helm template` for the same release, namespace
+and values. If the release was uninstalled, its data PVCs are retained by default.
+Before reinstalling with the same release name, list the PVCs in the workload
+namespace and compare them with the claim the first replica will request,
+`data-<new-name>-0`.
+
+If the name changes, restore the data from `data-<old-name>-0` into a PVC with
+the new name in the same namespace. For a running database, quiesce writes
+before taking a backup, or scale the old StatefulSet to zero and wait for its
+Pod to stop before taking a volume snapshot. Keep the old writer stopped during
+cutover and retain the old claim until you verify the data. Update the Service
+hostname in any connection URL you supply yourself. For bundled PostgreSQL,
+reuse the retained database's credentials on reinstall.
+
+Connected installs and upgrades stop if the old claim exists and the new claim is
+missing. This includes `helm upgrade --install` after the release record is gone.
+For client-side or GitOps rendering, check the two claim names in the cluster
+before applying the manifests.
+
 ## Docker Production Deployment
 
 `./scripts/deploy.sh` supports building and starting separately:
