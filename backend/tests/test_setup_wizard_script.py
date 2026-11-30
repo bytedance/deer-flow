@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 from textwrap import dedent
 
+import httpx
 import pytest
 import yaml
 from dotenv import dotenv_values
@@ -83,12 +85,7 @@ def test_no_arguments_still_enters_the_wizard(wizard_checkout: Path):
     assert "Non-interactive environment detected" in result.stdout
 
 
-@pytest.mark.parametrize(
-    ("model_input", "model_id"),
-    [("", "gemini-3.8-flash"), ("  gemini-3.6-flash  ", "gemini-3.6-flash")],
-    ids=["default", "custom"],
-)
-def test_native_gemini_setup_writes_sdk_config(wizard_checkout, monkeypatch, model_input, model_id):
+def _native_gemini_client(wizard_checkout, monkeypatch, model_input=""):
     from langchain_google_genai import ChatGoogleGenerativeAI
 
     from deerflow.config.app_config import AppConfig
@@ -104,7 +101,6 @@ def test_native_gemini_setup_writes_sdk_config(wizard_checkout, monkeypatch, mod
 
     config_path = wizard_checkout / "config.yaml"
     model = yaml.safe_load(config_path.read_text(encoding="utf-8"))["models"][0]
-    assert model["model"] == model_id
     assert model["use"] == "langchain_google_genai:ChatGoogleGenerativeAI"
     assert model["api_key"] == "$GEMINI_API_KEY"
     assert "gemini_api_key" not in model
@@ -122,5 +118,82 @@ def test_native_gemini_setup_writes_sdk_config(wizard_checkout, monkeypatch, mod
     config = AppConfig.from_file(str(config_path))
     client = create_chat_model(app_config=config, attach_tracing=False)
     assert isinstance(client, ChatGoogleGenerativeAI)
-    assert client.model.removeprefix("models/") == model_id
+    assert client.model.removeprefix("models/") == model["model"]
     assert client.google_api_key.get_secret_value() == key
+    return client
+
+
+def _capture_gemini_requests(monkeypatch, *response_parts):
+    requests = []
+    replies = iter(response_parts)
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        content = {"role": "model", "parts": next(replies)}
+        body = {"candidates": [{"content": content, "finishReason": "STOP"}]}
+        if request.url.path.endswith(":streamGenerateContent"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(body)}\n\n")
+        return httpx.Response(200, json=body)
+
+    transport = httpx.MockTransport(respond)
+    # Exercise the SDK's HTTPX transport even when its optional aiohttp backend is installed.
+    monkeypatch.setattr("google.genai._api_client.has_aiohttp", False)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: transport.handle_request(request))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", lambda self, request: transport.handle_async_request(request))
+    return requests
+
+
+def test_native_gemini_setup_accepts_custom_model(wizard_checkout, monkeypatch):
+    client = _native_gemini_client(wizard_checkout, monkeypatch, "  gemini-2.5-flash  ")
+    assert client.model.removeprefix("models/") == "gemini-2.5-flash"
+    requests = _capture_gemini_requests(monkeypatch, [{"text": "Hello"}])
+    client.invoke("Hello", temperature=0.3)
+
+    [payload] = requests
+    assert payload["generationConfig"]["temperature"] == 0.3
+
+
+def test_native_gemini_default_omits_unsupported_parameters(wizard_checkout, monkeypatch):
+    client = _native_gemini_client(wizard_checkout, monkeypatch)
+    assert client.model.removeprefix("models/") == "gemini-3.8-flash"
+    requests = _capture_gemini_requests(monkeypatch, [{"text": "Hello"}])
+    client.invoke("Hello")
+
+    [payload] = requests
+    assert {"candidateCount", "temperature"}.isdisjoint(payload.get("generationConfig", {}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["invoke", "astream"])
+async def test_native_gemini_default_round_trips_tool_call_ids(wizard_checkout, monkeypatch, stream):
+    from langchain_core.messages import HumanMessage, message_chunk_to_message
+    from langchain_core.tools import tool
+
+    @tool
+    def lookup(key: str) -> str:
+        """Look up a key."""
+        return key.upper()
+
+    call_parts = [
+        {"functionCall": {"name": "lookup", "args": {"key": "abc"}, "id": "call-a"}, "thoughtSignature": "c2ln"},
+        {"functionCall": {"name": "lookup", "args": {"key": "xyz"}, "id": "call-b"}},
+    ]
+    requests = _capture_gemini_requests(monkeypatch, call_parts, [{"text": "Done"}])
+    client = _native_gemini_client(wizard_checkout, monkeypatch).bind_tools([lookup])
+    prompt = HumanMessage("Look up abc and xyz")
+    if stream:
+        first, *rest = [chunk async for chunk in client.astream([prompt])]
+        reply = message_chunk_to_message(first + rest)
+    else:
+        reply = client.invoke([prompt])
+    results = [lookup.invoke(tool_call) for tool_call in reversed(reply.tool_calls)]
+    client.invoke([prompt, reply, *results])
+
+    _, continuation = requests
+    assert [call["id"] for call in reply.tool_calls] == ["call-a", "call-b"]
+    assert continuation["contents"][-2]["parts"] == call_parts
+    responses = [part["functionResponse"] for part in continuation["contents"][-1]["parts"]]
+    assert responses == [
+        {"id": "call-b", "name": "lookup", "response": {"output": "XYZ"}},
+        {"id": "call-a", "name": "lookup", "response": {"output": "ABC"}},
+    ]
