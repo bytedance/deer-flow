@@ -33,10 +33,7 @@ import {
   collectThreadArtifactPaths,
   extractArtifactsFromThread,
 } from "@/core/artifacts/utils";
-import {
-  createKnowledgeSourceReader,
-  type RetrievalSource,
-} from "@/core/citations/sources";
+import { createMessageKnowledgeSourceLookup } from "@/core/citations/sources";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -416,33 +413,14 @@ export function MessageList({
   const [selectionToolbar, setSelectionToolbar] =
     useState<SelectionToolbarState | null>(null);
   const messages = thread.messages;
-  const previousKnowledgeSnapshotsRef = useRef(
-    new Map<string | Message, RetrievalSource[]>(),
+  const deriveKnowledgeSourceLookup = useMemo(
+    createMessageKnowledgeSourceLookup,
+    [],
   );
-  const readMessageKnowledgeSources = useMemo(createKnowledgeSourceReader, []);
-  const knowledgeSourcesByMessage = useMemo(() => {
-    const byMessage = new Map<Message, RetrievalSource[]>();
-    const nextSnapshots = new Map<string | Message, RetrievalSource[]>();
-    const evidence = new Map<string, RetrievalSource>();
-    for (const message of messages) {
-      for (const source of readMessageKnowledgeSources(message))
-        evidence.set(source.id, source);
-      if (message.type === "ai") {
-        const key = message.id ?? message;
-        const next = [...evidence.values()];
-        const previous = previousKnowledgeSnapshotsRef.current.get(key);
-        const snapshot =
-          previous?.length === next.length &&
-          previous.every((source, index) => source.id === next[index]?.id)
-            ? previous
-            : next;
-        byMessage.set(message, snapshot);
-        nextSnapshots.set(key, snapshot);
-      }
-    }
-    previousKnowledgeSnapshotsRef.current = nextSnapshots;
-    return byMessage;
-  }, [messages, readMessageKnowledgeSources]);
+  const lookupKnowledgeSourceFor = useMemo(
+    () => deriveKnowledgeSourceLookup(messages),
+    [deriveKnowledgeSourceLookup, messages],
+  );
   const groupedMessages = useStableMessageGroups(messages, thread.isLoading);
   const isSteeredRun = useCallback(
     (message: Message) => {
@@ -1445,7 +1423,7 @@ export function MessageList({
                       const item = (
                         <MessageListItem
                           message={msg}
-                          knowledgeSources={knowledgeSourcesByMessage.get(msg)}
+                          lookupKnowledgeSource={lookupKnowledgeSourceFor(msg)}
                           isLoading={
                             thread.isLoading &&
                             groupIndex === groupedMessages.length - 1

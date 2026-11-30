@@ -217,11 +217,15 @@ persisted citations and exports; do not rewrite historical IDs or fabricate
 missing locators. Removing native writers/readers requires a separate migration
 proposal and compatibility tests, not a full migration in phase 1.
 
-The frontend resolves citations against preceding tool messages in loaded thread
-history, displaying provider, title, excerpt, and only supplied locators. Absent
-evidence stays unresolved until loaded. Historical web citations retain their
-existing display. Old numbered knowledge text lacks structured evidence, so
-replay never invents metadata for it. Direct Python text APIs keep their format.
+The frontend resolves shared citations against preceding tool messages in the
+currently loaded thread history, displaying provider, title, excerpt, and only
+supplied locators. When several valid tool results carry the same source ID,
+each answer uses the nearest result before it. Loading an older history page can
+resolve a missing citation in both the answer and its sources panel. If a history
+refresh replaces or removes evidence, both views use the updated history.
+Historical web citations retain their existing display. Old numbered knowledge
+text lacks structured evidence, so replay never invents metadata for it. Direct
+Python text APIs keep their format.
 Inline shared references accept both the raw `#knowledge-source-ID` and the
 sanitized `#user-content-knowledge-source-ID`; the sanitizer's DOM-clobbering
 protection stays enabled. Missing or malformed references render inert labels.

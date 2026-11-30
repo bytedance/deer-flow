@@ -4,10 +4,11 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "@rstest/core";
 
 import {
-  readKnowledgeSources,
   createKnowledgeSourceReader,
-  retrievalSourceId,
+  createMessageKnowledgeSourceLookup,
   extractCitationSources,
+  readKnowledgeSources,
+  retrievalSourceId,
 } from "@/core/citations/sources";
 
 const id = "a".repeat(32);
@@ -24,11 +25,112 @@ const tool = {
   artifact: { knowledge_sources_version: 1, knowledge_sources: [evidence] },
 };
 
+const answer = {
+  type: "ai",
+  id: "answer",
+  content: `Answer [citation:Guide](${ref})`,
+};
+const laterAnswer = { ...answer, id: "later-answer" };
+const revisedEvidence = { ...evidence, excerpt: "Revised retrieved evidence." };
+const revisedTool = {
+  ...tool,
+  content: `${ref}\n${revisedEvidence.excerpt}`,
+  artifact: { ...tool.artifact, knowledge_sources: [revisedEvidence] },
+};
+
+describe("shared knowledge source lookup", () => {
+  it("finds the closest valid record before each answer", () => {
+    const derive = createMessageKnowledgeSourceLookup();
+    const earlyAnswer = { ...answer, id: "early-answer" };
+    const invalidTool = { ...revisedTool, content: ref };
+    const fakeSource = { ...revisedTool, type: "ai" };
+    const lookupFor = derive([
+      fakeSource,
+      earlyAnswer,
+      tool,
+      invalidTool,
+      answer,
+      revisedTool,
+      laterAnswer,
+    ]);
+
+    expect(lookupFor(earlyAnswer)).toBeUndefined();
+    expect(lookupFor(answer)?.(id)).toEqual(evidence);
+    expect(lookupFor(laterAnswer)?.(id)).toEqual(revisedEvidence);
+    expect(lookupFor(laterAnswer)?.("b".repeat(32))).toBeUndefined();
+  });
+
+  it("updates scopes after prepending, replacing, reordering or removing historical evidence", () => {
+    const derive = createMessageKnowledgeSourceLookup();
+    const initial = derive([answer, tool, laterAnswer]);
+    expect(initial(answer)).toBeUndefined();
+    const prepended = derive([revisedTool, answer, tool, laterAnswer]);
+    expect(prepended(answer)?.(id)).toEqual(revisedEvidence);
+    expect(prepended(laterAnswer)?.(id)).toEqual(evidence);
+
+    const replacement = { ...evidence, title: "Updated guide" };
+    const replaced = derive([
+      {
+        ...tool,
+        artifact: { ...tool.artifact, knowledge_sources: [replacement] },
+      },
+      answer,
+      tool,
+      laterAnswer,
+    ]);
+    expect(replaced(answer)?.(id)).toEqual(replacement);
+    expect(prepended(answer)?.(id)).toEqual(revisedEvidence);
+    expect(derive([tool, revisedTool, answer])(answer)?.(id)).toEqual(
+      revisedEvidence,
+    );
+    expect(derive([revisedTool, tool, answer])(answer)?.(id)).toEqual(evidence);
+    expect(derive([answer])(answer)).toBeUndefined();
+  });
+
+  it("shares lookups at the same boundary across streamed text updates", () => {
+    const derive = createMessageKnowledgeSourceLookup();
+    const initial = derive([tool, answer, revisedTool, laterAnswer]);
+    const streamed = { ...laterAnswer, content: "Streaming answer" };
+    const peer = { ...answer, id: "peer", content: "Same evidence boundary" };
+    const updated = derive([
+      { ...tool },
+      { ...answer },
+      peer,
+      { ...revisedTool },
+      streamed,
+    ]);
+
+    expect(updated(answer)).toBe(initial(answer));
+    expect(updated(peer)).toBe(initial(answer));
+    expect(updated(streamed)).toBe(initial(laterAnswer));
+    expect(updated(streamed)?.(id)).toEqual(revisedEvidence);
+  });
+
+  it("resolves only referenced IDs in the sources panel and preserves order and counts", () => {
+    const lookupFor = createMessageKnowledgeSourceLookup()([tool, answer]);
+    const queriedIds: string[] = [];
+    const missingId = "b".repeat(32);
+    const citations = extractCitationSources(
+      `[citation:First](${ref}) [citation:Web](https://example.com) [citation:Again](${ref}) [citation:Missing](#knowledge-source-${missingId})`,
+      (id) => {
+        queriedIds.push(id);
+        return lookupFor(answer)?.(id);
+      },
+    );
+    expect(new Set(queriedIds)).toEqual(new Set([id, missingId]));
+    expect(citations.map(({ title, count }) => ({ title, count }))).toEqual([
+      { title: evidence.title, count: 2 },
+      { title: "Web", count: 1 },
+    ]);
+  });
+});
+
 describe("knowledge source evidence", () => {
   it("caches immutable messages but parses replacement objects", () => {
     const read = createKnowledgeSourceReader();
     const first = read(tool);
     expect(read(tool)).toBe(first);
+    expect(read({ ...tool })).toBe(first);
     expect(read({ ...tool, content: "removed" })).toEqual([]);
     expect(read(tool)).toBe(first);
   });
@@ -118,18 +220,23 @@ describe("knowledge source evidence", () => {
     ).toEqual([]);
   });
   it("resolves escaped document names without replacing genuine evidence titles", () => {
-    const sources = readKnowledgeSources([tool]);
+    const lookupFor = createMessageKnowledgeSourceLookup()([tool, answer]);
     expect(
-      extractCitationSources(`[citation:Guide \\[draft\\]](${ref})`, sources)[0]
-        ?.knowledge,
+      extractCitationSources(
+        `[citation:Guide \\[draft\\]](${ref})`,
+        lookupFor(answer),
+      )[0]?.knowledge,
     ).toEqual(evidence);
   });
   it("resolves citations from live and replayed tool artifacts", () => {
-    const sources = readKnowledgeSources([tool, tool]);
-    expect(sources).toHaveLength(1);
+    const lookupFor = createMessageKnowledgeSourceLookup()([
+      tool,
+      tool,
+      answer,
+    ]);
     const citations = extractCitationSources(
       `Answer [citation:invented title](${ref})`,
-      sources,
+      lookupFor(answer),
     );
     expect(citations).toHaveLength(1);
     expect(citations[0]?.title).toBe("docs/guide.md");
@@ -155,7 +262,7 @@ describe("knowledge source evidence", () => {
     expect(
       extractCitationSources(
         `\`[citation:Guide](${ref})\``,
-        readKnowledgeSources([tool]),
+        createMessageKnowledgeSourceLookup()([tool, answer])(answer),
       ),
     ).toEqual([]);
   });

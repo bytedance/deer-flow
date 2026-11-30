@@ -5,8 +5,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { KnowledgeSourcesProvider } from "@/components/workspace/citations/knowledge-source";
 import { MarkdownContent } from "@/components/workspace/messages/markdown-content";
-import { createMarkdownLinkComponent } from "@/components/workspace/messages/markdown-link";
-import { readKnowledgeSources } from "@/core/citations/sources";
+import { MessageKnowledgeSourceContext } from "@/components/workspace/messages/markdown-link";
+import {
+  createMessageKnowledgeSourceLookup,
+  type KnowledgeSourceLookup,
+} from "@/core/citations/sources";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 
@@ -19,12 +22,14 @@ describe("shared knowledge citations through the Markdown pipeline", () => {
     title: "Retrieved guide",
     excerpt: "Real evidence",
   };
-  const sources = readKnowledgeSources([
+  const answer = { type: "ai", content: "" };
+  const lookupFor = createMessageKnowledgeSourceLookup()([
     {
       type: "tool",
       content: `${reference}\nReal evidence`,
       artifact: { knowledge_sources_version: 1, knowledge_sources: [source] },
     },
+    answer,
   ]);
 
   it("keeps native RAGFlow snapshots readable through the same pipeline", () => {
@@ -76,9 +81,12 @@ describe("shared knowledge citations through the Markdown pipeline", () => {
   it.each([reference, `#user-content-knowledge-source-${id}`])(
     "resolves evidence after sanitization for %s",
     (href) => {
-      const html = renderMarkdown(`[citation:Label](${href})`, false, {
-        a: createMarkdownLinkComponent(undefined, sources),
-      });
+      const html = renderMarkdown(
+        `[citation:Label](${href})`,
+        false,
+        undefined,
+        lookupFor(answer),
+      );
       expect(html).toContain("<button");
       expect(html).toContain(source.title);
       expect(html).not.toContain("unavailable");
@@ -111,6 +119,7 @@ function renderMarkdown(
   content: string,
   isLoading: boolean,
   components?: Parameters<typeof MarkdownContent>[0]["components"],
+  lookupKnowledgeSource?: KnowledgeSourceLookup,
 ) {
   return renderToStaticMarkup(
     createElement(
@@ -118,7 +127,11 @@ function renderMarkdown(
       {
         value: { locale: "en-US", setLocale: () => undefined, t: enUS },
       },
-      createElement(MarkdownContent, { content, isLoading, components }),
+      createElement(
+        MessageKnowledgeSourceContext.Provider,
+        { value: lookupKnowledgeSource },
+        createElement(MarkdownContent, { content, isLoading, components }),
+      ),
     ),
   );
 }

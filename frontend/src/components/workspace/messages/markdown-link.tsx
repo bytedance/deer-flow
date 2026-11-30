@@ -12,7 +12,7 @@ import {
 } from "@/core/artifacts/utils";
 import {
   retrievalSourceId,
-  type RetrievalSource,
+  type KnowledgeSourceLookup,
 } from "@/core/citations/sources";
 import { knowledgeSourceId } from "@/core/knowledge/sources";
 import { cn } from "@/lib/utils";
@@ -109,24 +109,27 @@ export const MessageArtifactPathsContext = createContext<
   readonly string[] | null
 >(null);
 
+// As with artifact paths, context reaches links in memoized Streamdown content.
+export const MessageKnowledgeSourceContext = createContext<
+  KnowledgeSourceLookup | undefined
+>(undefined);
+
 /**
  * Builds the `a` renderer shared by message content and generic markdown.
  * Passing a `threadId` also resolves `/mnt/` artifact links, plus relative
  * artifact links inside a `MessageArtifactPathsContext`; without it those
  * links fall through to the default external-link handling.
  */
-export function createMarkdownLinkComponent(
-  threadId?: string,
-  knowledgeSources: readonly RetrievalSource[] = [],
-) {
+export function createMarkdownLinkComponent(threadId?: string) {
   return function MarkdownLink({
     href,
     ...props
   }: AnchorHTMLAttributes<HTMLAnchorElement>) {
     const artifactPaths = useContext(MessageArtifactPathsContext);
+    const lookupKnowledgeSource = useContext(MessageKnowledgeSourceContext);
     if (/^#(?:user-content-)?knowledge-source-/.test(href ?? "")) {
       const id = retrievalSourceId(href);
-      const source = knowledgeSources.find((item) => item.id === id);
+      const source = id ? lookupKnowledgeSource?.(id) : undefined;
       return source ? (
         <KnowledgeCitation source={source} />
       ) : (

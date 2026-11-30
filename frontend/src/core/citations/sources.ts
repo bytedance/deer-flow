@@ -23,6 +23,8 @@ export type RetrievalSource = {
   page?: number;
 };
 
+export type KnowledgeSourceLookup = (id: string) => RetrievalSource | undefined;
+
 /** Sanitization prefixes fragment destinations to prevent DOM clobbering. */
 export function retrievalSourceId(href: string | undefined): string | null {
   return (
@@ -35,13 +37,111 @@ export function retrievalSourceId(href: string | undefined): string | null {
 /** SDK message objects are immutable; cache per object without retaining history. */
 export function createKnowledgeSourceReader() {
   const cache = new WeakMap<object, RetrievalSource[]>();
+  const evidenceCache = new WeakMap<
+    object,
+    { content: string; sources: RetrievalSource[] }
+  >();
   return (message: object): RetrievalSource[] => {
     let sources = cache.get(message);
-    if (!sources) {
+    if (sources) return sources;
+
+    // History merging can copy a tool message to restore its ordering fields.
+    const { type, content, artifact } = message as Record<string, unknown>;
+    if (
+      type === "tool" &&
+      typeof content === "string" &&
+      artifact &&
+      typeof artifact === "object"
+    ) {
+      const evidence = evidenceCache.get(artifact);
+      if (evidence?.content === content) {
+        sources = evidence.sources;
+      } else {
+        sources = readKnowledgeSources([message]);
+        evidenceCache.set(artifact, { content, sources });
+      }
+    } else {
       sources = readKnowledgeSources([message]);
-      cache.set(message, sources);
     }
+    cache.set(message, sources);
     return sources;
+  };
+}
+
+function buildKnowledgeSourceIndex(toolSources: readonly RetrievalSource[][]) {
+  const recordsById = new Map<
+    string,
+    { position: number; source: RetrievalSource }[]
+  >();
+  toolSources.forEach((sources, index) => {
+    for (const source of sources) {
+      const record = { position: index + 1, source };
+      const records = recordsById.get(source.id);
+      if (records) records.push(record);
+      else recordsById.set(source.id, [record]);
+    }
+  });
+
+  const lookupsByBoundary = new Map<number, KnowledgeSourceLookup>();
+  function lookupAt(boundary: number): KnowledgeSourceLookup {
+    let lookup = lookupsByBoundary.get(boundary);
+    if (!lookup) {
+      lookup = (id) => {
+        const records = recordsById.get(id);
+        if (!records) return undefined;
+        // Find the first record after the answer; its predecessor is in scope.
+        let low = 0;
+        let high = records.length;
+        while (low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (records[mid]!.position <= boundary) low = mid + 1;
+          else high = mid;
+        }
+        return records[low - 1]?.source;
+      };
+      lookupsByBoundary.set(boundary, lookup);
+    }
+    return lookup;
+  }
+  return lookupAt;
+}
+
+export function createMessageKnowledgeSourceLookup() {
+  const read = createKnowledgeSourceReader();
+  let previousToolSources: RetrievalSource[][] = [];
+  let lookupAt = buildKnowledgeSourceIndex(previousToolSources);
+
+  return <T extends { type: string; id?: string }>(messages: readonly T[]) => {
+    const toolSources: RetrievalSource[][] = [];
+    // Settled groups can reuse an earlier object for the same message ID.
+    const messageKey = (message: T) =>
+      message.id?.length ? message.id : message;
+    const boundaries = new Map<string | T, number>();
+    for (const message of messages) {
+      if (message.type === "tool") {
+        const sources = read(message);
+        if (sources.length > 0) toolSources.push(sources);
+      } else if (message.type === "ai") {
+        boundaries.set(messageKey(message), toolSources.length);
+      }
+    }
+
+    // Positions count evidence-bearing tools so streaming text and other
+    // messages can move without invalidating the evidence index or its lookups.
+    if (
+      toolSources.length !== previousToolSources.length ||
+      toolSources.some(
+        (sources, index) => sources !== previousToolSources[index],
+      )
+    ) {
+      lookupAt = buildKnowledgeSourceIndex(toolSources);
+      previousToolSources = toolSources;
+    }
+    const lookupAtBoundary = lookupAt;
+    return (message: T): KnowledgeSourceLookup | undefined => {
+      const boundary = boundaries.get(messageKey(message));
+      return boundary ? lookupAtBoundary(boundary) : undefined;
+    };
   };
 }
 
@@ -134,7 +234,7 @@ const GENERIC_CITATION_TITLES = new Set(["source", "来源"]);
 
 export function extractCitationSources(
   markdown: string,
-  knowledgeSources: readonly RetrievalSource[] = [],
+  lookupKnowledgeSource?: KnowledgeSourceLookup,
 ): CitationSource[] {
   if (!markdown) {
     return [];
@@ -172,12 +272,9 @@ export function extractCitationSources(
     });
   }
 
-  const evidenceById = new Map(
-    knowledgeSources.map((source) => [source.id, source]),
-  );
   for (const match of searchable.matchAll(KNOWLEDGE_REFERENCE_RE)) {
     const reference = match[2]!;
-    const evidence = evidenceById.get(
+    const evidence = lookupKnowledgeSource?.(
       reference.slice("#knowledge-source-".length),
     );
     if (!evidence) continue;

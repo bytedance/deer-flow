@@ -36,8 +36,8 @@ import {
   resolveMessageImageURL,
 } from "@/core/artifacts/utils";
 import {
-  type RetrievalSource,
   extractCitationSources,
+  type KnowledgeSourceLookup,
 } from "@/core/citations/sources";
 import { readConversationReferences } from "@/core/conversation-references";
 import { useI18n } from "@/core/i18n/hooks";
@@ -76,6 +76,7 @@ import { MarkdownContent } from "./markdown-content";
 import {
   createMarkdownLinkComponent,
   MessageArtifactPathsContext,
+  MessageKnowledgeSourceContext,
 } from "./markdown-link";
 import { MessageReasoning } from "./message-reasoning";
 
@@ -154,7 +155,7 @@ export function MessageListItem({
   runId,
   threadId,
   artifactPaths = [],
-  knowledgeSources = [],
+  lookupKnowledgeSource,
   showCopyButton = true,
   showWorkspaceChanges = false,
   durationSeconds,
@@ -168,7 +169,7 @@ export function MessageListItem({
   isLoading?: boolean;
   threadId: string;
   artifactPaths?: readonly string[];
-  knowledgeSources?: readonly RetrievalSource[];
+  lookupKnowledgeSource?: KnowledgeSourceLookup;
   feedback?: FeedbackData | null;
   runId?: string;
   showCopyButton?: boolean;
@@ -241,7 +242,7 @@ export function MessageListItem({
         isLoading={isLoading}
         threadId={threadId}
         artifactPaths={artifactPaths}
-        knowledgeSources={knowledgeSources}
+        lookupKnowledgeSource={lookupKnowledgeSource}
         runId={runId}
         showWorkspaceChanges={showWorkspaceChanges}
         durationSeconds={durationSeconds}
@@ -421,7 +422,7 @@ function MessageContent_({
   isLoading = false,
   threadId,
   artifactPaths,
-  knowledgeSources = [],
+  lookupKnowledgeSource,
   runId,
   showWorkspaceChanges = false,
   durationSeconds,
@@ -432,7 +433,7 @@ function MessageContent_({
   isLoading?: boolean;
   threadId: string;
   artifactPaths: readonly string[];
-  knowledgeSources?: readonly RetrievalSource[];
+  lookupKnowledgeSource?: KnowledgeSourceLookup;
   runId?: string;
   showWorkspaceChanges?: boolean;
   durationSeconds?: number;
@@ -457,9 +458,9 @@ function MessageContent_({
           maxWidth="90%"
         />
       ),
-      a: createMarkdownLinkComponent(threadId, knowledgeSources),
+      a: createMarkdownLinkComponent(threadId),
     }),
-    [artifactPaths, threadId, knowledgeSources],
+    [artifactPaths, threadId],
   );
 
   const rawContent = extractContentFromMessage(message);
@@ -507,8 +508,10 @@ function MessageContent_({
   }, [rawContent, isHuman]);
   const citationSources = useMemo(
     () =>
-      isHuman ? [] : extractCitationSources(contentToDisplay, knowledgeSources),
-    [contentToDisplay, isHuman, knowledgeSources],
+      isHuman
+        ? []
+        : extractCitationSources(contentToDisplay, lookupKnowledgeSource),
+    [contentToDisplay, isHuman, lookupKnowledgeSource],
   );
 
   const filesList =
@@ -657,12 +660,14 @@ function MessageContent_({
         </MessageReasoning>
       )}
       <MessageArtifactPathsContext.Provider value={artifactPaths}>
-        <MarkdownContent
-          content={contentToDisplay}
-          isLoading={isLoading}
-          className="my-3"
-          components={components}
-        />
+        <MessageKnowledgeSourceContext.Provider value={lookupKnowledgeSource}>
+          <MarkdownContent
+            content={contentToDisplay}
+            isLoading={isLoading}
+            className="my-3"
+            components={components}
+          />
+        </MessageKnowledgeSourceContext.Provider>
       </MessageArtifactPathsContext.Provider>
       <CitationSourcesPanel sources={citationSources} />
       <KnowledgeSourcesPanel content={contentToDisplay} />

@@ -18,7 +18,10 @@ import {
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Button } from "@/components/ui/button";
 import { ShineBorder } from "@/components/ui/shine-border";
-import { readKnowledgeSources } from "@/core/citations/sources";
+import {
+  readKnowledgeSources,
+  type KnowledgeSourceLookup,
+} from "@/core/citations/sources";
 import { useI18n } from "@/core/i18n/hooks";
 import { hasToolCalls } from "@/core/messages/utils";
 import { useModels } from "@/core/models/hooks";
@@ -46,7 +49,10 @@ import { CitationLink } from "../citations/citation-link";
 import { FlipDisplay } from "../flip-display";
 
 import { MarkdownContent } from "./markdown-content";
-import { createMarkdownLinkComponent } from "./markdown-link";
+import {
+  createMarkdownLinkComponent,
+  MessageKnowledgeSourceContext,
+} from "./markdown-link";
 
 export function SubtaskCard({
   className,
@@ -66,20 +72,27 @@ export function SubtaskCard({
   resultMessage?: Message;
 }) {
   const { t } = useI18n();
-  const reportSources = useMemo(
-    () =>
-      resultMessage?.type === "tool" &&
-      resultMessage.name === "task" &&
-      resultMessage.tool_call_id === taskId
-        ? readKnowledgeSources([resultMessage])
-        : [],
-    [resultMessage, taskId],
-  );
+  const lookupReportSource = useMemo<KnowledgeSourceLookup | undefined>(() => {
+    if (
+      resultMessage?.type !== "tool" ||
+      resultMessage.name !== "task" ||
+      resultMessage.tool_call_id !== taskId
+    ) {
+      return undefined;
+    }
+    const sources = new Map(
+      readKnowledgeSources([resultMessage]).map((source) => [
+        source.id,
+        source,
+      ]),
+    );
+    return (id) => sources.get(id);
+  }, [resultMessage, taskId]);
   const reportComponents = useMemo(
     () => ({
-      a: createMarkdownLinkComponent(threadId, reportSources),
+      a: createMarkdownLinkComponent(threadId),
     }),
-    [reportSources, threadId],
+    [threadId],
   );
   const [collapsed, setCollapsed] = useState(true);
   const task = resolveRenderedSubtask(useSubtask(taskId), fallbackTask)!;
@@ -279,14 +292,15 @@ export function SubtaskCard({
               <ChainOfThoughtStep
                 label={
                   task.result ? (
-                    <MarkdownContent
-                      // Streamdown caches blocks by text. Re-resolve unchanged
-                      // report text when its validated evidence arrives/changes.
-                      key={reportSources.map((source) => source.id).join(",")}
-                      content={task.result}
-                      isLoading={false}
-                      components={reportComponents}
-                    />
+                    <MessageKnowledgeSourceContext.Provider
+                      value={lookupReportSource}
+                    >
+                      <MarkdownContent
+                        content={task.result}
+                        isLoading={false}
+                        components={reportComponents}
+                      />
+                    </MessageKnowledgeSourceContext.Provider>
                   ) : null
                 }
               ></ChainOfThoughtStep>
