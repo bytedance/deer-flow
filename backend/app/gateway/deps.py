@@ -984,6 +984,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Initialize repositories — one get_session_factory() call for all.
         sf = get_session_factory()
         from deerflow.approvals.store import ApprovalStore
+        from deerflow.persistence.thread_meta.directory_upgrade import upgrade_thread_directories
+
+        run_events_config = getattr(config, "run_events", None)
+        await upgrade_thread_directories(sf, jsonl=getattr(run_events_config, "backend", None) == "jsonl")
 
         app.state.approval_store = ApprovalStore(sf)
 
@@ -1017,7 +1021,6 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
         # Evidence readers are available to Gateway-lifetime extension services,
         # so the configured event store must exist before those services start.
-        run_events_config = getattr(config, "run_events", None)
         app.state.run_events_config = run_events_config
         app.state.run_event_store = make_run_event_store(run_events_config)
         if sf is not None:

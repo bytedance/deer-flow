@@ -11,10 +11,12 @@ from time import time
 
 from app.gateway.run_input_files import QUEUED_UPLOADS_DIR, is_staging_id
 from deerflow.config.paths import Paths
+from deerflow.persistence.thread_meta.directory_upgrade import DIRECTORY_LAYOUT_MARKER
 from deerflow.runtime.runs.store.base import RunStore
 from deerflow.uploads.manager import UPLOAD_STAGING_MIN_AGE
 from deerflow.utils.file_io import await_drained, run_file_io
 from deerflow.utils.host_paths import extended_length_path
+from deerflow.utils.thread_id import thread_id_from_directory
 
 logger = logging.getLogger(__name__)
 
@@ -40,19 +42,20 @@ def _directories(path: Path) -> Iterator[tuple[Path, os.stat_result]]:
         return
 
 
-def _find_stale_stages(paths: Paths, cutoff: float) -> dict[tuple[str, str], list[tuple[Path, os.stat_result]]]:
+def _find_stale_stages(paths: Paths, cutoff: float) -> tuple[bool, dict[tuple[str, str], list[tuple[Path, os.stat_result]]]]:
+    upgraded = (paths.base_dir / DIRECTORY_LAYOUT_MARKER).is_file()
     candidates = {}
     for owner_dir, _ in _directories(extended_length_path(paths.base_dir / "users")):
         for thread_dir, _ in _directories(owner_dir / "threads"):
-            scope = owner_dir.name, thread_dir.name
             try:
-                paths.thread_dir(scope[1], user_id=scope[0])
+                scope = owner_dir.name, thread_id_from_directory(thread_dir.name)
+                paths.user_dir(scope[0])
             except ValueError:
                 continue  # A queued attachment cannot have been staged here.
             stages = [(path, info) for path, info in _directories(thread_dir / QUEUED_UPLOADS_DIR) if is_staging_id(path.name) and info.st_mtime < cutoff]
             if stages:
                 candidates[scope] = stages
-    return candidates
+    return upgraded, candidates
 
 
 def _remove_stale_stages(candidates: list[tuple[Path, os.stat_result]], cutoff: float) -> int:
@@ -75,7 +78,7 @@ def _remove_stale_stages(candidates: list[tuple[Path, os.stat_result]], cutoff: 
 
 async def cleanup_abandoned_queued_uploads(store: RunStore, paths: Paths) -> int:
     cutoff = time() - UPLOAD_STAGING_MIN_AGE.total_seconds()
-    candidates = await run_file_io(_find_stale_stages, paths, cutoff)
+    upgraded, candidates = await run_file_io(_find_stale_stages, paths, cutoff)
     if not candidates:
         return 0
 
@@ -85,13 +88,20 @@ async def cleanup_abandoned_queued_uploads(store: RunStore, paths: Paths) -> int
     # and will be visible in the receipt read below, or can no longer succeed.
     # Include active rows even when a peer clock put their timestamp in the future.
     active = await store.list_inflight(before=datetime.max.replace(tzinfo=UTC).isoformat())
-    active_scopes = {((row.get("user_id") or "").lower(), row["thread_id"].lower()) for row in active}
+
+    def scope(owner_id: str, thread_id: str) -> tuple[str, str]:
+        # Owner directory names can still alias on a case-insensitive volume.
+        return owner_id.lower(), thread_id if upgraded else thread_id.lower()
+
+    active_scopes = {scope(row.get("user_id") or "", row["thread_id"]) for row in active}
     removed = 0
     for (owner_id, thread_id), stages in candidates.items():
-        if (owner_id.lower(), thread_id.lower()) in active_scopes:
+        if scope(owner_id, thread_id) in active_scopes:
             continue
         runs = await store.list_input_runs(thread_id, user_id=owner_id, limit=None, ignore_scope_case=True)
         # A dispatch receipt can be applied before the files reach the sandbox.
+        if upgraded:
+            runs = [run for run in runs if run["thread_id"] == thread_id]
         receipts = (item for run in runs for item in (run.get("run_inputs") or {}).get("items", []))
         referenced = {stage.get("id") for item in receipts if (stage := item.get("attachment_stage")) and item.get("status") != "cancelled" and stage.get("published") is not True}
         orphaned = [(path, info) for path, info in stages if path.name not in referenced]

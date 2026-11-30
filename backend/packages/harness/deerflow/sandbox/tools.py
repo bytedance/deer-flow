@@ -29,6 +29,7 @@ from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.command_scope import command_owner
 from deerflow.sandbox.exceptions import (
@@ -68,6 +69,7 @@ from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
+from deerflow.utils.thread_id import thread_id_from_directory
 
 logger = logging.getLogger(__name__)
 
@@ -503,7 +505,7 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
     """Extract thread_id from thread_data by inspecting workspace_path.
 
     The workspace path ends with
-    ``threads/{thread_id}/user-data/workspace``.
+    ``threads/{thread_directory_name}/user-data/workspace``.
     """
     if thread_data is None:
         return None
@@ -512,7 +514,15 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
         return None
     normalized = workspace_path.replace("\\", "/").rstrip("/")
     parts = normalized.rsplit("/", 3)
-    return parts[-3] if len(parts) == 4 and parts[-3] else None
+    if len(parts) != 4 or not parts[-3]:
+        return None
+    name = parts[-3]
+    if name.startswith("~"):
+        try:
+            return thread_id_from_directory(name)
+        except ValueError:
+            return None
+    return name
 
 
 def _get_acp_workspace_host_path(thread_id: str | None = None) -> str | None:
@@ -2068,15 +2078,6 @@ def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState 
         result = pattern.sub(replace_user_data_match, result)
 
     return result
-
-
-def get_thread_data(runtime: Runtime | None) -> ThreadDataState | None:
-    """Extract thread_data from runtime state."""
-    if runtime is None:
-        return None
-    if runtime.state is None:
-        return None
-    return runtime.state.get("thread_data")
 
 
 def is_local_sandbox(runtime: Runtime | None) -> bool:

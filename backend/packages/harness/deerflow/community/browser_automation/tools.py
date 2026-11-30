@@ -37,6 +37,7 @@ from deerflow.community.url_safety import resolve_public_addresses, validate_pub
 from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.constants import BROWSER_FRAMES_DIRNAME
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.tools.types import Runtime
 from deerflow.utils.atomic_write import publish_bytes_atomically as _publish_bytes_atomically
 from deerflow.utils.output_names import output_name_candidates
@@ -440,7 +441,7 @@ def _safe_screenshot_name(filename: str | None) -> str:
 def _thread_outputs_path(runtime: Runtime) -> Path | str:
     if runtime.state is None:
         return "Error: Thread runtime state is not available"
-    thread_data = runtime.state.get("thread_data") or {}
+    thread_data = get_thread_data(runtime) or {}
     outputs_path = thread_data.get("outputs_path")
     if not outputs_path:
         return "Error: Thread outputs path is not available"

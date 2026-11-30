@@ -323,8 +323,11 @@ An attachment input stays dispatching until the files are published. If its
 run stops before publication starts, or publication fails before the Agent
 receives the message, the same input can be removed or retried without another
 upload. An uncertain dispatch or publication outcome reuses the accepted run.
-On startup, the Gateway
-cleans up abandoned staging directories older than 24 hours.
+On startup, the Gateway cleans up abandoned staging directories older than
+24 hours. Once the thread-directory upgrade is complete, an active run or
+an unpublished input receipt protects staged files only in its exact thread
+ID. For example, a run in `SprintNotes` allows cleanup of abandoned stages
+in `sprintnotes`.
 Remote sandboxes without thread-data mounts need Python 3 to publish queued
 attachments and reconcile partial transfers.
 

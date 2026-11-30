@@ -16,6 +16,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
 from deerflow.config.paths import get_paths
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 from deerflow.utils.thread_id import validate_thread_id
@@ -94,7 +95,7 @@ def _publish_host_output(user_id: str, runtime: Runtime, origin_thread_id: str, 
         raise ValueError("Source artifact changed; expected SHA-256 does not match")
 
     relative = _normalized_relative_path(virtual_path)
-    outputs_path = (runtime.state or {}).get("thread_data", {}).get("outputs_path")
+    outputs_path = (get_thread_data(runtime) or {}).get("outputs_path")
     context = getattr(runtime, "context", None)
     thread_id = context.get("thread_id") if isinstance(context, dict) else None
     if not outputs_path or not isinstance(thread_id, str) or not thread_id:

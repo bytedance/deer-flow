@@ -53,6 +53,7 @@ from deerflow.community.ragflow.sources import budget_source_artifact
 from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.storage import BlobRef, BlobStoreError, get_blob_store_if_enabled
@@ -474,13 +475,8 @@ def _build_fallback(
 def _resolve_outputs_path(request: ToolCallRequest) -> str | None:
     """Best-effort extraction of the thread outputs path."""
     runtime = getattr(request, "runtime", None)
-    if runtime is None:
-        return None
-    state = getattr(runtime, "state", None)
-    if state is None:
-        return None
-    thread_data = state.get("thread_data")
-    if not isinstance(thread_data, dict):
+    thread_data = get_thread_data(runtime)
+    if thread_data is None:
         return None
     outputs_path = thread_data.get("outputs_path")
     return outputs_path if isinstance(outputs_path, str) else None
@@ -917,8 +913,8 @@ def _model_outputs_path(request: ModelRequest) -> str | None:
     state = getattr(request, "state", None)
     if not isinstance(state, Mapping):
         return None
-    thread_data = state.get("thread_data")
-    if not isinstance(thread_data, Mapping):
+    thread_data = get_thread_data(getattr(request, "runtime", None), state=state)
+    if thread_data is None:
         return None
     outputs_path = thread_data.get("outputs_path")
     return outputs_path if isinstance(outputs_path, str) and outputs_path else None

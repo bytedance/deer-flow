@@ -31,6 +31,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
@@ -1026,7 +1027,7 @@ async def task_tool(
     deerflow_trace_id = None
     if runtime is not None:
         sandbox_state = runtime.state.get("sandbox")
-        thread_data = runtime.state.get("thread_data")
+        thread_data = get_thread_data(runtime)
         parent_uploaded_files = runtime.state.get("uploaded_files")
         if isinstance(parent_uploaded_files, list) and all(
             isinstance(entry, dict) and isinstance(entry.get("filename"), str) and bool(entry["filename"]) and Path(entry["filename"]).name == entry["filename"] for entry in parent_uploaded_files

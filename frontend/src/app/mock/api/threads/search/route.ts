@@ -1,3 +1,4 @@
+import { demoDirectoryName } from "@/core/threads/demo-directory.js";
 import { DEMO_THREAD_IDS } from "@/core/threads/static-demo";
 
 type ThreadSearchRequest = {
@@ -43,7 +44,7 @@ export async function POST(request: Request) {
         async (threadId): Promise<MockThreadSearchResult | null> => {
           const response = await fetch(
             new URL(
-              `/demo/threads/${encodeURIComponent(threadId)}/thread.json`,
+              `/demo/threads/${encodeURIComponent(demoDirectoryName(threadId))}/thread.json`,
               origin,
             ),
             { signal: request.signal },

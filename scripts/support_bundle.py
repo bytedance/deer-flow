@@ -332,13 +332,15 @@ def _thread_data_roots(project_root: Path) -> list[tuple[Path, str]]:
 
 def _candidate_thread_data_dirs(project_root: Path, thread_id: str) -> list[Path]:
     _validate_thread_id(thread_id)
+    # The standalone collector mirrors deerflow.utils.thread_id.thread_directory_name.
+    directory_name = thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
     roots = _thread_data_roots(project_root)
     candidates = []
     for root, _ in roots:
-        candidates.append(root / "threads" / thread_id / "user-data")
+        candidates.append(root / "threads" / directory_name / "user-data")
         base = root / "users"
         if base.exists():
-            candidates.extend(user_dir / "threads" / thread_id / "user-data" for user_dir in base.iterdir() if user_dir.is_dir())
+            candidates.extend(user_dir / "threads" / directory_name / "user-data" for user_dir in base.iterdir() if user_dir.is_dir())
     return candidates
 
 

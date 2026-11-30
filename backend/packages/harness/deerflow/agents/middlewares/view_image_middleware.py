@@ -235,14 +235,12 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         cls,
         state: ViewImageMiddlewareState,
         image_path: str,
-        actual_path: str,
+        host_path: str | None,
         mime_type: str,
         expected_size: int,
         expected_sha256: str | None,
         source_sandbox_id: str | None,
         blob_ref_data: Mapping[str, object] | None = None,
-        *,
-        allow_host_copy: bool = False,
     ) -> str | None:
         """Read the exact image bytes represented by ``viewed_images`` metadata.
 
@@ -279,9 +277,9 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
                 # image was originally read from the host). Reproduce the exact
                 # historical bytes rather than letting an unrelated same-path
                 # file in the replacement sandbox win.
-                if actual_path and allow_host_copy:
+                if host_path:
                     host_data_url = cls._read_host_image_as_data_url(
-                        actual_path,
+                        host_path,
                         mime_type,
                         expected_size,
                         expected_sha256,
@@ -323,10 +321,10 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
                 expected_sha256,
             )
 
-        if not actual_path or not allow_host_copy:
+        if not host_path:
             return None
         return cls._read_host_image_as_data_url(
-            actual_path,
+            host_path,
             mime_type,
             expected_size,
             expected_sha256,
@@ -336,6 +334,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         self,
         state: ViewImageMiddlewareState,
         *,
+        request: ModelRequest | None = None,
         host_path_allowed: Callable[[str, str], bool] | None = None,
     ) -> list[str | dict]:
         """Create bounded image context, prioritizing the most recently viewed paths.
@@ -392,16 +391,20 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             admitted_chars += estimated_chars
 
             # Read the image file on-demand and encode as base64 for the model
+            host_path = None
+            if request is not None:
+                host_path = self._request_host_path(request, image_path, actual_path)
+            elif host_path_allowed is not None and host_path_allowed(image_path, actual_path):
+                host_path = actual_path
             data_url = self._read_image_as_data_url(
                 state,
                 image_path,
-                actual_path,
+                host_path,
                 mime_type,
                 expected_size,
                 expected_sha256 if isinstance(expected_sha256, str) else None,
                 source_sandbox_id if isinstance(source_sandbox_id, str) else None,
                 blob_ref if isinstance(blob_ref, Mapping) else None,
-                allow_host_copy=host_path_allowed(image_path, actual_path) if host_path_allowed is not None else False,
             )
             if data_url:
                 encoded_bytes += estimated_bytes
@@ -481,15 +484,17 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         return context if isinstance(context, Mapping) else {}
 
     @classmethod
-    def _host_path_matches_request(cls, request: ModelRequest, image_path: str, actual_path: str) -> bool:
-        """Bind a stored host copy to the authenticated run's user and thread."""
+    def _request_host_path(cls, request: ModelRequest, image_path: str, actual_path: str) -> str | None:
+        """Resolve a checkpoint's host copy under the authenticated thread's current directory."""
         from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+        from deerflow.runtime.thread_data import get_thread_data
         from deerflow.runtime.user_context import resolve_runtime_user_id
         from deerflow.sandbox.tools import resolve_and_validate_user_data_path, validate_local_tool_path
         from deerflow.tools.builtins.view_image_tool import _is_allowed_image_virtual_path
+        from deerflow.utils.thread_id import thread_directory_name
 
         if not isinstance(image_path, str) or not isinstance(actual_path, str) or not _is_allowed_image_virtual_path(image_path):
-            return False
+            return None
 
         from langgraph.config import get_config
 
@@ -500,31 +505,44 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         except RuntimeError:
             configured_thread_id = None
         if configured_thread_id and context_thread_id and configured_thread_id != context_thread_id:
-            return False
+            return None
         thread_id = configured_thread_id or context_thread_id
         if not isinstance(thread_id, str) or not thread_id:
-            return False
+            return None
 
         try:
             user_id = resolve_runtime_user_id(request.runtime)
-            thread_data = (request.state or {}).get("thread_data")
+            directory_name = thread_directory_name(thread_id)
+            thread_data = get_thread_data(request.runtime, state=request.state or {})
             if isinstance(thread_data, Mapping):
                 # ThreadDataMiddleware may use a custom Paths base. Bind its
                 # selected root to this run before using it to resolve a host copy.
                 root_name = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/").split("/", 1)[0]
                 root_path = thread_data.get(f"{root_name}_path")
                 if not isinstance(root_path, str) or not root_path:
-                    return False
+                    return None
                 root = Path(root_path).resolve()
-                if root.parts[-6:] != ("users", user_id, "threads", thread_id, "user-data", root_name):
-                    return False
-                validate_local_tool_path(image_path, thread_data, read_only=True)
-                expected_path = Path(resolve_and_validate_user_data_path(image_path, thread_data))
+                if root.parts[-6:] != ("users", user_id, "threads", directory_name, "user-data", root_name):
+                    return None
+                thread_dir = root.parents[1]
+                current_roots = {f"{area}_path": str(root.parent / area) for area in ("workspace", "uploads", "outputs") if thread_data.get(f"{area}_path")}
+                validate_local_tool_path(image_path, current_roots, read_only=True)
+                expected_path = Path(resolve_and_validate_user_data_path(image_path, current_roots))
             else:
-                expected_path = get_paths().resolve_virtual_path(thread_id, image_path, user_id=user_id)
-            return Path(actual_path).resolve() == expected_path
+                paths = get_paths()
+                thread_dir = paths.thread_dir(thread_id, user_id=user_id)
+                expected_path = paths.resolve_virtual_path(thread_id, image_path, user_id=user_id)
+            stored = Path(actual_path)
+            relative_path = expected_path.relative_to(thread_dir)
+            if directory_name != thread_id:
+                # Compare the old spelling lexically. Resolving or opening it
+                # could reach the lowercase sibling on a case-insensitive disk.
+                legacy_path = thread_dir.with_name(thread_id) / relative_path
+                if stored.parts == legacy_path.parts:
+                    return str(expected_path)
+            return str(expected_path) if stored.resolve() == expected_path else None
         except (OSError, PermissionError, TypeError, ValueError):
-            return False
+            return None
 
     def _image_injection_plan(self, request: ModelRequest) -> tuple[list[AnyMessage], bool, bool]:
         """Share message cleanup and read eligibility across sync/async paths."""
@@ -579,7 +597,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         # messages) even though it never leaves this request.
         image_content = self._create_image_details_message(
             request.state or {},
-            host_path_allowed=lambda image_path, actual_path: self._host_path_matches_request(request, image_path, actual_path),
+            request=request,
         )
         logger.debug("Injecting image details message with images into the model request")
 

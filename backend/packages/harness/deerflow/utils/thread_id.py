@@ -11,6 +11,7 @@ from pydantic import AfterValidator, StringConstraints
 from deerflow.utils.host_paths import windows_incompatible_segment
 
 THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+THREAD_RECOVERY_DIR = ".case-conflicts"
 _THREAD_ID_RE = re.compile(THREAD_ID_PATTERN)
 
 
@@ -31,6 +32,24 @@ def validate_thread_id(thread_id: str) -> str:
     reason = windows_incompatible_segment(thread_id)
     if reason is not None:
         raise ValueError(f"Invalid thread_id {thread_id!r}: {reason}")
+    return thread_id
+
+
+def thread_directory_name(thread_id: str) -> str:
+    """Map an opaque ID to a component unique even under case folding.
+
+    Lowercase IDs (including generated UUIDs) keep their existing layout.
+    The marker cannot occur in a caller-supplied ID.
+    """
+    validate_thread_id(thread_id)
+    return thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
+
+
+def thread_id_from_directory(name: str) -> str:
+    """Decode a canonical directory component discovered by a filesystem scan."""
+    thread_id = bytes.fromhex(name[1:]).decode("ascii") if name.startswith("~") else name
+    if thread_directory_name(thread_id) != name:
+        raise ValueError(f"Noncanonical thread directory: {name!r}")
     return thread_id
 
 

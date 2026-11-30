@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 
 from deerflow.config.runtime_paths import runtime_home
 from deerflow.utils.host_paths import extended_length_path
-from deerflow.utils.thread_id import validate_thread_id
+from deerflow.utils.thread_id import thread_directory_name
 
 # Virtual path prefix seen by agents inside the sandbox
 VIRTUAL_PATH_PREFIX = "/mnt/user-data"
@@ -24,11 +24,6 @@ logger = logging.getLogger(__name__)
 def _default_local_base_dir() -> Path:
     """Return the caller project's writable DeerFlow state directory."""
     return runtime_home()
-
-
-def _validate_thread_id(thread_id: str) -> str:
-    """Validate a thread ID before using it in filesystem paths."""
-    return validate_thread_id(thread_id)
 
 
 def _clear_read_only_tree(root: Path) -> None:
@@ -144,7 +139,7 @@ class Paths:
         │   ├── agents/...    <-- per-user custom agents (current layout)
         │   ├── skills/...    <-- per-user custom skills
         │   └── threads/
-        │       └── {thread_id}/
+        │       └── {thread_directory_name}/
         │           └── user-data/  <-- mounted as /mnt/user-data/ inside sandbox
         │               ├── workspace/     <-- /mnt/user-data/workspace/
         │               ├── uploads/       <-- /mnt/user-data/uploads/
@@ -343,12 +338,13 @@ class Paths:
 
     def thread_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
-        Host path for a thread's data.
+        Host path for a thread's data. The final component encodes the case-sensitive ID
+        with :func:`thread_directory_name`.
 
         When *user_id* is provided:
-            `{base_dir}/users/{user_id}/threads/{thread_id}/`
+            `{base_dir}/users/{user_id}/threads/{thread_directory_name}/`
         Otherwise (legacy layout):
-            `{base_dir}/threads/{thread_id}/`
+            `{base_dir}/threads/{thread_directory_name}/`
 
         This directory contains a `user-data/` subdirectory that is mounted
         as `/mnt/user-data/` inside the sandbox.
@@ -358,13 +354,13 @@ class Paths:
                         separators or `..`) that could cause directory traversal.
         """
         if user_id is not None:
-            return self.user_dir(user_id) / "threads" / _validate_thread_id(thread_id)
-        return self.base_dir / "threads" / _validate_thread_id(thread_id)
+            return self.user_dir(user_id) / "threads" / thread_directory_name(thread_id)
+        return self.base_dir / "threads" / thread_directory_name(thread_id)
 
     def sandbox_work_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for the agent's workspace directory.
-        Host: `{base_dir}/threads/{thread_id}/user-data/workspace/`
+        Host: `{base_dir}/threads/{thread_directory_name}/user-data/workspace/`
         Sandbox: `/mnt/user-data/workspace/`
         """
         return self.thread_dir(thread_id, user_id=user_id) / "user-data" / "workspace"
@@ -372,7 +368,7 @@ class Paths:
     def sandbox_uploads_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for user-uploaded files.
-        Host: `{base_dir}/threads/{thread_id}/user-data/uploads/`
+        Host: `{base_dir}/threads/{thread_directory_name}/user-data/uploads/`
         Sandbox: `/mnt/user-data/uploads/`
         """
         return self.thread_dir(thread_id, user_id=user_id) / "user-data" / "uploads"
@@ -380,7 +376,7 @@ class Paths:
     def sandbox_outputs_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for agent-generated artifacts.
-        Host: `{base_dir}/threads/{thread_id}/user-data/outputs/`
+        Host: `{base_dir}/threads/{thread_directory_name}/user-data/outputs/`
         Sandbox: `/mnt/user-data/outputs/`
         """
         return self.thread_dir(thread_id, user_id=user_id) / "user-data" / "outputs"
@@ -425,7 +421,7 @@ class Paths:
     def acp_workspace_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for the ACP workspace of a specific thread.
-        Host: `{base_dir}/threads/{thread_id}/acp-workspace/`
+        Host: `{base_dir}/threads/{thread_directory_name}/acp-workspace/`
         Sandbox: `/mnt/acp-workspace/`
 
         Each thread gets its own isolated ACP workspace so that concurrent
@@ -436,7 +432,7 @@ class Paths:
     def sandbox_user_data_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for the user-data root.
-        Host: `{base_dir}/threads/{thread_id}/user-data/`
+        Host: `{base_dir}/threads/{thread_directory_name}/user-data/`
         Sandbox: `/mnt/user-data/`
         """
         return self.thread_dir(thread_id, user_id=user_id) / "user-data"
@@ -444,8 +440,8 @@ class Paths:
     def host_thread_dir(self, thread_id: str, *, user_id: str | None = None) -> str:
         """Host path for a thread directory, preserving Windows path syntax."""
         if user_id is not None:
-            return _join_host_path(self._host_base_dir_str(), "users", _validate_user_id(user_id), "threads", _validate_thread_id(thread_id))
-        return _join_host_path(self._host_base_dir_str(), "threads", _validate_thread_id(thread_id))
+            return _join_host_path(self._host_base_dir_str(), "users", _validate_user_id(user_id), "threads", thread_directory_name(thread_id))
+        return _join_host_path(self._host_base_dir_str(), "threads", thread_directory_name(thread_id))
 
     def host_sandbox_user_data_dir(self, thread_id: str, *, user_id: str | None = None) -> str:
         """Host path for a thread's user-data root."""

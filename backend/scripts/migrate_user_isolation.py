@@ -15,16 +15,45 @@ The script is idempotent — re-running it after a successful migration is a no-
 """
 
 import argparse
+import errno
 import logging
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from deerflow.config.app_config import get_app_config
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths, get_paths
+from deerflow.persistence.thread_meta.directory_upgrade import DIRECTORY_LAYOUT_MARKER, EVENT_LAYOUT_MARKER, ThreadDirectoryMove, group_spellings, previous_layout, thread_directory_entries, thread_directory_plan
+from deerflow.utils.thread_id import THREAD_RECOVERY_DIR, thread_directory_name
 
 logger = logging.getLogger(__name__)
+
+
+def _children_beside_run_history(thread_dir: Path) -> list[Path] | None:
+    """None means the entire directory can move. An empty list means only JSONL data remains."""
+    runs = thread_dir / "runs"
+    if not runs.is_dir():
+        return None
+    runs_entry = runs.lstat()
+    return [child for child in thread_dir.iterdir() if not (child.name.lower() == "runs" and os.path.samestat(child.lstat(), runs_entry))]
+
+
+def _publish_thread_payload(payload: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        payload.rename(dest)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        # Publish a complete copy when owner storage is a separate mount.
+        with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+            copy = Path(staging) / "payload"
+            shutil.copytree(payload, copy, symlinks=True)
+            copy.rename(dest)
+        shutil.rmtree(payload)
 
 
 def migrate_thread_dirs(
@@ -49,34 +78,72 @@ def migrate_thread_dirs(
         logger.info("No legacy threads directory found — nothing to migrate.")
         return report
 
-    for thread_dir in sorted(legacy_threads.iterdir()):
-        if not thread_dir.is_dir():
+    # Record the completed case classification before moving directories between
+    # owners. On retry the missing siblings may already be in their owner buckets.
+    prepared = legacy_threads / DIRECTORY_LAYOUT_MARKER
+    upgraded = (paths.base_dir / DIRECTORY_LAYOUT_MARKER).exists()
+    entries = thread_directory_entries(legacy_threads)
+    if (prepared.exists() or upgraded) and all(source.name == thread_directory_name(thread_id) for thread_id, source in entries):
+        moves = [ThreadDirectoryMove(thread_id, source, source) for thread_id, source in entries]
+    else:
+        groups = group_spellings(thread_owner_map)
+        recheck = previous_layout(paths.base_dir)
+        event_layout = (paths.base_dir / EVENT_LAYOUT_MARKER).is_file()
+        previous_conflicts = {key for key, ids in groups.items() if len(ids) > 1} if recheck or event_layout else set()
+        moves = list(thread_directory_plan(legacy_threads, entries, groups, allow_unowned=True, recheck=recheck, ambiguous_groups=previous_conflicts, event_layout=event_layout))
+        if not dry_run:
+            for move in moves:
+                move.apply()
+            prepared.touch()
+
+    for move in moves:
+        thread_id, thread_dir = move.thread_id, move.target
+        if thread_dir.parent.name == THREAD_RECOVERY_DIR:
+            report.append({"thread_id": thread_id, "user_id": None, "action": f"preserved -> {thread_dir}"})
             continue
-        thread_id = thread_dir.name
         user_id = thread_owner_map.get(thread_id, "default")
-        dest = paths.base_dir / "users" / user_id / "threads" / thread_id
+        dest = paths.thread_dir(thread_id, user_id=user_id)
+        current = move.source if dry_run else thread_dir
+        children = _children_beside_run_history(current)
+        if dry_run and move.rejoin_events and children is None:
+            # The projected directory also contains the already-migrated runs.
+            children = list(current.iterdir())
+        payload = thread_dir
+        if children is not None:
+            # JSONL history and its sequence watermark stay in the global bucket.
+            # Assemble the other children on the source volume. A retry can finish
+            # this split even if the process stopped between two child renames.
+            payload = legacy_threads / f".user-isolation-{thread_dir.name}"
+            if not children and not payload.exists():
+                # Before the first Gateway upgrade, retain the observed thread
+                # directory for its owner even when only its events have data.
+                # The next inventory can then account for both case variants.
+                if not upgraded and not dest.exists():
+                    report.append({"thread_id": thread_id, "user_id": user_id, "action": f"created -> {dest}"})
+                    if not dry_run:
+                        dest.mkdir(parents=True)
+                continue
 
-        entry = {"thread_id": thread_id, "user_id": user_id, "action": ""}
-
+        action = "moved"
         if dest.exists():
-            conflicts_dir = paths.base_dir / "migration-conflicts" / thread_id
-            entry["action"] = f"conflict -> {conflicts_dir}"
-            if not dry_run:
-                conflicts_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(thread_dir), str(conflicts_dir))
-            logger.warning("Conflict for thread %s: moved to %s", thread_id, conflicts_dir)
-        else:
-            entry["action"] = f"moved -> {dest}"
-            if not dry_run:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(thread_dir), str(dest))
-            logger.info("Migrated thread %s -> user %s", thread_id, user_id)
+            dest = paths.base_dir / "migration-conflicts" / thread_dir.name
+            action = "conflict"
+            if dest.exists() and not dry_run:
+                raise FileExistsError(f"Cannot move {payload}: conflict destination {dest} exists")
+        report.append({"thread_id": thread_id, "user_id": user_id, "action": f"{action} -> {dest}"})
+        if not dry_run:
+            if children is not None:
+                payload.mkdir(mode=0o700, exist_ok=True)
+                shutil.copymode(thread_dir, payload)
+                for child in children:
+                    child.rename(payload / child.name)
+            _publish_thread_payload(payload, dest)
+            logger.info("Migrated thread %s: %s -> %s", thread_id, action, dest)
 
-        report.append(entry)
-
-    # Clean up empty legacy threads dir
-    if not dry_run and legacy_threads.exists() and not any(legacy_threads.iterdir()):
-        legacy_threads.rmdir()
+    if not dry_run and not any(entry != prepared and entry.name != THREAD_RECOVERY_DIR for entry in legacy_threads.iterdir()):
+        prepared.unlink(missing_ok=True)
+        if not any(legacy_threads.iterdir()):
+            legacy_threads.rmdir()
 
     return report
 
@@ -300,7 +367,12 @@ class OwnerMapUnavailable(RuntimeError):
 
 def _has_legacy_thread_dirs(paths: Paths) -> bool:
     legacy_threads = paths.base_dir / "threads"
-    return legacy_threads.is_dir() and any(entry.is_dir() for entry in legacy_threads.iterdir())
+    entries = thread_directory_entries(legacy_threads)
+    if not (paths.base_dir / DIRECTORY_LAYOUT_MARKER).exists():
+        return bool(entries)
+    # A completed migration can leave only active JSONL stores. The CLI can
+    # still migrate unrelated resources without requesting their thread owners.
+    return any(entry.name != thread_directory_name(tid) or _children_beside_run_history(entry) != [] or (legacy_threads / f".user-isolation-{entry.name}").exists() for tid, entry in entries)
 
 
 def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
@@ -330,12 +402,12 @@ def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
         raise OwnerMapUnavailable(f"cannot open the configured database ({e.__class__.__name__}: {e})") from e
     try:
         with engine.connect() as conn:
-            rows = conn.execute(text("SELECT thread_id, user_id FROM threads_meta WHERE user_id IS NOT NULL")).all()
+            rows = conn.execute(text("SELECT thread_id, user_id FROM threads_meta")).all()
     except SQLAlchemyError as e:
         raise OwnerMapUnavailable(f"failed to query threads_meta ({e.__class__.__name__}: {getattr(e, 'orig', None) or e})") from e
     finally:
         engine.dispose()
-    return {thread_id: user_id for thread_id, user_id in rows}
+    return {thread_id: user_id or "default" for thread_id, user_id in rows}
 
 
 def main() -> int:

@@ -7,8 +7,10 @@ from langgraph.config import get_config
 from langgraph.types import Command
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+from deerflow.runtime.thread_data import get_thread_data
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.types import Runtime
+from deerflow.utils.thread_id import thread_directory_name
 
 OUTPUTS_VIRTUAL_PREFIX = f"{VIRTUAL_PATH_PREFIX}/outputs"
 
@@ -55,7 +57,7 @@ def _normalize_presented_filepath(
     if not thread_id:
         raise ValueError("Thread ID is not available in runtime context or runtime config")
 
-    thread_data = runtime.state.get("thread_data") or {}
+    thread_data = get_thread_data(runtime) or {}
     outputs_path = thread_data.get("outputs_path")
     if not outputs_path:
         raise ValueError("Thread outputs path is not available in runtime state")
@@ -70,7 +72,16 @@ def _normalize_presented_filepath(
         except TypeError:
             actual_path = get_paths().resolve_virtual_path(thread_id, filepath)
     else:
-        actual_path = Path(filepath).expanduser().resolve()
+        candidate = Path(filepath).expanduser()
+        current = Path(outputs_path)
+        if thread_id != thread_id.lower() and current.parts[-4:] == ("threads", thread_directory_name(thread_id), "user-data", "outputs"):
+            # A pending call can retain its old absolute argument even after
+            # before_agent has refreshed thread_data. Compare spelling before
+            # resolve() can bind the old name to a different case variant.
+            old_parts = (*current.parts[:-3], thread_id, "user-data", "outputs")
+            if candidate.parts[: len(old_parts)] == old_parts:
+                candidate = current.joinpath(*candidate.parts[len(old_parts) :])
+        actual_path = candidate.resolve()
 
     try:
         relative_path = actual_path.relative_to(outputs_dir)
