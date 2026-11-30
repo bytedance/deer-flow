@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.base import empty_checkpoint, uuid6
 from langgraph.checkpoint.memory import InMemorySaver
+from support.run_start import reporting_reuse
 
 from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
@@ -276,7 +277,7 @@ def test_run_wait_readers_return_materialized_final_values() -> None:
         with (
             patch.object(thread_runs, "get_stream_bridge", return_value=object()),
             patch.object(thread_runs, "get_run_manager", return_value=object()),
-            patch.object(thread_runs, "start_run", AsyncMock(return_value=record)),
+            patch.object(thread_runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
             patch.object(
                 services,
                 "build_checkpoint_state_accessor",
@@ -285,7 +286,7 @@ def test_run_wait_readers_return_materialized_final_values() -> None:
             ),
             patch.object(runs, "get_stream_bridge", return_value=object()),
             patch.object(runs, "get_run_manager", return_value=object()),
-            patch.object(runs, "start_run", AsyncMock(return_value=record)),
+            patch.object(runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
             patch.object(
                 services,
                 "build_checkpoint_state_accessor",
@@ -331,7 +332,7 @@ def test_run_wait_readers_preserve_terminal_error_without_checkpoint() -> None:
         with (
             patch.object(thread_runs, "get_stream_bridge", return_value=object()),
             patch.object(thread_runs, "get_run_manager", return_value=object()),
-            patch.object(thread_runs, "start_run", AsyncMock(return_value=record)),
+            patch.object(thread_runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
             patch.object(
                 services,
                 "build_checkpoint_state_accessor",
@@ -339,7 +340,7 @@ def test_run_wait_readers_preserve_terminal_error_without_checkpoint() -> None:
             ),
             patch.object(runs, "get_stream_bridge", return_value=object()),
             patch.object(runs, "get_run_manager", return_value=object()),
-            patch.object(runs, "start_run", AsyncMock(return_value=record)),
+            patch.object(runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
             patch.object(
                 services,
                 "build_checkpoint_state_accessor",
@@ -381,7 +382,7 @@ def test_run_wait_readers_preserve_terminal_error_when_accessor_builder_fails(ro
             with (
                 patch.object(thread_runs, "get_stream_bridge", return_value=object()),
                 patch.object(thread_runs, "get_run_manager", return_value=object()),
-                patch.object(thread_runs, "start_run", AsyncMock(return_value=record)),
+                patch.object(thread_runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
                 patch.object(
                     services,
                     "build_checkpoint_state_accessor",
@@ -393,7 +394,7 @@ def test_run_wait_readers_preserve_terminal_error_when_accessor_builder_fails(ro
         with (
             patch.object(runs, "get_stream_bridge", return_value=object()),
             patch.object(runs, "get_run_manager", return_value=object()),
-            patch.object(runs, "start_run", AsyncMock(return_value=record)),
+            patch.object(runs, "start_run_reporting_reuse", reporting_reuse(AsyncMock(return_value=record))),
             patch.object(
                 services,
                 "build_checkpoint_state_accessor",
