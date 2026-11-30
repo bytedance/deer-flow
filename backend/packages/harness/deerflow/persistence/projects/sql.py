@@ -257,9 +257,9 @@ class ProjectDocumentRepository:
         (``None`` when missing/foreign/archived), dedup-``SELECT`` among active
         ``(project_id, sha256)`` rows, and on a miss invoke *place_file* — the
         atomic staging→final rename into this document's exclusive namespace —
-        **before** the ``INSERT`` (file-before-row, §10.3): a crash leaves an
-        unreferenced file the sweep collects, never a visible row without
-        bytes. A dedup hit skips placement and returns the existing row — the
+        **before** the ``INSERT`` (file-before-row, §10.3). A crash between
+        placement and commit can leave an unreferenced original on disk.
+        A dedup hit skips placement and returns the existing row — the
         first writer's name and provenance win (§10.9); callers recognize the
         hit by ``row["id"] != document_id``.
         """
@@ -583,22 +583,24 @@ class ProjectDocumentRepository:
             result = await session.execute(stmt)
             return [self._row_to_dict(r) for r in result.scalars()]
 
-    async def list_all_for_sweep(self, *, user_id: str | None | _AutoSentinel = AUTO) -> list[dict]:
-        """Every row — active and trashed — for retention-sweep reconciliation.
+    async def list_all_for_sweep(self, *, user_id: str | None | _AutoSentinel = AUTO, project_shelves: set[tuple[str, str]] | None = None) -> list[dict]:
+        """Return all active and trashed documents, including those whose original project was deleted.
 
-        The sweep (§8.3) needs the full row set of the swept user(s): any row
-        protects its entire original/derived namespace from orphan collection
-        (even after restore re-pointed it to another project), and row-side
-        reconciliation detects missing/size-mismatched content without
-        deleting anything.
+        When requested, also collect (owner, project ID) pairs for storage reconciliation.
+        Even empty and archived projects can have leftover uploads.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.list_all_for_sweep")
-        stmt = select(ProjectDocumentRow).order_by(ProjectDocumentRow.id.asc())
+        documents = select(ProjectDocumentRow).order_by(ProjectDocumentRow.id.asc())
         if resolved_user_id is not None:
-            stmt = stmt.where(ProjectDocumentRow.user_id == resolved_user_id)
+            documents = documents.where(ProjectDocumentRow.user_id == resolved_user_id)
         async with self._sf() as session:
-            result = await session.execute(stmt)
-            return [self._row_to_dict(r) for r in result.scalars()]
+            if project_shelves is not None:
+                projects = select(ProjectRow.user_id, ProjectRow.id)
+                if resolved_user_id is not None:
+                    projects = projects.where(ProjectRow.user_id == resolved_user_id)
+                project_shelves.update((owner, project_id) for owner, project_id in await session.execute(projects))
+            rows = await session.scalars(documents)
+            return [self._row_to_dict(row) for row in rows]
 
     async def restore(
         self,

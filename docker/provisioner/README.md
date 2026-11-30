@@ -61,6 +61,11 @@ Host machine with a running Kubernetes cluster (Docker Desktop K8s, OrbStack, mi
 
 ## API Endpoints
 
+Every `/api/*` endpoint requires an `X-API-Key` header that matches
+`PROVISIONER_API_KEY`. Without a match it answers `401`, and while
+`PROVISIONER_API_KEY` is empty it answers `401` to every request. `/health`
+needs no key.
+
 ### `GET /health`
 Health check endpoint.
 
@@ -161,6 +166,7 @@ The provisioner is configured via environment variables (set in [docker-compose-
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `PROVISIONER_API_KEY` | empty | **Required.** The key the Gateway sends as `X-API-Key`. While it is empty, every `/api/*` request answers `401`. Set it in the root `.env` (generate one with `openssl rand -hex 32`); Compose passes it to the provisioner and the Gateway, and `config.yaml` sends it with `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` |
 | `K8S_NAMESPACE` | `deer-flow` | Kubernetes namespace for sandbox resources |
 | `SANDBOX_IMAGE` | `enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest` | AIO-compatible container image for sandbox Pods |
 | `LARK_CLI_INIT_IMAGE` | empty (feature off) | Optional lark-cli init image (Pattern A). When set, sandbox Pods requesting the lark-cli runtime get an init container + shared `emptyDir` that provisions `lark-cli`, instead of a hostPath/PVC runtime mount. See [`docker/lark-cli-init`](../lark-cli-init/README.md) |
@@ -317,45 +323,68 @@ kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'
 
 ### Docker Compose Setup
 
-The provisioner runs as part of the docker-compose-dev stack:
+The provisioner runs as part of the docker-compose-dev stack. Set its key in the
+root `.env` first, and reference it from `config.yaml`:
+
+```bash
+# .env
+PROVISIONER_API_KEY=<output of: openssl rand -hex 32>
+```
+
+```yaml
+# config.yaml
+sandbox:
+  use: deerflow.community.aio_sandbox:AioSandboxProvider
+  provisioner_url: http://provisioner:8002
+  provisioner_api_key: $PROVISIONER_API_KEY
+```
 
 ```bash
 # Start Docker services (provisioner starts only when config.yaml enables provisioner mode)
 make docker-start
 
-# Or start just the provisioner
-docker compose -p deer-flow-dev -f docker/docker-compose-dev.yaml up -d provisioner
+# Or start just the provisioner, from the repository root. Compose reads
+# ${VAR} values from --env-file, and the host paths need DEER_FLOW_ROOT.
+DEER_FLOW_ROOT="$PWD" docker compose -p deer-flow-dev -f docker/docker-compose-dev.yaml --env-file .env up -d provisioner
 ```
 
 The compose file:
 - Mounts your host's `~/.kube/config` into the container
 - Adds `extra_hosts` entry for `host.docker.internal` (required on Linux)
 - Configures environment variables for K8s access
+- Passes `PROVISIONER_API_KEY` from `.env` to the provisioner and the gateway
 
 ## Testing
 
 ### Manual API Testing
 
+The provisioner port is not published to the host, so the requests run inside
+its container. `/api/*` requests send the key the container runs with.
+
 ```bash
 # Health check
-curl http://localhost:8002/health
+docker exec deer-flow-provisioner curl http://localhost:8002/health
+
+# The key the provisioner checks
+PROVISIONER_API_KEY=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
 
 # Create a sandbox (via provisioner container for internal DNS)
 docker exec deer-flow-provisioner curl -X POST http://localhost:8002/api/sandboxes \
+  -H "X-API-Key: $PROVISIONER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"sandbox_id":"test-001","thread_id":"thread-001","user_id":"user-001"}'
 
 # Check sandbox status
-docker exec deer-flow-provisioner curl http://localhost:8002/api/sandboxes/test-001
+docker exec deer-flow-provisioner curl -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001
 
 # List all sandboxes
-docker exec deer-flow-provisioner curl http://localhost:8002/api/sandboxes
+docker exec deer-flow-provisioner curl -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes
 
 # Verify Pod and Service in K8s
 kubectl get pod,svc -n deer-flow -l sandbox-id=test-001
 
 # Delete sandbox
-docker exec deer-flow-provisioner curl -X DELETE http://localhost:8002/api/sandboxes/test-001
+docker exec deer-flow-provisioner curl -X DELETE -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001
 ```
 
 ### Verify from Backend Containers
@@ -364,13 +393,37 @@ Once a sandbox is created, the backend containers (gateway, langgraph) can acces
 
 ```bash
 # Get sandbox URL from provisioner
-SANDBOX_URL=$(docker exec deer-flow-provisioner curl -s http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
+PROVISIONER_API_KEY=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
+SANDBOX_URL=$(docker exec deer-flow-provisioner curl -s -H "X-API-Key: $PROVISIONER_API_KEY" http://localhost:8002/api/sandboxes/test-001 | jq -r .sandbox_url)
 
 # Test from gateway container
 docker exec deer-flow-gateway curl -s $SANDBOX_URL/v1/sandbox
 ```
 
 ## Troubleshooting
+
+### Issue: `401 Unauthorized` from `/api/*`
+
+**Cause**: The request has no `X-API-Key` header, the key does not match
+`PROVISIONER_API_KEY`, or `PROVISIONER_API_KEY` is empty on the provisioner.
+The provisioner logs `provisioner auth rejected` for each such request.
+
+**Solution**:
+- Set `PROVISIONER_API_KEY` in the root `.env`
+- Set `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` in `config.yaml`, so
+  the Gateway sends the same key
+- Recreate the containers with `make docker-stop` and `make docker-start`.
+  `scripts/docker.sh restart` keeps the environment the containers were created
+  with
+- Verify that both containers run with the same nonempty value. This compares
+  the keys without printing them:
+  ```bash
+  provisioner_key=$(docker exec deer-flow-provisioner printenv PROVISIONER_API_KEY)
+  gateway_key=$(docker exec deer-flow-gateway printenv PROVISIONER_API_KEY)
+  if [ -z "$provisioner_key" ]; then echo "provisioner key is empty"
+  elif [ "$provisioner_key" != "$gateway_key" ]; then echo "keys differ"
+  else echo "keys match"; fi
+  ```
 
 ### Issue: "Kubeconfig not found"
 
