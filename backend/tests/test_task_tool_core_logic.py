@@ -675,13 +675,17 @@ def test_bound_task_tool_sync_path_uses_the_explicit_capacity(monkeypatch):
     assert captured["executor_kwargs"]["app_config"] is app_config
 
 
-def test_task_tool_forwards_channel_user_id_to_executor(monkeypatch):
-    """The IM-channel sender identity must survive delegation: in group chats
-    one thread serves many senders, so a subagent's bash commands need the
-    dispatching turn's channel_user_id (same propagation rule as user_role /
-    oauth attribution)."""
+@pytest.mark.parametrize(
+    "parent_context",
+    [
+        {"user_id": "channel-owner", "channel_user_id": "ou_group_sender_1"},
+        {"user_id": "schedule-owner", "non_interactive": True},
+    ],
+    ids=["channel", "scheduled"],
+)
+def test_task_tool_forwards_parent_identity_to_executor(monkeypatch, parent_context):
     runtime = _make_runtime()
-    runtime.context["channel_user_id"] = "ou_group_sender_1"
+    runtime.context.update(parent_context)
     captured = {}
 
     class DummyExecutor:
@@ -713,7 +717,9 @@ def test_task_tool_forwards_channel_user_id_to_executor(monkeypatch):
 
     message = _task_tool_message(output)
     assert message.content == "Task Succeeded. Result: done"
-    assert captured["executor_kwargs"]["channel_user_id"] == "ou_group_sender_1"
+    assert captured["executor_kwargs"]["user_id"] == parent_context["user_id"]
+    assert captured["executor_kwargs"]["channel_user_id"] == parent_context.get("channel_user_id")
+    assert ("ask_clarification" in captured["executor_kwargs"]["config"].disallowed_tools) is ("non_interactive" in parent_context)
 
 
 def test_task_tool_forwards_is_internal_true_to_executor(monkeypatch):
@@ -1359,7 +1365,21 @@ def test_task_tool_inherits_parent_skill_allowlist_for_default_subagent(monkeypa
     assert captured["config"].skills == ["safe-skill"]
 
 
-def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
+@pytest.mark.parametrize(
+    ("parent_skills", "subagent_skills", "expected_skills"),
+    [
+        (["safe-skill"], ["safe-skill", "other-skill"], ["safe-skill", "other-skill"]),
+        ([], ["specialist-skill"], ["specialist-skill"]),
+        (["safe-skill"], [], []),
+    ],
+    ids=["explicit-widens-beyond-parent", "empty-parent-specialist-subagent", "explicit-empty-disables"],
+)
+def test_task_tool_applies_explicit_subagent_skills_independently_of_parent(
+    monkeypatch,
+    parent_skills,
+    subagent_skills,
+    expected_skills,
+):
     config = _make_subagent_config()
     config = SubagentConfig(
         name=config.name,
@@ -1367,10 +1387,10 @@ def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
         system_prompt=config.system_prompt,
         max_turns=config.max_turns,
         timeout_seconds=config.timeout_seconds,
-        skills=["safe-skill", "other-skill"],
+        skills=subagent_skills,
     )
     runtime = _make_runtime()
-    runtime.config["metadata"]["available_skills"] = ["safe-skill"]
+    runtime.config["metadata"]["available_skills"] = parent_skills
     events = []
     captured = {}
 
@@ -1398,11 +1418,11 @@ def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
         description="执行任务",
         prompt="use skills",
         subagent_type="general-purpose",
-        tool_call_id="tc-skills-intersection",
+        tool_call_id="tc-skills-explicit",
     )
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
-    assert captured["config"].skills == ["safe-skill"]
+    assert captured["config"].skills == expected_skills
 
 
 def test_task_tool_no_tool_groups_passes_none(monkeypatch):

@@ -59,12 +59,6 @@ data:
             server frontend:3000;
             keepalive 32;
         }
-        {{- if .Values.provisioner.enabled }}
-        upstream provisioner_upstream {
-            server provisioner:8002;
-            keepalive 16;
-        }
-        {{- end }}
 
         server {
             listen 2026 default_server;
@@ -189,6 +183,19 @@ data:
                 proxy_request_buffering off;
             }
 
+            # Allow multipart framing beyond the 100 MiB of queued attachments.
+            location ~ ^/api/threads/[^/]+/runs/[^/]+/inputs$ {
+                proxy_pass http://gateway_upstream;
+                proxy_http_version 1.1;
+                proxy_set_header Host $http_host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $forwarded_proto;
+                client_max_body_size 101M;
+                proxy_request_buffering off;
+                proxy_read_timeout 600s;
+            }
+
             # Project documents — multipart upload plus the promote/attach/content/
             # delete routes. Without its own location the upload fell through to
             # /api/ and nginx's 1m default returned 413 before Gateway saw it,
@@ -274,20 +281,6 @@ data:
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
                 proxy_set_header X-Forwarded-Proto $forwarded_proto;
             }
-
-            # Provisioner (sandbox management). Omitted when the provisioner is
-            # disabled; /api/sandboxes then falls through to the catch-all /api/
-            # below and the gateway answers (404 / "sandbox not configured").
-            {{- if .Values.provisioner.enabled }}
-            location /api/sandboxes {
-                proxy_pass http://provisioner_upstream;
-                proxy_http_version 1.1;
-                proxy_set_header Host $http_host;
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto $forwarded_proto;
-            }
-            {{- end }}
 
             # Audio recordings must reach the Gateway's bounded streaming reader.
             location = /api/voice-input/transcribe {
