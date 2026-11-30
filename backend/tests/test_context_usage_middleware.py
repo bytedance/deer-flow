@@ -393,3 +393,71 @@ def test_slash_activation_and_read_file_skill_bodies_share_the_skill_bucket() ->
     assert payload["tool_result_tokens"] == 10
     assert payload["conversation_tokens"] == 0
     assert payload["total_tokens"] == 90
+
+
+def test_retained_pre_provenance_skill_read_counts_as_skill_body() -> None:
+    """Threads written before the provenance stamp keep only the read metadata.
+
+    The first request after upgrading must attribute those retained bodies to
+    Skills instead of moving them back to generic tool output.
+    """
+    messages = [
+        ToolMessage(
+            content="r" * 30,
+            tool_call_id="call-read",
+            additional_kwargs={
+                "skill_context_entry": {
+                    "path": "/mnt/skills/public/data-analysis/SKILL.md",
+                    "description": "Analyze data.",
+                }
+            },
+        ),
+        ToolMessage(
+            content="d" * 20,
+            tool_call_id="call-denied",
+            additional_kwargs={"skill_context_denied": True},
+        ),
+        ToolMessage(content="t" * 10, tool_call_id="call-other"),
+    ]
+
+    payload = _snapshot(_middleware(), _request(messages, system=None))
+
+    assert payload["skill_body_tokens"] == 50
+    assert payload["tool_result_tokens"] == 10
+    assert payload["conversation_tokens"] == 0
+    assert payload["total_tokens"] == 60
+
+
+@pytest.mark.parametrize(
+    "additional_kwargs",
+    [
+        {"skill_context_entry": "not-a-mapping"},
+        {"skill_context_entry": {"description": "missing path"}},
+        {"skill_context_denied": False},
+    ],
+)
+def test_unvalidated_skill_metadata_stays_in_tool_results(additional_kwargs) -> None:
+    """Only shape-validated legacy metadata may move a message to Skills."""
+    message = ToolMessage(content="t" * 7, tool_call_id="call-1", additional_kwargs=additional_kwargs)
+
+    payload = _snapshot(_middleware(), _request([message], system=None))
+
+    assert payload["tool_result_tokens"] == 7
+    assert payload["skill_body_tokens"] == 0
+
+
+def test_provenance_wins_over_retained_skill_metadata() -> None:
+    """A stamped non-skill kind stays in its message-type bucket."""
+    message = ToolMessage(
+        content="t" * 9,
+        tool_call_id="call-1",
+        additional_kwargs={
+            **provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "view_image"),
+            "skill_context_entry": {"path": "/mnt/skills/public/x/SKILL.md", "description": "X"},
+        },
+    )
+
+    payload = _snapshot(_middleware(), _request([message], system=None))
+
+    assert payload["tool_result_tokens"] == 9
+    assert payload["skill_body_tokens"] == 0

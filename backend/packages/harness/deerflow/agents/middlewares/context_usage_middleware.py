@@ -44,6 +44,10 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
+from deerflow.agents.middlewares.skill_context import (
+    SKILL_CONTEXT_DENIED_KEY,
+    read_skill_entry_metadata,
+)
 from deerflow.tools.mcp_metadata import is_mcp_tool
 
 logger = logging.getLogger(__name__)
@@ -185,6 +189,24 @@ class ContextUsageSnapshot:
         return cls(**counts, model_name=model_name, context_window=context_window, captured_at=captured_at or "")
 
 
+def _is_retained_skill_read(message: ToolMessage) -> bool:
+    """Recognize a skill-file read persisted before SKILL_BODY provenance.
+
+    Threads written by an older version keep the durable skill-read metadata on
+    the ToolMessage but carry no provenance stamp, so the provenance lookup
+    above cannot see them. Reusing the same validated metadata keeps retained
+    bodies in the Skills row instead of moving them to generic tool output on
+    the first request after the upgrade. A denied read still served its body,
+    which is why the denial marker counts as a skill body here as well.
+    """
+    additional_kwargs = message.additional_kwargs
+    if not isinstance(additional_kwargs, Mapping):
+        return False
+    if additional_kwargs.get(SKILL_CONTEXT_DENIED_KEY):
+        return True
+    return read_skill_entry_metadata(additional_kwargs) is not None
+
+
 def _classify_message(message: Any) -> str:
     """Return the single bucket a request message belongs to."""
     provenance = read_provenance(message)
@@ -193,8 +215,10 @@ def _classify_message(message: Any) -> str:
         if bucket is not None:
             return bucket
     if isinstance(message, ToolMessage):
-        # A successful SKILL.md read carries SKILL_BODY provenance from the
-        # tool-result middleware; only ordinary tool output reaches this.
+        # An unstamped SKILL.md read was persisted before provenance stamping;
+        # only ordinary tool output reaches the generic bucket.
+        if provenance is None and _is_retained_skill_read(message):
+            return "skill_body_tokens"
         return "tool_result_tokens"
     if isinstance(message, SystemMessage):
         # External callers cannot persist system messages; an unstamped one was

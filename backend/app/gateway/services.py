@@ -52,6 +52,7 @@ from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONT
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message
+from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
@@ -195,6 +196,12 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             TOOL_TRANSFORMS_KEY,
             SKILL_USAGE_KEY,
             SKILL_USAGES_KEY,
+            # Written by the tool-result middleware after it validates the
+            # configured read tool and skills root. A caller-supplied copy
+            # would be trusted as skill-read evidence by extract_skills and the
+            # context-composition fallback.
+            SKILL_CONTEXT_ENTRY_KEY,
+            SKILL_CONTEXT_DENIED_KEY,
             # Written by ContextUsageMiddleware on the response that produced
             # the snapshot; a caller-supplied copy would display forged counts.
             CONTEXT_USAGE_KEY,

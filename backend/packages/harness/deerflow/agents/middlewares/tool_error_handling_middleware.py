@@ -299,6 +299,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
@@ -357,6 +358,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             # skill evidence after checking the configured producer and path.
             existing = dict(message.additional_kwargs or {})
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
+            existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
