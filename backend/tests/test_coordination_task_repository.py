@@ -3,6 +3,8 @@
 import asyncio
 import os
 from datetime import UTC, datetime, timedelta
+from io import StringIO
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -10,8 +12,10 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.autogenerate import compare_metadata
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from sqlalchemy import event, inspect, select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from support.postgres import asyncpg_test_url
 
@@ -325,6 +329,54 @@ async def test_cancel_and_followup_in_separate_transactions(repo):
     assert current["revision"] == 1
     assert current["latest_input_seq"] == int(appended is not None)
     assert current["execution_epoch"] == int(cancelled is not None)
+
+
+@pytest.mark.parametrize("url", ["sqlite://", "postgresql://"])
+def test_task_list_index_offline_sql(url):
+    output = StringIO()
+    config = Config(output_buffer=output)
+    config.set_main_option("script_location", str(bootstrap._MIGRATIONS_DIR))
+    config.set_main_option("sqlalchemy.url", url)
+    previous = "0064_coordination_channel_origin"
+    revision = "0065_coord_task_list_index"
+    command.upgrade(config, f"{previous}:{revision}", sql=True)
+    assert "CREATE INDEX IF NOT EXISTS ix_coord_tasks_owner_created ON coord_tasks (owner_id, created_at, id) WHERE parent_id IS NULL" in output.getvalue()
+    command.downgrade(config, f"{revision}:{previous}", sql=True)
+    assert "DROP INDEX IF EXISTS ix_coord_tasks_owner_created" in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_task_list_upgrade_during_peer_commit(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'coord.db'}")
+    config = bootstrap._get_alembic_config(engine)
+    revision = "0065_coord_task_list_index"
+    writer_started = Event()
+
+    def observe_write(_conn, _cursor, statement, _params, _ctx, _many):
+        if statement.startswith(("CREATE INDEX", "BEGIN IMMEDIATE")):
+            writer_started.set()
+
+    try:
+        await asyncio.to_thread(command.upgrade, config, "0064_coordination_channel_origin")
+        async with engine.begin() as peer:
+            await peer.exec_driver_sql("BEGIN IMMEDIATE")
+            index = next(index for index in Base.metadata.tables["coord_tasks"].indexes if index.name == "ix_coord_tasks_owner_created")
+            await peer.run_sync(index.create)
+            await peer.execute(text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision})
+            # Hold the peer's uncommitted index and stamp until the Gateway attempts its write.
+            event.listen(Engine, "before_cursor_execute", observe_write)
+            upgrade = asyncio.create_task(bootstrap.bootstrap_schema(engine, backend="sqlite"))
+            try:
+                observed = await asyncio.to_thread(writer_started.wait, 10)
+            finally:
+                event.remove(Engine, "before_cursor_execute", observe_write)
+        await upgrade
+        assert observed
+        await _assert_task_list_index(engine)
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == bootstrap._get_head_revision()
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

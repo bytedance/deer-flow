@@ -75,6 +75,11 @@ Top-level tasks have a partial index on owner, creation time and ID, restricted
 to `parent_id IS NULL`. Both databases can scan it backward for newest-first
 traversal. Offset pagination still scans the skipped entries.
 
+The task-list index revision supports Alembic offline SQL generation for
+both upgrade and downgrade. When two Gateways upgrade the same versioned
+SQLite database, the second waits for the writer and reads its committed
+migration version before applying any remaining revisions.
+
 Add a follow-up with `POST /api/coordination/tasks/{task_id}/inputs` and a
 JSON object containing `request_id` and `content`. The owner can replay an
 accepted input with the same ID and content to get its original receipt
