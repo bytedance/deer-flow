@@ -398,6 +398,19 @@ that same run still end with `end`. Stateless `/api/langgraph/runs/stream`
 does not accept this header and keeps the existing missing-stream close of
 `end`; the `gap` signal is only on a thread-scoped creating retry.
 
+`on_disconnect` governs the creating request of `/runs/stream` and `/runs/wait`,
+thread-scoped and stateless. With the default `cancel`, the Gateway interrupts
+the run once when the client closes the connection before the run ends, for
+example after a client or proxy read timeout, so a retry on the same thread is
+admitted once the cancellation completes. The run can read `interrupted` while
+it is still finalizing, so a retry may briefly get 409; back off and retry.
+`continue` keeps the run going; read
+its result from the run record and thread state. A run that ends first is never
+cancelled. Observer joins never cancel. Neither does a `/runs/wait` retry with
+the same `Idempotency-Key`, whether the run is on this worker or another, nor a
+wait on a managed coordination worker's thread, whose run the task driver
+started.
+
 **Request Body:**
 ```json
 {

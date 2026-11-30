@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from support.run_start import reporting_reuse
 
 from app.gateway.auth.models import User
 from app.gateway.auth_middleware import AuthMiddleware
@@ -379,6 +380,7 @@ def test_stateless_run_creation_requires_runs_create(monkeypatch, path):
     )
     start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
     monkeypatch.setattr(runs, "start_run", start_run)
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
 
     with TestClient(_make_stateless_runs_app()) as client:
         response = client.post(path, json={})
@@ -397,6 +399,7 @@ def test_stateless_run_creation_allows_runs_create(monkeypatch, path):
     )
     start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
     monkeypatch.setattr(runs, "start_run", start_run)
+    monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
 
     with TestClient(_make_stateless_runs_app()) as client:
         response = client.post(path, json={})
