@@ -71,6 +71,7 @@ from app.gateway.services import (
     serialize_wait_run_status,
     sse_consumer,
     start_run,
+    start_run_reporting_reuse,
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
@@ -1197,16 +1198,15 @@ async def wait_run(
     """
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(
+    # created and reused describe this request, not the shared cached record,
+    # whose idempotency_reused flag any overlapping retry sets.
+    started = await start_run_reporting_reuse(
         body,
         thread_id,
         request,
         idempotency_key=_scope_http_run_idempotency_key(request, thread_id, idempotency_key),
     )
-    # Capture before waiting: create_or_reject mutates the shared cached
-    # record's idempotency_reused flag, so an overlapping retry must not
-    # change this request's checkpoint-vs-status decision.
-    reused = bool(getattr(record, "idempotency_reused", False))
+    record, reused = started.record, started.reused
 
     # Reused/hydrated records have no local task. Wait on the bridge when this
     # worker can observe it; otherwise return durable status rather than
@@ -1216,7 +1216,9 @@ async def wait_run(
         return serialize_wait_run_status(record)
 
     if record.task is not None or getattr(record, "store_only", False):
-        completed = await wait_for_run_completion(bridge, record, request, run_mgr)
+        # Only the creating request may cancel on disconnect; a retry that
+        # dropped its connection must not interrupt the run it joined.
+        completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
     else:
         completed = True
 
@@ -1451,11 +1453,13 @@ async def cancel_run(
         if wait and outcome == CancelOutcome.requested:
             bridge = get_stream_bridge(request)
             if record.store_only and bridge.supports_cross_process:
+                # Cancellation is already requested; a disconnect adds nothing.
                 completed = await wait_for_run_completion(
                     bridge,
                     record,
                     request,
                     run_mgr,
+                    apply_on_disconnect=False,
                 )
                 if completed:
                     return Response(status_code=204)
@@ -1555,11 +1559,13 @@ async def _stream_existing_run(
                 pass
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:
+            # Cancellation is already requested; a disconnect adds nothing.
             completed = await wait_for_run_completion(
                 bridge,
                 record,
                 request,
                 run_mgr,
+                apply_on_disconnect=False,
             )
             return Response(status_code=204 if completed else 202)
 

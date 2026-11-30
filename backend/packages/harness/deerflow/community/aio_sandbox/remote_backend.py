@@ -26,6 +26,7 @@ from pathlib import PurePosixPath
 import requests
 
 from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret
+from deerflow.config.paths import sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import (
     PROVISIONER_CAPABILITY_REFRESH_HEADER,
@@ -417,7 +418,7 @@ class RemoteSandboxBackend(SandboxBackend):
         normalized_skills_container_path = _normalize_skills_container_path(skills_container_path)
         payload = {
             "sandbox_id": sandbox_id,
-            "thread_id": thread_id,
+            "thread_id": sandbox_data_thread_id(thread_id) if thread_id is not None else None,
             "user_id": effective_user_id,
             "include_legacy_skills": include_legacy_skills,
             "skills_container_path": normalized_skills_container_path,

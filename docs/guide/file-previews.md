@@ -12,6 +12,11 @@ requests. Unsupported formats offer the original file for download.
 Public Showcase files keep their standalone viewer and download controls available
 without requiring sign-in.
 
+For an HTML or SVG artifact, choose **Open in new window** to preview the saved
+file. DeerFlow displays HTML in a sandboxed frame and SVG as an image. Choose
+**Download** to save the original file. The Gateway serves direct links to these
+files as attachments.
+
 Deployments can add binary readers through the optional `artifactPreviews` browser
 contribution; see the [plugin contract](../full-stack-plugins.md#artifact-previews).
 

@@ -23,6 +23,7 @@ class _RunStream:
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     ended: bool = False
     start_offset: int = 0
+    last_timestamp_ms: int = 0
     last_evicted_event_id: str | None = None
     retired: bool = False
 
@@ -39,20 +40,29 @@ class MemoryStreamBridge(StreamBridge):
         self._maxsize = max(1, queue_maxsize)
         self._streams: dict[str, _RunStream] = {}
         self._counters: dict[str, int] = {}
+        self._closing = False
+        self._active_closes = 0
 
     # -- helpers ---------------------------------------------------------------
 
     def _get_or_create_stream(self, run_id: str) -> _RunStream:
-        if run_id not in self._streams:
-            self._streams[run_id] = _RunStream()
-            self._counters[run_id] = 0
-        return self._streams[run_id]
+        stream = self._streams.get(run_id)
+        if stream is not None:
+            return stream
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
+        stream = _RunStream()
+        self._streams[run_id] = stream
+        self._counters[run_id] = 0
+        return stream
 
-    def _next_id(self, run_id: str) -> str:
+    def _next_id(self, run_id: str, stream: _RunStream) -> str:
         self._counters[run_id] = self._counters.get(run_id, 0) + 1
-        ts = int(time.time() * 1000)
+        # Wall time may step backwards. Keep the timestamp and sequence pair
+        # increasing within this generation so its replay cursors stay ordered.
+        stream.last_timestamp_ms = max(stream.last_timestamp_ms, int(time.time() * 1000))
         seq = self._counters[run_id] - 1
-        return f"{ts}-{seq}"
+        return f"{stream.last_timestamp_ms}-{seq}"
 
     @staticmethod
     def _parse_event_seq(event_id: str) -> int | None:
@@ -117,13 +127,17 @@ class MemoryStreamBridge(StreamBridge):
     # -- StreamBridge API ------------------------------------------------------
 
     async def publish(self, run_id: str, event: str, data: Any) -> None:
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
         data = deepcopy(data)
         stream = self._get_or_create_stream(run_id)
         async with stream.condition:
+            if self._closing:
+                raise RuntimeError("Stream bridge is closing")
             # Cleanup or END may win the Condition after this producer captures the generation.
             if stream.retired or stream.ended:
                 return
-            entry = StreamEvent(id=self._next_id(run_id), event=event, data=data)
+            entry = StreamEvent(id=self._next_id(run_id, stream), event=event, data=data)
             stream.events.append(entry)
             if len(stream.events) > self._maxsize:
                 overflow = len(stream.events) - self._maxsize
@@ -133,8 +147,12 @@ class MemoryStreamBridge(StreamBridge):
             stream.condition.notify_all()
 
     async def publish_end(self, run_id: str) -> None:
+        if self._closing:
+            raise RuntimeError("Stream bridge is closing")
         stream = self._get_or_create_stream(run_id)
         async with stream.condition:
+            if self._closing:
+                raise RuntimeError("Stream bridge is closing")
             if stream.retired or stream.ended:
                 return
             stream.ended = True
@@ -150,6 +168,8 @@ class MemoryStreamBridge(StreamBridge):
         heartbeat_interval = self._resolve_heartbeat_interval(heartbeat_interval)
         stream = self._get_or_create_stream(run_id)
         async with stream.condition:
+            if self._closing and not stream.retired:
+                raise RuntimeError("Stream bridge is closing")
             start = self._resolve_start_offset(stream, last_event_id)
             if isinstance(start, StreamGap):
                 gap = start
@@ -204,23 +224,35 @@ class MemoryStreamBridge(StreamBridge):
                 return
 
     async def cleanup(self, run_id: str, *, delay: float = 0) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
         stream = self._streams.get(run_id)
         if stream is None:
             return
+        if delay > 0:
+            await asyncio.sleep(delay)
         async with stream.condition:
+            if self._streams.get(run_id) is not stream:
+                return
             # Established generators retain this object after registry removal.
             # Retire that generation, release its payloads, and wake readers so
             # they can reload durable state rather than waiting on an orphan.
             stream.retired = True
             stream.start_offset += len(stream.events)
             stream.events.clear()
-            if self._streams.get(run_id) is stream:
-                self._streams.pop(run_id, None)
-                self._counters.pop(run_id, None)
+            self._streams.pop(run_id)
+            self._counters.pop(run_id, None)
             stream.condition.notify_all()
 
     async def close(self) -> None:
-        for run_id in tuple(self._streams):
-            await self.cleanup(run_id)
+        # Fence admission while draining, but keep the bridge reusable after
+        # close returns: callers may create a fresh generation for a later run.
+        # A cancelled close releases the fence so a later close can retry.
+        # Overlapping closes own independent drain references. One cancelled or
+        # faster close must not reopen admission while another drain is active.
+        self._active_closes += 1
+        self._closing = True
+        try:
+            for run_id in tuple(self._streams):
+                await self.cleanup(run_id)
+        finally:
+            self._active_closes -= 1
+            self._closing = self._active_closes > 0
