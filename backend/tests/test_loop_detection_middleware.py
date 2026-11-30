@@ -125,25 +125,58 @@ class TestCycleDetection:
 
     def test_detect_cycle_helper(self):
         detect = LoopDetectionMiddleware._detect_cycle
+        a, b, c = ("a",), ("b",), ("c",)
         assert detect([], 2, 4, 6) is None
-        assert detect(["a", "b", "a", "b"], 2, 4, 6) is None
-        assert detect(["a", "b"] * 3, 2, 4, 6) == "a→b"
-        assert detect(["a", "b", "a", "c", "a", "b"], 2, 4, 6) is None
-        # Budgets round up to whole cycles: 7 calls of a 3-cycle needs 9.
-        assert detect(["a", "b", "c"] * 2 + ["a"], 2, 4, 7) is None
-        assert detect(["a", "b", "c"] * 3, 2, 4, 7) == "a→b→c"
-        # A single repeated name is Layer 2's job, not a cycle.
-        assert detect(["a"] * 12, 2, 4, 6) is None
+        assert detect([a, b], 2, 4, 2) is None
+        assert detect([a, b] * 2, 2, 4, 2) == ((a, b), 4)
+        assert detect([a, b] * 2, 2, 4, 6) is None
+        assert detect([a, b] * 3, 2, 4, 6) == ((a, b), 6)
+        assert detect([a, b, a, c, a, b], 2, 4, 6) is None
+        # A budget of 7 responses needs 9 to match a three-response cycle.
+        assert detect([a, b, c] * 2 + [a], 2, 4, 7) is None
+        assert detect([a, b, c] * 3, 2, 4, 7) == ((a, b, c), 9)
+        assert detect([("a", "b")] * 12, 2, 4, 6) is None
 
     def test_cycle_key_matches_rotations(self):
         key = LoopDetectionMiddleware._cycle_key
-        assert key("a→b") == key("b→a")
-        assert key("a→b→c") == key("b→c→a") == key("c→a→b")
-        assert key("a→b→c") != key("a→c→b")
+        a, b, c = ("a",), ("b", "c"), ("d",)
+        assert key((a, b)) == key((b, a))
+        assert key((a, b, c)) == key((b, c, a)) == key((c, a, b))
+        assert key((a, b, c)) != key((a, c, b))
 
     def test_default_budgets_match_tool_frequency_defaults(self):
         mw = LoopDetectionMiddleware()
         assert (mw.cycle_warn_calls, mw.cycle_hard_calls) == (mw.tool_freq_warn, mw.tool_freq_hard_limit)
+
+    @pytest.mark.parametrize("budgets", [{}, {"cycle_warn_calls": 6, "cycle_hard_calls": 8}], ids=["default", "small"])
+    def test_single_parallel_batch_does_not_trigger_cycle(self, budgets):
+        mw = LoopDetectionMiddleware(**budgets)
+        calls = [_named_call(name, i) for i in range(25) for name in ("get_record", "set_label")]
+
+        assert mw._apply(_make_state(tool_calls=calls), _make_runtime()) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    def test_response_without_tools_breaks_cycle(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, name in enumerate(["a", "b", "a", None, "b", "a", "b"]):
+            calls = [_named_call(name, i)] if name else []
+            assert mw._apply(_make_state(tool_calls=calls), runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+
+    @pytest.mark.parametrize("batches", [(("web_search",), ("web_fetch",)), (("a", "b"), ("b", "a"))])
+    def test_cycle_budgets_count_responses(self, batches):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate(batches * 4, start=1):
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            decision = mw._track_and_check(state, runtime)
+            if i in (6, 8):
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == ("warn" if i == 6 else "hard_stop")
+                assert decision.count == decision.threshold == i
+            else:
+                assert decision is None
 
     def test_default_budget_stops_an_unbounded_two_tool_loop(self):
         # Alternating two tools keeps each under Layer 2's per-tool count, so
@@ -180,6 +213,7 @@ class TestCycleDetection:
         assert result is None
         warning = mw._pending_warnings[_pending_key()][0]
         assert "LOOP DETECTED" in warning
+        assert "6 model responses" in warning
         # The cycle warning names the alternation instead of reusing the
         # identical-call-set text.
         assert "web_search→web_fetch" in warning
@@ -234,7 +268,7 @@ class TestCycleDetection:
             mw._apply(_make_state(tool_calls=[_named_call(name, i)]), run_a)
             mw._apply(_make_state(tool_calls=[_named_call(name, i)]), run_b)
         # Interleaving two runs must not stitch their names into one cycle.
-        assert list(mw._cycle_name_history[_scope_key(run_id="run-A")]) == ["web_search", "web_fetch"] * 2
+        assert list(mw._cycle_name_history[_scope_key(run_id="run-A")]) == [("web_search",), ("web_fetch",)] * 2
         assert not mw._pending_warnings.get(_pending_key(run_id="run-A"))
 
     def test_cycle_state_cleared_on_eviction_and_reset(self):
