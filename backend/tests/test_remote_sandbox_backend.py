@@ -4,16 +4,20 @@ import logging
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from unittest.mock import Mock
 
 import pytest
 import requests
+import yaml
 
 import deerflow.skills.storage as storage_mod
 from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
 from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+from deerflow.config.app_config import AppConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.skills.types import SkillCategory
 
 
@@ -232,6 +236,28 @@ def test_provisioner_list_sends_auth_header_when_api_key_set(monkeypatch):
 
     backend._provisioner_list()
     assert captured[0]["headers"] == {"X-API-Key": "secret"}
+
+
+def test_shipped_provisioner_example_sends_the_key(monkeypatch):
+    # The provisioner answers 401 to every /api/* request without the key, so
+    # uncommenting the example must also configure it.
+    example = (Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8")
+    block = example.split("# Option 4: Provisioner-managed AIO Sandbox", 1)[1].split("\n\n", 1)[0]
+    lines = block[block.index("# sandbox:") :].splitlines()
+    uncommented = yaml.safe_load("\n".join(line.removeprefix("# ") for line in lines))
+    monkeypatch.setenv("PROVISIONER_API_KEY", "example-key")
+    sandbox = SandboxConfig(**AppConfig.resolve_env_variables(uncommented)["sandbox"])
+    backend = RemoteSandboxBackend(sandbox.provisioner_url, api_key=sandbox.provisioner_api_key or "")
+    captured: list[dict] = []
+
+    def mock_get(url: str, timeout: int, headers=None):
+        captured.append({"url": url, "headers": headers})
+        return _StubResponse(payload={"sandboxes": []})
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    backend._provisioner_list()
+    assert captured == [{"url": "http://provisioner:8002/api/sandboxes", "headers": {"X-API-Key": "example-key"}}]
 
 
 def test_provisioner_list_sends_stripped_key_when_configured_key_has_whitespace(monkeypatch):

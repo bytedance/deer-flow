@@ -1274,9 +1274,9 @@ Content-Type: application/json
 ```
 
 An archive that is not a valid skill returns `400`, for example one with unsafe
-or conflicting member paths, invalid frontmatter, a member CRC-32 mismatch found
-during extraction, or a `SKILL.md` that is missing or is not a file. A skill name
-that already exists returns `409`.
+or conflicting member paths, invalid frontmatter, a damaged, encrypted, or
+unsupported archive member found during extraction, or a `SKILL.md` that is
+missing or is not a file. A skill name that already exists returns `409`.
 
 #### Upload and Install Skill
 
@@ -1712,6 +1712,26 @@ The `projects` config-block knobs the UI needs for client-side validation. Requi
 ```
 
 Values come from `projects.instructions_max_bytes` and `projects.trash_retention_days` in `config.yaml`; the documented defaults apply when the block is absent.
+
+#### Update project instructions
+
+```http
+PATCH /api/projects/{project_id}
+```
+
+```json
+{
+  "instructions": "Use metric units. Include a summary.",
+  "expected_instructions": "Use metric units."
+}
+```
+
+Requires `projects:write`. Send the exact instructions the draft was based on,
+including `""` if they were empty. If the saved text has changed, the gateway
+returns `409` and applies none of the fields in the request. Read the current
+project, merge the changes and retry with the newly reviewed text as
+`expected_instructions`. Omitting this optional field keeps the existing
+unconditional update behavior.
 
 ### Project Documents
 

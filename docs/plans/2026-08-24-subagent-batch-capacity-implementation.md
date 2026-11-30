@@ -166,7 +166,10 @@ writes from workers that were already running. A terminal batch is `failed` when
 all finished work failed and no item succeeded; mixed success/failure is
 `completed`, preserving item-level failure counts for partial-result consumers.
 
-Submission is idempotent per `(user_id, submission_key)`, where model submissions use the stable `run_id:tool_call_id` identity. Item keys must be unique within a batch and survive retries.
+Submission is idempotent per `(user_id, submission_key)`. Model submissions use
+the thread ID, thread incarnation when available, AI message ID, and tool-call
+ID. The repository checks a fingerprint of the requested work before returning
+an existing receipt. Item keys must be unique within a batch and survive retries.
 
 Execution is **at least once**, not exactly once. An external side effect can complete immediately before a worker crashes and before DeerFlow commits the result. Batch items therefore must be read-only or use their stable item key as an idempotency key at the external system.
 

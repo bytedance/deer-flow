@@ -1434,6 +1434,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             token = f"{key}-{uuid4().hex}"
             command = await batch_tool.coroutine(
                 runtime=SimpleNamespace(
+                    state={"messages": [AIMessage(content="", id=f"dispatch-{key}", tool_calls=[{"name": "batch_task", "id": f"mcp-call-{key}", "args": {}}])]},
                     context={"user_id": "user-1", "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "thread-1-incarnation"},
                     config={"metadata": {"mcp_plugins": parent, "tool_groups": ["mcp"], "model_name": "model-a"}},
                 ),

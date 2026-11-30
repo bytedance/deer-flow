@@ -30,6 +30,14 @@ new run sees the latest saved instructions. Instructions are capped at
 multi-byte characters count as their UTF-8 byte length. Oversized instructions
 are rejected with a `422` at write time and are never silently truncated.
 
+If another tab changes the instructions or promotes a memory while you are
+editing, the editor keeps your draft and shows the saved text below it. Merge
+the changes you want to keep into your draft, confirm that you have reviewed
+the saved version, then save. If the editor cannot load the saved version
+after a rejected save, use **Reload saved instructions**. Your draft stays
+in the editor while you retry, and Save stays disabled until you can review
+the saved version.
+
 ## Project memory
 
 With DeerMem automatic memory enabled, project conversations also accumulate
@@ -144,6 +152,32 @@ Deleting a project moves its entire shelf to trash in the same step.
 If the retention configuration cannot be read, automatic cleanup is deferred
 and the trash listing remains available. Cleanup resumes with the current
 configured retention window once the configuration is readable again.
+
+The Gateway removes temporary uploads from `.staging` after 24 hours, including
+for deleted projects. A fresh or older SQLite database can share the same data
+directory and lack records for documents that still exist. The storage scan
+therefore preserves original and converted files in published document
+directories. If an upload crashes after placing its original but before the
+database commit, that directory can remain on disk.
+
+A restore that merges identical documents can also leave a directory behind.
+The merge commits before the Gateway removes the discarded copy. If removal
+fails, the target document stays available and the source has no Trash entry
+to retry. Look for `Merge cleanup failed for discarded document` in the Gateway
+log. Its `user_id` and `stored_relpath` identify the directory under
+`DEER_FLOW_HOME/users/<user_id>/projects/<stored_relpath>`. The log also
+includes the filesystem error.
+
+Before removing that directory, check the `project_documents` table in every
+database that uses this storage for the logged `user_id` and `stored_relpath`,
+including trashed rows. If any database still references it or cannot be
+checked, keep the directory. Once all references are ruled out, remove only
+the logged document directory. Other copies can share its parent hash directory.
+
+Trash expiration still uses the state in the connected database. To use the
+same projects and trash history from multiple working directories, set
+`database.sqlite_dir` to the absolute directory containing the original
+`deerflow.db`.
 
 Permanently deleting read-only documents also works on Windows. A file that is
 already missing does not block deletion; other filesystem errors keep the entry
