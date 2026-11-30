@@ -69,8 +69,9 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 
 - **Validate before you stop anything.** `serve.sh` resolves the bind host and
   config first, so a bad value cannot tear down a running stack.
-- **`down` skips secret and permission checks.** Permission damage in the runtime
-  home must not prevent teardown.
+- **`down` resolves the Compose paths before runtime setup.** Keep directory
+  creation, config seeding and secret checks on the build and start paths so
+  unavailable mounts cannot prevent teardown.
 - **`make clean` deletes the runtime home**, which the compose stacks mount. It
   refuses while the Gateway container runs, and it stops sandbox containers
   before the delete because their thread mounts live in that tree.

@@ -227,16 +227,19 @@ exit 0
 PATH_KEYS = ("DEER_FLOW_HOME", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH")
 
 # Only `docker compose ... config` reaches the real client: the script's own
-# probes, and the project its `up` call would start, rendered instead of
-# started. Every other call is recorded and succeeds, so no container is touched.
+# probes, and the project its `up` or `down` call would manage. Every other
+# call is recorded and succeeds, so no container is touched.
 _RENDERING_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$CAPTURE_DOCKER_CALLS"
 case " $* " in
   *" config "*) exec "$REAL_DOCKER" "$@" ;;
-  *" up "*)
+  *" up "*|*" down "*)
     args=()
-    for arg in "$@"; do [ "$arg" = up ] && break; args+=("$arg"); done
-    printf '%s\\n' "$@" > "$CAPTURE_UP_ARGS"
+    for arg in "$@"; do
+      case "$arg" in up|down) break ;; esac
+      args+=("$arg")
+    done
+    printf '%s\\n' "$@" > "$CAPTURE_ACTION_ARGS"
     exec "$REAL_DOCKER" "${args[@]}" config --format json > "$CAPTURE_RENDERED_PROJECT"
     ;;
 esac
@@ -261,15 +264,15 @@ def _operator_locations(root: Path) -> dict[str, Path]:
     return {"DEER_FLOW_HOME": root / "home", "DEER_FLOW_CONFIG_PATH": root / "config.yaml", "DEER_FLOW_EXTENSIONS_CONFIG_PATH": root / "extensions_config.json"}
 
 
-def _render_deploy_start(tmp_path: Path, worktree: Path, *, shell_env: dict[str, str] | None = None, cwd: Path | None = None, check: bool = True):
-    """Run ``deploy.sh start`` and return the result, the project its ``up`` call renders, the ``up`` arguments and every Docker call."""
+def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Run deploy.sh and return its rendered project, action arguments and Docker calls."""
     docker = _real_docker()
     bin_dir = tmp_path / "rendering-bin"
     bin_dir.mkdir(exist_ok=True)
     (bin_dir / "docker").write_text(_RENDERING_DOCKER, encoding="utf-8")
     (bin_dir / "docker").chmod(0o755)
     rendered = tmp_path / "rendered-project.json"
-    up_args = tmp_path / "up-args.txt"
+    action_args = tmp_path / "action-args.txt"
     calls = tmp_path / "docker-calls.txt"
 
     env = os.environ.copy()
@@ -279,15 +282,13 @@ def _render_deploy_start(tmp_path: Path, worktree: Path, *, shell_env: dict[str,
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
         REAL_DOCKER=docker,
         CAPTURE_RENDERED_PROJECT=str(rendered),
-        CAPTURE_UP_ARGS=str(up_args),
+        CAPTURE_ACTION_ARGS=str(action_args),
         CAPTURE_DOCKER_CALLS=str(calls),
     )
     env.update(shell_env or {})
-    result = subprocess.run([BASH, str(worktree / "scripts" / "deploy.sh"), "start"], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
-    if check:
-        assert result.returncode == 0, result.stdout + result.stderr
-    project = json.loads(rendered.read_text(encoding="utf-8")) if rendered.exists() else None
-    return result, project, (up_args.read_text(encoding="utf-8").splitlines() if up_args.exists() else []), (calls.read_text(encoding="utf-8").splitlines() if calls.exists() else [])
+    result = subprocess.run([BASH, str(worktree / "scripts" / "deploy.sh"), command], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(rendered.read_text(encoding="utf-8")), action_args.read_text(encoding="utf-8").splitlines(), calls.read_text(encoding="utf-8").splitlines()
 
 
 def _resolved(rendered: str) -> str:
@@ -375,7 +376,7 @@ def test_deploy_takes_runtime_paths_from_the_env_file(tmp_path, selection, spell
         shell_env["DEER_FLOW_COMPOSE_ENV_FILE"] = "profiles/stage.env"
     env_file.write_text(_dotenv_lines(locations, spelling), encoding="utf-8")
 
-    _, project, up_args, _ = _render_deploy_start(tmp_path, worktree, shell_env=shell_env)
+    project, up_args, _ = _render_deploy(tmp_path, worktree, shell_env=shell_env)
 
     _assert_stack_uses(project, up_args, locations, worktree)
     assert _mounted_locations(_render_directly(env_file, worktree)) == _mounted_locations(project)
@@ -391,7 +392,7 @@ def test_deploy_roots_a_relative_env_file_path_at_the_checkout(tmp_path):
     )
 
     # Started from outside the checkout, as `make -C` or an absolute script path would.
-    _, project, up_args, _ = _render_deploy_start(tmp_path, worktree, cwd=tmp_path)
+    project, up_args, _ = _render_deploy(tmp_path, worktree, cwd=tmp_path)
 
     _assert_stack_uses(project, up_args, locations, worktree)
     for mounted in _mounted_locations(project).values():
@@ -403,7 +404,7 @@ def test_deploy_keeps_a_shell_path_ahead_of_the_env_file(tmp_path):
     (worktree / ".env").write_text(_dotenv_lines(_operator_locations(tmp_path / "dotenv"), "plain"), encoding="utf-8")
     locations = _operator_locations(tmp_path / "shell")
 
-    _, project, up_args, _ = _render_deploy_start(tmp_path, worktree, shell_env={key: str(path) for key, path in locations.items()})
+    project, up_args, _ = _render_deploy(tmp_path, worktree, shell_env={key: str(path) for key, path in locations.items()})
 
     _assert_stack_uses(project, up_args, locations, worktree)
 
@@ -414,7 +415,7 @@ def test_deploy_falls_back_to_the_checkout_defaults(tmp_path, dotenv):
     if dotenv:
         (worktree / ".env").write_text(dotenv, encoding="utf-8")
 
-    _, project, _, calls = _render_deploy_start(tmp_path, worktree)
+    project, _, calls = _render_deploy(tmp_path, worktree)
 
     defaults = {"DEER_FLOW_HOME": worktree / "backend" / ".deer-flow", "DEER_FLOW_CONFIG_PATH": worktree / "config.yaml", "DEER_FLOW_EXTENSIONS_CONFIG_PATH": worktree / "extensions_config.json"}
     for key, mounted in _mounted_locations(project).items():
@@ -422,3 +423,30 @@ def test_deploy_falls_back_to_the_checkout_defaults(tmp_path, dotenv):
     # The secret probes still run; a path probe runs only for a file that names the key.
     probes = [call for call in calls if " config" in call and " up" not in call]
     assert len(probes) == len(deploy_secret_tests.SECRETS) + (1 if "DEER_FLOW_HOME" in dotenv else 0), calls
+
+
+def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_path):
+    worktree = _worktree(tmp_path)
+    profile = worktree / "profiles" / "stage.env"
+    profile.parent.mkdir()
+    relative_paths = {
+        "DEER_FLOW_HOME": Path("runtime-state/home"),
+        "DEER_FLOW_CONFIG_PATH": Path("unmounted/config.yaml"),
+        "DEER_FLOW_EXTENSIONS_CONFIG_PATH": Path("unmounted/extensions_config.json"),
+    }
+    profile.write_text(_dotenv_lines(relative_paths, "plain"), encoding="utf-8")
+
+    project, args, _ = _render_deploy(
+        tmp_path,
+        worktree,
+        command="down",
+        shell_env={"DEER_FLOW_COMPOSE_ENV_FILE": "profiles/stage.env"},
+        cwd=tmp_path,
+    )
+
+    assert args[-1] == "down"
+    assert _same_path(args[args.index("--env-file") + 1], profile)
+    for key, mounted in _mounted_locations(project).items():
+        assert _same_path(mounted, worktree / relative_paths[key])
+    assert not (worktree / "runtime-state").exists()
+    assert not (worktree / "unmounted").exists()

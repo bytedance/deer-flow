@@ -223,10 +223,23 @@ resolve_runtime_path() {
     export "$key=$value"
 }
 
-# ── DEER_FLOW_HOME ────────────────────────────────────────────────────────────
-
 resolve_runtime_path DEER_FLOW_HOME "$REPO_ROOT/backend/.deer-flow"
 echo -e "${BLUE}DEER_FLOW_HOME=$DEER_FLOW_HOME${NC}"
+export DEER_FLOW_REPO_ROOT="$REPO_ROOT" # Skills host path in DooD.
+resolve_runtime_path DEER_FLOW_CONFIG_PATH "$REPO_ROOT/config.yaml"
+resolve_runtime_path DEER_FLOW_EXTENSIONS_CONFIG_PATH "$REPO_ROOT/extensions_config.json"
+
+if [ "$CMD" = "down" ]; then
+    # Compose needs the resolved paths to parse the project even if those
+    # mounts are unavailable. The placeholders are only for interpolation.
+    export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
+    export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
+    "${COMPOSE_CMD[@]}" down
+    exit 0
+fi
+
+# ── DEER_FLOW_HOME ────────────────────────────────────────────────────────────
+
 mkdir -p "$DEER_FLOW_HOME"
 
 # ── DEER_FLOW_HOME writability preflight ─────────────────────────────────────
@@ -244,19 +257,13 @@ fail_home_permission() {
     exit 1
 }
 
-if [ "$CMD" != "down" ] && [ ! -w "$DEER_FLOW_HOME" ]; then
+if [ ! -w "$DEER_FLOW_HOME" ]; then
     fail_home_permission "$DEER_FLOW_HOME" writable
 fi
 
-# ── DEER_FLOW_REPO_ROOT (for skills host path in DooD) ───────────────────────
-
-export DEER_FLOW_REPO_ROOT="$REPO_ROOT"
-
 # ── config.yaml ───────────────────────────────────────────────────────────────
 
-resolve_runtime_path DEER_FLOW_CONFIG_PATH "$REPO_ROOT/config.yaml"
-
-if  [ "$CMD" != "down" ] && [ ! -f "$DEER_FLOW_CONFIG_PATH" ]; then
+if [ ! -f "$DEER_FLOW_CONFIG_PATH" ]; then
     # Try to seed from repo (config.example.yaml is the canonical template)
     if [ -f "$REPO_ROOT/config.example.yaml" ]; then
         cp "$REPO_ROOT/config.example.yaml" "$DEER_FLOW_CONFIG_PATH"
@@ -274,8 +281,6 @@ else
 fi
 
 # ── extensions_config.json ───────────────────────────────────────────────────
-
-resolve_runtime_path DEER_FLOW_EXTENSIONS_CONFIG_PATH "$REPO_ROOT/extensions_config.json"
 
 if [ ! -f "$DEER_FLOW_EXTENSIONS_CONFIG_PATH" ]; then
     if [ -f "$REPO_ROOT/extensions_config.json" ]; then
@@ -332,9 +337,9 @@ dotenv_provides_secret() {
 # sessions survive container restarts.
 
 _secret_file="$DEER_FLOW_HOME/.better-auth-secret"
-if [ "$CMD" != "down" ] && [ -z "$BETTER_AUTH_SECRET" ] && dotenv_provides_secret BETTER_AUTH_SECRET; then
+if [ -z "$BETTER_AUTH_SECRET" ] && dotenv_provides_secret BETTER_AUTH_SECRET; then
     echo -e "${GREEN}✓ BETTER_AUTH_SECRET loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$BETTER_AUTH_SECRET" ]; then
+elif [ -z "$BETTER_AUTH_SECRET" ]; then
     if [ -f "$_secret_file" ]; then
         # A writable directory can still contain a root-owned, unreadable file.
         # Persisted secrets are only read; read-only files and overrides are valid.
@@ -371,9 +376,9 @@ fi
 # APIs even when the request is handled by a different Uvicorn worker.
 
 _internal_auth_token_file="$DEER_FLOW_HOME/.internal-auth-token"
-if [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ] && dotenv_provides_secret DEER_FLOW_INTERNAL_AUTH_TOKEN; then
+if [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ] && dotenv_provides_secret DEER_FLOW_INTERNAL_AUTH_TOKEN; then
     echo -e "${GREEN}✓ DEER_FLOW_INTERNAL_AUTH_TOKEN loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ]; then
+elif [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ]; then
     if [ -f "$_internal_auth_token_file" ]; then
         if [ ! -r "$_internal_auth_token_file" ]; then
             fail_home_permission "$_internal_auth_token_file" readable
@@ -412,9 +417,9 @@ fi
 # create: when a concurrent run wins, its key is read back instead of ours.
 
 _credentials_key_file="$DEER_FLOW_HOME/.credentials_key"
-if [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_CREDENTIALS_KEY" ] && dotenv_provides_secret DEER_FLOW_CREDENTIALS_KEY; then
+if [ -z "$DEER_FLOW_CREDENTIALS_KEY" ] && dotenv_provides_secret DEER_FLOW_CREDENTIALS_KEY; then
     echo -e "${GREEN}✓ DEER_FLOW_CREDENTIALS_KEY loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_CREDENTIALS_KEY" ]; then
+elif [ -z "$DEER_FLOW_CREDENTIALS_KEY" ]; then
     _generated_credentials_key=""
     if [ ! -f "$_credentials_key_file" ]; then
         # urlsafe base64 of 32 random bytes, the Fernet key format.
@@ -455,7 +460,7 @@ fi
 # adds the --extra prefix itself. Convert the detector's uv flag string
 # ("--extra postgres --extra discord") to a comma-joined name token.
 
-if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ]; then
+if [ -z "$UV_EXTRAS" ]; then
     _detect_python=""
     for _python in python3 python; do
         if command -v "$_python" >/dev/null 2>&1 && \
@@ -466,7 +471,7 @@ if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ]; then
     done
 fi
 
-if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
+if [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
     _uv_extras_flags="$("$_detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py" 2>/dev/null || true)"
     _uv_extras=""
     set -- $_uv_extras_flags
@@ -493,21 +498,6 @@ fi
 detect_sandbox_mode() {
     bash "$REPO_ROOT/scripts/sandbox-mode.sh" "$DEER_FLOW_CONFIG_PATH"
 }
-
-# ── down ──────────────────────────────────────────────────────────────────────
-
-if [ "$CMD" = "down" ]; then
-    # Set minimal env var defaults so docker compose can parse the file without
-    # warning about unset variables that appear in volume specs.
-    export DEER_FLOW_HOME="${DEER_FLOW_HOME:-$REPO_ROOT/backend/.deer-flow}"
-    export DEER_FLOW_CONFIG_PATH="${DEER_FLOW_CONFIG_PATH:-$DEER_FLOW_HOME/config.yaml}"
-    export DEER_FLOW_EXTENSIONS_CONFIG_PATH="${DEER_FLOW_EXTENSIONS_CONFIG_PATH:-$DEER_FLOW_HOME/extensions_config.json}"
-    export DEER_FLOW_REPO_ROOT="${DEER_FLOW_REPO_ROOT:-$REPO_ROOT}"
-    export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
-    export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
-    "${COMPOSE_CMD[@]}" down
-    exit 0
-fi
 
 # ── build ────────────────────────────────────────────────────────────────────
 # Build produces mode-agnostic images. No --gateway or sandbox detection needed.
