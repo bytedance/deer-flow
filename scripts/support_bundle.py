@@ -330,15 +330,20 @@ def _thread_data_roots(project_root: Path) -> list[tuple[Path, str]]:
     ]
 
 
-def _candidate_thread_data_dirs(project_root: Path, thread_id: str) -> list[Path]:
+def _candidate_thread_data_dirs(project_root: Path, thread_id: str) -> list[tuple[str, Path]]:
     _validate_thread_id(thread_id)
+    # Keep this standalone script usable before the harness is installed.
+    directory = thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
     roots = _thread_data_roots(project_root)
     candidates = []
     for root, _ in roots:
-        candidates.append(root / "threads" / thread_id / "user-data")
         base = root / "users"
         if base.exists():
-            candidates.extend(user_dir / "threads" / thread_id / "user-data" for user_dir in base.iterdir() if user_dir.is_dir())
+            buckets = [user_dir / "threads" for user_dir in base.iterdir() if user_dir.is_dir()]
+            candidates.extend(("user", bucket / directory / "user-data") for bucket in buckets)
+            if directory != thread_id and not (root / ".user-thread-directories-v1").is_file():
+                candidates.extend(("legacy-user", bucket / thread_id / "user-data") for bucket in buckets if not (bucket / directory).exists())
+        candidates.append(("legacy-global", root / "threads" / thread_id / "user-data"))
     return candidates
 
 
@@ -386,12 +391,14 @@ def _file_manifest(root: Path, *, max_files: int = 500) -> list[dict[str, Any]]:
 def collect_thread_summary(project_root: Path, thread_id: str) -> dict[str, Any]:
     """Collect a thread file manifest without reading user file contents."""
     candidates = _candidate_thread_data_dirs(project_root, thread_id)
-    for data_dir in candidates:
-        if data_dir.exists():
+    for layout_kind, data_dir in candidates:
+        thread_dir = data_dir.parent
+        if data_dir.is_dir() and any(entry.name == thread_dir.name for entry in thread_dir.parent.iterdir()):
             return {
                 "thread_id": thread_id,
                 "found": True,
                 "layout": _display_path(data_dir, project_root),
+                "layout_kind": layout_kind,
                 "workspace": _file_manifest(data_dir / "workspace"),
                 "uploads": _file_manifest(data_dir / "uploads"),
                 "outputs": _file_manifest(data_dir / "outputs"),
@@ -399,7 +406,7 @@ def collect_thread_summary(project_root: Path, thread_id: str) -> dict[str, Any]
     return {
         "thread_id": thread_id,
         "found": False,
-        "checked_layouts": [_display_path(path, project_root) for path in candidates],
+        "checked_layouts": [_display_path(path, project_root) for _, path in candidates],
     }
 
 
