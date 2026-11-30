@@ -10,6 +10,7 @@ from typing import TypedDict
 from deerflow.utils.time import coerce_iso
 
 RULE_VERSIONS = "rule_versions"
+MATCHED_RULE_IDS = "matched_project_rule_ids"
 _AS_OF = re.compile(
     r"(?:\bas of\s+|截至\s*)(\d{4}-\d{2}-\d{2})(?![\d-])"
     r"|(?<![\d-])(\d{4}-\d{2}-\d{2})\s*(?:当时|那天|当天|生效的那版)",
@@ -24,6 +25,14 @@ class RuleEvidence(TypedDict):
     offset: int
     length: int
     digest: str
+
+
+def ordinary_project_facts(facts: list[dict], versions: dict) -> list[dict]:
+    """Exclude retained IDs and ordinary copies protected by the same source checks."""
+    if not versions:
+        return facts
+    retained_texts = {version["content"].casefold() for version in versions.values()}
+    return [fact for fact in facts if fact["id"] not in versions and fact["content"].casefold() not in retained_texts]
 
 
 def thread_version(incarnation: str | None, created_at: datetime | str | None) -> str:

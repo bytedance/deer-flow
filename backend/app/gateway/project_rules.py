@@ -14,7 +14,7 @@ from app.gateway.conversation_reader import read_visible_message_page
 from app.gateway.deps import get_run_event_store, get_run_manager, get_thread_store
 from deerflow.agents.middlewares.message_utils import latest_genuine_user_message
 from deerflow.persistence.thread_meta import THREAD_PROJECT_METADATA_KEY
-from deerflow.projects.rules import RULE_VERSIONS, RuleEvidence, resolve_version, rule_candidates, thread_version
+from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_VERSIONS, RuleEvidence, ordinary_project_facts, resolve_version, rule_candidates, thread_version
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.messages import message_to_text
 
@@ -112,13 +112,13 @@ async def pin_project_rules(
 ) -> None:
     """Pin two resolved candidates and exclude the version archive from run context."""
     memory = snapshot.get("memory") or {}
+    memory.pop(MATCHED_RULE_IDS, None)
     versions = memory.pop(RULE_VERSIONS, {})
     if not versions:
         return
     # A copy stored before confirmation must not bypass the version's
     # date resolution or source checks as an ordinary project fact.
-    confirmed_texts = {version["content"].casefold() for version in versions.values()}
-    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions and fact["content"].casefold() not in confirmed_texts]
+    memory["facts"] = ordinary_project_facts(memory["facts"], versions)
     search_state = {**memory, RULE_VERSIONS: versions}
     if user_id is None:
         return
@@ -137,6 +137,7 @@ async def pin_project_rules(
         sources = ProjectRuleSources(request, snapshot["project_id"], user_id)
         hits, as_of = await run_assembly(rule_candidates, search_state, query)
         lines = []
+        effective_ids = []
         for rank, seed in enumerate(hits):
             if seed not in versions:
                 continue
@@ -156,6 +157,7 @@ async def pin_project_rules(
                 if introduction is not None:
                     line += f"\nSource decision: {quotes[-1]}"
                 lines.append(line)
+                effective_ids.append(resolved.version_id)
                 continue
 
             if rank == 0:
@@ -172,6 +174,8 @@ async def pin_project_rules(
                     *dict.fromkeys(lines),
                 ]
             )
+        if effective_ids:
+            memory[MATCHED_RULE_IDS] = effective_ids
     except Exception as exc:
         logger.warning("Project rule lookup failed (%s)", type(exc).__name__)
         memory["facts"] = []

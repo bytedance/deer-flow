@@ -234,7 +234,8 @@ def test_http_actions_and_owner_permissions(repo, memory_app):
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
-def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True], ids=["excerpt", "working-fact"])
+def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, monkeypatch, existing):
     from unittest.mock import AsyncMock
 
     from fastapi.testclient import TestClient
@@ -245,14 +246,20 @@ def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, 
     path = "/api/projects/p1/memory"
     excerpt = "File returns at the west depot"
     apply(repo, [fact("File returns at the east depot")])
+    if existing:
+        apply(repo, [fact(excerpt)])
     source = _confirmed_rule_evidence(repo)
     monkeypatch.setattr(ProjectRuleSources, "version", AsyncMock(return_value=source["thread_version"]))
     message = AsyncMock(return_value=excerpt)
     monkeypatch.setattr(ProjectRuleSources, "message", message)
     with TestClient(memory_app) as first:
-        old = first.get(path, headers=headers).json()["facts"][0]["id"]
-        decision = {"operation": "retire", "effective_on": "2024-03-01", "source_thread_id": "t1", "source_message_seq": 1, "source_quote": excerpt, "successor_text": excerpt}
-        assert first.put(f"{path}/{old}/lifecycle", headers=headers, json=decision).status_code == 200
+        facts = first.get(path, headers=headers).json()["facts"]
+        old = facts[0]["id"]
+        successor = {"successor_fact_id": facts[1]["id"]} if existing else {"successor_text": excerpt}
+        decision = {"operation": "retire", "effective_on": "2024-03-01", "source_thread_id": "t1", "source_message_seq": 1, "source_quote": excerpt, **successor}
+        response = first.put(f"{path}/{old}/lifecycle", headers=headers, json=decision)
+        assert response.status_code == 200
+        assert response.json()["facts"] == []
 
     with TestClient(memory_app) as fresh:
         page = fresh.get(path, headers=headers, params={"rules_limit": 1}).json()
@@ -267,9 +274,12 @@ def test_owner_can_rediscover_and_manage_a_retained_successor(repo, memory_app, 
         assert fresh.get(path, headers={**headers, "x-test-permissions": "projects:read"}).json()["retained_rules"] == []
 
         message.return_value = None
-        hidden = fresh.get(path, headers=headers).json()["retained_rules"]
-        assert {row["id"] for row in hidden} == {old, active["id"]}
-        assert all(row["content"] is None for row in hidden)
+        hidden = fresh.get(path, headers=headers).json()
+        assert hidden["facts"] == []
+        assert {row["id"] for row in hidden["retained_rules"]} == {old, active["id"]}
+        assert all(row["content"] is None for row in hidden["retained_rules"])
+        assert fresh.patch(path, headers=headers, json={"enabled": False}).json()["facts"] == []
+        assert fresh.post(f"{path}/{active['id']}/promote", headers=headers, json={"expected_instructions": ""}).status_code == 404
         assert fresh.delete(f"{path}/{active['id']}", headers=headers).status_code == 200
         assert [row["id"] for row in fresh.get(path, headers=headers).json()["retained_rules"]] == [old]
 
@@ -446,7 +456,7 @@ def _confirmed_rule_evidence(repo, seq=1, *, thread_id="t1"):
 def test_extraction_cannot_publish_replacement_for_tracked_rule(repo):
     from datetime import date
 
-    from deerflow.projects.memory import render_memory
+    from deerflow.projects.memory import MAX_BYTES, MAX_FACTS, render_memory
     from deerflow.projects.rules import resolve_version
 
     apply(repo, [fact("Renew badges at the main desk"), fact("Export CSV by default")])
@@ -473,6 +483,7 @@ def test_extraction_cannot_publish_replacement_for_tracked_rule(repo):
     successor_id = versions[old]["retirement"]["successor_id"]
     assert versions[successor_id]["content"] == successor
     assert versions[successor_id]["introduction"] == evidence
+    assert successor_id in {item["id"] for item in confirmed["facts"]}
     assert confirmed["revision"] == tracked["revision"] + 1
     resolved = resolve_version(versions, old, day)
     assert (resolved.status, resolved.version_id) == ("effective", successor_id)
@@ -482,6 +493,14 @@ def test_extraction_cannot_publish_replacement_for_tracked_rule(repo):
     with pytest.raises(ValueError, match="different decision"):
         repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence)
     assert repo.get("p1", "u1") == confirmed
+
+    repo.apply("p1", "u1", "t1", confirmed["revision"], {"newFacts": [fact(f"Unrelated procedure {i}") for i in range(MAX_FACTS + 1)]})
+    assert successor_id not in {item["id"] for item in repo.get("p1", "u1")["facts"]}
+    next_state = repo.retire_rule("p1", "u1", successor_id, effective_on=day, evidence=_confirmed_rule_evidence(repo, 2), successor_text="Renew badges online")
+    newest = next_state["rule_versions"][successor_id]["retirement"]["successor_id"]
+    assert next_state["facts"][-1]["id"] == newest
+    assert len(next_state["facts"]) <= MAX_FACTS
+    assert len(render_memory({"facts": next_state["facts"]}).encode()) <= MAX_BYTES
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
@@ -657,6 +676,8 @@ async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkey
 
     from app.gateway import project_rules
     from deerflow.projects.context import render_project_block
+    from deerflow.projects.memory import prepare_project_extraction, with_project_memory
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
 
     with repo._sf() as session:
         session.add_all(ThreadMetaRow(thread_id=thread_id, user_id="u1", project_id="p1") for thread_id in ("t2", "t3"))
@@ -677,7 +698,8 @@ async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkey
     assert successor_id != stale["id"]
     assert successor["source_thread_id"] == source["thread_id"]
     assert successor["source_version"] == source["thread_version"]
-    assert {item["id"] for item in state["facts"]} == {ordinary["id"], stale["id"]}
+    assert {ordinary["id"], stale["id"]}.issubset(item["id"] for item in state["facts"])
+    assert repo.promote("p1", "u1", stale["id"], max_bytes=8192) is None
 
     sources = {"t1": _confirmed_rule_evidence(repo)["thread_version"], "t2": source["thread_version"]}
 
@@ -696,9 +718,16 @@ async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkey
     auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
     request = SimpleNamespace(state=SimpleNamespace(auth=auth))
     messages = [HumanMessage(content=successor_text)]
+
+    def extraction_pool(snapshot):
+        batch = with_project_memory(messages, {PROJECT_CONTEXT_KEY: snapshot})
+        project = prepare_project_extraction(batch, "t1", "u1", repo=repo)
+        return json.loads(project["context"].split("\n", 1)[1])
+
     available = {"project_id": "p1", "memory": repo.get("p1", "u1")}
     await project_rules.pin_project_rules(available, messages, request, "u1")
     assert f"Effective rule {successor_id}: {successor_text}" in available["rules"]
+    assert extraction_pool(available) == [ordinary, {"id": successor_id, "matched_this_turn": True}]
 
     sources.pop("t2")
     unavailable = {"project_id": "p1", "memory": repo.get("p1", "u1")}
@@ -707,6 +736,31 @@ async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkey
     assert successor_text.casefold() not in block.casefold()
     assert "Unavailable: the matching rule" in block
     assert available["memory"]["facts"] == [ordinary]
+    assert extraction_pool(unavailable) == [ordinary]
+
+    deleted = repo.delete("p1", "u1", successor_id)
+    assert deleted["facts"] == [ordinary]
+    assert successor_id not in deleted["rule_versions"]
+    assert old["id"] in deleted["rule_versions"]
+    assert deleted["revision"] == state["revision"] + 1
+    assert repo.apply("p1", "u1", "t1", state["revision"], {"newFacts": [fact(legacy_copy)]}) == 0
+    fresh = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+    await project_rules.pin_project_rules(fresh, messages, request, "u1")
+    assert successor_text.casefold() not in render_project_block(fresh).casefold()
+
+
+def test_deleting_a_retained_rule_preserves_an_independently_confirmed_version(repo):
+    from datetime import date
+
+    apply(repo, [fact("Original A"), fact("Original B")])
+    a, b = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    options = {"effective_on": date(2024, 1, 1), "evidence": _confirmed_rule_evidence(repo), "successor_text": "Use the west depot"}
+    first = repo.retire_rule("p1", "u1", a, **options)["rule_versions"][a]["retirement"]["successor_id"]
+    second = repo.retire_rule("p1", "u1", b, **options)["rule_versions"][b]["retirement"]["successor_id"]
+    assert first != second
+    state = repo.delete("p1", "u1", first)
+    assert second in state["rule_versions"]
+    assert [item["id"] for item in state["facts"]] == [second]
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)

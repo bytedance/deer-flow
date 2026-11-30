@@ -77,15 +77,18 @@ adjacent procedure or an exception with narrower conditions.
 
 1. Use `operation: track` to keep an admitted project's rule addressable after
    the working set trims it. Supply `effective_on` if the original start date
-   is known. When extraction proposes a replacement for a tracked rule, the
-   tracked version remains active and the proposed successor is kept out of
-   ordinary project memory.
+   is known. When extraction explicitly pairs a replacement with a tracked
+   fact ID, the owner must confirm the change. Unpaired extracted facts
+   follow the ordinary admission rules.
 2. Use `operation: retire` with `effective_on`, `source_thread_id`,
    `source_message_seq` and an exact `source_quote` from that user message.
    The source must be visible inside the same project. For a full replacement,
    supply `successor_fact_id` for an accepted fact, or `successor_text` for an
    exact excerpt of the decision quote. The response returns the confirmed
-   `successor_fact_id`. Omit both successor fields for a withdrawal.
+   `successor_fact_id`. A new excerpt enters the same bounded working set as
+   other facts. While it occupies a slot, extraction can receive an ID-only
+   reference when the originating run verified the rule. Omit both successor
+   fields for a withdrawal.
 
 After a reload, owners with `runs:read` can use
 `GET /api/projects/{project_id}/memory` to find a retained rule by its text
@@ -94,6 +97,10 @@ withdrawn and superseded versions, their dates and recorded successor IDs. Text
 is null when its sources cannot be verified. Active rules come first. The
 default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
 `next_rules_offset` as `rules_offset` to fetch another page.
+
+The ordinary `facts` list and its promotion action exclude retained versions
+and case-insensitive copies of their text. Deleting a retained ID also removes
+its ordinary copies in the same transaction.
 
 The Gateway stores approved versions and their sources alongside the project's
 working set. A later decision can attach a successor to a withdrawal while

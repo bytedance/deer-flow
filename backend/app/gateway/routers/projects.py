@@ -16,7 +16,7 @@ from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.projects_config import ProjectsConfig
 from deerflow.persistence.projects import ProjectInstructionsConflictError
 from deerflow.projects.memory import MAX_FACT_LENGTH, MAX_FACTS, get_project_memory_repository
-from deerflow.projects.rules import RULE_VERSIONS
+from deerflow.projects.rules import RULE_VERSIONS, ordinary_project_facts
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.thread_id import ThreadId
@@ -67,6 +67,10 @@ class ProjectMemoryResponse(BaseModel):
     facts: list[ProjectMemoryFactResponse]
     max_facts: int = MAX_FACTS
 
+    @classmethod
+    def from_state(cls, state: dict, **fields: Any) -> Self:
+        return cls(enabled=state["enabled"], facts=ordinary_project_facts(state["facts"], state.get(RULE_VERSIONS, {})), **fields)
+
 
 class RetainedProjectRule(BaseModel):
     id: str
@@ -116,7 +120,7 @@ async def get_project_memory(
     rules_offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ProjectMemoryReadResponse:
     memory = await _memory_call("get", project_id)
-    result = ProjectMemoryReadResponse(enabled=memory["enabled"], facts=memory["facts"])
+    result = ProjectMemoryReadResponse.from_state(memory)
     versions = memory.get(RULE_VERSIONS, {})
     user_id = get_effective_user_id()
     if not versions or not can_read_rule_sources(request, user_id):
@@ -157,13 +161,13 @@ async def get_project_memory(
 @router.patch("/{project_id}/memory", response_model=ProjectMemoryResponse)
 @require_permission("projects", "write")
 async def patch_project_memory(project_id: str, body: ProjectMemoryPatch, request: Request) -> ProjectMemoryResponse:
-    return ProjectMemoryResponse(**await _memory_call("set_enabled", project_id, body.enabled))
+    return ProjectMemoryResponse.from_state(await _memory_call("set_enabled", project_id, body.enabled))
 
 
 @router.delete("/{project_id}/memory/{fact_id}", response_model=ProjectMemoryResponse)
 @require_permission("projects", "write")
 async def delete_project_memory(project_id: str, fact_id: str, request: Request) -> ProjectMemoryResponse:
-    return ProjectMemoryResponse(**await _memory_call("delete", project_id, fact_id))
+    return ProjectMemoryResponse.from_state(await _memory_call("delete", project_id, fact_id))
 
 
 @router.post("/{project_id}/memory/{fact_id}/promote", response_model=ProjectMemoryPromotionResponse)
@@ -174,7 +178,7 @@ async def promote_project_memory(project_id: str, fact_id: str, body: ProjectMem
         result = await _memory_call("promote", project_id, fact_id, max_bytes=max_bytes, expected_instructions=body.expected_instructions)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return ProjectMemoryPromotionResponse(instructions=result["instructions"], memory=ProjectMemoryResponse(**result["memory"]))
+    return ProjectMemoryPromotionResponse(instructions=result["instructions"], memory=ProjectMemoryResponse.from_state(result["memory"]))
 
 
 class TrackProjectRule(BaseModel):
@@ -235,7 +239,7 @@ async def update_project_rule(project_id: str, fact_id: str, body: TrackProjectR
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     retirement = state[RULE_VERSIONS][fact_id].get("retirement") or {}
-    return ProjectRuleLifecycleResponse(**state, successor_fact_id=retirement.get("successor_id"))
+    return ProjectRuleLifecycleResponse.from_state(state, successor_fact_id=retirement.get("successor_id"))
 
 
 class ProjectsConfigResponse(BaseModel):
