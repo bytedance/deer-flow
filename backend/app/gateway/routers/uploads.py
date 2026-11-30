@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.gateway.authz import require_permission, try_acquire_sandbox_for_request
 from app.gateway.deps import get_config
+from app.gateway.persistent_writes import run_drained_write
 from app.gateway.upload_ingestion import ThreadUploadIngestionService, UnsafeFilenameError, UnsafeUploadDestinationError
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import get_paths
@@ -40,6 +41,7 @@ from deerflow.uploads.manager import (
 )
 from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
 from deerflow.utils.file_io import run_file_io
+from deerflow.utils.file_lock import exclusive_file_lock
 from deerflow.utils.thread_id import ThreadId
 
 logger = logging.getLogger(__name__)
@@ -354,6 +356,11 @@ def _sync_upload_to_sandbox(sandbox, file_path: os.PathLike[str] | str, virtual_
     sandbox.update_file(virtual_path, Path(file_path).read_bytes())
 
 
+def _upload_copy_lock(uploads_dir: Path):
+    # Keep the stable sidecar out of upload listings and remote copies.
+    return exclusive_file_lock(uploads_dir.with_name(".upload-copy.lock"))
+
+
 def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
     result = list_files_in_dir(uploads_dir)
@@ -367,16 +374,18 @@ def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
 
 def _delete_uploaded_file_for_thread(thread_id: str, filename: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
-    result = delete_file_safe(uploads_dir, filename)
-    # A non-mounted sandbox holds its own copy; drop it so the agent cannot
-    # read an upload the user deleted. The Gateway copy is already gone, so a
-    # failure here is logged instead of turning the deletion into an error.
-    try:
-        sandbox_provider = get_sandbox_provider()
-        if not _uses_thread_data_mounts(sandbox_provider):
-            sandbox_provider.delete_thread_upload(thread_id, Path(filename).name, user_id=user_id)
-    except Exception:
-        logger.warning("Failed to delete the sandbox copy of an upload in thread %s", thread_id, exc_info=True)
+    if not uploads_dir.is_dir():
+        return delete_file_safe(uploads_dir, filename)
+    with _upload_copy_lock(uploads_dir):
+        result = delete_file_safe(uploads_dir, filename)
+        # A replacement can claim the name after unlink. Its remote sync waits
+        # until cleanup of the previous copy finishes.
+        try:
+            sandbox_provider = get_sandbox_provider()
+            if not _uses_thread_data_mounts(sandbox_provider):
+                sandbox_provider.delete_thread_upload(thread_id, Path(filename).name, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to delete the sandbox copy of an upload in thread %s", thread_id, exc_info=True)
     return result
 
 
@@ -529,7 +538,7 @@ async def list_uploaded_files(thread_id: ThreadId, request: Request) -> UploadLi
 async def delete_uploaded_file(thread_id: ThreadId, filename: str, request: Request) -> dict:
     """Delete a file from a thread's uploads directory."""
     try:
-        return await run_file_io(_delete_uploaded_file_for_thread, thread_id, filename, get_effective_user_id())
+        return await run_drained_write("Delete upload", _delete_uploaded_file_for_thread, (FileNotFoundError, PathTraversalError, ValueError), thread_id, filename, get_effective_user_id())
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
     except PathTraversalError:

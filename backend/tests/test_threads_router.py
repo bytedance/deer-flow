@@ -369,7 +369,7 @@ class _RecordingSandboxProvider:
 @pytest.fixture(autouse=True)
 def sandbox_provider(monkeypatch):
     provider = _RecordingSandboxProvider()
-    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
     return provider
 
 
@@ -541,11 +541,37 @@ def _delete_thread_route_setup(tmp_path):
     return paths, user_id, app
 
 
-def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider):
+def test_delete_thread_route_does_not_start_a_provider_without_retained_storage(tmp_path, monkeypatch):
+    paths, user_id, app = _delete_thread_route_setup(tmp_path)
+    start_provider = MagicMock(side_effect=FileNotFoundError("No sandbox config on disk"))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", start_provider)
+    with patch("app.gateway.routers.threads.get_paths", return_value=paths), TestClient(app) as client:
+        response = client.delete("/api/threads/thread-route")
+
+    assert response.status_code == 200, response.text
+    assert not paths.thread_dir("thread-route", user_id=user_id).exists()
+    start_provider.assert_not_called()
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_delete_thread_route_deletes_sandbox_files_before_local_data(tmp_path, sandbox_provider, monkeypatch, cold_start):
     paths, user_id, app = _delete_thread_route_setup(tmp_path)
     thread_dir = paths.thread_dir("thread-route", user_id=user_id)
     local_data_at_call: list[bool] = []
     sandbox_provider.on_call = lambda: local_data_at_call.append(thread_dir.exists())
+    if cold_start:
+        from deerflow.config.app_config import AppConfig, peek_current_app_config
+
+        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.community.opensandbox:OpenSandboxProvider", "thread_workspace": {"size": "2Gi"}}})
+        app.state.thread_workspace_config = config
+
+        def initialize_provider():
+            assert peek_current_app_config() is config
+            return sandbox_provider
+
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: None)
+        monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", initialize_provider)
 
     with patch("app.gateway.routers.threads.get_paths", return_value=paths):
         with TestClient(app) as client:

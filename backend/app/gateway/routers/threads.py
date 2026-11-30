@@ -700,13 +700,23 @@ class ThreadBranchResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _delete_sandbox_thread_storage(thread_id: str, *, user_id: str | None) -> None:
+def _delete_sandbox_thread_storage(thread_id: str, *, user_id: str | None, workspace_config: AppConfig | None) -> None:
     """Remove thread files the sandbox provider keeps outside the Gateway."""
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
     from deerflow.sandbox.exceptions import SandboxCapacityExceededError
-    from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+    from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider, get_sandbox_provider
 
     try:
-        get_sandbox_provider().delete_thread_storage(thread_id, user_id=user_id)
+        provider = get_initialized_sandbox_provider()
+        if provider is None:
+            if workspace_config is None:
+                return
+            push_current_app_config(workspace_config)
+            try:
+                provider = get_sandbox_provider()
+            finally:
+                pop_current_app_config()
+        provider.delete_thread_storage(thread_id, user_id=user_id)
     except SandboxCapacityExceededError as exc:
         raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
     except Exception as exc:
@@ -861,7 +871,7 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
     # First, so a failure leaves the thread intact and the deletion retryable.
-    await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id))
+    await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id, workspace_config=getattr(request.app.state, "thread_workspace_config", None)))
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:

@@ -1838,6 +1838,7 @@ them. OpenSandbox creates the claim when it is missing (`ReadWriteOnce`,
   this assumes one Gateway process serves a thread at a time.
 - **Deletion.** Deleting an upload removes the live sandbox's copy at once; a
   later sandbox drops uploads the Gateway no longer has when it starts.
+  A replacement that reuses the filename is synced after remote cleanup runs.
   Deleting a thread empties its claim first, in the live sandbox or in a
   short-lived one (which deletes a claim it had to create), and fails (the
   thread stays) when that is not possible.

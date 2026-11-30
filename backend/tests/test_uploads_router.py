@@ -2010,6 +2010,73 @@ def test_delete_uploaded_file_drops_the_sandbox_copy(tmp_path):
     assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "report.pdf")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Observes POSIX advisory lock acquisition")
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_preserves_a_concurrent_same_name_replacement(tmp_path, monkeypatch):
+    import fcntl
+
+    host = tmp_path / "host" / "uploads"
+    host.mkdir(parents=True)
+    (host / "report.txt").write_bytes(b"previous")
+    remote = tmp_path / "remote"
+    sandbox = _remote_upload_sandbox(remote)
+    remote_file = remote / "uploads" / "report.txt"
+    remote_file.write_bytes(b"previous")
+    delete_started = threading.Event()
+    replacement_sync_reached = threading.Event()
+    allow_remote_delete = threading.Event()
+    provider = MagicMock(uses_thread_data_mounts=False)
+    remote_operations = []
+
+    def drop_remote_copy(thread_id, filename, *, user_id):
+        delete_started.set()
+        assert allow_remote_delete.wait(5), "test did not release remote deletion"
+        (remote_file.parent / filename).unlink()
+        remote_operations.append("delete")
+
+    def sync_remote_copy(path, content):
+        remote_file.write_bytes(content)
+        remote_operations.append("sync")
+        replacement_sync_reached.set()
+
+    # A replacement either reaches the lock, or writes immediately if the
+    # lock is missing. Both outcomes let the test release the paused delete.
+    flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        if operation == fcntl.LOCK_EX and delete_started.is_set():
+            replacement_sync_reached.set()
+        return flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    provider.delete_thread_upload.side_effect = drop_remote_copy
+    sandbox.update_file.side_effect = sync_remote_copy
+    monkeypatch.setattr(uploads, "get_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "ensure_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: provider)
+    lease = SimpleNamespace(sandbox=sandbox, denied=False, release=AsyncMock())
+    monkeypatch.setattr(uploads, "try_acquire_sandbox_for_request", AsyncMock(return_value=lease))
+
+    delete = asyncio.create_task(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+    replacement = None
+    try:
+        assert await asyncio.to_thread(delete_started.wait, 5)
+        file = UploadFile(filename="report.txt", file=BytesIO(b"replacement"))
+        replacement = asyncio.create_task(call_unwrapped(uploads.upload_files, "thread-remote", request=MagicMock(), files=[file], config=SimpleNamespace()))
+        assert await asyncio.to_thread(replacement_sync_reached.wait, 5)
+    finally:
+        allow_remote_delete.set()
+        result = await delete
+        if replacement is not None:
+            uploaded = await replacement
+
+    assert result["success"]
+    assert [file.filename for file in uploaded.files] == ["report.txt"]
+    assert (host / "report.txt").read_bytes() == b"replacement"
+    assert remote_operations == ["delete", "sync"]
+    assert remote_file.read_bytes() == b"replacement"
+
+
 def test_delete_uploaded_file_leaves_mounted_sandboxes_alone(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

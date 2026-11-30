@@ -21,6 +21,13 @@ earlier holders of the claim before a create; the Gateway's uploads directory is
 authoritative for `uploads`. Test the create request through the real SDK and an
 offline HTTPX transport (`_FakeOpenSandboxServer`).
 
+## Deletion
+
+The Gateway orders upload deletion with remote sync so a replacement can
+reuse the filename safely. Delete retained workspace files before local thread
+data and raise on cleanup failure so the user can retry. Only a configured
+thread workspace can require provider startup for a cold deletion.
+
 ## Command deadlines
 
 - **Only a `CommandExecError` with `context deadline exceeded` and no numeric
