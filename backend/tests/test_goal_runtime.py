@@ -31,6 +31,16 @@ def test_parse_goal_evaluation_extracts_json_object_from_fenced_response():
     assert parsed["evidence_summary"] == "pytest passed"
 
 
+def test_parse_goal_evaluation_ignores_trailing_braces():
+    text = '{"satisfied": true, "reason": "done", "evidence_summary": "tests pass", "blocker": null}'
+    assert goal.parse_goal_evaluation_response(text + "\nNote: config {a: 1} was not checked.")["satisfied"] is True
+
+
+def test_parse_goal_evaluation_rejects_malformed_first_object():
+    with pytest.raises(ValueError, match="not valid JSON"):
+        goal.parse_goal_evaluation_response('{invalid} then {"satisfied": true}')
+
+
 def test_parse_goal_evaluation_strips_think_blocks():
     parsed = goal.parse_goal_evaluation_response('<think>maybe {"satisfied": false}</think>\n{"satisfied": false, "reason": "Missing verification."}')
 

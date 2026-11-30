@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
@@ -134,6 +135,19 @@ def strip_markdown_code_fence(text: str) -> str:
     if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].startswith("```"):
         return "".join(lines[1:-1]).strip()
     return stripped
+
+
+def extract_first_json_value(text: str, opener: str) -> object:
+    """Decode the first JSON value starting at ``opener``, ignoring trailing text.
+
+    The caller chooses the expected top-level delimiter. Malformed JSON at the
+    first matching delimiter is an error, not a reason to accept a later value.
+    """
+    start = text.find(opener)
+    if start < 0:
+        raise ValueError(f"Response did not contain {opener!r}.")
+    value, _ = json.JSONDecoder().raw_decode(text, start)
+    return value
 
 
 def extract_response_text(content: object) -> str:

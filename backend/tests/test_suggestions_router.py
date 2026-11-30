@@ -44,6 +44,15 @@ def test_parse_json_string_list_rejects_non_list():
     assert suggestions._parse_json_string_list(text) is None
 
 
+def test_parse_json_string_list_ignores_trailing_brackets():
+    assert suggestions._parse_json_string_list('["What is X?"]\nThese follow up on sources [1].') == ["What is X?"]
+    assert suggestions._parse_json_string_list('```json\n["What is X?"]\n```\nBased on [the docs].') == ["What is X?"]
+
+
+def test_parse_json_string_list_rejects_malformed_first_list():
+    assert suggestions._parse_json_string_list('[invalid] followed by ["valid"]') is None
+
+
 def test_strip_think_blocks_removes_complete_block():
     text = "<think>\nreasoning here\n</think>\nanswer"
     assert suggestions._strip_think_blocks_outside_json_strings(text) == "answer"

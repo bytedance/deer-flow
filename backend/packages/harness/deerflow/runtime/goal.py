@@ -169,13 +169,11 @@ def build_goal_outcome(goal: GoalState, evaluation: GoalEvaluation, *, reply_mes
 def parse_goal_evaluation_response(text: str, *, require_assumption_attribution: bool = False) -> GoalEvaluation:
     """Parse the evaluator's JSON object response."""
     candidate = _strip_markdown_code_fence(_strip_think_blocks_outside_json_strings(text))
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    if "{" not in candidate:
         raise ValueError("Goal evaluator response did not contain a JSON object.")
     try:
-        payload = json.loads(candidate[start : end + 1])
-    except Exception as exc:
+        payload = llm_text.extract_first_json_value(candidate, "{")
+    except ValueError as exc:
         raise ValueError("Goal evaluator response was not valid JSON.") from exc
     if not isinstance(payload, dict):
         raise ValueError("Goal evaluator JSON must be an object.")

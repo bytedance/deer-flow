@@ -303,6 +303,19 @@ async def test_synthesize_malformed_output_raises_synthesis_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_synthesize_ignores_trailing_braces(monkeypatch):
+    _mock_llm(monkeypatch, _verdict("Finish the report.") + "\nKeep the {version} placeholder.")
+    assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
+
+
+@pytest.mark.asyncio
+async def test_synthesize_rejects_malformed_first_object(monkeypatch):
+    _mock_llm(monkeypatch, "{invalid} then " + _verdict("Finish the report."))
+    with pytest.raises(GoalSynthesisError, match="not valid JSON"):
+        await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG)
+
+
+@pytest.mark.asyncio
 async def test_synthesize_code_fenced_json_is_accepted(monkeypatch):
     _mock_llm(monkeypatch, "```json\n" + _verdict("Finish the report.") + "\n```")
     assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
