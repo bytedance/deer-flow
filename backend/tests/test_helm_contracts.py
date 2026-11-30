@@ -76,6 +76,20 @@ def _secret_ref(container: dict, env_name: str) -> dict:
     return _env(container)[env_name]["valueFrom"]["secretKeyRef"]
 
 
+def test_ingress_uses_the_named_nginx_service_port() -> None:
+    documents = _render_chart("ingress.enabled=true", "nginx.service.port=8080")
+    ingress = next(document for document in documents if document.get("kind") == "Ingress")
+    nginx_service = next(
+        document
+        for document in documents
+        if document.get("kind") == "Service" and document["metadata"]["name"] == "nginx"
+    )
+
+    assert nginx_service["spec"]["ports"][0]["port"] == 8080
+    backend_port = ingress["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["port"]
+    assert backend_port == {"name": "http"}
+
+
 # --- test_helm_credentials_key ---
 
 _FERNET_KEY = re.compile(r"[A-Za-z0-9_-]{43}=")
