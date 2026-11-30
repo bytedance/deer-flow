@@ -30,14 +30,19 @@ _NON_MODEL_VERSION = re.compile(
 # "the Monte Carlo model", "the Gaussian mixture model". Without this the
 # definite form interrupts the task, and once a model is picked the method
 # wording is dropped from the submitted text.
-_METHOD_TERMS = re.compile(
+#
+# These only apply to the noun phrase that names the model, never to a
+# qualifier after it: "the Claude Sonnet model from our Monte Carlo benchmark"
+# still asks for Claude Sonnet.
+_METHOD_TERMS_LATIN = re.compile(
     r"\b(?:monte\s+carlo|bayesian|arima|sarima|markov|kalman|gaussian|newtonian|"
     r"eulerian|fourier|lagrangian|regression|random\s+forest|gradient\s+boosting|"
     r"neural\s+network|hidden\s+markov|finite\s+element|mixed\s+effects|"
-    r"linear\s+programming|simulation)\b"
-    r"|贝叶斯|马尔可夫|卡尔曼|高斯|蒙特卡洛|蒙特卡罗|回归模型|傅里叶",
+    r"linear\s+programming|simulation)\b",
     re.IGNORECASE,
 )
+# The Chinese capture already stops at the noun, so these stay whole-query.
+_METHOD_TERMS_CJK = re.compile(r"贝叶斯|马尔可夫|卡尔曼|高斯|蒙特卡洛|蒙特卡罗|回归模型|傅里叶")
 
 _PATTERNS = (
     ("conversation", r"^(?:请)?(?:以后|今后|接下来)(?:这个对话|这段对话|这里)?(?:都|一直|默认)?(?:用|使用|改用|换成)\s*(.+?)(?:模型)?(?:[，。：:]|$)"),
@@ -77,6 +82,23 @@ def _matches(query: str, model: Any) -> bool:
     return False
 
 
+def _model_phrase(query: str) -> str:
+    """The words that name the model, not the qualifiers around it.
+
+    "the Claude Sonnet model from our Monte Carlo benchmark" names Claude
+    Sonnet; the benchmark is a qualifier and must not decide the outcome.
+    """
+    match = re.search(r"\bmodels?\b|模型", query, re.IGNORECASE)
+    if match is None:
+        return query
+    head = query[: match.end()]
+    if match.group(0) == "模型":
+        # Chinese has no word boundaries, so the qualifier is bounded by
+        # characters instead of tokens.
+        return head[-8:]
+    return " ".join(head.split()[-4:])
+
+
 def _names_a_model(query: str, scope: ModelScope | None) -> bool:
     """A model noun names a choice only when the request says so.
 
@@ -86,15 +108,17 @@ def _names_a_model(query: str, scope: ModelScope | None) -> bool:
     reads "a Bayesian model", "an ARIMA model" and "a Monte Carlo model" as
     task text, and the indefinite article marks them as common nouns. A
     definite method phrase is task text too ("the Monte Carlo model"), which no
-    article or grammar reveals, so those terms are listed. A single capitalised
-    word stays text unless the request is scoped to this turn or the
-    conversation ("for this turn", "这次用", "以后"); no grammar separates
-    "the Bayesian model" from "the Claude model", so the scoped form is where a
-    bare name counts.
+    article or grammar reveals, so those terms are listed — but only as far as
+    the noun that names the model, since a method word can sit in a qualifier
+    after a real name ("the Claude Sonnet model from our Monte Carlo
+    benchmark"). A single capitalised word stays text unless the request is
+    scoped to this turn or the conversation ("for this turn", "这次用", "以后");
+    no grammar separates "the Bayesian model" from "the Claude model", so the
+    scoped form is where a bare name counts.
     """
     if not re.search(r"\bmodels?\b|模型", query, re.IGNORECASE):
         return False
-    if _METHOD_TERMS.search(query):
+    if _METHOD_TERMS_LATIN.search(_model_phrase(query)) or _METHOD_TERMS_CJK.search(query):
         return False
     if re.search(r"[A-Za-z][A-Za-z0-9._\-]*\d", query):
         return True

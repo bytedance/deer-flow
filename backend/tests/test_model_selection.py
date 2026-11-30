@@ -132,6 +132,9 @@ def test_versioned_tool_reference_in_a_task_stays_task_text(text):
     [
         "Use the Claude Sonnet model for this turn: summarize this report",
         "Use Claude Sonnet model for this turn: summarize this report",
+        "Use the Claude Sonnet model from our Monte Carlo benchmark for this turn: summarize the report",
+        "Use the GPT-4 model with a linear regression to analyze these sales figures",
+        "Use the Gemini Flash model alongside a Bayesian prior for this turn: summarize the report",
         "Use the Claude Sonnet model to summarize this report",
         "Use the Gemini Flash model to summarize this report",
         "用 GPT-4 模型总结这段内容",
