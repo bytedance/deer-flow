@@ -61,8 +61,8 @@ BOM; reads accept it, while writes remain BOM-free UTF-8.
 
 DeerMem extracts with the default host model — the first entry in `models` —
 unless `memory.backend_config.model` supplies its own client. That key takes a
-provider mapping with its own `model` field, not a catalog name; a scalar such
-as `model: deepseek-chat` fails validation:
+provider mapping with its own `model` field, not a catalog name; setting it to a
+scalar value such as `deepseek-chat` fails validation:
 
 ```yaml
 memory:
