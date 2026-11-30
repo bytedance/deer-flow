@@ -423,8 +423,10 @@ class FTS5Retrieval:
         failure raises instead of returning an empty result.
 
         Raises:
-            sqlite3.OperationalError: the index is unavailable (locked, corrupt,
-                or schema drift).
+            sqlite3.DatabaseError: the index is unavailable (locked, corrupt,
+                or schema drift); a locked or drifted index raises the
+                ``sqlite3.OperationalError`` subtype, corruption raises the
+                broader base class.
         """
         import time
 
@@ -515,8 +517,10 @@ class FTS5Retrieval:
         """Execute FTS5 query. Return None on syntax error; other SQLite errors propagate.
 
         Raises:
-            sqlite3.OperationalError: the derived index cannot answer -- locked,
-                unreadable, or its schema no longer matches this code. Only the
+            sqlite3.DatabaseError: the derived index cannot answer -- locked,
+                unreadable, or its schema no longer matches this code. Locked
+                or drifted indexes raise the ``sqlite3.OperationalError``
+                subtype; corruption raises the broader base class. Only the
                 caller decides whether to log and fall back to canonical facts.
         """
         if not fts5_query:
@@ -770,9 +774,12 @@ class FTS5RetrievalAdapter:
         Returns ``[]`` only for a genuine miss or an empty/invalid request.
 
         Raises:
-            sqlite3.OperationalError: the index cannot answer (locked, corrupt,
-                or schema drift). Callers must not present that as "no memory";
-                DeerMem logs it and falls back to canonical Markdown facts.
+            sqlite3.DatabaseError: the index cannot answer (locked, corrupt,
+                or schema drift); a locked or drifted index raises the
+                ``sqlite3.OperationalError`` subtype, corruption raises the
+                broader base class. Callers must not present that as
+                "no memory"; DeerMem logs it and falls back to canonical
+                Markdown facts.
         """
         if not query.strip() or top_k <= 0:
             return []

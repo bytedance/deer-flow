@@ -565,14 +565,28 @@ def test_index_columns_match_the_schema_used_to_classify_drift(tmp_path: Path) -
 
 
 def test_search_propagates_a_corrupt_index(tmp_path: Path) -> None:
-    engine = FTS5Retrieval(tmp_path / "facts.sqlite3")
-    original_connection = engine._conn
-    engine._conn = _FailingConnection(sqlite3.DatabaseError("database disk image is malformed"))  # type: ignore[assignment]
+    """A corrupt index raises the broader ``DatabaseError``, not its subtype.
+
+    ``file is not a database`` (SQLITE_NOTADB) is a ``DatabaseError`` but not
+    an ``OperationalError``, so a consumer catching only the documented
+    subtype would miss corruption and stop before the canonical-memory
+    fallback. The regression damages the real index file and lets the
+    production SELECT surface SQLite's own diagnostic: the engine is closed
+    first so the WAL sidecar is checkpointed away, and the fresh connection
+    is lazy, reading the corrupted header only when the search executes.
+    """
+    db_path = tmp_path / "facts.sqlite3"
+    engine = FTS5Retrieval(db_path)
+    engine.close()
     try:
-        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        db_path.write_bytes(b"this file is not a sqlite database\n" * 64)
+        engine._conn = sqlite3.connect(db_path)  # type: ignore[assignment]
+
+        with pytest.raises(sqlite3.DatabaseError, match="file is not a database") as excinfo:
             engine.search("alpha", scope_user='"alice"', scope_agent='"agent-a"')
+
+        assert not isinstance(excinfo.value, sqlite3.OperationalError)
     finally:
-        engine._conn = original_connection
         engine.close()
 
 

@@ -84,8 +84,10 @@ class RetrievalPort(Protocol):
 
     Contract for ``search``: return ``[]`` only when the query genuinely has no
     matches. When the derived index cannot answer -- locked, corrupt, or its
-    schema drifted from this adapter -- raise ``sqlite3.OperationalError`` so
+    schema drifted from this adapter -- raise ``sqlite3.DatabaseError`` so
     the caller can log the outage and fall back to canonical Markdown facts.
+    Locked or drifted indexes raise the ``sqlite3.OperationalError`` subtype;
+    a corrupt file ("file is not a database") raises the broader base class.
     An index failure must never be reported as "no matching memory".
     """
 
@@ -94,7 +96,7 @@ class RetrievalPort(Protocol):
     def remove(self, fact_id: str, *, scope: dict[str, str | None]) -> None: ...
 
     def search(self, query: str, *, scopes: list[dict[str, str | None]], top_k: int, mode: str, filters: dict[str, Any] | None) -> list[dict[str, Any]]:
-        """Return matches, or raise ``sqlite3.OperationalError`` if the index is unavailable."""
+        """Return matches, or raise ``sqlite3.DatabaseError`` if the index is unavailable."""
         ...
 
     def clear(self, *, scopes: list[dict[str, str | None]] | None = None) -> None: ...
