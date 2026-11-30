@@ -279,7 +279,7 @@ async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
 
     try:
         with anyio.fail_after(2):
-            assert await wait_for_run_completion(DeletedStreamBridge(), record, _ConnectedRequest(), manager)
+            assert await wait_for_run_completion(DeletedStreamBridge(), record, _ConnectedRequest(), manager, apply_on_disconnect=False)
     finally:
         await manager.shutdown()
 
@@ -317,7 +317,7 @@ async def test_wait_survives_cleanup_with_real_bridge(cleanup_bridge, store_only
             await bridge.publish(run_id, "messages", {"index": index})
         await bridge.publish_end(run_id)
         with anyio.fail_after(2):
-            assert await wait_for_run_completion(_AfterFirstEntryBridge(bridge, cleanup_after_first_message), record, _ConnectedRequest(), manager)
+            assert await wait_for_run_completion(_AfterFirstEntryBridge(bridge, cleanup_after_first_message), record, _ConnectedRequest(), manager, apply_on_disconnect=False)
         assert cleanups == [run_id]
     finally:
         await bridge.cleanup(run_id)
@@ -369,6 +369,7 @@ async def test_wait_terminalizes_retained_stream_after_producer_lease_expires():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.expired_producer_cleanup_calls == ["expired-producer"]
     finally:
@@ -505,6 +506,7 @@ async def test_wait_drains_tail_published_after_expired_heartbeat():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.tail_consumed.is_set()
     finally:
@@ -581,6 +583,7 @@ async def test_wait_rechecks_missing_stream_after_expiry_and_drains_new_tail():
                 record,
                 _ConnectedRequest(),
                 manager,
+                apply_on_disconnect=False,
             )
         assert bridge.exists_calls == 2
         assert bridge.tail_consumed.is_set()
@@ -666,7 +669,7 @@ async def test_empty_gap_does_not_complete_running_or_retained_run(terminal_with
             await allow_end.wait()
             yield END_SENTINEL
 
-    task = asyncio.create_task(wait_for_run_completion(GapThenEndBridge(), record, _ConnectedRequest(), manager))
+    task = asyncio.create_task(wait_for_run_completion(GapThenEndBridge(), record, _ConnectedRequest(), manager, apply_on_disconnect=False))
     try:
         with anyio.fail_after(2):
             await resumed.wait()

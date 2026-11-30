@@ -18,7 +18,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -2479,6 +2479,26 @@ def _admit_scheduler_metadata(value: object, *, trusted: bool) -> dict[str, Any]
     return result
 
 
+@dataclass(frozen=True)
+class RunStart:
+    """What ``start_run_reporting_reuse`` did for one request.
+
+    ``created`` is True only when this request admitted the run and attached
+    its worker. ``reused`` is True when it matched an earlier admission under
+    the same idempotency key. ``RunRecord.idempotency_reused`` cannot say
+    either for a request: any later retry sets it on the shared cached record
+    and it is never cleared.
+
+    A managed coordination worker's run is admitted by the task driver, so a
+    request on that thread is never the creator. Its ``reused`` still comes
+    from the record, as the wait route's response shape did before.
+    """
+
+    record: RunRecord
+    created: bool
+    reused: bool
+
+
 async def start_run(
     body: RunCreateRequest,
     thread_id: str,
@@ -2492,6 +2512,39 @@ async def start_run(
     input_message_idempotency_key: str | None = None,
 ) -> RunRecord:
     """Create a RunRecord and launch the background agent task.
+
+    See ``start_run_reporting_reuse``; this returns only the record.
+    """
+    started = await start_run_reporting_reuse(
+        body,
+        thread_id,
+        request,
+        idempotency_key=idempotency_key,
+        require_existing_thread=require_existing_thread,
+        evidence_origin=evidence_origin,
+        scheduled_task_runtime=scheduled_task_runtime,
+        agent_factory_override=agent_factory_override,
+        input_message_idempotency_key=input_message_idempotency_key,
+    )
+    return started.record
+
+
+async def start_run_reporting_reuse(
+    body: RunCreateRequest,
+    thread_id: str,
+    request: Request,
+    *,
+    idempotency_key: str | None = None,
+    require_existing_thread: bool = False,
+    evidence_origin: str | None = None,
+    scheduled_task_runtime: Mapping[str, Any] | None = None,
+    agent_factory_override: Callable | None = None,
+    input_message_idempotency_key: str | None = None,
+) -> RunStart:
+    """Create a RunRecord and launch the background agent task.
+
+    Routes that apply a creator-only policy such as ``on_disconnect`` read
+    ``RunStart.created`` instead of the shared record.
 
     Parameters
     ----------
@@ -2613,7 +2666,8 @@ async def start_run(
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            return await direct_worker_run(request, task_id, body, idempotency_key)
+            record = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -3211,6 +3265,10 @@ async def start_run(
 
                 record = await admit_run()
 
+                # Reading the shared flag here is safe only because
+                # goal_thread_lock keeps a same-worker retry on this thread out
+                # of admission until this check is done; a peer retry gets its
+                # own store-only handle. Callers use RunStart, not the flag.
                 if record.idempotency_reused:
                     stored = record.kwargs or {}
                     stored_input = stored.get("input")
@@ -3248,9 +3306,9 @@ async def start_run(
                         record = await admit_run()
                         if record.idempotency_reused:
                             # A concurrent identical retry won the replacement.
-                            return record
+                            return RunStart(record, created=False, reused=True)
                     else:
-                        return record
+                        return RunStart(record, created=False, reused=True)
                 worker = run_after_metadata(record)
                 answered_approval = None
                 try:
@@ -3326,7 +3384,7 @@ async def start_run(
         # title from the checkpoint and calls thread_store.update_display_name
         # after the run completes.
 
-        return record
+        return RunStart(record, created=True, reused=False)
     finally:
         try:
             if producer_lease_started and not producer_lease_handed_off and admission_run_id is not None:
@@ -3785,14 +3843,19 @@ async def wait_for_run_completion(
     record: RunRecord,
     request: Request,
     run_mgr: RunManager,
+    *,
+    apply_on_disconnect: bool,
 ) -> bool:
     """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
 
-    Creator-side only, unlike ``sse_consumer``'s observer joins: every caller
-    must be the endpoint that created the run or a path reached only after an
-    explicit, permission-gated cancel. This helper intentionally keeps
-    applying the record's ``on_disconnect`` policy on disconnect — do not
-    wire it to observer surfaces.
+    *apply_on_disconnect* is the caller's statement that this request created
+    the run (``RunStart.created``). Only then does a disconnect apply the
+    record's ``on_disconnect`` policy. A same-key retry, a request on a
+    managed worker thread, and the cancel-then-wait paths, which have already
+    requested cancellation, pass False. The value must come from the request,
+    not from ``record.idempotency_reused``: a same-worker retry receives the
+    creator's own cached record, and its flag stays set once any retry has
+    matched.
 
     The non-streaming ``/wait`` endpoints used to ``await record.task``
     directly with no disconnect handling.  When the client (or an
@@ -3808,11 +3871,10 @@ async def wait_for_run_completion(
       ``True`` and apply no disconnect policy.
     - ``http.disconnect`` arrives first, or the request task is cancelled:
       return ``False`` (or re-raise the cancellation). The run is cancelled
-      once when ``record.on_disconnect`` is ``cancel``, it is still pending
-      or running, and this worker owns it. ``continue`` leaves it running.
-      A ``store_only`` handle is never cancelled here, matching
-      ``sse_consumer``: it observes another request's run, and the
-      cancel-then-wait callers have already requested cancellation.
+      once when *apply_on_disconnect* is set, ``record.on_disconnect`` is
+      ``cancel``, the run is still pending or running, and this worker owns
+      it. ``continue`` leaves it running. A ``store_only`` handle is never
+      cancelled here, matching ``sse_consumer``.
 
     Both helper tasks are stopped before this function returns.
 
@@ -3858,6 +3920,6 @@ async def wait_for_run_completion(
         try:
             await _stop_helper_tasks(consumer, watcher)
         finally:
-            if disconnect_observed and not completed and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
+            if disconnect_observed and apply_on_disconnect and not completed and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
                 if record.on_disconnect == DisconnectMode.cancel:
                     await await_drained(run_mgr.cancel(record.run_id))

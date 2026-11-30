@@ -30,6 +30,7 @@ import pytest
 from _router_auth_helpers import call_unwrapped
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
+from support.run_start import reporting_reuse
 
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, CancelOutcome, RunManager, RunRecord, RunStatus
 from deerflow.runtime.runs.schemas import DisconnectMode
@@ -206,7 +207,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(finish_soon())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
             assert completed is True
@@ -234,7 +235,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(overrun_then_finish())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -264,7 +265,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(publish_until_cancel())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -297,7 +298,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(publish_then_end())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -324,7 +325,7 @@ class TestWaitForRunCompletion:
             recorder = _CancelRecorder()
 
             try:
-                await wait_for_run_completion(_FailingBridge(), record, _FakeRequest(), recorder)
+                await wait_for_run_completion(_FailingBridge(), record, _FakeRequest(), recorder, apply_on_disconnect=True)
             except RuntimeError as exc:
                 assert str(exc) == "stream bridge unavailable"
             else:
@@ -348,7 +349,7 @@ class TestWaitForRunCompletion:
             )
             bridge = _BlockingBridge()
             recorder = _CancelRecorder()
-            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), recorder))
+            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), recorder, apply_on_disconnect=True))
             await bridge.subscribed.wait()
 
             wait_task.cancel()
@@ -380,7 +381,7 @@ class TestWaitForRunCompletion:
 
             with anyio.CancelScope() as scope:
                 scope.cancel()
-                await wait_for_run_completion(bridge, record, _FakeRequest(), recorder)
+                await wait_for_run_completion(bridge, record, _FakeRequest(), recorder, apply_on_disconnect=True)
 
             assert recorder.cancelled == ["run-request-cancelled"]
 
@@ -401,7 +402,7 @@ class TestWaitForRunCompletion:
             recorder = _CancelRecorder()
 
             try:
-                await wait_for_run_completion(_ExhaustedBridge(), record, _FakeRequest(), recorder)
+                await wait_for_run_completion(_ExhaustedBridge(), record, _FakeRequest(), recorder, apply_on_disconnect=True)
             except RuntimeError as exc:
                 assert str(exc) == "stream bridge subscription ended before a terminal event"
             else:
@@ -429,7 +430,7 @@ class TestWaitForRunCompletion:
             request = _FakeRequest(disconnect_on=end_delivered)
 
             completed = await asyncio.wait_for(
-                wait_for_run_completion(_DisconnectWhenEndDelivered(bridge, end_delivered), record, request, mgr),
+                wait_for_run_completion(_DisconnectWhenEndDelivered(bridge, end_delivered), record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -480,7 +481,7 @@ class TestWaitForRunCompletion:
 
             finisher = asyncio.create_task(finish_soon())
             started = asyncio.get_running_loop().time()
-            completed = await wait_for_run_completion(bridge, record, request, mgr)
+            completed = await wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True)
             await finisher
 
             assert completed is True
@@ -520,7 +521,7 @@ class TestWaitForRunCompletion:
 
             finisher = asyncio.create_task(finish_soon())
             started = asyncio.get_running_loop().time()
-            completed = await wait_for_run_completion(bridge, record, _ReblockingRequest(), mgr)
+            completed = await wait_for_run_completion(bridge, record, _ReblockingRequest(), mgr, apply_on_disconnect=True)
             await finisher
 
             assert completed is True
@@ -545,7 +546,7 @@ class TestWaitForRunCompletion:
             )
             request = _FakeRequest()
 
-            completed = await wait_for_run_completion(bridge, record, request, mgr)
+            completed = await wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=False)
 
             assert completed is True
             assert bridge.subscribed is False
@@ -638,7 +639,7 @@ class TestWaitForRunCompletion:
             await bridge.publish(record.run_id, "values", {"step": 1})
             await store.update_status(record.run_id, "error", error="lease expired")
 
-            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), mgr))
+            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False))
             await asyncio.sleep(0.05)
             assert wait_task.done() is False
 
@@ -713,7 +714,7 @@ class TestWaitForRunCompletion:
             )
 
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, _FakeRequest(), mgr),
+                wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False),
                 timeout=1.0,
             )
 
@@ -759,7 +760,7 @@ class TestWaitForRunCompletion:
 
             bridge = _FastHeartbeatBridge()
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, _FakeRequest(), mgr),
+                wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False),
                 timeout=1.0,
             )
 
@@ -840,7 +841,7 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
 
         async def consume():
             if consumer_kind == "wait":
-                return await wait_for_run_completion(bridge, record, _FakeRequest(), manager)
+                return await wait_for_run_completion(bridge, record, _FakeRequest(), manager, apply_on_disconnect=False)
             return [frame async for frame in sse_consumer(bridge, record, _FakeRequest(), manager)]
 
         consumer_task = asyncio.create_task(consume())
@@ -864,79 +865,104 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
         await close_engine()
 
 
-@pytest.mark.parametrize("route_name", ["stateless_wait", "thread_wait", "cancel_wait", "cancel_stream_wait"])
-def test_wait_routes_propagate_bridge_failures(route_name: str) -> None:
-    """Every wait caller must preserve infrastructure failures as errors."""
+async def _call_wait_route(route_name: str, wait_for_run_completion: AsyncMock, *, reused: bool = False) -> None:
+    """Call one ``wait_for_run_completion`` caller with *wait_for_run_completion* in its place."""
     from app.gateway.routers import runs, thread_runs
 
-    error = RuntimeError("stream bridge unavailable")
     request = SimpleNamespace()
     body = thread_runs.RunCreateRequest(config={"configurable": {"thread_id": THREAD_ID}})
     record = SimpleNamespace(
-        run_id="run-route-bridge-failure",
+        run_id="run-route-wait",
         thread_id=THREAD_ID,
         task=object(),
         store_only=False,
         status=RunStatus.running,
         error=None,
-        idempotency_reused=False,
+        idempotency_reused=reused,
     )
     bridge = SimpleNamespace(supports_cross_process=True)
     manager = SimpleNamespace(
         get=AsyncMock(return_value=record),
         cancel=AsyncMock(return_value=CancelOutcome.requested),
     )
+    start = reporting_reuse(AsyncMock(return_value=record))
 
-    async def run() -> None:
-        if route_name == "stateless_wait":
-            with (
-                patch.object(runs, "get_stream_bridge", return_value=bridge),
-                patch.object(runs, "get_run_manager", return_value=manager),
-                patch.object(runs, "start_run", AsyncMock(return_value=record)),
-                patch.object(runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
-            ):
-                await call_unwrapped(runs.stateless_wait, body, request)
-            return
-
-        if route_name == "thread_wait":
-            with (
-                patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
-                patch.object(thread_runs, "get_run_manager", return_value=manager),
-                patch.object(thread_runs, "start_run", AsyncMock(return_value=record)),
-                patch.object(thread_runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
-            ):
-                await call_unwrapped(thread_runs.wait_run, THREAD_ID, body, request)
-            return
-
-        record.task = None
-        record.store_only = True
+    if route_name == "stateless_wait":
         with (
-            patch.object(thread_runs, "_require_run_visible_to_scope", AsyncMock()),
+            patch.object(runs, "get_stream_bridge", return_value=bridge),
+            patch.object(runs, "get_run_manager", return_value=manager),
+            patch.object(runs, "start_run_reporting_reuse", start),
+            patch.object(runs, "wait_for_run_completion", wait_for_run_completion),
+        ):
+            await call_unwrapped(runs.stateless_wait, body, request)
+        return
+
+    if route_name == "thread_wait":
+        with (
             patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
             patch.object(thread_runs, "get_run_manager", return_value=manager),
-            patch.object(thread_runs, "require_cancel_permission_when_action"),
-            patch.object(thread_runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
+            patch.object(thread_runs, "start_run_reporting_reuse", start),
+            patch.object(thread_runs, "wait_for_run_completion", wait_for_run_completion),
         ):
-            if route_name == "cancel_wait":
-                await call_unwrapped(
-                    thread_runs.cancel_run,
-                    THREAD_ID,
-                    record.run_id,
-                    request,
-                    wait=True,
-                    action="interrupt",
-                )
-            else:
-                await thread_runs._stream_existing_run(
-                    THREAD_ID,
-                    record.run_id,
-                    request,
-                    action="interrupt",
-                    wait=1,
-                )
+            await call_unwrapped(thread_runs.wait_run, THREAD_ID, body, request)
+        return
+
+    record.task = None
+    record.store_only = True
+    with (
+        patch.object(thread_runs, "_require_run_visible_to_scope", AsyncMock()),
+        patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
+        patch.object(thread_runs, "get_run_manager", return_value=manager),
+        patch.object(thread_runs, "require_cancel_permission_when_action"),
+        patch.object(thread_runs, "wait_for_run_completion", wait_for_run_completion),
+    ):
+        if route_name == "cancel_wait":
+            await call_unwrapped(
+                thread_runs.cancel_run,
+                THREAD_ID,
+                record.run_id,
+                request,
+                wait=True,
+                action="interrupt",
+            )
+        else:
+            await thread_runs._stream_existing_run(
+                THREAD_ID,
+                record.run_id,
+                request,
+                action="interrupt",
+                wait=1,
+            )
+
+
+@pytest.mark.parametrize("route_name", ["stateless_wait", "thread_wait", "cancel_wait", "cancel_stream_wait"])
+def test_wait_routes_propagate_bridge_failures(route_name: str) -> None:
+    """Every wait caller must preserve infrastructure failures as errors."""
+    failing = AsyncMock(side_effect=RuntimeError("stream bridge unavailable"))
 
     with pytest.raises(RuntimeError, match="stream bridge unavailable"):
-        asyncio.run(run())
+        asyncio.run(_call_wait_route(route_name, failing))
+    failing.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("route_name", "reused", "creator"),
+    [
+        ("stateless_wait", False, True),
+        ("thread_wait", False, True),
+        ("thread_wait", True, False),
+        ("cancel_wait", False, False),
+        ("cancel_stream_wait", False, False),
+    ],
+)
+def test_wait_routes_apply_on_disconnect_only_for_the_creating_request(route_name: str, reused: bool, creator: bool) -> None:
+    """Each caller states whether this request created the run; only the creator may cancel on disconnect."""
+    disconnected = AsyncMock(return_value=False)
+
+    asyncio.run(_call_wait_route(route_name, disconnected, reused=reused))
+
+    disconnected.assert_awaited_once()
+    assert disconnected.await_args.kwargs == {"apply_on_disconnect": creator}
 
 
 _DELAYS = st.one_of(st.none(), st.sampled_from([0.0, 0.001, 0.005, 0.01, 0.02]))
@@ -949,9 +975,10 @@ _DELAYS = st.one_of(st.none(), st.sampled_from([0.0, 0.001, 0.005, 0.01, 0.02]))
     on_disconnect=st.sampled_from([DisconnectMode.cancel, DisconnectMode.continue_]),
     store_only=st.booleans(),
     status=st.sampled_from([RunStatus.pending, RunStatus.running]),
+    created=st.booleans(),
 )
-def test_wait_race_between_end_and_disconnect_keeps_policy_invariants(end_delay, disconnect_delay, on_disconnect, store_only, status) -> None:
-    """Whichever of END and disconnect wins, the policy runs at most once and only for disconnect."""
+def test_wait_race_between_end_and_disconnect_keeps_policy_invariants(end_delay, disconnect_delay, on_disconnect, store_only, status, created) -> None:
+    """Whichever of END and disconnect wins, the policy runs at most once, only for disconnect, and only for the creating request."""
     from app.gateway.services import wait_for_run_completion
 
     assume(end_delay is not None or disconnect_delay is not None)
@@ -985,7 +1012,7 @@ def test_wait_race_between_end_and_disconnect_keeps_policy_invariants(end_delay,
         publisher = asyncio.create_task(finish()) if end_delay is not None else None
         request = _FakeRequest(disconnected=disconnect_delay is not None, disconnect_delay=disconnect_delay or 0.0)
 
-        completed = await asyncio.wait_for(wait_for_run_completion(bridge, record, request, _Recorder()), timeout=2.0)
+        completed = await asyncio.wait_for(wait_for_run_completion(bridge, record, request, _Recorder(), apply_on_disconnect=created), timeout=2.0)
         status_at_return = record.status
 
         if publisher is not None:
@@ -999,9 +1026,9 @@ def test_wait_race_between_end_and_disconnect_keeps_policy_invariants(end_delay,
         if completed:
             assert end_delay is not None and cancels == []
         if cancels:
-            assert on_disconnect == DisconnectMode.cancel and not store_only
+            assert created and on_disconnect == DisconnectMode.cancel and not store_only
             assert cancels[0] in (RunStatus.pending, RunStatus.running)
-        if not completed and on_disconnect == DisconnectMode.cancel and not store_only and status_at_return in (RunStatus.pending, RunStatus.running):
+        if not completed and created and on_disconnect == DisconnectMode.cancel and not store_only and status_at_return in (RunStatus.pending, RunStatus.running):
             assert cancels == [status]
         await bridge.close()
 

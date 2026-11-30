@@ -363,7 +363,7 @@ async def test_gateway_wait_finishes_from_terminal_state_after_retirement(store_
     request = SimpleNamespace(headers={}, receive=connected_receive)
     await bridge.publish(record.run_id, "messages", "last update")
     try:
-        assert await asyncio.wait_for(wait_for_run_completion(RetireAfterFirstDelivery(), record, request, manager), 0.5)
+        assert await asyncio.wait_for(wait_for_run_completion(RetireAfterFirstDelivery(), record, request, manager, apply_on_disconnect=False), 0.5)
     finally:
         await bridge.close()
         await manager.shutdown()

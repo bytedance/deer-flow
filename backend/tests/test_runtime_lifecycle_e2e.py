@@ -12,10 +12,11 @@ import asyncio
 import inspect
 import json
 import queue
+import socket
 import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1182,23 +1183,119 @@ def _post_until_client_gives_up(client, path: str, body: dict[str, Any], csrf_to
         client.post(path, json=body, headers={"X-CSRF-Token": csrf_token}, timeout=httpx.Timeout(10.0, read=1.0))
 
 
+# Bounds a regression that would otherwise hang; no assertion depends on speed.
+_LIVE_DEADLINE = 30.0
+
+
 @contextmanager
-def _recorded_wait_outcomes():
-    """Record what each ``/wait`` handler's completion wait returned."""
+def _abandoned_post(client: httpx.Client, path: str, body: dict[str, Any], headers: dict[str, str]):
+    """Send a POST on its own socket and close it unanswered when the block exits.
+
+    The block receives a callable that closes the socket earlier. Unlike a
+    read timeout, the caller decides when the client gives up.
+    """
+    payload = json.dumps(body).encode()
+    cookies = "; ".join(f"{name}={value}" for name, value in client.cookies.items())
+    head = [
+        f"POST {path} HTTP/1.1",
+        f"Host: {client.base_url.host}:{client.base_url.port}",
+        f"Origin: {client.headers['Origin']}",
+        f"Cookie: {cookies}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(payload)}",
+        *(f"{name}: {value}" for name, value in headers.items()),
+    ]
+    sock = socket.create_connection((client.base_url.host, client.base_url.port), timeout=_LIVE_DEADLINE)
+    try:
+        sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode() + payload)
+        yield sock.close
+    finally:
+        sock.close()
+
+
+@contextmanager
+def _connected_post(client: httpx.Client, path: str, body: dict[str, Any], headers: dict[str, str], *, release: threading.Event):
+    """POST from another thread and stay connected; the block receives the response getter.
+
+    The request has no client timeout, so it cannot drop and apply its own
+    on_disconnect while the test still expects it connected. On exit, even
+    after a failed assertion, *release* unblocks the fake agent and the
+    posting thread must have returned.
+    """
+    responses: queue.Queue[httpx.Response | BaseException] = queue.Queue()
+
+    def post() -> None:
+        try:
+            responses.put(client.post(path, json=body, headers=headers, timeout=None))
+        except BaseException as exc:  # pragma: no cover - reported in the main test thread
+            responses.put(exc)
+
+    def response() -> httpx.Response:
+        result = responses.get(timeout=_LIVE_DEADLINE)
+        assert isinstance(result, httpx.Response), result
+        return result
+
+    thread = threading.Thread(target=post, name="connected-post", daemon=True)
+    thread.start()
+    try:
+        yield response
+    finally:
+        release.set()
+        thread.join(_LIVE_DEADLINE)
+        assert not thread.is_alive(), f"POST {path} never returned"
+
+
+class _HandlerRecorder:
+    """Cross-thread record of a Gateway helper's calls: arguments on entry, result on exit."""
+
+    def __init__(self) -> None:
+        self.results: list[Any] = []
+        self._entered: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._returned: queue.Queue[Any] = queue.Queue()
+
+    def entered(self, kwargs: dict[str, Any]) -> None:
+        self._entered.put(kwargs)
+
+    def returned(self, result: Any) -> None:
+        self.results.append(result)
+        self._returned.put(result)
+
+    def next_entry(self) -> dict[str, Any]:
+        return self._entered.get(timeout=_LIVE_DEADLINE)
+
+    def next_outcome(self) -> Any:
+        return self._returned.get(timeout=_LIVE_DEADLINE)
+
+
+@contextmanager
+def _recorded_waits():
+    """Record each ``/wait`` handler's completion wait; an exception is recorded as itself."""
     from app.gateway import services
     from app.gateway.routers import runs as runs_router
     from app.gateway.routers import thread_runs
 
-    outcomes: list[bool] = []
+    recorder = _HandlerRecorder()
     wait_for_run_completion = services.wait_for_run_completion
 
     async def recording(*args, **kwargs):
-        completed = await wait_for_run_completion(*args, **kwargs)
-        outcomes.append(completed)
+        recorder.entered(kwargs)
+        try:
+            completed = await wait_for_run_completion(*args, **kwargs)
+        except BaseException as exc:
+            recorder.returned(exc)
+            raise
+        recorder.returned(completed)
         return completed
 
     with patch.object(thread_runs, "wait_for_run_completion", recording), patch.object(runs_router, "wait_for_run_completion", recording):
-        yield outcomes
+        yield recorder
+
+
+@contextmanager
+def _recorded_wait_outcomes():
+    """Record what each ``/wait`` handler's completion wait returned."""
+    with _recorded_waits() as recorder:
+        yield recorder.results
 
 
 def _wait_for_idle_thread(client, thread_id: str, *, timeout: float = 5.0) -> None:
@@ -1313,6 +1410,104 @@ def test_wait_run_finishing_before_disconnect_is_not_cancelled(isolated_app):
 
     assert not controller.cancelled.is_set()
     assert run_id
+
+
+def _run_status(client, thread_id: str, run_id: str) -> str:
+    response = client.get(f"/api/threads/{thread_id}/runs/{run_id}")
+    assert response.status_code == 200, response.text
+    return response.json()["status"]
+
+
+@pytest.mark.parametrize("creator", ["background", "wait"])
+def test_wait_idempotent_retry_disconnect_keeps_original_run(isolated_app, creator):
+    """Only the request that created a run applies on_disconnect to it.
+
+    A same-key ``/runs/wait`` retry on the owning worker gets the original
+    run's local record. Dropping that retry must not cancel the run, whether
+    its creator was a background ``POST /runs`` or a ``/runs/wait`` that is
+    still connected.
+    """
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Idempotent wait", answer="Original answer", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _recorded_waits() as waits,
+        _live_gateway(isolated_app) as client,
+        ExitStack() as cleanup,
+    ):
+        cleanup.callback(controller.release.set)
+        csrf_token = _register_user(client, email=f"wait-idempotent-{creator}@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": f"wait-retry-{creator}"}
+        wait_path = f"/api/threads/{thread_id}/runs/wait"
+
+        original_response = None
+        if creator == "background":
+            created = client.post(f"/api/threads/{thread_id}/runs", json=_run_body(), headers=headers)
+            assert created.status_code == 200, created.text
+            run_id = created.json()["run_id"]
+        else:
+            original_response = cleanup.enter_context(_connected_post(client, wait_path, _run_body(), headers, release=controller.release))
+            waits.next_entry()
+            run_id = _only_run_id(client, thread_id)
+        # Drop the retry once the agent is parked after its checkpoint.
+        assert controller.checkpoint_written.wait(_LIVE_DEADLINE), "fake agent never wrote checkpoint"
+
+        with _abandoned_post(client, wait_path, _run_body(), headers):
+            waits.next_entry()
+        assert waits.next_outcome() is False
+        # The retry's cleanup has run; the original run must be untouched.
+        assert _run_status(client, thread_id, run_id) == "running"
+        assert _only_run_id(client, thread_id) == run_id
+
+        controller.release.set()
+        assert _wait_for_status(client, thread_id, run_id, "success", timeout=_LIVE_DEADLINE)["status"] == "success"
+        assert not controller.cancelled.is_set()
+        if original_response is not None:
+            assert waits.next_outcome() is True
+            response = original_response()
+            assert response.status_code == 200, response.text
+            assert response.json()["messages"][-1]["content"] == "Original answer"
+
+
+def test_wait_creator_disconnect_cancels_after_a_same_key_retry_matched(isolated_app):
+    """A retry that matched the run does not take on_disconnect away from its creator.
+
+    The retry sets ``idempotency_reused`` on the shared cached record while
+    the creating ``/runs/wait`` is still waiting. The creator dropping after
+    that still cancels the run, and the retry, still connected, sees it end.
+    """
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Creator keeps policy", answer="unused", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _recorded_waits() as waits,
+        _live_gateway(isolated_app) as client,
+        ExitStack() as cleanup,
+    ):
+        cleanup.callback(controller.release.set)
+        csrf_token = _register_user(client, email="wait-creator-after-retry@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": "wait-creator-after-retry"}
+        wait_path = f"/api/threads/{thread_id}/runs/wait"
+
+        with _abandoned_post(client, wait_path, _run_body(), headers) as drop_creator:
+            waits.next_entry()
+            assert controller.checkpoint_written.wait(_LIVE_DEADLINE), "fake agent never wrote checkpoint"
+            run_id = _only_run_id(client, thread_id)
+            with _connected_post(client, wait_path, _run_body(), headers, release=controller.release) as retry_response:
+                waits.next_entry()
+                drop_creator()
+                # The creator saw its disconnect; the retry saw the cancelled run end.
+                assert sorted([waits.next_outcome(), waits.next_outcome()]) == [False, True]
+                assert _wait_for_status(client, thread_id, run_id, "interrupted", timeout=_LIVE_DEADLINE)["status"] == "interrupted"
+                assert controller.cancelled.wait(_LIVE_DEADLINE), "the creator's disconnect did not cancel the run"
+                response = retry_response()
+                assert response.status_code == 200, response.text
+                assert response.json()["status"] == "interrupted"
+        assert _only_run_id(client, thread_id) == run_id
 
 
 def test_stream_disconnect_cancels_creator_but_not_join(isolated_app):

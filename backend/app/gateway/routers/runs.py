@@ -21,6 +21,7 @@ from app.gateway.services import (
     serialize_wait_run_status,
     sse_consumer,
     start_run,
+    start_run_reporting_reuse,
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
@@ -70,11 +71,12 @@ async def stateless_wait(body: RunCreateRequest, request: Request) -> dict:
     thread_id = _resolve_thread_id(body)
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(body, thread_id, request)
+    started = await start_run_reporting_reuse(body, thread_id, request)
+    record = started.record
 
     completed = True
     if record.task is not None:
-        completed = await wait_for_run_completion(bridge, record, request, run_mgr)
+        completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
 
     if completed and record.status == RunStatus.error:
         return serialize_wait_run_status(record)
