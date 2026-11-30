@@ -68,7 +68,7 @@ def _warn_record_removal_failed(target: Path, *, exc_info: bool) -> None:
     a logging handler that raises must not become the caller's error.
     """
     with suppress(Exception):
-        logger.warning("Failed to remove upload companion record for %s", target, exc_info=exc_info)
+        logger.warning("Failed to remove upload companion record for %r", str(target), exc_info=exc_info)
 
 
 def unregister_companion(original: Path) -> None:

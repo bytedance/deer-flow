@@ -2222,18 +2222,31 @@ def test_successful_upload_info_log_cannot_be_forged_by_client_filename(tmp_path
     assert all("\n" not in record.getMessage() for record in caplog.records)
 
 
-def test_companion_cleanup_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
+def test_companion_cleanup_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog, monkeypatch):
     service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-companion-forgery", user_id="user", app_config=SimpleNamespace())
     forged = tmp_path / "summary\n2026-11-19 INFO forged companion.txt"
     service._written_paths = [forged]
     service._companion_pairs = [(forged, tmp_path / "summary.md")]
-    caplog.set_level("WARNING", logger="app.gateway.upload_ingestion")
+    caplog.set_level("WARNING", logger="deerflow.uploads.companions")
+    failed_records = []
+    real_unlink = Path.unlink
+
+    def fail_record_unlink(path, *args, **kwargs):
+        if path.suffix == ".json" and path.parent.name == "upload-companions":
+            failed_records.append(path)
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_record_unlink)
     with (
         patch.object(upload_ingestion, "_uploads", return_value=MagicMock()),
-        patch.object(upload_ingestion, "unregister_companion", side_effect=OSError("companion row gone")),
     ):
         asyncio.run(service.cleanup_written())
 
+    assert len(failed_records) == 1, "the real helper must attempt to unlink the ownership record"
+    assert any(record.name == "deerflow.uploads.companions" and record.exc_info for record in caplog.records)
+    assert service._companion_pairs == []
+    assert service._written_paths == []
     assert any("companion record for" in record.getMessage() for record in caplog.records), "the failed companion row must still be named"
     assert all("\n" not in record.getMessage() for record in caplog.records)
 
