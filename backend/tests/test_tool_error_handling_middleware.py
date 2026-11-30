@@ -6,6 +6,7 @@ from datetime import datetime
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
@@ -591,6 +592,10 @@ def test_read_file_skill_read_stamps_compact_skill_metadata():
         "path": "/mnt/skills/public/data-analysis/SKILL.md",
         "description": "Analyze data.",
     }
+    provenance = read_provenance(result)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_skill_read_config_is_cached_on_middleware_instance():
@@ -631,6 +636,7 @@ def test_skill_metadata_disabled_when_read_tool_names_empty():
     )
 
     assert "skill_context_entry" not in result.additional_kwargs
+    assert read_provenance(result) is None
 
 
 def test_wrap_tool_call_returns_error_tool_message_on_exception():

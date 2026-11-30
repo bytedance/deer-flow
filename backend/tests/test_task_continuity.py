@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -221,6 +222,34 @@ def test_serialization_allowlist_omits_reasoning_and_binary():
     assert result[0]["text"].startswith("visible string\nvisible\nTool calls:")
     assert "probe" in result[0]["text"] and "bolt" in result[0]["text"]
     assert "secret" not in str(result) and "private" not in str(result) and "internal" not in str(result)
+
+
+def test_skill_read_tool_result_stays_in_task_history(scoped):
+    activation = HumanMessage(
+        content="activation reminder",
+        additional_kwargs=provenance_kwargs(ContentKind.SKILL_BODY, "skill_activation"),
+    )
+    image = ToolMessage(
+        content="image payload text",
+        tool_call_id="call-image",
+        additional_kwargs=provenance_kwargs(ContentKind.IMAGE_PAYLOAD, "view_image"),
+    )
+    skill_read = ToolMessage(
+        content="Skill body: keep backups",
+        tool_call_id="call-read",
+        additional_kwargs={
+            **provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"),
+            "skill_context_entry": {"path": "/mnt/skills/public/x/SKILL.md", "description": "X"},
+        },
+    )
+
+    rows = archive.records([activation, image, skill_read])
+
+    assert [row["text"] for row in rows] == ["Skill body: keep backups"]
+    history = archive.capture({}, scoped, [activation, image, skill_read], TaskContinuityConfig(enabled=True))
+    scoped.state = {"task_history": history, "messages": []}
+    result = archive.lookup(scoped.state, scoped, query="backups")
+    assert [row["text"] for row in result["results"]] == ["Skill body: keep backups"]
 
 
 @pytest.mark.parametrize("message_type", [HumanMessage, AIMessage, ToolMessage])

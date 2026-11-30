@@ -193,6 +193,8 @@ def _classify_message(message: Any) -> str:
         if bucket is not None:
             return bucket
     if isinstance(message, ToolMessage):
+        # A successful SKILL.md read carries SKILL_BODY provenance from the
+        # tool-result middleware; only ordinary tool output reaches this.
         return "tool_result_tokens"
     if isinstance(message, SystemMessage):
         # External callers cannot persist system messages; an unstamped one was

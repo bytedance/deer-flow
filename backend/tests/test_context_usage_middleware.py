@@ -370,3 +370,26 @@ def test_each_provenance_kind_maps_to_its_bucket(kind: ContentKind, field: str) 
 
     assert payload[field] == 9
     assert payload["total_tokens"] == 9
+
+
+def test_slash_activation_and_read_file_skill_bodies_share_the_skill_bucket() -> None:
+    """A progressive read_file load is a skill body, not generic tool output."""
+    messages = [
+        HumanMessage(
+            content="s" * 50,
+            additional_kwargs=provenance_kwargs(ContentKind.SKILL_BODY, "skill_activation"),
+        ),
+        ToolMessage(
+            content="r" * 30,
+            tool_call_id="call-read",
+            additional_kwargs=provenance_kwargs(ContentKind.SKILL_BODY, "skill_read"),
+        ),
+        ToolMessage(content="t" * 10, tool_call_id="call-other"),
+    ]
+
+    payload = _snapshot(_middleware(), _request(messages, system=None))
+
+    assert payload["skill_body_tokens"] == 80
+    assert payload["tool_result_tokens"] == 10
+    assert payload["conversation_tokens"] == 0
+    assert payload["total_tokens"] == 90
