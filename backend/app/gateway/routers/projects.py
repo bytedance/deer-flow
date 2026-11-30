@@ -2,20 +2,24 @@
 
 import asyncio
 import logging
-from typing import Any, Literal
+from datetime import date
+from typing import Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config, get_project_repo, get_thread_store
 from app.gateway.persistent_writes import run_drained_write
+from app.gateway.project_rules import ProjectRuleSources
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.projects_config import ProjectsConfig
 from deerflow.persistence.projects import ProjectInstructionsConflictError
-from deerflow.projects.memory import MAX_FACTS, get_project_memory_repository
+from deerflow.projects.memory import MAX_FACT_LENGTH, MAX_FACTS, get_project_memory_repository
+from deerflow.projects.rules import RULE_VERSIONS
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.thread_id import ThreadId
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
@@ -116,6 +120,68 @@ async def promote_project_memory(project_id: str, fact_id: str, body: ProjectMem
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return ProjectMemoryPromotionResponse(instructions=result["instructions"], memory=ProjectMemoryResponse(**result["memory"]))
+
+
+class TrackProjectRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["track"]
+    effective_on: date | None = None
+
+
+class ProjectRuleRetirement(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    operation: Literal["retire"]
+    effective_on: date
+    source_thread_id: ThreadId
+    source_message_seq: int = Field(gt=0, strict=True)
+    source_quote: str = Field(min_length=1, max_length=400)
+    successor_fact_id: str | None = Field(default=None, min_length=1, max_length=128)
+    successor_text: str | None = Field(default=None, min_length=1, max_length=MAX_FACT_LENGTH)
+
+    @model_validator(mode="after")
+    def validate_successor(self) -> Self:
+        if self.successor_text is not None:
+            if self.successor_fact_id is not None:
+                raise ValueError("Choose one successor.")
+            if self.successor_text not in self.source_quote:
+                raise ValueError("The successor text must appear in the decision quote.")
+        return self
+
+
+class ProjectRuleLifecycleResponse(ProjectMemoryResponse):
+    successor_fact_id: str | None = None
+
+
+@router.put("/{project_id}/memory/{fact_id}/lifecycle", response_model=ProjectRuleLifecycleResponse)
+@require_permission("projects", "write")
+async def update_project_rule(project_id: str, fact_id: str, body: TrackProjectRule | ProjectRuleRetirement, request: Request) -> ProjectRuleLifecycleResponse:
+    auth = request.state.auth
+    user_id = get_effective_user_id()
+    if str(auth.user.id) != user_id or not auth.has_permission("runs", "read"):
+        raise HTTPException(status_code=403, detail="Permission denied: runs:read")
+    try:
+        if isinstance(body, TrackProjectRule):
+            state = await _memory_call("track_rule", project_id, fact_id, effective_on=body.effective_on)
+        else:
+            sources = ProjectRuleSources(request, project_id, user_id)
+            evidence = await sources.bind(body.source_thread_id, body.source_message_seq, body.source_quote)
+            if evidence is None:
+                raise HTTPException(status_code=404, detail="Project rule evidence not found")
+            state = await _memory_call(
+                "retire_rule",
+                project_id,
+                fact_id,
+                effective_on=body.effective_on,
+                evidence=evidence,
+                successor_id=body.successor_fact_id,
+                successor_text=body.successor_text,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    retirement = state[RULE_VERSIONS][fact_id].get("retirement") or {}
+    return ProjectRuleLifecycleResponse(**state, successor_fact_id=retirement.get("successor_id"))
 
 
 class ProjectsConfigResponse(BaseModel):

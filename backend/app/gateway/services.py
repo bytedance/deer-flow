@@ -2913,6 +2913,10 @@ async def start_run(
             getattr(request.app.state, "project_document_repo", None),
         )
         if project_context is not None:
+            from app.gateway.project_rules import pin_project_rules
+
+            present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
+            await pin_project_rules(project_context, present_messages, request, owner_user_id or (str(user.id) if user is not None else None))
             config["context"][PROJECT_CONTEXT_KEY] = project_context
 
         async def run_after_metadata(record: RunRecord) -> None:

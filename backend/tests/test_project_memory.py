@@ -1,31 +1,57 @@
 """Project facts stay owner-bound and user edits fence background extraction."""
 
 import json
+import os
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from deerflow.persistence.base import Base
+from deerflow.persistence.postgres_schema import dsn_with_search_path
 from deerflow.persistence.projects.model import ProjectRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, request):
     from deerflow.projects.memory import ProjectMemoryRepository
 
-    engine = create_engine(f"sqlite:///{tmp_path / 'memory.db'}", connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(engine, expire_on_commit=False)
-    with factory() as session:
-        session.add_all([ProjectRow(id="p1", user_id="u1", name="Finance"), ProjectRow(id="p2", user_id="u1", name="Other")])
-        session.add(ThreadMetaRow(thread_id="t1", user_id="u1", project_id="p1"))
-        session.commit()
-    yield ProjectMemoryRepository(factory)
-    engine.dispose()
+    admin = None
+    schema = None
+    if getattr(request, "param", "sqlite") == "postgres":
+        uri = os.getenv("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = f"project_memory_{uuid.uuid4().hex}"
+        admin = create_engine(make_url(uri).set(drivername="postgresql+psycopg"))
+        with admin.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        url = make_url(dsn_with_search_path(uri, schema)).set(drivername="postgresql+psycopg")
+        engine = create_engine(url)
+    else:
+        engine = create_engine(f"sqlite:///{tmp_path / 'memory.db'}", connect_args={"check_same_thread": False})
+    try:
+        Base.metadata.create_all(engine, tables=[ProjectRow.__table__, ThreadMetaRow.__table__])
+        factory = sessionmaker(engine, expire_on_commit=False)
+        with factory() as session:
+            session.add_all([ProjectRow(id="p1", user_id="u1", name="Finance"), ProjectRow(id="p2", user_id="u1", name="Other")])
+            session.add(ThreadMetaRow(thread_id="t1", user_id="u1", project_id="p1"))
+            session.commit()
+        yield ProjectMemoryRepository(factory)
+    finally:
+        engine.dispose()
+        if admin is not None:
+            try:
+                with admin.begin() as connection:
+                    connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            finally:
+                admin.dispose()
 
 
 def fact(content="Reports exclude tax", **kwargs):
@@ -102,6 +128,7 @@ def test_delete_disable_and_promotion_fence_old_batches(repo):
     assert repo.get("p1", "u1")["facts"] == []
 
 
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
 def test_capacity_duplicates_and_concurrent_writers(repo):
     from deerflow.projects.memory import MAX_FACTS, render_memory
 
@@ -341,3 +368,244 @@ def test_user_commit_failure_remains_retryable_before_project_apply(repo, tmp_pa
     assert model.invoke.call_count == 2
     assert project_apply.call_count == 1
     assert metrics[-1]["project_memory_apply_success"] is True
+
+
+def _confirmed_rule_evidence(repo, seq=1):
+    from deerflow.projects.rules import thread_version
+
+    with repo._sf() as session:
+        thread = session.get(ThreadMetaRow, "t1")
+        return {
+            "thread_id": "t1",
+            "thread_version": thread_version(thread.incarnation, thread.created_at),
+            "message_seq": seq,
+            "offset": 0,
+            "length": 20,
+            "digest": "fixture",
+        }
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_extraction_cannot_publish_replacement_for_tracked_rule(repo):
+    from datetime import date
+
+    from deerflow.projects.memory import render_memory
+    from deerflow.projects.rules import resolve_version
+
+    apply(repo, [fact("Renew badges at the main desk"), fact("Export CSV by default")])
+    old, ordinary = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    tracked = repo.track_rule("p1", "u1", old, effective_on=date(2024, 1, 1))
+    successor = "Renew badges at the west desk"
+    updates = {
+        "newFacts": [fact(successor), fact("Export TSV by default")],
+        "factsToRemove": [
+            {"id": old, "scope": "project", "reason": "Proposed badge revision", "replacementFactIndex": 0},
+            {"id": ordinary, "scope": "project", "reason": "Corrected format", "replacementFactIndex": 1},
+        ],
+    }
+    repo.apply("p1", "u1", "t1", tracked["revision"], updates)
+    current = repo.get("p1", "u1")
+    assert successor not in render_memory(current)
+    assert [item["content"] for item in current["facts"]] == ["Renew badges at the main desk", "Export TSV by default"]
+    assert current["rule_versions"] == tracked["rule_versions"]
+
+    evidence = _confirmed_rule_evidence(repo)
+    day = date(2024, 2, 1)
+    confirmed = repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence, successor_text=successor)
+    versions = confirmed["rule_versions"]
+    successor_id = versions[old]["retirement"]["successor_id"]
+    assert versions[successor_id]["content"] == successor
+    assert versions[successor_id]["introduction"] == evidence
+    assert confirmed["revision"] == tracked["revision"] + 1
+    resolved = resolve_version(versions, old, day)
+    assert (resolved.status, resolved.version_id) == ("effective", successor_id)
+    assert repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence, successor_text=successor) == confirmed
+    with pytest.raises(ValueError, match="different decision"):
+        repo.retire_rule("p1", "u1", old, effective_on=day, evidence=evidence, successor_text="Renew badges online")
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_rule_survives_working_set_eviction_and_later_extraction(repo):
+    from datetime import date
+
+    from deerflow.projects.rules import resolve_version, rule_candidates
+
+    state = repo.apply("p1", "u1", "t1", 0, {"newFacts": [fact("Legacy badge renewal"), fact("Access card renewal, lane=two")]})
+    assert state == 2
+    old, new = [f["id"] for f in repo.get("p1", "u1")["facts"]]
+    repo.track_rule("p1", "u1", old, effective_on=date(2024, 1, 1))
+    evidence = _confirmed_rule_evidence(repo)
+    state = repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=evidence, successor_id=new)
+    assert state["revision"] == 2
+    assert repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=evidence, successor_id=new) == state
+
+    # A model-generated removal has no authority over approved lifecycle state.
+    repo.apply("p1", "u1", "t1", 2, {"factsToRemove": [{"id": new, "scope": "project", "reason": "Guess"}]})
+    assert {f["id"] for f in repo.get("p1", "u1")["facts"]} == {new}
+    repo.apply("p1", "u1", "t1", 2, {"newFacts": [fact("Legacy badge renewal"), *[fact(f"Unrelated topic {i}") for i in range(33)]]})
+    current = repo.get("p1", "u1")
+    assert old not in {f["id"] for f in current["facts"]}
+    assert new not in {f["id"] for f in current["facts"]}
+    assert current["rule_versions"] == state["rule_versions"]
+    assert rule_candidates(current, "Legacy badge renewal")[0][0] == old
+    assert rule_candidates(current, "Legacy badge renewal as of 2024-01-10")[1] == date(2024, 1, 10)
+    assert rule_candidates(current, "查 2024-01-10 当时的 Legacy badge renewal")[1] == date(2024, 1, 10)
+    assert rule_candidates(current, "Legacy badge renewal for order dated 2024-01-10")[1] != date(2024, 1, 10)
+    assert resolve_version(current["rule_versions"], old, date(2024, 3, 1)).version_id == new
+    assert resolve_version(current["rule_versions"], new, date(2024, 1, 10)).version_id == old
+
+    after_delete = repo.delete("p1", "u1", new)
+    assert after_delete["revision"] == 3 and new not in after_delete["rule_versions"]
+    assert resolve_version(after_delete["rule_versions"], old, date(2024, 3, 1)).status == "unavailable"
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_withdrawal_gap_and_chained_rule_versions(repo):
+    from datetime import date
+
+    from deerflow.projects.rules import resolve_version
+
+    apply(repo, [fact("Old version"), fact("Second version"), fact("Third version")])
+    old, second, third = [f["id"] for f in repo.get("p1", "u1")["facts"]]
+    first = _confirmed_rule_evidence(repo, 1)
+    state = repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=first)
+    assert "successor_id" in state["rule_versions"][old]["retirement"]
+    assert state["rule_versions"][old]["retirement"]["successor_id"] is None
+    gap = resolve_version(state["rule_versions"], old, date(2024, 2, 2))
+    assert (gap.status, gap.evidence) == ("withdrawn", (first,))
+
+    repo.retire_rule("p1", "u1", old, effective_on=date(2024, 3, 1), evidence=_confirmed_rule_evidence(repo, 2), successor_id=second)
+    state = repo.retire_rule("p1", "u1", second, effective_on=date(2024, 4, 1), evidence=_confirmed_rule_evidence(repo, 3), successor_id=third)
+    versions = state["rule_versions"]
+    assert resolve_version(versions, third, date(2024, 2, 15)).status == "withdrawn"
+    assert resolve_version(versions, old, date(2024, 3, 15)).version_id == second
+    assert resolve_version(versions, old, date(2024, 4, 1)).version_id == third
+    assert resolve_version(versions, old, None).status == "unavailable"
+    with pytest.raises(ValueError, match="different decision"):
+        repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=first, successor_id=third)
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_project_rule_sources_and_atomic_rollback(repo):
+    from datetime import date
+
+    from sqlalchemy import event
+
+    apply(repo, [fact("Before"), fact("After")])
+    initial = repo.get("p1", "u1")
+    old, new = [f["id"] for f in initial["facts"]]
+    evidence = _confirmed_rule_evidence(repo)
+    assert repo.retire_rule("p1", "u2", old, effective_on=date(2024, 1, 1), evidence=evidence, successor_id=new) is None
+
+    with pytest.raises(ValueError, match="source changed"):
+        repo.retire_rule("p1", "u1", old, effective_on=date(2024, 1, 1), evidence={**evidence, "thread_version": "stale"})
+
+    with pytest.raises(ValueError, match="same project"):
+        repo.retire_rule("p1", "u1", old, effective_on=date(2024, 1, 1), evidence=evidence, successor_id="foreign")
+
+    def reject_flushed_update(session, _context):
+        # Read the actual SQL row through this transaction before aborting.
+        pending = session.connection().execute(select(ProjectRow.__table__.c.memory).where(ProjectRow.id == "p1")).scalar_one()
+        assert pending["revision"] == initial["revision"] + 1
+        assert pending["rule_versions"][old]["retirement"]["successor_id"] == new
+        raise RuntimeError("Injected after flush")
+
+    event.listen(repo._sf, "after_flush", reject_flushed_update)
+    try:
+        with pytest.raises(RuntimeError, match="Injected after flush"):
+            repo.retire_rule("p1", "u1", old, effective_on=date(2024, 1, 1), evidence=evidence, successor_id=new)
+    finally:
+        event.remove(repo._sf, "after_flush", reject_flushed_update)
+    assert repo.get("p1", "u1") == initial
+
+
+@pytest.mark.anyio
+async def test_withdrawn_first_hit_cannot_borrow_values_from_another_rule(repo, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.gateway import project_rules
+
+    apply(repo, [fact("Return the key same day. lane=red"), fact("Return the key overnight. lane=blue"), fact("Other project background")])
+    old, different, _ = [f["id"] for f in repo.get("p1", "u1")["facts"]]
+    repo.track_rule("p1", "u1", different)
+    evidence = _confirmed_rule_evidence(repo)
+    repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=evidence)
+    auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
+
+    class Sources:
+        def __init__(self, *_):
+            pass
+
+        async def version(self, thread_id):
+            assert thread_id == evidence["thread_id"]
+            return evidence["thread_version"]
+
+        async def quote(self, reference):
+            assert reference == evidence
+            return "Same-day return was cancelled. No replacement is set."
+
+    monkeypatch.setattr(project_rules, "ProjectRuleSources", Sources)
+    for order, blocked in (([old, different], True), ([different, old], False)):
+        monkeypatch.setattr(project_rules, "rule_candidates", lambda *_: (order, date(2024, 3, 1)))
+        snapshot = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+        await project_rules.pin_project_rules(snapshot, [HumanMessage(content="Key return")], SimpleNamespace(state=SimpleNamespace(auth=auth)), "u1")
+        assert ("Withdrawn" in snapshot["rules"]) == blocked
+        assert ("lane=blue" in snapshot["rules"]) == (not blocked)
+        assert bool(snapshot["memory"]["facts"]) == (not blocked)
+        assert "lane=red" not in snapshot["rules"]
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("same_rule", [False, True], ids=["independent-rules", "competing-successors"])
+def test_rule_confirmations_serialize_on_one_project_row(repo, same_rule):
+    from datetime import date
+
+    apply(repo, [fact("Old A"), fact("Old B"), fact("New A"), fact("New B")])
+    old_a, old_b, new_a, new_b = [f["id"] for f in repo.get("p1", "u1")["facts"]]
+    transitions = [(old_a, new_a), (old_a if same_rule else old_b, new_b)]
+    evidence = _confirmed_rule_evidence(repo)
+    start = Barrier(2)
+
+    def confirm(pair):
+        old, new = pair
+        start.wait(timeout=10)
+        try:
+            assert repo.retire_rule("p1", "u1", old, effective_on=date(2024, 1, 1), evidence=evidence, successor_id=new)
+        except ValueError as exc:
+            assert str(exc) == "The retirement already has a different decision."
+            return None
+        return pair
+
+    with ThreadPoolExecutor(2) as pool:
+        committed = dict(result for result in pool.map(confirm, transitions) if result)
+    state = repo.get("p1", "u1")
+    assert len(committed) == state["revision"] == (1 if same_rule else 2)
+    assert {k: v["retirement"]["successor_id"] for k, v in state["rule_versions"].items() if "retirement" in v} == committed
+    assert {v["id"] for v in state["facts"]} == {old_a, old_b, new_a, new_b} - committed.keys()
+
+
+@pytest.mark.anyio
+async def test_inaccessible_secondary_match_cannot_veto_an_active_fact(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.gateway import project_rules
+
+    active = {"id": "active", "content": "Warehouse correction lane=reed"}
+    archived = {"source_thread_id": "deleted", "source_version": "original", "content": "Carrier correction lane=terra", "starts_on": None}
+    auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
+
+    class Sources:
+        def __init__(self, *_):
+            pass
+
+        async def version(self, thread_id):
+            assert thread_id == "deleted"
+            return None
+
+    monkeypatch.setattr(project_rules, "ProjectRuleSources", Sources)
+    monkeypatch.setattr(project_rules, "rule_candidates", lambda *_: (["active", "archived"], date(2024, 3, 1)))
+    snapshot = {"project_id": "p1", "memory": {"facts": [active], "rule_versions": {"archived": archived}}}
+    await project_rules.pin_project_rules(snapshot, [HumanMessage(content="Warehouse correction")], SimpleNamespace(state=SimpleNamespace(auth=auth)), "u1")
+    assert snapshot == {"project_id": "p1", "memory": {"facts": [active]}}

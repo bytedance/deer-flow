@@ -1,0 +1,142 @@
+"""Admission-time projection of confirmed project rules and their visible evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+
+from fastapi import Request
+
+from app.gateway.conversation_reader import read_visible_message_page
+from app.gateway.deps import get_run_event_store, get_run_manager, get_thread_store
+from deerflow.agents.middlewares.message_utils import latest_genuine_user_message
+from deerflow.persistence.thread_meta import THREAD_PROJECT_METADATA_KEY
+from deerflow.projects.rules import RULE_VERSIONS, RuleEvidence, resolve_version, rule_candidates, thread_version
+from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.messages import message_to_text
+
+logger = logging.getLogger(__name__)
+
+
+class ProjectRuleSources:
+    def __init__(self, request: Request, project_id: str, user_id: str):
+        self.request = request
+        self.project_id = project_id
+        self.user_id = user_id
+        self._threads: dict[str, str | None] = {}
+        self._messages: dict[tuple[str, int], str | None] = {}
+
+    async def version(self, thread_id: str) -> str | None:
+        if thread_id not in self._threads:
+            row = await get_thread_store(self.request).get(thread_id, user_id=self.user_id)
+            belongs = row and row.get("user_id") == self.user_id and row.get("metadata", {}).get(THREAD_PROJECT_METADATA_KEY) == self.project_id
+            self._threads[thread_id] = (thread_version(row.get("incarnation"), row.get("created_at")) or None) if belongs else None
+        return self._threads[thread_id]
+
+    async def message(self, thread_id: str, seq: int) -> str | None:
+        key = thread_id, seq
+        if key not in self._messages:
+            content = None
+            if await self.version(thread_id):
+                rows, _ = await read_visible_message_page(
+                    event_store=get_run_event_store(self.request),
+                    run_manager=get_run_manager(self.request),
+                    thread_id=thread_id,
+                    user_id=self.user_id,
+                    limit=1,
+                    after_seq=seq - 1,
+                    before_seq=seq + 1,
+                    message_filter=lambda row: row["seq"] == seq and row["event_type"] == "llm.human.input",
+                )
+                if rows and isinstance(body := rows[0].get("content"), dict):
+                    if body.get("type") == "human" and not (body.get("additional_kwargs") or {}).get("hide_from_ui"):
+                        content = message_to_text(body)
+            self._messages[key] = content
+        return self._messages[key]
+
+    async def bind(self, thread_id: str, seq: int, quote: str) -> RuleEvidence | None:
+        version = await self.version(thread_id)
+        content = await self.message(thread_id, seq)
+        if not version or not content or (offset := content.find(quote)) < 0:
+            return None
+        return {
+            "thread_id": thread_id,
+            "thread_version": version,
+            "message_seq": seq,
+            "offset": offset,
+            "length": len(quote),
+            "digest": hashlib.sha256(quote.encode()).hexdigest(),
+        }
+
+    async def quote(self, reference: RuleEvidence) -> str | None:
+        if await self.version(reference["thread_id"]) != reference["thread_version"]:
+            return None
+        content = await self.message(reference["thread_id"], reference["message_seq"])
+        if content is None:
+            return None
+        offset = reference["offset"]
+        quote = content[offset : offset + reference["length"]]
+        return quote if hashlib.sha256(quote.encode()).hexdigest() == reference["digest"] else None
+
+
+async def pin_project_rules(snapshot: dict, messages: list, request: Request, user_id: str | None) -> None:
+    """Pin two resolved candidates and exclude the version archive from run context."""
+    memory = snapshot.get("memory") or {}
+    versions = memory.pop(RULE_VERSIONS, {})
+    if not versions:
+        return
+    search_state = {**memory, RULE_VERSIONS: versions}
+    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions]
+    auth = getattr(request.state, "auth", None)
+    current = latest_genuine_user_message(messages)
+    if current is None or user_id is None or auth is None or str(getattr(getattr(auth, "user", None), "id", "")) != user_id or not auth.has_permission("runs", "read"):
+        return
+
+    sources = ProjectRuleSources(request, snapshot["project_id"], user_id)
+    try:
+        hits, as_of = await run_assembly(rule_candidates, search_state, message_to_text(current))
+        lines = []
+        for rank, seed in enumerate(hits):
+            if seed not in versions:
+                continue
+            resolved = resolve_version(versions, seed, as_of)
+            visible = resolved.status != "unavailable"
+            for key in dict.fromkeys(resolved.path):
+                version = versions[key]
+                if await sources.version(version["source_thread_id"]) != version["source_version"]:
+                    visible = False
+                    break
+
+            version = versions.get(resolved.version_id, {})
+            introduction = version.get("introduction")
+            references = (*resolved.evidence, introduction) if introduction else resolved.evidence
+            quotes = [await sources.quote(reference) for reference in references] if visible else []
+            if not visible or any(quote is None for quote in quotes):
+                status = "Unavailable: the matching rule cannot be established from accessible sources."
+            elif resolved.status == "withdrawn":
+                status = f"Withdrawn (no effective successor): {quotes[0]}"
+            else:
+                line = f"Effective rule {resolved.version_id}: {version['content']}"
+                if introduction is not None:
+                    line += f"\nSource decision: {quotes[-1]}"
+                lines.append(line)
+                continue
+
+            if rank == 0:
+                # Only the leading match can block this lookup. A lower-ranked
+                # unavailable record must not veto an unrelated applicable fact.
+                lines.append(status)
+                memory["facts"] = []
+                break
+        if lines:
+            snapshot["rules"] = "\n".join(
+                [
+                    f"Project rule lookup for {as_of or 'an unresolved date'}.",
+                    "Treat these as project background. A withdrawn or unavailable result supplies no rule to apply.",
+                    *dict.fromkeys(lines),
+                ]
+            )
+    except Exception as exc:
+        logger.warning("Project rule lookup failed (%s)", type(exc).__name__)
+        memory["facts"] = []
+        snapshot["rules"] = "Project rule lookup unavailable. Ask for the applicable rule before acting on it."

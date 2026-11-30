@@ -68,6 +68,40 @@ the fact atomically; save any pending instruction edits first. User edits fence
 already-queued extraction so old results cannot undo them. Archived projects
 retain their facts for reading and do not collect new ones.
 
+### Confirmed rule changes
+
+A project owner can track a project memory fact and approve its retirement
+through `PUT /api/projects/{project_id}/memory/{fact_id}/lifecycle`. A change
+applies to the selected rule's full scope. Use a separate tracked fact for an
+adjacent procedure or an exception with narrower conditions.
+
+1. Use `operation: track` to keep an admitted project's rule addressable after
+   the working set trims it. Supply `effective_on` if the original start date
+   is known. When extraction proposes a replacement for a tracked rule, the
+   tracked version remains active and the proposed successor is kept out of
+   ordinary project memory.
+2. Use `operation: retire` with `effective_on`, `source_thread_id`,
+   `source_message_seq` and an exact `source_quote` from that user message.
+   The source must be visible inside the same project. For a full replacement,
+   supply `successor_fact_id` for an accepted fact, or `successor_text` for an
+   exact excerpt of the decision quote. The response returns the confirmed
+   `successor_fact_id`. Omit both successor fields for a withdrawal.
+
+The Gateway stores approved versions and their sources alongside the project's
+working set. A later decision can attach a successor to a withdrawal while
+preserving the interval during which the old rule was unavailable. When a user
+asks for the rule in effect `as of YYYY-MM-DD`, `截至 YYYY-MM-DD`, or
+`YYYY-MM-DD 当时`, the Gateway looks up that date. Current queries use the
+current UTC day. With an unknown initial effective date, the initial version
+covers the period before its first recorded retirement.
+
+For a new run, the highest-ranked withdrawn or unavailable rule produces a
+status and any accessible withdrawal evidence. The lookup stops before it can
+supply values from a different rule. Moving or deleting a source thread makes
+the corresponding evidence unavailable to later runs. Deleting the project
+memory fact by its ID also removes its retained version. Project memory
+continues to follow the global and per-agent injection settings.
+
 ## Document shelf
 
 Each project has a document shelf for files the whole project shares, managed
