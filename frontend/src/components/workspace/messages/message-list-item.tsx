@@ -1,5 +1,9 @@
 import type { Message } from "@langchain/langgraph-sdk";
-import { useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   CheckIcon,
   Loader2Icon,
@@ -14,7 +18,6 @@ import {
   useCallback,
   useId,
   useMemo,
-  useRef,
   useState,
   type ImgHTMLAttributes,
 } from "react";
@@ -861,7 +864,11 @@ function RichFileCard({
       {allowSkillInstall &&
         file.status === "uploaded" &&
         file.filename.toLowerCase().endsWith(".skill") && (
-          <UploadedSkillInstallButton file={file} threadId={threadId} />
+          <UploadedSkillInstallButton
+            key={JSON.stringify([threadId, file.path])}
+            file={file}
+            threadId={threadId}
+          />
         )}
     </div>
   );
@@ -877,37 +884,42 @@ function UploadedSkillInstallButton({
   const { t } = useI18n();
   const { user } = useAuth();
   const queryClient = useQueryClient();
-  const installing = useRef(false);
-  const [isInstalling, setIsInstalling] = useState(false);
-
-  if (user?.system_role !== "admin" || isStaticWebsiteOnly()) return null;
-
-  const handleInstall = async () => {
-    if (installing.current || !file.path) return;
-    installing.current = true;
-    setIsInstalling(true);
-    try {
-      const result = await installSkill({
-        thread_id: threadId,
-        path: file.path,
-      });
+  // The workspace QueryClient outlives virtualized message cards.
+  const mutationKey = ["uploaded-skill-install", threadId, file.path];
+  const isInstalling = useIsMutating({ mutationKey, exact: true }) > 0;
+  const { mutate } = useMutation({
+    mutationKey,
+    mutationFn: installSkill,
+    retry: false,
+    onSuccess: (result) => {
       if (result.success) {
         void queryClient.invalidateQueries({ queryKey: ["skills"] });
         toast.success(result.message);
       } else {
         toast.error(result.message || t.settings.skills.installFailed);
       }
-    } catch (error) {
-      console.error("Failed to install uploaded skill:", error);
+    },
+    onError: (error) => {
+      console.error("Failed to install uploaded skill:", {
+        threadId,
+        path: file.path,
+        error,
+      });
       toast.error(
         error instanceof SkillRequestError && error.isAdminRequired
           ? t.settings.skills.installAdminRequired
           : t.settings.skills.installFailed,
       );
-    } finally {
-      installing.current = false;
-      setIsInstalling(false);
-    }
+    },
+  });
+
+  if (user?.system_role !== "admin" || isStaticWebsiteOnly()) return null;
+
+  const handleInstall = () => {
+    // Read synchronously too: a second click can precede the subscribed render.
+    if (!file.path || queryClient.isMutating({ mutationKey, exact: true }))
+      return;
+    mutate({ thread_id: threadId, path: file.path });
   };
 
   return (

@@ -259,6 +259,8 @@ conversation after the upload completes. Select **Install** beside the attachmen
 opening the file card still previews it. Installation uses the original uploaded
 archive, preserving its `SKILL.md`, scripts, assets, and nested files, and runs the
 same Gateway security review and duplicate-name checks as other skill installs.
+While installation is pending, the same attachment stays disabled even after
+scrolling it out of view and back; other attachments can still be installed.
 The result appears as a notification; a rejected installation can be retried
 explicitly after the problem is corrected. Successful installation refreshes the
 chat composer's skills list so the skill can be selected with `@` immediately.

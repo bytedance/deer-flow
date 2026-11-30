@@ -8,6 +8,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 
 import { SidebarProvider } from "@/components/ui/sidebar";
@@ -334,6 +335,7 @@ describe("uploaded Skill archive installation", () => {
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     }),
     children?: React.ReactNode,
+    threadId = "thread-1",
   ) {
     queryClients.push(queryClient);
     return render(
@@ -344,7 +346,7 @@ describe("uploaded Skill archive installation", () => {
               <ArtifactsProvider>
                 <MessageListItem
                   message={message}
-                  threadId="thread-1"
+                  threadId={threadId}
                   showCopyButton={false}
                 />
                 {children}
@@ -356,11 +358,20 @@ describe("uploaded Skill archive installation", () => {
     );
   }
 
-  function renderArchive(file: messageUtils.FileInMessage = archive) {
-    return renderMessage({
-      ...makeMessage("human"),
-      additional_kwargs: { files: [file] },
-    } as unknown as Message);
+  function renderArchive(
+    file: messageUtils.FileInMessage = archive,
+    queryClient?: QueryClient,
+    threadId = "thread-1",
+  ) {
+    return renderMessage(
+      {
+        ...makeMessage("human"),
+        additional_kwargs: { files: [file] },
+      } as unknown as Message,
+      queryClient,
+      undefined,
+      threadId,
+    );
   }
 
   function AvailableSkills() {
@@ -437,52 +448,118 @@ describe("uploaded Skill archive installation", () => {
     },
   );
 
-  it("keeps one request in flight and allows a retry after a rejected archive", async () => {
-    installState.user = { id: "admin", system_role: "admin" };
-    let finish!: (response: Response) => void;
-    const fetch = rs.spyOn(globalThis, "fetch").mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
+  it.each([true, false])(
+    "keeps a remounted attachment pending until its request settles (success=%s)",
+    async (success) => {
+      installState.user = { id: "admin", system_role: "admin" };
+      const client = new QueryClient();
+      const completions: ((response: Response) => void)[] = [];
+      const fetch = rs
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(
+          () => new Promise((resolve) => completions.push(resolve)),
+        );
+      const response = (accepted = success) =>
+        new Response(
+          JSON.stringify(
+            accepted
+              ? { success: true, message: "Installed analysis" }
+              : { detail: "Archive rejected" },
+          ),
+          { status: accepted ? 200 : 400 },
+        );
+      const first = renderArchive(archive, client);
+      fireEvent.click(
+        screen.getByRole("button", { name: `Install ${archive.filename}` }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: `Install ${archive.filename}` }),
+      );
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+      first.unmount();
+      renderArchive(archive, client);
+      const remounted = screen.getByRole("button", {
+        name: `Install ${archive.filename}`,
+      });
+
+      try {
+        expect(remounted.hasAttribute("disabled")).toBe(true);
+        fireEvent.click(remounted);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        await act(async () => completions[0]!(response()));
+        await waitFor(() =>
+          expect(remounted.hasAttribute("disabled")).toBe(false),
+        );
+        expect(installState.success).toHaveBeenCalledTimes(success ? 1 : 0);
+        expect(installState.error).toHaveBeenCalledTimes(success ? 0 : 1);
+        if (!success) {
+          fireEvent.click(remounted);
+          await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+          expect(remounted.hasAttribute("disabled")).toBe(true);
+          await act(async () => completions[1]!(response(true)));
+          await waitFor(() =>
+            expect(remounted.hasAttribute("disabled")).toBe(false),
+          );
+          expect(installState.success).toHaveBeenCalledTimes(1);
+          expect(installState.error).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        await act(async () => {
+          for (const finish of completions) finish(response());
+        });
+      }
+    },
+  );
+
+  it.each([
+    { threadId: "thread-2", file: archive },
+    {
+      threadId: "thread-1",
+      file: {
+        ...archive,
+        filename: "other.skill",
+        path: "/mnt/user-data/uploads/other.skill",
+      },
+    },
+  ])(
+    "does not block another install in $threadId for $file.path",
+    async ({ threadId, file }) => {
+      installState.user = { id: "admin", system_role: "admin" };
+      const client = new QueryClient();
+      const completions: ((response: Response) => void)[] = [];
+      const fetch = rs
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(
+          () => new Promise((resolve) => completions.push(resolve)),
+        );
+      const first = renderArchive(archive, client);
+      fireEvent.click(
+        within(first.container).getByRole("button", {
+          name: `Install ${archive.filename}`,
         }),
-    );
-    renderArchive();
-    const button = screen.getByRole("button", {
-      name: `Install ${archive.filename}`,
-    });
-    fireEvent.click(button);
-    fireEvent.click(button);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    await act(async () =>
-      finish(
-        new Response(
-          JSON.stringify({ detail: "Archive rejected by security review" }),
-          { status: 400 },
-        ),
-      ),
-    );
-    await waitFor(() =>
-      expect(installState.error).toHaveBeenCalledWith(
-        "Archive rejected by security review",
-      ),
-    );
-    expect((button as HTMLButtonElement).disabled).toBe(false);
-    expect(installState.success).not.toHaveBeenCalled();
-    fireEvent.click(button);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    await act(async () =>
-      finish(
-        new Response(
-          JSON.stringify({
-            success: true,
-            skill_name: "analysis",
-            message: "Installed analysis",
-          }),
-        ),
-      ),
-    );
-  });
+      );
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+      const other = renderArchive(file, client, threadId);
+      const button = within(other.container).getByRole("button", {
+        name: `Install ${file.filename}`,
+      });
+      try {
+        expect(button.hasAttribute("disabled")).toBe(false);
+        fireEvent.click(button);
+        await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      } finally {
+        await act(async () => {
+          for (const finish of completions) {
+            finish(
+              new Response(
+                JSON.stringify({ success: true, message: "Installed" }),
+              ),
+            );
+          }
+        });
+      }
+    },
+  );
 
   it.each(["current_uploads", "uploaded_files"])(
     "keeps %s text-derived attachments preview-only",
