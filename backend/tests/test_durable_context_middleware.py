@@ -1258,11 +1258,15 @@ class TestSkillContextInjection:
 
 
 class TestDurableContextInjection:
-    def test_message_only_turn_renders_minimal_legacy_checkpoint_delegation(self):
+    @pytest.mark.parametrize(
+        "legacy_fields",
+        [pytest.param({}, id="minimal"), pytest.param({"result_brief": 42}, id="non-text-result-brief")],
+    )
+    def test_message_only_turn_renders_minimal_legacy_checkpoint_delegation(self, legacy_fields):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
         agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "minimal-legacy-ledger"}}
-        legacy = {"id": "legacy", "status": "completed"}
+        legacy = {"id": "legacy", "status": "completed", **legacy_fields}
         agent.update_state(config, {"delegations": Overwrite([legacy])}, as_node="model")
 
         agent.invoke({"messages": [HumanMessage(content="continue")]}, config)
@@ -1270,6 +1274,7 @@ class TestDurableContextInjection:
         assert agent.get_state(config).values["delegations"] == [legacy]
         data = next(message.content for message in model.received[-1] if message.additional_kwargs.get("durable_context_data"))
         assert "- [completed]" in data
+        assert " -> " not in data
 
     def test_message_only_turn_skips_malformed_checkpoint_delegations(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
@@ -1285,6 +1290,18 @@ class TestDurableContextInjection:
         data = next(message.content for message in model.received[-1] if message.additional_kwargs.get("durable_context_data"))
         assert "prior research" in data
         assert "invalid dispatch" not in data
+
+    @pytest.mark.parametrize("corrupt_channel", [pytest.param({}, id="empty-dict"), pytest.param("", id="empty-str"), pytest.param("oops", id="str")])
+    def test_message_only_turn_clears_non_list_checkpoint_delegations(self, corrupt_channel):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "corrupt-ledger-channel"}}
+        agent.update_state(config, {"delegations": Overwrite(corrupt_channel)}, as_node="model")
+
+        state = agent.invoke({"messages": [HumanMessage(content="continue")]}, config)
+
+        assert state["delegations"] == []
+        assert not any(message.additional_kwargs.get("durable_context_data") for message in model.received[-1])
 
     def test_injects_summary_and_ledger_together(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])

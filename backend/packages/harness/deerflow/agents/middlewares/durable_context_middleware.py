@@ -436,7 +436,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         pre_existing_message_ids = _runtime_pre_existing_message_ids(runtime)
         opening_index = _run_opening_human_index(state["messages"], run_id, pre_existing_message_ids) if run_id is not None else None
         messages = _current_run_messages(state["messages"], run_id, pre_existing_message_ids, opening_index)
-        stored = state.get("delegations") or []
+        stored = state.get("delegations")
         existing = usable_delegation_entries(stored)
         delegations = _filter_changed_delegations(
             _with_run_id(extract_delegations(messages), run_id),
@@ -447,7 +447,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         elif run_id is not None:
             delegations = [*delegations, *_filter_changed_delegations(_delegations_answered_after_resume(state["messages"], messages, existing), existing)]
         # An empty update still runs the reducer before a message-only turn renders the ledger.
-        if delegations or existing != stored:
+        if delegations or (stored is not None and existing != stored):
             return {"delegations": delegations}
         return None
 
