@@ -552,6 +552,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             tool_freq_warn=config.tool_freq_warn,
             tool_freq_hard_limit=config.tool_freq_hard_limit,
             tool_freq_overrides={name: (o.warn, o.hard_limit) for name, o in config.tool_freq_overrides.items()},
+            cycle_min_len=config.cycle_min_len,
+            cycle_max_len=config.cycle_max_len,
+            cycle_warn_calls=config.cycle_warn_calls,
+            cycle_hard_calls=config.cycle_hard_calls,
         )
 
     def _get_thread_id(self, runtime: Runtime) -> str:

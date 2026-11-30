@@ -1999,6 +1999,14 @@ class TestFromConfig:
         assert mw.tool_freq_warn == 20
         assert mw.tool_freq_hard_limit == 40
 
+    def test_cycle_fields_mapped(self):
+        config = self._config(cycle_min_len=3, cycle_max_len=6, cycle_warn_calls=100, cycle_hard_calls=200)
+        mw = LoopDetectionMiddleware.from_config(config)
+        assert mw.cycle_min_len == 3
+        assert mw.cycle_max_len == 6
+        assert mw.cycle_warn_calls == 100
+        assert mw.cycle_hard_calls == 200
+
     def test_overrides_converted_to_tuples(self):
         config = self._config(tool_freq_overrides={"bash": {"warn": 50, "hard_limit": 100}})
         mw = LoopDetectionMiddleware.from_config(config)

@@ -69,6 +69,26 @@ class LoopDetectionConfig(BaseModel):
         default_factory=dict,
         description=("Per-tool observability thresholds for tool_freq_warn / tool_freq_hard_limit, keyed by tool name."),
     )
+    cycle_min_len: int = Field(
+        default=2,
+        ge=2,
+        description="Minimum cycle length in consecutive tool-requesting model responses",
+    )
+    cycle_max_len: int = Field(
+        default=4,
+        ge=1,
+        description="Maximum cycle length in consecutive tool-requesting model responses",
+    )
+    cycle_warn_calls: int = Field(
+        default=30,
+        ge=1,
+        description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before warning",
+    )
+    cycle_hard_calls: int = Field(
+        default=50,
+        ge=1,
+        description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before forcing a stop",
+    )
 
     @field_validator(
         "warn_threshold",
@@ -77,6 +97,10 @@ class LoopDetectionConfig(BaseModel):
         "max_tracked_threads",
         "tool_freq_warn",
         "tool_freq_hard_limit",
+        "cycle_min_len",
+        "cycle_max_len",
+        "cycle_warn_calls",
+        "cycle_hard_calls",
         mode="before",
     )
     @classmethod
@@ -90,4 +114,8 @@ class LoopDetectionConfig(BaseModel):
             raise ValueError("hard_limit must be greater than or equal to warn_threshold")
         if self.tool_freq_hard_limit < self.tool_freq_warn:
             raise ValueError("tool_freq_hard_limit must be greater than or equal to tool_freq_warn")
+        if self.cycle_max_len < self.cycle_min_len:
+            raise ValueError("cycle_max_len must be greater than or equal to cycle_min_len")
+        if self.cycle_hard_calls < self.cycle_warn_calls:
+            raise ValueError("cycle_hard_calls must be greater than or equal to cycle_warn_calls")
         return self
