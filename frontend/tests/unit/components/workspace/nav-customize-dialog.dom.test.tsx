@@ -48,6 +48,7 @@ rs.mock("@/core/settings/hooks", () => ({
 import {
   collisionGapIndex,
   groupBoundedCollision,
+  mergeDescriptionIds,
   NavCustomizeDialog,
 } from "@/components/workspace/nav-customize-dialog";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -215,13 +216,31 @@ test("greys out a feature-disabled entry and explains it", () => {
       name: enUS.sidebar.dragToReorder(enUS.sidebar.agents),
     }),
   ).toBeTruthy();
-  expect(
+  // The grip stays keyboard-draggable while the feature is disabled, so its
+  // description lists dnd-kit's keyboard instructions next to the reason.
+  // The move button has no drag instructions and keeps only the reason.
+  // The grip stays keyboard-draggable while the feature is disabled, so its
+  // description keeps the disabled reason. The merge with dnd-kit's own
+  // instruction id is covered by `mergeDescriptionIds` below; the test runner
+  // loads `@dnd-kit/sortable` against its own copy of `@dnd-kit/core`, so the
+  // instruction id is empty here while the browser gets both.
+  const gripDescriptions = (
     screen
       .getByRole("button", {
         name: enUS.sidebar.dragToReorder(enUS.sidebar.agents),
       })
-      .getAttribute("aria-describedby"),
-  ).toBe("agents-dialog-disabled-reason");
+      .getAttribute("aria-describedby") ?? ""
+  )
+    .split(" ")
+    .filter(Boolean);
+  expect(gripDescriptions).toContain("agents-dialog-disabled-reason");
+  for (const id of gripDescriptions) {
+    expect(document.getElementById(id)).toBeTruthy();
+  }
+  expect(
+    document.getElementById("agents-dialog-disabled-reason")?.textContent,
+  ).toBe(enUS.sidebar.featureDisabledTooltip);
+  // The move button has no drag instructions and keeps only the reason.
   expect(
     screen
       .getByRole("button", {
@@ -229,6 +248,16 @@ test("greys out a feature-disabled entry and explains it", () => {
       })
       .getAttribute("aria-describedby"),
   ).toBe("agents-dialog-disabled-reason");
+});
+
+test("merges dnd-kit instructions with the disabled reason", () => {
+  expect(
+    mergeDescriptionIds("DndDescribedBy-0", "agents-dialog-disabled-reason"),
+  ).toBe("DndDescribedBy-0 agents-dialog-disabled-reason");
+  expect(mergeDescriptionIds("", "agents-dialog-disabled-reason")).toBe(
+    "agents-dialog-disabled-reason",
+  );
+  expect(mergeDescriptionIds(undefined, undefined)).toBeUndefined();
 });
 
 test("adds a gated entry when the gate resolves after the dialog opens", () => {
@@ -425,12 +454,13 @@ function menuCollisionArgs(
 
 test("keeps a downward same-group gap drop where the pointer was released", () => {
   // Search dragged into the gap between Chats and Agents: the collision
-  // names the following row (agents), but the slot must exclude Search,
-  // which moveNavItem removes before inserting.
+  // targets the preceding row (chats) so dnd-kit's sortable preview inserts
+  // there, and the gap slot excludes Search, which moveNavItem removes
+  // before inserting.
   const collisions = groupBoundedCollision(
     menuCollisionArgs("search", { x: 150, y: 87 }),
   );
-  expect(collisions.map((collision) => collision.id)).toEqual(["agents"]);
+  expect(collisions.map((collision) => collision.id)).toEqual(["chats"]);
 
   const index = collisionGapIndex(collisions);
   expect(index).toBe(1);

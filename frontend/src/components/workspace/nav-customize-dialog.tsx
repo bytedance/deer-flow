@@ -93,7 +93,11 @@ function pointInRect(
 // express it, because a same-group drop must insert after the dragged row is
 // removed, and the following row's index shifts down by one when the drag
 // moves downward. The events expose the collision list, so the handlers read
-// the slot from there instead of recomputing the row's index.
+// the slot from there instead of recomputing the row's index. A downward
+// same-group gap names the preceding row as the collision target: dnd-kit's
+// native sortable preview inserts against that id, so the preview moves the
+// rows the same way the saved slot does instead of showing the entry after
+// the following row and then jumping back on drop.
 export type NavCollision = Collision & { data?: { gapIndex?: number } };
 
 export const groupBoundedCollision: CollisionDetection = (args) => {
@@ -121,10 +125,22 @@ export const groupBoundedCollision: CollisionDetection = (args) => {
   const next = rows[index];
   if (!next) return [{ id: group }];
   const activeIndex = rows.findIndex((row) => row.id === args.active.id);
-  const gapIndex =
-    activeIndex !== -1 && activeIndex < index ? index - 1 : index;
-  return [{ id: next.id, data: { gapIndex } }];
+  const downward = activeIndex !== -1 && activeIndex < index;
+  const gapIndex = downward ? index - 1 : index;
+  // `downward` implies index >= 1, so the preceding row exists.
+  const target = (downward ? rows[index - 1] : next) ?? next;
+  return [{ id: target.id, data: { gapIndex } }];
 };
+
+/**
+ * Joins the ids an element points at with `aria-describedby`, dropping empty
+ * entries so a caller without one does not render an empty attribute.
+ */
+export function mergeDescriptionIds(
+  ...ids: (string | null | undefined)[]
+): string | undefined {
+  return ids.filter(Boolean).join(" ") || undefined;
+}
 
 /** The gap slot a collision carries, if it came from a pointer gap hit. */
 export function collisionGapIndex(
@@ -205,11 +221,13 @@ function SortableRow({
         aria-label={t.sidebar.dragToReorder(label)}
         {...attributes}
         {...listeners}
-        aria-describedby={
-          disabled
-            ? `${item.key}-dialog-disabled-reason`
-            : attributes["aria-describedby"]
-        }
+        // The grip stays draggable while the feature is disabled, so keep
+        // dnd-kit's keyboard instructions next to the disabled reason instead
+        // of replacing them.
+        aria-describedby={mergeDescriptionIds(
+          attributes["aria-describedby"],
+          disabled ? `${item.key}-dialog-disabled-reason` : undefined,
+        )}
       >
         <GripVerticalIcon className="size-4" />
       </button>

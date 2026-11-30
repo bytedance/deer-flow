@@ -332,6 +332,17 @@ test.describe("sidebar customization", () => {
     const dialog = await openCustomizeDialog(page);
     const agents = dialog.getByText("Agents", { exact: true });
     await expect(agents).toHaveClass(/text-muted-foreground\/50/);
+    // The grip stays keyboard-draggable, so its description keeps dnd-kit's
+    // instructions next to the disabled reason instead of replacing them.
+    const grip = dialog.getByRole("button", { name: "Reorder Agents" });
+    const descriptionIds = ((await grip.getAttribute("aria-describedby")) ?? "")
+      .split(" ")
+      .filter(Boolean);
+    expect(descriptionIds).toContain("agents-dialog-disabled-reason");
+    expect(descriptionIds.length).toBeGreaterThan(1);
+    for (const id of descriptionIds) {
+      await expect(page.locator(`[id="${id}"]`)).toHaveCount(1);
+    }
     await agents.hover();
     await expect(page.getByRole("tooltip")).toContainText(
       "Feature not enabled",
