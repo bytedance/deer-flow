@@ -2,13 +2,14 @@ import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
 
-const DRAFT_NAME =
-  "InternationalTechnologyResearchAndIndustryDevelopmentsWeeklyReport.html";
+const REPORT_BASENAME =
+  "InternationalTechnologyResearchAndIndustryDevelopmentsWeeklyReport";
+const DRAFT_NAME = `${REPORT_BASENAME}.html`;
+const WEEKLY_REPORT_NAME = `${REPORT_BASENAME}.md`;
 const ARTIFACT_PATH = `/artifact-fixtures/${DRAFT_NAME}`;
 const THREAD_ID = "00000000-0000-0000-0000-000000003125";
 const REPORT_NAME =
   "AI新闻简报_2026-09-24至27日_全球人工智能行业动态与研究进展精选.md";
-const REPORT_PATH = `/mnt/user-data/outputs/${REPORT_NAME}`;
 
 function writeFileMessages() {
   return [
@@ -302,36 +303,84 @@ async function expectFilenameClearOfControls(
     .toBeLessThanOrEqual(1);
 }
 
+async function openSavedReport(page: Page, panel: Locator, filename: string) {
+  mockLangGraphAPI(page, {
+    threads: [
+      {
+        thread_id: THREAD_ID,
+        title: "AI 新闻简报",
+        messages: [
+          { type: "human", id: "request", content: "生成一份 AI 新闻简报。" },
+          { type: "ai", id: "answer", content: "简报已生成。" },
+        ],
+        artifacts: [REPORT_NAME, WEEKLY_REPORT_NAME].map(
+          (name) => `/mnt/user-data/outputs/${name}`,
+        ),
+      },
+    ],
+  });
+  await page.route(
+    `**/api/threads/${THREAD_ID}/artifacts/mnt/user-data/outputs/*.md`,
+    (route) =>
+      route.fulfill({ contentType: "text/markdown", body: "# AI 新闻简报" }),
+  );
+  await page.goto(`/workspace/chats/${THREAD_ID}`);
+  await page.getByTestId("artifact-trigger").click();
+  await panel
+    .getByRole("button", { name: `${filename} Markdown`, exact: true })
+    .click();
+}
+
+test("the saved file selector shows the full filename on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const panel = page.getByRole("dialog", { name: "Artifacts" });
+  await openSavedReport(page, panel, WEEKLY_REPORT_NAME);
+  const trigger = panel.getByRole("combobox");
+  await trigger.press("Enter");
+
+  const menu = page.getByRole("listbox");
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  const option = menu.getByRole("option", {
+    name: WEEKLY_REPORT_NAME,
+    exact: true,
+  });
+  const label = option.getByText(WEEKLY_REPORT_NAME, { exact: true });
+  await expect
+    .poll(() =>
+      label.evaluate((element) => {
+        const bounds = element
+          .closest('[role="listbox"]')!
+          .getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(element);
+        const lines = Array.from(text.getClientRects());
+        return {
+          wrapped: new Set(lines.map((line) => line.top)).size > 1,
+          visible: lines.every(
+            (line) =>
+              line.left >= bounds.left &&
+              line.right <= bounds.right &&
+              line.top >= bounds.top &&
+              line.bottom <= bounds.bottom,
+          ),
+        };
+      }),
+    )
+    .toEqual({ wrapped: true, visible: true });
+  await menu.getByRole("option", { name: REPORT_NAME, exact: true }).click();
+  await expect(trigger).toHaveText(REPORT_NAME);
+});
+
 for (const resize of ["divider", "browser"] as const) {
   test(`long Markdown filenames stay clear of the controls when resizing the ${resize}`, async ({
     page,
   }) => {
     const wide = { width: 1680, height: 850 };
     await page.setViewportSize(wide);
-    mockLangGraphAPI(page, {
-      threads: [
-        {
-          thread_id: THREAD_ID,
-          title: "AI 新闻简报",
-          messages: [
-            { type: "human", id: "request", content: "生成一份 AI 新闻简报。" },
-            { type: "ai", id: "answer", content: "简报已生成。" },
-          ],
-          artifacts: [REPORT_PATH],
-        },
-      ],
-    });
-    await page.route(
-      `**/api/threads/${THREAD_ID}/artifacts${encodeURI(REPORT_PATH)}`,
-      (route) =>
-        route.fulfill({ contentType: "text/markdown", body: "# AI 新闻简报" }),
-    );
-    await page.goto(`/workspace/chats/${THREAD_ID}`);
-    await page.getByTestId("artifact-trigger").click();
     const panel = page.locator("#artifacts");
-    await panel
-      .getByRole("button", { name: `${REPORT_NAME} Markdown`, exact: true })
-      .click();
+    await openSavedReport(page, panel, REPORT_NAME);
     const heading = panel.getByRole("heading", { name: "AI 新闻简报" });
     await expect(heading).toBeVisible();
     const filename = panel.getByRole("combobox");

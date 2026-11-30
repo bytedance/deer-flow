@@ -488,7 +488,7 @@ export function ArtifactFileDetail({
                 >
                   <SelectValue placeholder="Select a file" />
                 </SelectTrigger>
-                <SelectContent className="select-none">
+                <SelectContent className="max-w-[calc(100vw-2rem)] wrap-anywhere select-none">
                   <SelectGroup>
                     {artifactOptions.map((option) => (
                       <SelectItem key={option} value={option}>

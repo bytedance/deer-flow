@@ -498,7 +498,8 @@ Files presented through `present_files` remain part of the thread's artifact sta
 
 In a narrow artifact panel, the preview controls wrap below the file name.
 Draft previews display the full name across as many lines as needed. For saved
-files, open the file selector or hover over it to read a shortened name in full.
+files, the open selector wraps long names to fit the screen. Hovering over the
+closed selector also reveals the full name of the selected file.
 
 Unsaved artifact edits survive switching chats, workspace pages, or visiting the
 home page and returning in the same browser tab. Drafts stay in memory for the
