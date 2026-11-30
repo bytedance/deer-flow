@@ -308,6 +308,15 @@ async def test_synthesize_code_fenced_json_is_accepted(monkeypatch):
     assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
 
 
+def test_synthesize_ignores_trailing_prose_with_braces():
+    assert goal_synthesis._parse_synthesis_response(_verdict("Ship it.") + "\nKeep the {version} placeholder.") == "Ship it."
+
+
+def test_parse_goal_synthesis_rejects_objective_nested_in_array():
+    with pytest.raises(GoalSynthesisError, match="JSON must be an object"):
+        goal_synthesis._parse_synthesis_response('[{"objective":"Ship it."},{"objective":"Wait."}]\nKeep the {version} placeholder.')
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("literal", ["<think>literal content</think>", "<think>"])
 async def test_synthesize_preserves_reasoning_tags_in_objective(monkeypatch, literal):

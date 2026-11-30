@@ -78,6 +78,14 @@ def test_parse_json_string_list_strips_think_then_code_fence():
     assert suggestions._parse_json_string_list(text) == ["Q1", "Q2"]
 
 
+def test_parse_json_string_list_ignores_trailing_prose_with_brackets():
+    assert suggestions._parse_json_string_list('["Q1", "Q2"]\nSources [1].') == ["Q1", "Q2"]
+
+
+def test_parse_json_string_list_rejects_array_nested_in_object():
+    assert suggestions._parse_json_string_list('{"questions":["Q1"]}\nSources [1].') is None
+
+
 def test_generate_suggestions_strips_inline_think_block(monkeypatch):
     # End-to-end: model returns thinking inline followed by the JSON array.
     req = suggestions.SuggestionsRequest(

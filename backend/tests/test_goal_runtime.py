@@ -31,6 +31,18 @@ def test_parse_goal_evaluation_extracts_json_object_from_fenced_response():
     assert parsed["evidence_summary"] == "pytest passed"
 
 
+def test_parse_goal_evaluation_ignores_trailing_prose_with_braces():
+    parsed = goal.parse_goal_evaluation_response('{"satisfied": true, "reason": "Done."}\nNote: {not JSON}.')
+
+    assert parsed["satisfied"] is True
+    assert parsed["reason"] == "Done."
+
+
+def test_parse_goal_evaluation_rejects_verdict_nested_in_array():
+    with pytest.raises(ValueError, match="JSON must be an object"):
+        goal.parse_goal_evaluation_response('[{"satisfied":true},{"satisfied":false}]\nNote: {not JSON}.')
+
+
 def test_parse_goal_evaluation_strips_think_blocks():
     parsed = goal.parse_goal_evaluation_response('<think>maybe {"satisfied": false}</think>\n{"satisfied": false, "reason": "Missing verification."}')
 

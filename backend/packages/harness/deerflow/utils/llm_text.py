@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
@@ -9,6 +10,15 @@ import re
 # Accept the self-closing delimiter without treating <think/other> as reasoning.
 _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
+
+
+def decode_first_json_value(text: str) -> object:
+    """Decode the first JSON object or array before any trailing prose."""
+    start = _json_payload_start(text)
+    if start < 0:
+        raise ValueError("JSON payload was not found.")
+    value, _ = json.JSONDecoder().raw_decode(text, idx=start)
+    return value
 
 
 def _find_tag_end(text: str, start: int) -> int:
