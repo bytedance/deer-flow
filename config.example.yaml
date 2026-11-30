@@ -2119,6 +2119,7 @@ sandbox:
 #   # secure_access: false            # per-sandbox endpoint token; needs Kubernetes + ingress gateway mode
 #   # resource: {cpu: "2", memory: 4Gi}          # sandbox limits; omitted = SDK default 1 CPU / 2Gi
 #   # resource_requests: {cpu: "1", memory: 2Gi} # sandbox requests; omitted = server default
+#   # thread_workspace: {size: 2Gi}   # keep /mnt/user-data on a per-thread PVC; Kubernetes only
 #   # sandbox_timeout: 14400          # finite non-negative remote lifetime seconds; 0 = explicit cleanup
 #   # bash_command_timeout: 600       # default remote command timeout seconds
 #   # replicas: 3                     # active + warm cap per gateway process
