@@ -135,9 +135,11 @@ def _description(body: Any) -> str:
             value = "\n"
         elif node_type == "text":
             value = _text(node.get("text"), remaining)
-            if not value:
-                continue
+        elif node_type == "status":
+            value = _text(_object(node.get("attrs")).get("text"), remaining)
         else:
+            continue
+        if not value:
             continue
         if block_break:
             value = ("\n" + value)[:remaining]

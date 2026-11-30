@@ -380,8 +380,25 @@ async def test_project_type_fallback_uses_id_from_canonical_issue_and_summarizes
             _doc({"type": "text", "text": "x" * 5998}, {"type": "hardBreak"}, {"type": "text", "text": "yz"}),
             "x" * 5998 + "\ny",
         ),
+        (
+            _doc(
+                {"type": "text", "text": "Deployment decision: "},
+                {"type": "status", "attrs": {"text": "Blocked", "color": "red"}},
+                {"type": "status", "attrs": {"text": 42}},
+                {"type": "text", "text": " until QA signs off."},
+            ),
+            "Deployment decision: Blocked until QA signs off.",
+        ),
+        (
+            _doc(
+                {"type": "text", "text": "x" * 5998},
+                {"type": "status", "attrs": {"text": "Blocked", "color": "red"}},
+                {"type": "text", "text": "continued"},
+            ),
+            "x" * 5998 + "Bl",
+        ),
     ],
-    ids=["inline-and-block-separators", "length-budget"],
+    ids=["inline-and-block-separators", "length-budget", "inline-status-label", "status-label-length-budget"],
 )
 async def test_adf_description_keeps_inline_text_and_breaks_within_budget(integration_app, description, expected):
     app, jira, summarize = integration_app
