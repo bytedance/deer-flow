@@ -36,8 +36,8 @@ from deerflow.community.opensandbox.provider import OpenSandboxProvider, _import
 from deerflow.community.opensandbox.sandbox import OpenSandboxSandbox
 from deerflow.config import ExtensionsConfig, SkillsConfig
 from deerflow.config.extensions_config import SkillStateConfig
-from deerflow.config.paths import Paths
-from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.config.paths import Paths, SkillSandboxScope
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRuntimeError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
@@ -1259,6 +1259,61 @@ def test_release_and_same_scope_warm_reclaim(monkeypatch: pytest.MonkeyPatch) ->
     assert len(sdk.create_calls) == 1
     assert sdk.remotes[0].commands.calls[-1][0] == "true"
     provider.shutdown()
+
+
+def test_scoped_thread_metadata_is_a_valid_label(monkeypatch):
+    provider, sdk = _install(monkeypatch)
+    try:
+        first = SkillSandboxScope("thread-1", {"skill-a"})
+        second = SkillSandboxScope("thread-1", {"skill-b"})
+        assert provider.acquire(first, user_id="user-1") != provider.acquire(second, user_id="user-1")
+        labels = [call["metadata"]["deer_flow_thread"] for call in sdk.create_calls]
+        assert len(set(labels)) == 2
+        assert all(re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,61}[a-z0-9]", label) for label in labels)
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.anyio
+async def test_deferred_skill_view_rejects_unshared_workspace_before_acquiring(monkeypatch):
+    from deerflow.sandbox import tools
+
+    provider, sdk = _install(monkeypatch)
+    set_sandbox_provider(provider)
+    try:
+        lead_runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1"})
+        lead_middleware = SandboxMiddleware(available_skills=None)
+        await lead_middleware.abefore_agent({}, lead_runtime)
+        lead_state: dict[str, Any] = {}
+        lead_tool_runtime = types.SimpleNamespace(context=lead_runtime.context, state=lead_state, config={})
+        async with tools.sandbox_authorization_scope_async(lead_tool_runtime):
+            lead_sandbox = await tools.ensure_sandbox_initialized_async(lead_tool_runtime)
+            lead_sandbox.write_file("/mnt/user-data/workspace/handoff.txt", "handoff payload")
+
+        shared_child_runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1", "is_subagent": True})
+        shared_child_mw = SandboxMiddleware(owns_agent_skill_projection=False)
+        await shared_child_mw.abefore_agent(dict(lead_state), shared_child_runtime)
+        shared_child_tool_runtime = types.SimpleNamespace(context=shared_child_runtime.context, state=dict(lead_state), config={})
+        async with tools.sandbox_authorization_scope_async(shared_child_tool_runtime):
+            shared_child_sandbox = await tools.ensure_sandbox_initialized_async(shared_child_tool_runtime)
+            assert shared_child_sandbox.read_file("/mnt/user-data/workspace/handoff.txt") == "handoff payload"
+        assert len(sdk.create_calls) == 1
+
+        runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1", "is_subagent": True})
+        middleware = SandboxMiddleware(available_skills={"specialist"}, owns_agent_skill_projection=False, isolate_skill_files=True)
+        state_update = await middleware.abefore_agent(dict(lead_state), runtime)
+        tool_state = {**lead_state, **(state_update or {})}
+        tool_runtime = types.SimpleNamespace(context=runtime.context, state=tool_state, config={})
+        async with tools.sandbox_authorization_scope_async(tool_runtime):
+            with pytest.raises(SandboxRuntimeError, match="cannot share the thread workspace") as error:
+                await tools.ensure_sandbox_initialized_async(tool_runtime)
+        assert "using the default shared skill catalog, configure an explicit matching skills list" in str(error.value)
+        assert "For request-scoped skill storage or separate skill views, use a provider with shared thread storage." in str(error.value)
+        assert "sandbox_id" not in runtime.context
+        assert len(sdk.create_calls) == 1
+    finally:
+        reset_sandbox_provider()
+        provider.shutdown()
 
 
 @pytest.fixture

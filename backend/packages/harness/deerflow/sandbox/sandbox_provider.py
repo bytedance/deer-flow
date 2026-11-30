@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.sandbox import Sandbox
 
@@ -29,6 +30,18 @@ class SandboxProvider(ABC):
     supports_lazy_agent_skill_isolation: bool = False
 
     _signal_handlers_deferred = False
+
+    def require_isolated_skill_scope(self) -> None:
+        """Require isolation and a live workspace shared with the thread sandbox."""
+        provider_name = type(self).__name__
+        if not self.supports_agent_skill_isolation:
+            raise SandboxRuntimeError(f"Sandbox provider {provider_name} cannot enforce subagent skill filesystem isolation")
+        if not self.uses_thread_data_mounts:
+            raise SandboxRuntimeError(
+                f"Sandbox provider {provider_name} cannot share the thread workspace with a separate subagent skill view. "
+                "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
+                "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
+            )
 
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
         """Whether this scope needs eager synchronization on a lazy provider.
