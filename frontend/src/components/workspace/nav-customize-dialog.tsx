@@ -8,6 +8,7 @@ import {
   useDroppable,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
@@ -60,6 +61,34 @@ import {
 import { cn } from "@/lib/utils";
 
 import { NAV_ITEMS, type NavItemDefinition } from "./nav-registry";
+
+// Pointer drops only count inside the two group lists. closestCenter on its
+// own always returns the nearest measured droppable, so releasing on the
+// dialog backdrop would still target a row and save the move. Keyboard drags
+// carry no pointer coordinates; they keep the full closestCenter so the arrow
+// keys can still cross groups.
+export const groupBoundedCollision: CollisionDetection = (args) => {
+  const pointer = args.pointerCoordinates;
+  if (!pointer) return closestCenter(args);
+  const group = (["primary", "more"] as const).find((id) => {
+    const rect = args.droppableRects.get(id);
+    return (
+      rect != null &&
+      pointer.x >= rect.left &&
+      pointer.x <= rect.right &&
+      pointer.y >= rect.top &&
+      pointer.y <= rect.bottom
+    );
+  });
+  if (!group) return [];
+  return closestCenter({
+    ...args,
+    droppableContainers: args.droppableContainers.filter(
+      (container) =>
+        container.id === group || container.data.current?.group === group,
+    ),
+  });
+};
 
 function SortableRow({
   item,
@@ -364,16 +393,21 @@ function CustomizeDialogBody({
 
   const handleDragOver = ({ over }: DragOverEvent) => {
     const start = dragStartRef.current;
-    if (!start || !over) return;
-    const overId = String(over.id);
+    if (!start) return;
+    if (!over) {
+      applyDropTarget(null);
+      return;
+    }
     const target = targetGroupOf(over);
     // Same-group dragging keeps the native sortable transform; only a
-    // cross-group drag needs a drop indicator of its own.
+    // cross-group drag needs a drop indicator of its own. Leaving both groups
+    // clears the indicator, and the drop is discarded on release.
     if (!target || target === start.sourceGroup) {
       applyDropTarget(null);
       return;
     }
 
+    const overId = String(over.id);
     const current = listsRef.current;
     const targetList = target === "primary" ? current.primary : current.more;
     const index =
@@ -479,7 +513,7 @@ function CustomizeDialogBody({
       </DialogHeader>
       <DndContext
         sensors={sensors}
-        collisionDetection={closestCenter}
+        collisionDetection={groupBoundedCollision}
         onDragStart={handleDragStart}
         onDragOver={handleDragOver}
         onDragEnd={handleDragEnd}

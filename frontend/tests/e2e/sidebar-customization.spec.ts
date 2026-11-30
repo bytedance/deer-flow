@@ -341,6 +341,60 @@ test.describe("sidebar customization", () => {
     expect(stored).toContain('"more":["usage"]');
   });
 
+  test("cancels a pointer drop outside the menu groups", async ({ page }) => {
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Chats");
+
+    const dialog = await openCustomizeDialog(page);
+    const handle = dialog.getByRole("button", { name: "Reorder Chats" });
+    const handleBox = await handle.boundingBox();
+    const dialogBox = await dialog.boundingBox();
+    const moreBox = await dialog.locator('[data-group="more"]').boundingBox();
+    if (!handleBox || !dialogBox || !moreBox)
+      throw new Error("drag source, dialog or More group is not visible");
+
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2,
+      handleBox.y + handleBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2 + 12,
+      handleBox.y + handleBox.height / 2 + 12,
+      { steps: 4 },
+    );
+    // Release on the dialog padding to the right of both groups, at the
+    // height of More: the nearest droppable would take the row without the
+    // group-bounded collision check.
+    await page.mouse.move(
+      dialogBox.x + dialogBox.width - 6,
+      moreBox.y + moreBox.height / 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(dialog.locator('[data-group="primary"]')).toContainText(
+      "Chats",
+    );
+
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+
+    // The cancelled drop is not persisted: a reload keeps the shipped order.
+    await page.reload();
+    await expect(navButtons(page).first()).toContainText("Chats");
+    expect(await navLabels(page)).toEqual([
+      "Chats",
+      "Search",
+      "Agents",
+      "Scheduled tasks",
+      "Token usage",
+      "Capability Center",
+      "More",
+    ]);
+  });
+
   test("keeps keyboard focus on the moved row", async ({ page }) => {
     mockLangGraphAPI(page, { threads: [] });
     await page.goto("/workspace/chats/new");

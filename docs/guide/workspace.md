@@ -44,7 +44,8 @@ loads its final messages without a page reload.
 Open the **More** entry in the sidebar and choose **Customize menu**. Drag the
 handle beside an entry to reorder it within its group, or drag it between the
 menu and **More**. While a dragged entry is over the other group, a line marks
-where it will land. The arrow button on each row moves an entry between the two
+where it will land. Releasing the pointer outside both groups cancels the drag.
+The arrow button on each row moves an entry between the two
 groups without dragging, and the dialog saves every change immediately.
 
 **New chat** sits above the main menu and cannot be moved; **Chats** is an

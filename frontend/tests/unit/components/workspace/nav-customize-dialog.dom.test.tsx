@@ -1,3 +1,4 @@
+import { closestCenter, type DroppableContainer } from "@dnd-kit/core";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import {
   cleanup,
@@ -44,7 +45,10 @@ rs.mock("@/core/settings/hooks", () => ({
   useLocalSettings: () => [mocks.settings.value, mocks.setSettings],
 }));
 
-import { NavCustomizeDialog } from "@/components/workspace/nav-customize-dialog";
+import {
+  groupBoundedCollision,
+  NavCustomizeDialog,
+} from "@/components/workspace/nav-customize-dialog";
 import { enUS } from "@/core/i18n/locales/en-US";
 
 const runsReader = { permissions: ["runs:read"] };
@@ -257,4 +261,69 @@ test("keeps a hidden entry in the saved layout when moving another row", () => {
     primary: ["chats", "usage", "search", "scheduled-tasks", "capabilities"],
     more: ["agents"],
   });
+});
+
+type CollisionArgs = Parameters<typeof groupBoundedCollision>[0];
+
+function rect(left: number, top: number, width: number, height: number) {
+  return {
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+  };
+}
+
+function droppable(id: string, group?: "primary" | "more") {
+  return {
+    id,
+    data: { current: group ? { group } : {} },
+  } as unknown as DroppableContainer;
+}
+
+// Groups sit one above the other; "chats" is a row in the menu group and
+// "usage" a row in More. The rows are 300px wide, so x = 330 is outside both.
+function collisionArgs(
+  pointerCoordinates: { x: number; y: number } | null,
+): CollisionArgs {
+  return {
+    active: { id: "chats" },
+    collisionRect: rect(0, 340, 300, 40),
+    droppableRects: new Map([
+      ["primary", rect(0, 100, 300, 200)],
+      ["more", rect(0, 340, 300, 120)],
+      ["chats", rect(0, 100, 300, 40)],
+      ["usage", rect(0, 340, 300, 40)],
+    ]),
+    droppableContainers: [
+      droppable("primary"),
+      droppable("more"),
+      droppable("chats", "primary"),
+      droppable("usage", "more"),
+    ],
+    pointerCoordinates,
+  } as unknown as CollisionArgs;
+}
+
+test("cancels a pointer release outside both groups", () => {
+  expect(groupBoundedCollision(collisionArgs({ x: 330, y: 360 }))).toEqual([]);
+});
+
+test("keeps keyboard drags on closestCenter", () => {
+  const args = collisionArgs(null);
+  expect(
+    groupBoundedCollision(args).map((collision) => collision.id),
+  ).toEqual(closestCenter(args).map((collision) => collision.id));
+});
+
+test("restricts a pointer drop to the group under the pointer", () => {
+  const ids = groupBoundedCollision(collisionArgs({ x: 150, y: 120 })).map(
+    (collision) => collision.id,
+  );
+
+  expect(ids).toContain("chats");
+  expect(ids).not.toContain("usage");
+  expect(ids).not.toContain("more");
 });
