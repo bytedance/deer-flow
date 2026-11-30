@@ -9,6 +9,7 @@ import {
   useSensor,
   useSensors,
   type ClientRect,
+  type Collision,
   type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
@@ -86,6 +87,15 @@ function pointInRect(
 // instead of at the end; past the last row the group itself appends. Keyboard
 // drags carry no pointer coordinates; they keep the full closestCenter so the
 // arrow keys can still cross groups.
+//
+// A gap hit carries `gapIndex` in the collision data: the slot the pointer's
+// height implies, already excluding the dragged row. The row id alone cannot
+// express it, because a same-group drop must insert after the dragged row is
+// removed, and the following row's index shifts down by one when the drag
+// moves downward. The events expose the collision list, so the handlers read
+// the slot from there instead of recomputing the row's index.
+export type NavCollision = Collision & { data?: { gapIndex?: number } };
+
 export const groupBoundedCollision: CollisionDetection = (args) => {
   const pointer = args.pointerCoordinates;
   if (!pointer) return closestCenter(args);
@@ -109,8 +119,21 @@ export const groupBoundedCollision: CollisionDetection = (args) => {
     (row) => (row.rect.top + row.rect.bottom) / 2 < pointer.y,
   ).length;
   const next = rows[index];
-  return next ? [{ id: next.id }] : [{ id: group }];
+  if (!next) return [{ id: group }];
+  const activeIndex = rows.findIndex((row) => row.id === args.active.id);
+  const gapIndex =
+    activeIndex !== -1 && activeIndex < index ? index - 1 : index;
+  return [{ id: next.id, data: { gapIndex } }];
 };
+
+/** The gap slot a collision carries, if it came from a pointer gap hit. */
+export function collisionGapIndex(
+  collisions: Collision[] | null | undefined,
+): number | undefined {
+  const first = collisions?.[0] as NavCollision | undefined;
+  const gapIndex = first?.data?.gapIndex;
+  return typeof gapIndex === "number" ? gapIndex : undefined;
+}
 
 function SortableRow({
   item,
@@ -413,7 +436,7 @@ function CustomizeDialogBody({
     applyDropTarget(null);
   };
 
-  const handleDragOver = ({ over }: DragOverEvent) => {
+  const handleDragOver = ({ over, collisions }: DragOverEvent) => {
     const start = dragStartRef.current;
     if (!start) return;
     if (!over) {
@@ -432,8 +455,13 @@ function CustomizeDialogBody({
     const overId = String(over.id);
     const current = listsRef.current;
     const targetList = target === "primary" ? current.primary : current.more;
+    // A gap hit already resolved the slot excluding the dragged row; a row
+    // hit inserts at that row's index, which moveNavItem applies after the
+    // removal.
     const index =
-      overId === target ? targetList.length : targetList.indexOf(overId);
+      overId === target
+        ? targetList.length
+        : (collisionGapIndex(collisions) ?? targetList.indexOf(overId));
     if (index === -1) return;
 
     const currentTarget = dropTargetRef.current;
@@ -448,7 +476,7 @@ function CustomizeDialogBody({
     clearDrag();
   };
 
-  const handleDragEnd = ({ over }: DragEndEvent) => {
+  const handleDragEnd = ({ over, collisions }: DragEndEvent) => {
     const start = dragStartRef.current;
     const target = dropTargetRef.current;
     const current = listsRef.current;
@@ -490,13 +518,16 @@ function CustomizeDialogBody({
     const overGroup = targetGroupOf(over);
     if (!overGroup) return;
     // Released over the group itself (its padding below the last row):
-    // append to the end of that group.
+    // append to the end of that group. A gap hit carries the slot excluding
+    // the dragged row, so a downward drop lands where the pointer was
+    // released instead of one position too far down.
     const overIndex =
       overId === overGroup
         ? undefined
-        : (overGroup === "primary" ? current.primary : current.more).indexOf(
+        : (collisionGapIndex(collisions) ??
+          (overGroup === "primary" ? current.primary : current.more).indexOf(
             overId,
-          );
+          ));
     if (overIndex === -1) return;
     const next = moveNavItem(
       { version: 1, primary: current.primary, more: current.more },

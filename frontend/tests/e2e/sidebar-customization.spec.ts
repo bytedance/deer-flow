@@ -187,6 +187,72 @@ test.describe("sidebar customization", () => {
       ]);
   });
 
+  test("keeps a downward same-group gap drop where the pointer was released", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const dialog = await openCustomizeDialog(page);
+    const primaryGroup = dialog.locator('[data-group="primary"]');
+    const chatsRow = primaryGroup
+      .getByRole("listitem")
+      .filter({ hasText: "Chats" });
+    const agentsRow = primaryGroup
+      .getByRole("listitem")
+      .filter({ hasText: "Agents" });
+    const handle = dialog.getByRole("button", { name: "Reorder Search" });
+    const handleBox = await handle.boundingBox();
+    const chatsBox = await chatsRow.boundingBox();
+    const agentsBox = await agentsRow.boundingBox();
+    if (!handleBox || !chatsBox || !agentsBox)
+      throw new Error("drag source or target rows are not visible");
+
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2,
+      handleBox.y + handleBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2 + 12,
+      handleBox.y + handleBox.height / 2 + 12,
+      { steps: 4 },
+    );
+    // Release in the gap between Chats and Agents, not on either row: the
+    // collision names Agents, but Search must land before it, not after.
+    await page.mouse.move(
+      chatsBox.x + chatsBox.width / 2,
+      (chatsBox.y + chatsBox.height + agentsBox.y) / 2,
+      { steps: 12 },
+    );
+    await page.mouse.up();
+
+    await expect(primaryGroup.getByRole("listitem")).toHaveText([
+      /New chat/,
+      "Chats",
+      "Search",
+      "Agents",
+      "Scheduled tasks",
+      "Token usage",
+      "Capability Center",
+    ]);
+
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+    await expect
+      .poll(() => navLabels(page))
+      .toEqual([
+        "Chats",
+        "Search",
+        "Agents",
+        "Scheduled tasks",
+        "Token usage",
+        "Capability Center",
+        "More",
+      ]);
+  });
+
   test("navigates to an entry that was moved into More", async ({ page }) => {
     await seedLayout(page, LAYOUTS.usageInMore);
     mockLangGraphAPI(page, { threads: [] });

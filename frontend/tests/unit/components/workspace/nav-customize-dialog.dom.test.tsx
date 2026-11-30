@@ -46,10 +46,12 @@ rs.mock("@/core/settings/hooks", () => ({
 }));
 
 import {
+  collisionGapIndex,
   groupBoundedCollision,
   NavCustomizeDialog,
 } from "@/components/workspace/nav-customize-dialog";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { moveNavItem } from "@/core/settings/nav-layout";
 
 const runsReader = { permissions: ["runs:read"] };
 
@@ -387,4 +389,124 @@ test("targets an empty group", () => {
   expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual([
     "more",
   ]);
+});
+
+// The shipped menu order: search, chats, agents, scheduled-tasks, usage,
+// capabilities. Rows are 40px tall with a 6px gap, so the gap between Chats
+// (44-84) and Agents (90-130) sits at 84-90.
+function menuCollisionArgs(
+  activeId: string,
+  pointerCoordinates: { x: number; y: number },
+) {
+  const keys = [
+    "search",
+    "chats",
+    "agents",
+    "scheduled-tasks",
+    "usage",
+    "capabilities",
+  ];
+  return {
+    active: { id: activeId },
+    collisionRect: rect(0, pointerCoordinates.y - 20, 300, 40),
+    droppableRects: new Map([
+      ["primary", rect(0, 0, 300, 280)],
+      ["more", rect(0, 300, 300, 60)],
+      ...keys.map(
+        (key, index) => [key, rect(0, index * 46, 300, 40)] as const,
+      ),
+    ]),
+    droppableContainers: [
+      droppable("primary"),
+      droppable("more"),
+      ...keys.map((key) => droppable(key, "primary")),
+    ],
+    pointerCoordinates,
+  } as unknown as CollisionArgs;
+}
+
+test("keeps a downward same-group gap drop where the pointer was released", () => {
+  // Search dragged into the gap between Chats and Agents: the collision
+  // names the following row (agents), but the slot must exclude Search,
+  // which moveNavItem removes before inserting.
+  const collisions = groupBoundedCollision(
+    menuCollisionArgs("search", { x: 150, y: 87 }),
+  );
+  expect(collisions.map((collision) => collision.id)).toEqual(["agents"]);
+
+  const index = collisionGapIndex(collisions);
+  expect(index).toBe(1);
+  const next = moveNavItem(
+    {
+      version: 1,
+      primary: [
+        "search",
+        "chats",
+        "agents",
+        "scheduled-tasks",
+        "usage",
+        "capabilities",
+      ],
+      more: [],
+    },
+    "search",
+    "primary",
+    index,
+  );
+  expect(next.primary).toEqual([
+    "chats",
+    "search",
+    "agents",
+    "scheduled-tasks",
+    "usage",
+    "capabilities",
+  ]);
+});
+
+test("keeps an upward same-group gap drop before the following row", () => {
+  // Agents dragged into the gap between Search and Chats: the dragged row
+  // sits below the gap, so removing it does not shift the slot.
+  const collisions = groupBoundedCollision(
+    menuCollisionArgs("agents", { x: 150, y: 42 }),
+  );
+  expect(collisions.map((collision) => collision.id)).toEqual(["chats"]);
+  expect(collisionGapIndex(collisions)).toBe(1);
+});
+
+test("carries no gap slot for a drop directly on a row", () => {
+  const collisions = groupBoundedCollision(
+    menuCollisionArgs("search", { x: 150, y: 110 }),
+  );
+  expect(collisions.map((collision) => collision.id)).toEqual(["agents"]);
+  expect(collisionGapIndex(collisions)).toBeUndefined();
+});
+
+test("resolves a cross-group gap slot excluding the dragged row", () => {
+  // Chats (menu) dragged into the gap between usage (304-344) and
+  // capabilities (350-390) inside More.
+  const args = {
+    active: { id: "chats" },
+    collisionRect: rect(0, 327, 300, 40),
+    droppableRects: new Map([
+      ["primary", rect(0, 0, 300, 140)],
+      ["more", rect(0, 300, 300, 100)],
+      ["chats", rect(0, 44, 300, 40)],
+      ["usage", rect(0, 304, 300, 40)],
+      ["capabilities", rect(0, 350, 300, 40)],
+    ]),
+    droppableContainers: [
+      droppable("primary"),
+      droppable("more"),
+      droppable("chats", "primary"),
+      droppable("usage", "more"),
+      droppable("capabilities", "more"),
+    ],
+    pointerCoordinates: { x: 150, y: 347 },
+  } as unknown as CollisionArgs;
+
+  const collisions = groupBoundedCollision(args);
+  expect(collisions.map((collision) => collision.id)).toEqual([
+    "capabilities",
+  ]);
+  expect(collisionGapIndex(collisions)).toBe(1);
 });
