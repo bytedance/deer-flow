@@ -22,4 +22,16 @@ describe("core copy loading", () => {
     );
     expect(chinese.knowledge.scope.title).toBe("知识库范围");
   });
+
+  it("describes finished subagent batch items in plain language", async () => {
+    const [english, chinese] = await Promise.all([
+      loadTranslations("en-US"),
+      loadTranslations("zh-CN"),
+    ]);
+
+    const progress = english.subagentBatches.progress(115, 148);
+    expect(progress).toBe("115 of 148 finished");
+    expect(progress.toLowerCase()).not.toContain("terminal");
+    expect(chinese.subagentBatches.progress(115, 148)).toBe("115/148 已结束");
+  });
 });
