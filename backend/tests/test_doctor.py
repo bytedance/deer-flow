@@ -939,6 +939,53 @@ class TestCheckWebFetch:
         assert result.status == "warn"
         assert result.detail == "WebRouter is pinned to 'exa', which is not configured here"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("provider", "key"), [("jina", None), ("exa", "synthetic-tool-key")])
+    async def test_webrouter_environment_selected_provider_matches_runtime(self, tmp_path, monkeypatch, provider, key):
+        import httpx
+
+        from deerflow.community.webrouter import tools
+
+        monkeypatch.chdir(tmp_path)
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "runtime"))
+        extensions = tmp_path / "extensions_config.json"
+        extensions.write_text("{}")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+        monkeypatch.setenv("WEBROUTER_FETCH_PROVIDER", provider)
+        monkeypatch.setenv("JINA_API_KEY", "synthetic-server-jina")
+        monkeypatch.setenv("EXA_API_KEY", "synthetic-server-exa")
+        if key:
+            monkeypatch.setenv("WEBROUTER_FETCH_KEY", key)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(
+            "config_version: 5\nsandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\ntools:\n"
+            "  - name: web_fetch\n    group: web\n    use: deerflow.community.webrouter.tools:web_fetch_tool\n    provider: $WEBROUTER_FETCH_PROVIDER\n" + ("    api_key: $WEBROUTER_FETCH_KEY\n" if key else "")
+        )
+        runtime = doctor._load_app_config(cfg)
+        monkeypatch.setattr(tools, "get_app_config", lambda: runtime)
+        requests = []
+
+        async def respond(self, request, **kwargs):
+            requests.append(request)
+            if provider == "jina":
+                assert request.url.host == "r.jina.ai"
+                assert "authorization" not in request.headers
+                payload = {"code": 200, "data": {"url": "https://example.com/page", "content": "Page body"}}
+            else:
+                assert request.url.host == "api.exa.ai"
+                assert request.headers["x-api-key"] == key
+                payload = {"results": [{"url": "https://example.com/page", "text": "Page body"}]}
+            return httpx.Response(200, json=payload, request=request)
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+        assert await tools.web_fetch_tool.ainvoke({"url": "https://example.com/page"}) == "# https://example.com/page\n\nPage body"
+        assert len(requests) == 1
+        result = doctor.check_web_fetch(cfg)
+        assert (result.status, result.detail) == ("ok", f"WebRouter (pinned to '{provider}', no fallback)")
+
     @pytest.mark.usefixtures("delegated_backend_dns")
     def test_browserless_fetch_explicit_token_wins_over_the_environment(self, tmp_path, monkeypatch):
         """``web_fetch`` builds the same client as ``web_capture``, so the configured token is authoritative there too."""

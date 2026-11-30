@@ -666,8 +666,10 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
     from web_router import registry
 
     from deerflow.community.provider_credentials import resolve_api_key
+    from deerflow.config.app_config import AppConfig
 
-    provider = tool.get("provider")
+    settings = AppConfig.resolve_env_variables({key: tool[key] for key in ("provider", "api_key") if key in tool})
+    provider = settings.get("provider")
     provider = provider.strip() if isinstance(provider, str) and provider.strip() else "auto"
     lookup = registry.get_extract_provider_class if tool_name == "web_fetch" else registry.get_provider_class
     try:
@@ -676,10 +678,7 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
         return str(e), "invalid"
     parts = provider.lower().split(":")
     backend = parts[1] if len(parts) > 1 and parts[0] in ("search", "extract") else parts[0]
-    raw_key = tool.get("api_key")
-    if isinstance(raw_key, str) and raw_key.strip().startswith("$"):
-        raw_key = os.environ.get(raw_key.strip()[1:])
-    key = resolve_api_key(raw_key)
+    key = resolve_api_key(settings.get("api_key"))
     if key and backend in {"auto", "max"}:
         return "Set 'provider' to one backend when configuring 'api_key'", "invalid"
     config = {backend: {"api_key": key}} if key else {}
