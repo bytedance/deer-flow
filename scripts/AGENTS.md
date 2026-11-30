@@ -44,11 +44,12 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 - **Never source a dotenv file.** Parse it and quote path arguments. A dotenv
   value overrides nothing that the shell exported, including an exported empty
   value.
-- **`deploy.sh` lets Compose parse `.env`.** Compose accepts forms that a
-  `KEY=VALUE` grep misses, so the script asks `docker compose config` what a key
-  resolves to. Do not export a value the script read from `.env`: that shadows
-  Compose's own parsing, and `make up` then replaces the operator's secret with a
-  generated one.
+- **The launchers let Compose parse `.env`.** Compose accepts forms that a
+  `KEY=VALUE` grep misses, so both scripts ask `docker compose config` what a key
+  resolves to. `deploy.sh` hands the file to Compose; exporting a value it read
+  from `.env` shadows Compose's own parsing, and `make up` then replaces the
+  operator's secret with a generated one. `docker.sh start` runs without
+  `--env-file`, so it exports the keys its `environment:` entries pass through.
 - **Secrets resolve shell, then `.env`, then the persisted file, then a new
   value.** A failing probe stops the script; it does not guess.
 - **One dotenv selection per deployment.** `DEER_FLOW_COMPOSE_ENV_FILE` is
