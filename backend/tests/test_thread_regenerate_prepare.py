@@ -945,6 +945,8 @@ _ALICE = {"namespace": "example.team", "provider": "members", "id": "alice", "la
         ("@skill-ab and @Alice Chenko review Globex", {}),
         ("@skill-b send the report to reviewer@skill-a.example", {"skill_references": ["skill-b"]}),
         ("see https://wiki.example/@skill-a for Globex", {}),
+        ("ask **@Alice Chen** and `@skill-b` to review Globex", {"skill_references": ["skill-b"], "extension_mentions": [_ALICE]}),
+        ("send the report to reviewer_@skill-a.example", {}),
         ("@skill-a\u0301 review the Globex contract", {}),
     ],
 )

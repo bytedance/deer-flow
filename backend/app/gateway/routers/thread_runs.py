@@ -659,8 +659,10 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
 
 # The composer's mention picker opens on an "@" at the start of the text or after
 # one of these characters (mentions/query.ts), so an "@" inside an email
-# address or URL is not a mention.
-_MENTION_AT = re.compile(r"(?<![^\s（(，,。:：])@")
+# address or URL is not a mention. A selected mention may later be wrapped in
+# Markdown emphasis, strikethrough or code, so those markers may sit between
+# the boundary and the "@".
+_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))[*_~`]*@")
 
 
 def _continues_label(char: str) -> bool:
