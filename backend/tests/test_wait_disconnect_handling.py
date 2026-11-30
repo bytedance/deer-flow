@@ -439,15 +439,13 @@ class TestWaitForRunCompletion:
 
         asyncio.run(run())
 
-    def test_returns_when_receive_absorbs_the_watcher_cancellation(self) -> None:
-        """The run ends while the watcher is inside ``receive``, which absorbs the cancel.
+    @pytest.mark.parametrize("reblock", [False, True], ids=["returns-message", "blocks-again"])
+    def test_returns_when_receive_absorbs_watcher_cancellation(self, reblock: bool) -> None:
+        """END still stops the watcher when middleware absorbs its first cancellation.
 
-        ``BaseHTTPMiddleware`` reads in an anyio task group that cancels its own
-        scope when a message arrives; a task cancellation landing then is taken
-        as the scope's own. The helper must still return promptly instead of
-        letting the watcher block on the next ``receive``. This models the
-        effect; ``test_http_cancel_non_owner_wait_uses_shared_bridge`` in
-        ``test_multi_worker_run_ownership.py`` hits it through the real middleware.
+        BaseHTTPMiddleware can absorb the cancellation and return a body chunk.
+        Starlette's body stream can also skip an empty chunk and block on the
+        next read within the same receive call.
         """
         from app.gateway.services import wait_for_run_completion
 
@@ -455,17 +453,25 @@ class TestWaitForRunCompletion:
             headers: dict[str, str] = {}
 
             def __init__(self) -> None:
+                self.receiving = asyncio.Event()
+                self.release = asyncio.Event()
+                self.watcher: asyncio.Task | None = None
+                self.absorbed_cancel = False
                 self.calls = 0
 
             async def receive(self) -> dict[str, Any]:
                 self.calls += 1
-                if self.calls == 1:
-                    try:
-                        await asyncio.Event().wait()
-                    except asyncio.CancelledError:
+                self.watcher = asyncio.current_task()
+                self.receiving.set()
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    if self.absorbed_cancel:
+                        raise
+                    self.absorbed_cancel = True
+                    if not reblock:
                         return {"type": "http.request", "body": b"", "more_body": False}
-                # A live client: nothing more arrives for a long time.
-                await asyncio.sleep(5)
+                    await self.release.wait()
                 return {"type": "http.disconnect"}
 
         async def run() -> None:
@@ -474,58 +480,22 @@ class TestWaitForRunCompletion:
             record = await _create_running_record(mgr, on_disconnect=DisconnectMode.cancel)
             request = _AbsorbingRequest()
 
-            async def finish_soon() -> None:
-                await asyncio.sleep(0.01)
-                await mgr.set_status(record.run_id, RunStatus.success)
-                await bridge.publish_end(record.run_id)
-
-            finisher = asyncio.create_task(finish_soon())
-            started = asyncio.get_running_loop().time()
-            completed = await wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True)
-            await finisher
-
-            assert completed is True
-            assert asyncio.get_running_loop().time() - started < 1.0
-            assert request.calls == 1
-
-        asyncio.run(run())
-
-    def test_returns_when_receive_absorbs_a_cancel_and_blocks_again(self) -> None:
-        """A layer that loops inside one ``receive`` call cannot strand the watcher.
-
-        Starlette's body stream skips an empty chunk and reads again in the same
-        call, so an absorbed cancellation there never reaches the stop check.
-        """
-        from app.gateway.services import wait_for_run_completion
-
-        class _ReblockingRequest:
-            headers: dict[str, str] = {}
-
-            async def receive(self) -> dict[str, Any]:
+            async with asyncio.TaskGroup() as group:
+                completion = group.create_task(wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True))
                 try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    pass
-                await asyncio.sleep(5)
-                return {"type": "http.disconnect"}
+                    # Bound a stranded watcher while keeping the receive order deterministic.
+                    async with asyncio.timeout(10):
+                        await request.receiving.wait()
+                        await mgr.set_status(record.run_id, RunStatus.success)
+                        await bridge.publish_end(record.run_id)
+                        assert await asyncio.shield(completion) is True
 
-        async def run() -> None:
-            mgr = RunManager()
-            bridge = MemoryStreamBridge()
-            record = await _create_running_record(mgr, on_disconnect=DisconnectMode.cancel)
-
-            async def finish_soon() -> None:
-                await asyncio.sleep(0.01)
-                await mgr.set_status(record.run_id, RunStatus.success)
-                await bridge.publish_end(record.run_id)
-
-            finisher = asyncio.create_task(finish_soon())
-            started = asyncio.get_running_loop().time()
-            completed = await wait_for_run_completion(bridge, record, _ReblockingRequest(), mgr, apply_on_disconnect=True)
-            await finisher
-
-            assert completed is True
-            assert asyncio.get_running_loop().time() - started < 1.0
+                    assert request.absorbed_cancel
+                    assert request.calls == 1
+                    assert request.watcher is not None and request.watcher.done()
+                    assert request.watcher.cancelled() is reblock
+                finally:
+                    request.release.set()
 
         asyncio.run(run())
 

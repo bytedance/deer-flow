@@ -1159,32 +1159,34 @@ def test_cancel_rollback_restores_pre_run_checkpoint(isolated_app):
 # browser, SDK or proxy that gave up.
 
 
+# Bounds a regression that would otherwise hang; no assertion depends on speed.
+_LIVE_DEADLINE = 30.0
+
+
 @contextmanager
-def _live_gateway(app):
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on"))
+def _live_gateway(app, *, controller: _RunController):
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on", timeout_graceful_shutdown=5))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 30
-    while not server.started:
-        assert thread.is_alive() and time.monotonic() < deadline, "uvicorn test server did not start"
-        time.sleep(0.05)
-    base_url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
     try:
+        deadline = time.monotonic() + _LIVE_DEADLINE
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "uvicorn test server did not start"
+            time.sleep(0.05)
+        base_url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
         with httpx.Client(base_url=base_url, headers={"Origin": base_url}, timeout=10.0) as client:
             yield client
     finally:
+        controller.release.set()
         server.should_exit = True
-        thread.join(30)
+        thread.join(_LIVE_DEADLINE)
+        assert not thread.is_alive(), "uvicorn test server did not stop"
 
 
 def _post_until_client_gives_up(client, path: str, body: dict[str, Any], csrf_token: str) -> None:
     """POST and drop the connection after one second without a response."""
     with pytest.raises(httpx.ReadTimeout):
         client.post(path, json=body, headers={"X-CSRF-Token": csrf_token}, timeout=httpx.Timeout(10.0, read=1.0))
-
-
-# Bounds a regression that would otherwise hang; no assertion depends on speed.
-_LIVE_DEADLINE = 30.0
 
 
 @contextmanager
@@ -1336,7 +1338,7 @@ def test_wait_client_disconnect_applies_on_disconnect(isolated_app, route, on_di
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
         _recorded_wait_outcomes() as outcomes,
-        _live_gateway(isolated_app) as client,
+        _live_gateway(isolated_app, controller=controller) as client,
     ):
         csrf_token = _register_user(client, email=f"wait-disconnect-{route}-{on_disconnect}@example.com")
         thread_id = _create_thread(client, csrf_token)
@@ -1373,7 +1375,7 @@ def test_wait_retry_after_client_disconnect_is_admitted(isolated_app):
 
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
-        _live_gateway(isolated_app) as client,
+        _live_gateway(isolated_app, controller=controller) as client,
     ):
         csrf_token = _register_user(client, email="wait-retry-e2e@example.com")
         thread_id = _create_thread(client, csrf_token)
@@ -1398,7 +1400,7 @@ def test_wait_run_finishing_before_disconnect_is_not_cancelled(isolated_app):
 
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
-        _live_gateway(isolated_app) as client,
+        _live_gateway(isolated_app, controller=controller) as client,
     ):
         csrf_token = _register_user(client, email="wait-finished-e2e@example.com")
         thread_id = _create_thread(client, csrf_token)
@@ -1433,10 +1435,9 @@ def test_wait_idempotent_retry_disconnect_keeps_original_run(isolated_app, creat
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
         _recorded_waits() as waits,
-        _live_gateway(isolated_app) as client,
+        _live_gateway(isolated_app, controller=controller) as client,
         ExitStack() as cleanup,
     ):
-        cleanup.callback(controller.release.set)
         csrf_token = _register_user(client, email=f"wait-idempotent-{creator}@example.com")
         thread_id = _create_thread(client, csrf_token)
         headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": f"wait-retry-{creator}"}
@@ -1484,10 +1485,8 @@ def test_wait_creator_disconnect_cancels_after_a_same_key_retry_matched(isolated
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
         _recorded_waits() as waits,
-        _live_gateway(isolated_app) as client,
-        ExitStack() as cleanup,
+        _live_gateway(isolated_app, controller=controller) as client,
     ):
-        cleanup.callback(controller.release.set)
         csrf_token = _register_user(client, email="wait-creator-after-retry@example.com")
         thread_id = _create_thread(client, csrf_token)
         headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": "wait-creator-after-retry"}
@@ -1517,7 +1516,7 @@ def test_stream_disconnect_cancels_creator_but_not_join(isolated_app):
 
     with (
         patch("app.gateway.services.resolve_agent_factory", return_value=factory),
-        _live_gateway(isolated_app) as client,
+        _live_gateway(isolated_app, controller=controller) as client,
     ):
         csrf_token = _register_user(client, email="stream-disconnect-e2e@example.com")
         headers = {"X-CSRF-Token": csrf_token}
