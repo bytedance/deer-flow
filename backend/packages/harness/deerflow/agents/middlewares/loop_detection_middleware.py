@@ -128,6 +128,7 @@ _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
 _ERROR_RESULT_HASH = "error"
 
 type _RunScopeKey = tuple[str, str | None]
+# Sorted multiset of tool names from one model response (order-insensitive within a batch, duplicates preserved).
 type _ToolBatch = tuple[str, ...]
 type _ToolCycle = tuple[_ToolBatch, ...]
 type _ObservationKey = tuple[str, str | None]
@@ -747,8 +748,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         The hash-based layer catches repeated call sets with unchanged results.
         Tool-name frequency is tracked alongside it as an observation metric;
         it cannot create a warning or hard-stop decision. The cycle layer
-        catches short repeating cycles of ordered tool-name batches across
-        model responses, even when call arguments change on every response.
+        catches short repeating cycles of tool-name batches across model
+        responses (order-insensitive within each response, preserving
+        duplicates), even when call arguments change on every response.
 
         Returns:
             A structured decision when the hash-based or cycle detector triggers.
@@ -888,7 +890,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             # --- Layer 3: short repeating cycles across model responses ---
             batch_history = self._cycle_name_history[scope_key]
-            batch_history.append(tuple(str(tc.get("name")) for tc in tool_calls if tc.get("name")))
+            batch_history.append(tuple(sorted(str(tc.get("name")) for tc in tool_calls if tc.get("name"))))
             recent_batches = list(batch_history)
             hard_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_hard_calls)
             if hard_cycle:

@@ -164,7 +164,7 @@ class TestCycleDetection:
             assert mw._apply(_make_state(tool_calls=calls), runtime) is None
         assert not mw._pending_warnings.get(_pending_key())
 
-    @pytest.mark.parametrize("batches", [(("web_search",), ("web_fetch",)), (("a", "b"), ("b", "a"))])
+    @pytest.mark.parametrize("batches", [(("web_search",), ("web_fetch",)), (("a", "b"), ("c", "d"))])
     def test_cycle_budgets_count_responses(self, batches):
         mw = self._mw()
         runtime = _make_runtime()
@@ -175,6 +175,65 @@ class TestCycleDetection:
                 assert decision.detection_layer == "tool_cycle"
                 assert decision.action == ("warn" if i == 6 else "hard_stop")
                 assert decision.count == decision.threshold == i
+            else:
+                assert decision is None
+
+    def test_permuted_parallel_batch_order_does_not_trigger_cycle(self):
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        batches = (("get_record", "get_label"), ("get_label", "get_record"))
+        for i in range(mw.cycle_hard_calls + 10):
+            batch = batches[i % 2]
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            assert mw._apply(state, runtime) is None
+        assert not mw._pending_warnings.get(_pending_key())
+        assert mw.consume_stop_reason("test-run") is None
+
+    @pytest.mark.parametrize(
+        "sequence",
+        [
+            (("a", "b"), ("c",)) * 4,
+            (("a", "b"), ("c",), ("b", "a"), ("c",)) * 2,
+        ],
+        ids=["same-order", "permuted-order"],
+    )
+    def test_alternating_distinct_batches_still_triggers_cycle(self, sequence):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate(sequence, start=1):
+            state = _make_state(tool_calls=[_named_call(name, i) for name in batch])
+            decision = mw._track_and_check(state, runtime)
+            if i == 6:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "warn"
+                assert decision.count == decision.threshold == 6
+                assert "[a, b]→c" in decision.message
+            elif i == 8:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "hard_stop"
+                assert decision.count == decision.threshold == 8
+            else:
+                assert decision is None
+
+    def test_duplicate_tool_names_in_batch_stay_distinct(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate((("a", "a"), ("a",)) * 4, start=1):
+            state = _make_state(tool_calls=[_named_call(name, f"{i}_{j}") for j, name in enumerate(batch)])
+            decision = mw._track_and_check(state, runtime)
+            if i == 6:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "warn"
+                assert decision.count == decision.threshold == 6
+                assert "[a, a]→a" in decision.message
+            elif i == 8:
+                assert decision is not None
+                assert decision.detection_layer == "tool_cycle"
+                assert decision.action == "hard_stop"
+                assert decision.count == decision.threshold == 8
             else:
                 assert decision is None
 
