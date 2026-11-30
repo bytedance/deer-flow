@@ -233,26 +233,23 @@ async def update_managed_subagent(name: str, request: Request, body: ManagedSuba
     name = _validate_path_name(name)
     app_config = await asyncio.to_thread(get_app_config)
     store = get_managed_subagent_store(app_config)
-    try:
-        existing = await asyncio.to_thread(store.get, name)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")
     changes = body.model_dump(exclude_unset=True)
-    updated = existing.model_copy(update=changes)
-    # model_copy does not re-run validation, so round-trip through the model.
+
+    def apply_changes(existing: ManagedSubagentDefinition) -> ManagedSubagentDefinition:
+        try:
+            updated = ManagedSubagentDefinition.model_validate({**existing.model_dump(), **changes})
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        _validate_model(updated.model, app_config)
+        return updated
+
     try:
-        updated = ManagedSubagentDefinition.model_validate(updated.model_dump())
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
-    _validate_model(updated.model, app_config)
-    if "mcp_plugins" in changes:
-        await _validate_mcp_plugins(updated.mcp_plugins, request, app_config)
-    try:
-        await run_drained_write("Update managed subagent", store.update, (FileNotFoundError,), updated)
+        if changes.get("mcp_plugins"):
+            # Preserve the missing-definition response before looking up installations.
+            await asyncio.to_thread(store.get, name)
+            await _validate_mcp_plugins(body.mcp_plugins, request, app_config)
+        updated = await run_drained_write("Update managed subagent", store.update_with, (FileNotFoundError, HTTPException), name, apply_changes)
     except FileNotFoundError:
-        # The definition may be deleted by another administrator after the
-        # read above. Preserve the endpoint's not-found contract instead of
-        # leaking that race as a 500.
         raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")
     conflict = updated.name in BUILTIN_SUBAGENTS or updated.name in app_config.subagents.custom_agents
     return SubagentResponse(

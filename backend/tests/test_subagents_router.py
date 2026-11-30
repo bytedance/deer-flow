@@ -15,7 +15,10 @@ from app.gateway.routers import subagents as router
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
+from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
+from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
+from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -51,8 +54,8 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             assert name == "planner"
             return definition
 
-        def update(self, value):
-            return value
+        def update_with(self, name, transform):
+            return transform(self.get(name))
 
         def delete(self, name):
             assert name == "planner"
@@ -84,7 +87,7 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             _request("admin"),
             router.ManagedSubagentUpdateRequest(enabled=False),
         )
-        expected = store.update
+        expected = store.update_with
     else:
         await router.delete_managed_subagent("planner", _request("admin"))
         expected = store.delete
@@ -434,3 +437,53 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
             response = await client.put(f"{root}/planner", json=changes)
             assert response.status_code == 200, response.text
             assert response.json()["mcp_plugins"] == expected
+
+
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize("delete_first", [False, True], ids=["partial-update", "delete"])
+async def test_managed_update_reads_current_definition_under_the_write_lock(tmp_path, monkeypatch, backend, delete_first):
+    if backend == "sqlite":
+        store = SqlManagedSubagentStore(f"sqlite:///{tmp_path}/managed.db")
+        engine = store._Session.kw["bind"]
+        Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
+        monkeypatch.setattr(router, "get_managed_subagent_store", lambda *_: store)
+    else:
+        store = router.get_managed_subagent_store()
+
+    request = _request("admin")
+    await router.create_managed_subagent(request, router.ManagedSubagentCreateRequest(name="planner", description="Original", system_prompt="Plan."))
+    reached_write = asyncio.Event()
+    release_write = asyncio.Event()
+    drained = router.run_drained_write
+
+    async def pause_first_write(action, func, expected_errors=(), /, *args, **kwargs):
+        if asyncio.current_task() is pending:
+            assert action == "Update managed subagent"
+            reached_write.set()
+            await release_write.wait()
+        return await drained(action, func, expected_errors, *args, **kwargs)
+
+    monkeypatch.setattr(router, "run_drained_write", pause_first_write)
+    pending = asyncio.create_task(router.update_managed_subagent("planner", request, router.ManagedSubagentUpdateRequest(description="Updated")))
+    try:
+        await asyncio.wait_for(reached_write.wait(), timeout=5)
+        if delete_first:
+            await router.delete_managed_subagent("planner", request)
+        else:
+            saved = await router.update_managed_subagent("planner", request, router.ManagedSubagentUpdateRequest(mcp_plugins=[]))
+            assert saved.mcp_plugins == []
+    finally:
+        release_write.set()
+        outcomes = await asyncio.gather(pending, return_exceptions=True)
+
+    (outcome,) = outcomes
+    if delete_first:
+        assert isinstance(outcome, HTTPException)
+        assert outcome.status_code == 404
+        assert store.list() == []
+    else:
+        assert outcome.description == "Updated"
+        assert outcome.mcp_plugins == []
+        persisted = store.get("planner")
+        assert persisted.description == "Updated"
+        assert persisted.mcp_plugins == []

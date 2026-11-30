@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import abc
 import re
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -119,6 +119,10 @@ class ManagedSubagentStore(abc.ABC):
     @abc.abstractmethod
     def update(self, definition: ManagedSubagentDefinition) -> None:
         """Replace one existing definition or raise ``FileNotFoundError``."""
+
+    @abc.abstractmethod
+    def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        """Transform and replace the current definition while holding the writer lock."""
 
     @abc.abstractmethod
     def delete(self, name: str) -> bool:

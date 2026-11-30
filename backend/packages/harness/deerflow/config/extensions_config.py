@@ -8,8 +8,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +24,7 @@ from deerflow.constants import (
     MCP_TASK_NAME_MAX_LENGTH,
     MCP_TASK_SERVER_NAME_MAX_LENGTH,
 )
+from deerflow.utils.file_lock import advisory_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -1023,45 +1023,9 @@ def get_extensions_config() -> ExtensionsConfig:
 extensions_config_write_lock = threading.Lock()
 
 
-@contextmanager
-def extensions_config_file_lock(path: Path) -> Iterator[None]:
-    """Exclude read-modify-write cycles in other Gateway processes.
-
-    ``extensions_config_write_lock`` serializes threads in this process. This
-    sidecar advisory lock extends the same critical section across worker
-    processes and separate embedded clients that share the config directory.
-    Callers must hold both locks around the complete read, merge, write, and
-    reload cycle; locking only the final atomic replace still permits lost
-    updates.
-    """
-    target_path = Path(path)
-    target_path = target_path.resolve(strict=False) if target_path.is_symlink() else target_path.absolute()
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target_path.parent / f".{target_path.name}.lock"
-
-    with open(lock_path, "a+b") as lock_file:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"\0")
-                lock_file.flush()
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+def extensions_config_file_lock(path: Path) -> AbstractContextManager[None]:
+    """Serialize configuration mutations across processes sharing the directory."""
+    return advisory_file_lock(path)
 
 
 def reload_extensions_config(config_path: str | None = None) -> ExtensionsConfig:

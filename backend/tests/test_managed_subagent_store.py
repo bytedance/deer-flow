@@ -356,3 +356,43 @@ def test_invalid_managed_definition_does_not_hide_sql_catalog(sql_store, caplog)
     assert "Skipping invalid managed subagent definition broken" in caplog.text
     with pytest.raises(ValidationError):
         sql_store.get("broken")
+
+
+@pytest.mark.parametrize("sql_store", ["sqlite", "postgresql"], indirect=True)
+def test_sql_partial_updates_merge_after_acquiring_writer_lock(sql_store):
+    sql_store.create(_definition())
+    binding_locked = Event()
+    release_binding = Event()
+    contender_reached_lock = Event()
+    engine = sql_store._Session.kw["bind"]
+
+    def choose_no_plugins(definition):
+        binding_locked.set()
+        assert release_binding.wait(timeout=10)
+        return definition.model_copy(update={"mcp_plugins": []})
+
+    def rename(definition):
+        assert definition.mcp_plugins == []
+        return definition.model_copy(update={"description": "Updated"})
+
+    def observe_lock(_conn, _cursor, statement, _params, _context, _executemany):
+        if binding_locked.is_set() and (statement.startswith("BEGIN IMMEDIATE") or " FOR UPDATE" in statement):
+            contender_reached_lock.set()
+
+    event.listen(engine, "before_cursor_execute", observe_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            binding = pool.submit(sql_store.update_with, "researcher", choose_no_plugins)
+            try:
+                assert binding_locked.wait(timeout=10)
+                description = pool.submit(sql_store.update_with, "researcher", rename)
+                assert contender_reached_lock.wait(timeout=10)
+            finally:
+                release_binding.set()
+            assert binding.result(timeout=10).mcp_plugins == []
+            assert description.result(timeout=10).description == "Updated"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_lock)
+
+    stored = sql_store.get("researcher")
+    assert (stored.description, stored.mcp_plugins) == ("Updated", [])

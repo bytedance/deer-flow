@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
@@ -69,8 +69,13 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
             raise ManagedSubagentExistsError(f"Managed subagent '{definition.name}' already exists") from exc
 
     def update(self, definition: ManagedSubagentDefinition) -> None:
-        document = definition.model_dump(mode="json", exclude=definition.storage_exclude())
-        stmt = select(ManagedSubagentRow).where(ManagedSubagentRow.name == definition.name)
+        self._replace(definition.name, lambda _row: definition)
+
+    def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        return self._replace(name, lambda row: transform(ManagedSubagentDefinition.model_validate(row.definition)))
+
+    def _replace(self, name: str, replacement: Callable[[ManagedSubagentRow], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        stmt = select(ManagedSubagentRow).where(ManagedSubagentRow.name == _normalized_name(name))
         with self._Session() as session:
             # Serialize writers before reading updated_at, so each sees the
             # preceding commit's stamp even when both clocks return the same time.
@@ -80,8 +85,9 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
                 stmt = stmt.with_for_update()
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
-                raise FileNotFoundError(f"Managed subagent not found: {definition.name}")
-            row.definition = document
+                raise FileNotFoundError(f"Managed subagent not found: {name}")
+            definition = replacement(row)
+            row.definition = definition.model_dump(mode="json", exclude=definition.storage_exclude())
             # Peer registries key their snapshots by (id, updated_at), so
             # advance the stamp even when the wall clock stalls or moves back.
             now = datetime.now(UTC)
@@ -93,6 +99,7 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
                     now = current + timedelta(microseconds=1)
             row.updated_at = now
             session.commit()
+        return definition
 
     def delete(self, name: str) -> bool:
         normalized = _normalized_name(name)

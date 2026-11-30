@@ -452,6 +452,10 @@ still matches exact tool names, including selected MCP tools, and
 `disallowed_tools` takes precedence. The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
 
+Managed updates apply the supplied fields to the current stored definition.
+Concurrent updates to different fields preserve both changes when every
+Gateway writing to the shared catalog runs a version with atomic updates.
+
 ### Upgrading gateways with shared managed-subagent storage
 
 During a rolling upgrade, leave managed bindings set to inherit until every

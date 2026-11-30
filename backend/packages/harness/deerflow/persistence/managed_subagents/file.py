@@ -6,7 +6,7 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from pathlib import Path
 
 from deerflow.config.paths import get_paths
@@ -17,6 +17,7 @@ from deerflow.persistence.managed_subagents.base import (
     normalize_managed_subagent_name,
 )
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
+from deerflow.utils.file_lock import advisory_file_lock
 
 logger = logging.getLogger(__name__)
 _write_lock = threading.RLock()
@@ -61,15 +62,27 @@ class FileManagedSubagentStore(ManagedSubagentStore):
                 raise ManagedSubagentExistsError(f"Managed subagent '{definition.name}' already exists") from exc
 
     def update(self, definition: ManagedSubagentDefinition) -> None:
-        path = get_paths().managed_subagent_file(definition.name)
-        with _write_lock:
+        self._replace(definition.name, lambda: definition)
+
+    def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        return self._replace(name, lambda: transform(self.get(name)))
+
+    def _replace(self, name: str, replacement: Callable[[], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        path = get_paths().managed_subagent_file(_normalized_name(name))
+        if not path.is_file():
+            raise FileNotFoundError(f"Managed subagent not found: {name}")
+        with _write_lock, advisory_file_lock(path):
             if not path.is_file():
-                raise FileNotFoundError(f"Managed subagent not found: {definition.name}")
+                raise FileNotFoundError(f"Managed subagent not found: {name}")
+            definition = replacement()
             self._atomic_write(path, definition)
+            return definition
 
     def delete(self, name: str) -> bool:
         path = get_paths().managed_subagent_file(_normalized_name(name))
-        with _write_lock:
+        if not path.is_file():
+            return False
+        with _write_lock, advisory_file_lock(path):
             if not path.is_file():
                 return False
             path.unlink()
