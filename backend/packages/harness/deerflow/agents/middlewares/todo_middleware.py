@@ -777,17 +777,22 @@ class TodoMiddleware(TodoListMiddleware):
                 thread_id = None
         return str(thread_id) if thread_id else "default"
 
-    def _get_run_id(self, runtime: Runtime) -> str:
-        """Resolve the run from context, execution info, or the invocation anchor."""
+    @staticmethod
+    def _explicit_run_id(runtime: Runtime) -> str | None:
         context = getattr(runtime, "context", None)
         run_id = context.get("run_id") if context else None
         if run_id:
             return str(run_id)
         execution_info = getattr(runtime, "execution_info", None)
         run_id = getattr(execution_info, "run_id", None)
-        if run_id is not None:
-            return str(run_id)
-        return self._fallback_run_id(runtime)
+        return str(run_id) if run_id is not None else None
+
+    def _get_run_id(self, runtime: Runtime) -> str:
+        """Resolve the run from context, execution info, or the invocation anchor."""
+        run_id = self._explicit_run_id(runtime)
+        if run_id is None:
+            return self._fallback_run_id(runtime)
+        return run_id
 
     def _fallback_run_id(self, runtime: Runtime) -> str:
         """Return an opaque per-invocation id for a direct graph with no run id.
@@ -811,11 +816,7 @@ class TodoMiddleware(TodoListMiddleware):
             return fallback_run_id
 
     def _release_fallback_run_id(self, runtime: Runtime) -> None:
-        context = getattr(runtime, "context", None)
-        if isinstance(context, dict) and "run_id" in context:
-            return
-        execution_info = getattr(runtime, "execution_info", None)
-        if getattr(execution_info, "run_id", None) is not None:
+        if self._explicit_run_id(runtime) is not None:
             return
         control = getattr(runtime, "control", None)
         anchor = control if control is not None else runtime

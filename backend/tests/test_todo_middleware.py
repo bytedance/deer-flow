@@ -2153,7 +2153,12 @@ class TestRunScopedReminderCleanup:
 
         assert mw._drain_completion_reminders(first)
 
-    def test_compiled_graph_scopes_direct_runs_by_config_thread_and_invocation(self):
+    @pytest.mark.parametrize(
+        "context",
+        [{}, {"run_id": None}, {"run_id": ""}],
+        ids=["omitted-run-id", "null-run-id", "empty-run-id"],
+    )
+    def test_compiled_graph_scopes_direct_runs_by_config_thread_and_invocation(self, context):
         """A direct graph supplies configurable.thread_id; each invoke gets its own run anchor."""
         seen: list[tuple[str, str]] = []
 
@@ -2173,8 +2178,9 @@ class TestRunScopedReminderCleanup:
         )
         config = {"configurable": {"thread_id": "sdk-thread"}}
 
-        graph.invoke({"messages": [("user", "hi")]}, config=config)
-        graph.invoke({"messages": [("user", "again")]}, config=config)
+        graph.invoke({"messages": [("user", "hi")]}, config=config, context=context)
+        assert not middleware._fallback_run_ids
+        graph.invoke({"messages": [("user", "again")]}, config=config, context=context)
 
         assert [thread_id for thread_id, _ in seen] == ["sdk-thread", "sdk-thread"]
         # A direct create_agent graph has no execution_info.run_id, so the
