@@ -6,6 +6,61 @@
 
 Browser Live 的 WebSocket 握手走不到 Gateway 的 HTTP 认证和 CSRF 中间件。目前由浏览器路由解析登录会话、检查网页来源、核对线程写权限和所有者。历史上，线程写权限与停用账号的处理都曾需要专门更新这个入口。Computer Use 提议增加第二个可以接收用户输入的桌面流。两个入口应沿用同一套登录和授权判定。[Browser Live 实现](../../../backend/app/gateway/routers/browser.py) · [写权限修复 #5621](https://github.com/bytedance/deer-flow/pull/5621) · [账号停用 #6566](https://github.com/bytedance/deer-flow/pull/6566)
 
+## 连接时序
+
+两张图中的四项校验都按顺序执行，遇到第一项拒绝就结束握手。
+
+### 当前 · Browser Live 路由负责校验
+
+```mermaid
+sequenceDiagram
+    participant C as 工作区客户端
+    participant B as Browser Live 路由
+    participant S as 浏览器会话
+
+    C->>B: 请求连接当前线程的浏览器
+    B->>B: 验证登录身份，再检查 Origin
+    B->>B: 核对线程写权限，再核对精确所有者
+    alt 任一校验拒绝，立即结束
+        B-->>C: 拒绝握手
+    else 校验通过且浏览器功能就绪
+        B-->>C: 接受连接，协商帧格式
+        B->>S: 获取该线程的浏览器会话
+        S-->>B: 画面
+        B-->>C: 发送画面
+    end
+```
+
+### 预期 · Gateway 统一校验，功能路由接受连接
+
+每次请求只进入一个功能路由。路由通过 Gateway 进程内的函数调用完成校验。Browser Live 首先迁移，图中最后的桌面输入属于 #8722 后续接入场景。
+
+```mermaid
+sequenceDiagram
+    participant C as 工作区客户端
+    participant R as 功能路由（浏览器或桌面）
+    participant G as Gateway 校验器
+
+    C->>R: 请求连接当前线程的浏览器或桌面
+    R->>G: 传入连接、线程 ID 和所需写权限
+    G->>G: 验证登录身份，再检查 Origin
+    G->>G: 核对所需权限，再核对精确所有者
+    alt 任一校验拒绝，立即结束
+        G-->>C: 拒绝握手
+        G-->>R: 返回 None，路由结束
+    else 校验通过
+        G-->>R: 返回已认证用户，连接仍待接受
+        R->>R: 检查功能是否就绪
+        opt 功能就绪
+            R-->>C: 接受连接，开始传输画面
+            opt 后续 Cua 桌面输入
+                C->>R: 发送键盘或指针操作
+                R->>R: 检查授权期限与当前控制者，再决定是否执行
+            end
+        end
+    end
+```
+
 ## 接口与责任
 
 在 `backend/app/gateway/stream_auth.py` 提供 Gateway 内部函数 `authorize_owned_thread_stream(websocket, thread_id, *, required_permission) -> User | None`。路由在握手开始时传入经过 FastAPI 校验的 `ThreadId` 和服务端选定的权限。函数批准时返回用户，连接仍处于待接受状态。对于下表列出的拒绝，它调用一次 `websocket.close(code=...)` 并返回 `None`，路由随即结束。
