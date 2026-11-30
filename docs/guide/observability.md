@@ -77,9 +77,12 @@ LANGFUSE_TRACING=true
 LANGFUSE_PUBLIC_KEY=pk-lf-xxxxxxxxxxxxxxxx
 LANGFUSE_SECRET_KEY=sk-lf-xxxxxxxxxxxxxxxx
 LANGFUSE_BASE_URL=https://cloud.langfuse.com
+LANGFUSE_TRACING_ENVIRONMENT=production
 ```
 
 If you are using a self-hosted Langfuse instance, set `LANGFUSE_BASE_URL` to your deployment URL.
+
+`LANGFUSE_TRACING_ENVIRONMENT` populates Langfuse's native Environment field, which you can use to filter and group traces in the dashboard. The Langfuse SDK reads this variable directly. It is separate from `DEER_FLOW_ENV` (or `ENVIRONMENT`), which only adds an `env:<value>` tag to DeerFlow traces.
 
 **Trace correlation fields.** Every agent run is annotated with Langfuse's reserved trace attributes so the Sessions and Users pages light up automatically:
 
