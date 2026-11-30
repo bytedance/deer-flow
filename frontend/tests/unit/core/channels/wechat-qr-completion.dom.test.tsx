@@ -28,6 +28,8 @@ import {
 import type { ChannelProvider, ChannelConnection } from "@/core/channels/types";
 import { I18nProvider } from "@/core/i18n/context";
 
+import { emulateInsecureClipboard } from "../../helpers/clipboard";
+
 beforeEach(() => {
   rs.mocked(listChannelProviders).mockResolvedValue({
     enabled: true,
@@ -198,4 +200,26 @@ it("keeps the original command deadline across rescans and replaces it only afte
   await act(() => rs.advanceTimersByTimeAsync(1));
   expect(screen.getByText("/connect demo")).toBeTruthy();
   expect(connectChannelProvider).toHaveBeenCalledTimes(1);
+});
+
+it("copies the binding command without navigator.clipboard, as over LAN HTTP", async () => {
+  const clipboard = emulateInsecureClipboard(false);
+  try {
+    mount();
+    const copy = await screen.findByRole("button", { name: "Copy command" });
+    fireEvent.click(copy);
+    expect(
+      await screen.findByText(
+        "Could not copy. Select and copy the command above.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(copy);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
+    expect(
+      screen.queryByText("Could not copy. Select and copy the command above."),
+    ).toBeNull();
+    expect(clipboard.copies).toEqual(["/connect demo", "/connect demo"]);
+  } finally {
+    clipboard.restore();
+  }
 });

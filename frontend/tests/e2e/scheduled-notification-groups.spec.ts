@@ -268,6 +268,67 @@ test("the task form provides a persistent group binding command and refreshes th
   ).toBeVisible();
 });
 
+test("the group binding command copies from the form dialog without the Clipboard API", async ({
+  page,
+}) => {
+  // Plain HTTP on a LAN address is not a secure context, so browsers expose no
+  // navigator.clipboard and copying falls back to execCommand inside the
+  // dialog's focus trap. Keep a private handle to read what really landed.
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.addInitScript(() => {
+    (window as unknown as { realClipboard: Clipboard }).realClipboard =
+      navigator.clipboard;
+    Reflect.deleteProperty(Navigator.prototype, "clipboard");
+  });
+  const clipboardText = () =>
+    page.evaluate(() =>
+      (
+        window as unknown as { realClipboard: Clipboard }
+      ).realClipboard.readText(),
+    );
+  await open(page, task());
+  await page.route("**/api/channels/feishu/connect", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        provider: "feishu",
+        mode: "binding_code",
+        code: "lan-group-code",
+        expires_in: 600,
+        instruction: "Send /connect lan-group-code",
+        url: null,
+      }),
+    }),
+  );
+  expect(await page.evaluate(() => typeof navigator.clipboard)).toBe(
+    "undefined",
+  );
+  await page.evaluate(() =>
+    (window as unknown as { realClipboard: Clipboard }).realClipboard.writeText(
+      "before copy",
+    ),
+  );
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const binding = page
+    .getByTestId("scheduled-task-form")
+    .getByTestId("feishu-group-binding");
+  await page
+    .getByTestId("scheduled-task-form")
+    .getByRole("button", { name: "Bind a Feishu group", exact: true })
+    .click();
+  await expect(
+    binding.getByRole("textbox", { name: "Group binding command" }),
+  ).toHaveValue("/connect lan-group-code");
+  await binding
+    .getByRole("button", { name: "Copy command", exact: true })
+    .click();
+  await expect(
+    binding.getByRole("button", { name: "Copied", exact: true }),
+  ).toBeVisible();
+  expect(await clipboardText()).toBe("/connect lan-group-code");
+});
+
 test("a backend without the group capability does not offer a group destination", async ({
   page,
 }) => {

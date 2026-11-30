@@ -107,6 +107,54 @@ test("falls back to execCommand when Clipboard API is unavailable", async () => 
   expect(textarea.remove).toHaveBeenCalled();
 });
 
+test("execCommand fallback supplies the text in the copy event", async () => {
+  // A modal dialog took focus back from the textarea, so the selection is
+  // empty; only the data set during the copy event reaches the clipboard.
+  const listeners = new Set<(event: Event) => void>();
+  const setData = rs.fn();
+  const preventDefault = rs.fn();
+  const execCommand = rs.fn(() => {
+    for (const listener of listeners)
+      listener({ clipboardData: { setData }, preventDefault } as never);
+    return true;
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {},
+  });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      addEventListener: rs.fn((type: string, listener) => {
+        if (type === "copy") listeners.add(listener);
+      }),
+      removeEventListener: rs.fn((type: string, listener) => {
+        if (type === "copy") listeners.delete(listener);
+      }),
+      body: { appendChild: rs.fn() },
+      createElement: rs.fn().mockReturnValue({
+        remove: rs.fn(),
+        select: rs.fn(),
+        setAttribute: rs.fn(),
+        style: {},
+        value: "",
+      }),
+      execCommand,
+    },
+  });
+
+  await expect(writeTextToClipboard("hello")).resolves.toBe(true);
+  expect(setData).toHaveBeenCalledExactlyOnceWith("text/plain", "hello");
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
+
+  execCommand.mockImplementationOnce(() => {
+    throw new Error("copy blocked");
+  });
+  await expect(writeTextToClipboard("again")).resolves.toBe(false);
+  expect(listeners.size).toBe(0);
+});
+
 test("falls back to parent removal when textarea.remove is unavailable", async () => {
   const parentNode = {
     removeChild: rs.fn(),

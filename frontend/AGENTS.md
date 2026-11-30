@@ -57,6 +57,10 @@ through `scripts/pnpm.py`.
   is for diagnosis.
 - **Use `cn()` from `@/lib/utils`** for conditional class names, and inline type
   imports (`import { type Foo }`).
+- **Copy text with `writeTextToClipboard` from `@/core/clipboard`.** Plain HTTP
+  on a LAN address is not a secure context, so `navigator.clipboard` is missing
+  there. The helper falls back to `execCommand`, which works inside a dialog's
+  focus trap because it supplies the text in the copy event.
 
 ## Environment
 

@@ -20,6 +20,8 @@ import type { ChannelConnection } from "@/core/channels/types";
 import { I18nProvider } from "@/core/i18n/context";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 
+import { emulateInsecureClipboard } from "../../../helpers/clipboard";
+
 function group(overrides: Partial<ChannelConnection> = {}): ChannelConnection {
   return {
     id: "group-binding",
@@ -363,6 +365,45 @@ describe("TaskFormDialog", () => {
         title: "Checklist v2",
       }),
     );
+  });
+
+  test("group binding copies without navigator.clipboard, as over LAN HTTP", async () => {
+    connectProvider.mockResolvedValue({
+      provider: "feishu",
+      mode: "binding_code",
+      code: "test-group-code",
+      instruction: "unused",
+      expires_in: 600,
+    });
+    const clipboard = emulateInsecureClipboard(false);
+    try {
+      renderForm({ mode: "create" });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Bind a Feishu group" }),
+      );
+      await screen.findByRole("textbox", { name: "Group binding command" });
+      fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
+      expect(
+        await screen.findByText(
+          "Could not copy. Select and copy the command above.",
+        ),
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
+      expect(
+        await screen.findByRole("button", { name: "Copied" }),
+      ).toBeTruthy();
+      expect(
+        screen.queryByText(
+          "Could not copy. Select and copy the command above.",
+        ),
+      ).toBeNull();
+      expect(clipboard.copies).toEqual([
+        "/connect test-group-code",
+        "/connect test-group-code",
+      ]);
+    } finally {
+      clipboard.restore();
+    }
   });
 
   test("WeCom and QQ group bind buttons request provider-specific binding codes", async () => {
