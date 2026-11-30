@@ -18,7 +18,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -146,7 +146,7 @@ async def reserve_checkpoint_write(
     thread_id: str,
     *,
     user_id: str | None = None,
-) -> AsyncIterator[None]:
+) -> AsyncIterator[RunRecord]:
     """Serialize an out-of-run checkpoint writer against all thread operations."""
     run_manager = get_run_manager(request)
     async with goal_thread_lock(thread_id):
@@ -154,8 +154,8 @@ async def reserve_checkpoint_write(
             thread_id,
             kind=ThreadOperationKind.checkpoint_write,
             user_id=user_id,
-        ):
-            yield
+        ) as reservation:
+            yield reservation
 
 
 _TERMINAL_RUN_STATUSES = {
@@ -1205,6 +1205,7 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
         "model_name",
         "tool_approval_mode",
         "mode",
+        "mode_default_fields",
         "thinking_enabled",
         "reasoning_effort",
         "is_plan_mode",
@@ -1359,6 +1360,12 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
             existing_runtime_context["locale"] = locale
     for section in (existing_configurable, existing_runtime_context):
         if isinstance(section, dict):
+            # A previous turn's mode preset only applies when this request sends it again.
+            previous_defaults = section.pop("mode_default_fields", None)
+            if isinstance(previous_defaults, list):
+                for field in ("thinking_enabled", "reasoning_effort"):
+                    if field in previous_defaults:
+                        section.pop(field, None)
             for key in _MODEL_SELECTION_CONTEXT_KEYS:
                 section.pop(key, None)
     if isinstance(existing_runtime_context, dict) and "client" in existing_runtime_context:
@@ -1373,6 +1380,14 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
 
     configurable = config.setdefault("configurable", {})
     runtime_context = config.setdefault("context", {})
+    if isinstance(mode_fields := context.get("mode_default_fields"), list):
+        context = dict(context)
+        defaults = [key for key in ("thinking_enabled", "reasoning_effort") if key in mode_fields and key in context]
+        for key in defaults:
+            # A preset cannot replace an explicit value supplied in body.config.
+            if any(isinstance(section, dict) and key in section for section in (configurable, runtime_context)):
+                context.pop(key)
+        context["mode_default_fields"] = [key for key in defaults if key in context]
     # UI language is public request data, never a checkpoint default. An
     # explicit invalid/null value clears a legacy config.context preference.
     if "locale" in context and isinstance(runtime_context, dict):
@@ -2469,6 +2484,26 @@ def _admit_scheduler_metadata(value: object, *, trusted: bool) -> dict[str, Any]
     return result
 
 
+@dataclass(frozen=True)
+class RunStart:
+    """What ``start_run_reporting_reuse`` did for one request.
+
+    ``created`` is True only when this request admitted the run and attached
+    its worker. ``reused`` is True when it matched an earlier admission under
+    the same idempotency key. ``RunRecord.idempotency_reused`` cannot say
+    either for a request: any later retry sets it on the shared cached record
+    and it is never cleared.
+
+    A managed coordination worker's run is admitted by the task driver, so a
+    request on that thread is never the creator. Its ``reused`` still comes
+    from the record, as the wait route's response shape did before.
+    """
+
+    record: RunRecord
+    created: bool
+    reused: bool
+
+
 async def start_run(
     body: RunCreateRequest,
     thread_id: str,
@@ -2482,6 +2517,39 @@ async def start_run(
     input_message_idempotency_key: str | None = None,
 ) -> RunRecord:
     """Create a RunRecord and launch the background agent task.
+
+    See ``start_run_reporting_reuse``; this returns only the record.
+    """
+    started = await start_run_reporting_reuse(
+        body,
+        thread_id,
+        request,
+        idempotency_key=idempotency_key,
+        require_existing_thread=require_existing_thread,
+        evidence_origin=evidence_origin,
+        scheduled_task_runtime=scheduled_task_runtime,
+        agent_factory_override=agent_factory_override,
+        input_message_idempotency_key=input_message_idempotency_key,
+    )
+    return started.record
+
+
+async def start_run_reporting_reuse(
+    body: RunCreateRequest,
+    thread_id: str,
+    request: Request,
+    *,
+    idempotency_key: str | None = None,
+    require_existing_thread: bool = False,
+    evidence_origin: str | None = None,
+    scheduled_task_runtime: Mapping[str, Any] | None = None,
+    agent_factory_override: Callable | None = None,
+    input_message_idempotency_key: str | None = None,
+) -> RunStart:
+    """Create a RunRecord and launch the background agent task.
+
+    Routes that apply a creator-only policy such as ``on_disconnect`` read
+    ``RunStart.created`` instead of the shared record.
 
     Parameters
     ----------
@@ -2603,7 +2671,8 @@ async def start_run(
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            return await direct_worker_run(request, task_id, body, idempotency_key)
+            record = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -2664,6 +2733,7 @@ async def start_run(
         # Gateway-issued IDs, and old id-less run records remain comparable.
         request_input = _canonical_run_record_input(body.input, graph_input) if idempotency_key else None
         knowledge_default_request_hash = hashlib.sha256(json.dumps(request_input, sort_keys=True, ensure_ascii=False).encode()).hexdigest() if idempotency_key else None
+        queued_attachments = getattr(request.state, "queued_input_attachments", None)
         if isinstance(graph_input, dict):
             graph_input = _assign_missing_run_input_message_ids(graph_input, thread_id=thread_id, idempotency_key=input_message_idempotency_key or idempotency_key)
         # deerflow_trace_id is server-issued, so the caller's value is replaced
@@ -3051,6 +3121,43 @@ async def start_run(
                         raise
 
                 execution_context = replace(execution_context, verify_artifacts=verify_artifacts)
+            if queued_attachments is not None:
+                from app.gateway.run_input_files import publish_input_files
+
+                async def record_attachment_publication():
+                    try:
+                        await queued_attachments.source.publication_succeeded(queued_attachments.input_id, record.run_id, attempt=queued_attachments.attempt)
+                    except Exception:
+                        # Files are already published. A receipt write failure must
+                        # not requeue the message or prevent ordinary stage cleanup.
+                        logger.warning("Could not record queued attachment publication for run %s", record.run_id, exc_info=True)
+
+                async def publish_queued_attachments():
+                    # Only the admitted worker may expose this input's files to the thread.
+                    message = _current_human_message(graph_input)
+                    assert message is not None
+                    stage = queued_attachments.stage
+                    # Persist the fence before any copy. Recovery and a late
+                    # publisher must agree on which attempt owns this stage.
+                    await queued_attachments.source.begin_attachment_publication(queued_attachments.input_id, record.run_id, attempt=queued_attachments.attempt)
+                    try:
+                        files = await publish_input_files(thread_id, record.user_id, stage["id"], stage["files"], request=request, config=app_config, on_published=record_attachment_publication)
+                    except Exception as exc:
+                        # This run cannot reach the graph. Restore the input before
+                        # the worker reports it as finished and the queue stops polling.
+                        if not record.ownership_lost:
+                            try:
+                                await await_drained(queued_attachments.source.publication_failed(queued_attachments.input_id, record.run_id, attempt=queued_attachments.attempt))
+                            except Exception:
+                                logger.warning("Could not restore queued input after attachment publication failed for run %s", record.run_id, exc_info=True)
+                        raise RuntimeError("Could not publish queued attachments") from exc
+                    message.additional_kwargs["files"] = files
+                    # Keep the resolved attachment paths on the run record as
+                    # well as the graph input for clients reconnecting mid-run.
+                    record.kwargs["input"] = _canonical_run_record_input(body.input, graph_input)
+                    await run_mgr.persist_metadata(record.run_id)
+
+                execution_context = replace(execution_context, verify_artifacts=publish_queued_attachments)
             try:
                 await run_agent(
                     bridge,
@@ -3137,6 +3244,7 @@ async def start_run(
                             kwargs={
                                 "input": run_record_input,
                                 **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
+                                **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
                                 "config": redact_config_secrets(body.config),
                                 **({"conversation_references": conversation_references} if conversation_references else {}),
                             },
@@ -3162,6 +3270,10 @@ async def start_run(
 
                 record = await admit_run()
 
+                # Reading the shared flag here is safe only because
+                # goal_thread_lock keeps a same-worker retry on this thread out
+                # of admission until this check is done; a peer retry gets its
+                # own store-only handle. Callers use RunStart, not the flag.
                 if record.idempotency_reused:
                     stored = record.kwargs or {}
                     stored_input = stored.get("input")
@@ -3182,7 +3294,10 @@ async def start_run(
                         # today's default; explicit scopes and recovery do not use
                         # this compatibility path.
                         matches_legacy_default_request = accepts_knowledge_default and "knowledge_default_request_hash" not in stored and stored_input == request_input
-                        matches_input = matches_default_request or matches_legacy_default_request or stored_input == body.input or stored_input == request_input or stored_input == run_record_input
+                        # The worker fills the actual file names after acquiring the
+                        # thread. Reconcile retries against the original request.
+                        matches_queued_input = queued_attachments is not None and knowledge_default_request_hash is not None and stored.get("queued_input_request_hash") == knowledge_default_request_hash
+                        matches_input = matches_queued_input or matches_default_request or matches_legacy_default_request or stored_input == body.input or stored_input == request_input or stored_input == run_record_input
                     if not matches_idempotency_request or not matches_input or record.assistant_id != body.assistant_id or stored.get("conversation_references", []) != conversation_references:
                         raise HTTPException(
                             status_code=409,
@@ -3196,9 +3311,9 @@ async def start_run(
                         record = await admit_run()
                         if record.idempotency_reused:
                             # A concurrent identical retry won the replacement.
-                            return record
+                            return RunStart(record, created=False, reused=True)
                     else:
-                        return record
+                        return RunStart(record, created=False, reused=True)
                 worker = run_after_metadata(record)
                 answered_approval = None
                 try:
@@ -3274,7 +3389,7 @@ async def start_run(
         # title from the checkpoint and calls thread_store.update_display_name
         # after the run completes.
 
-        return record
+        return RunStart(record, created=True, reused=False)
     finally:
         try:
             if producer_lease_started and not producer_lease_handed_off and admission_run_id is not None:
@@ -3302,6 +3417,7 @@ async def launch_scheduled_thread_run(
     metadata: dict[str, Any] | None = None,
     origin: dict[str, Any] | None = None,
     title: str | None = None,
+    subagent_enabled: bool = False,
 ) -> dict[str, Any]:
     """Start one scheduled occurrence as an internal run.
 
@@ -3335,6 +3451,11 @@ async def launch_scheduled_thread_run(
     graph_input: dict[str, Any] = {"messages": [message]}
     if title:
         graph_input["title"] = title
+    context: dict[str, Any] = {"non_interactive": True}
+    if owner_user_id:
+        context["user_id"] = owner_user_id
+    if subagent_enabled:
+        context["subagent_enabled"] = True
     body = RunCreateRequest(
         assistant_id=assistant_id,
         input=graph_input,
@@ -3345,7 +3466,7 @@ async def launch_scheduled_thread_run(
         # runtime-context consumers without a ContextVar fallback (e.g.
         # user-scoped GuardrailMiddleware providers) see the owning user;
         # ``inject_authenticated_user_context`` skips the internal user.
-        context=({"non_interactive": True, "user_id": owner_user_id} if owner_user_id else {"non_interactive": True}),
+        context=context,
         webhook=None,
         checkpoint_id=None,
         checkpoint=None,
@@ -3622,61 +3743,66 @@ def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     return result
 
 
-async def wait_for_run_completion(
-    bridge: StreamBridge,
-    record: RunRecord,
-    request: Request,
-    run_mgr: RunManager,
-) -> bool:
-    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
+    """Return once the ASGI server delivers ``http.disconnect`` for *request*.
 
-    Creator-side only, unlike ``sse_consumer``'s observer joins: every caller
-    must be the endpoint that created the run or a path reached only after an
-    explicit, permission-gated cancel. This helper intentionally keeps
-    applying the record's ``on_disconnect`` policy on disconnect — do not
-    wire it to observer surfaces.
+    ``Request.is_disconnected()`` only peeks at the receive channel. Behind
+    ``BaseHTTPMiddleware`` (``AuthMiddleware``, ``CSRFMiddleware``) that peek
+    never sees the disconnect, so a non-streaming handler has to block on
+    ``receive()``. Any request body still unread is discarded here: no caller
+    reads the body after it starts waiting, and nothing else consumes this
+    channel while it waits.
 
-    The non-streaming ``/wait`` endpoints used to ``await record.task``
-    directly with no disconnect handling.  When the client (or an
-    intermediate HTTP proxy) timed out during a long tool call such as
-    ``pip install``, the handler would swallow ``CancelledError`` and
-    serialize whatever checkpoint happened to exist — masking a half-finished
-    run as a normal completion (issue #3265).
+    *stop* ends the loop after the current message. Cancellation alone is not
+    enough: the middleware's ``receive`` runs in an anyio task group that
+    cancels its own scope when a message arrives, and a task cancellation
+    landing at that moment is absorbed as the scope's own.
+    """
+    while not stop.is_set():
+        if (await request.receive())["type"] == "http.disconnect":
+            return
 
-    This helper consumes the same bridge that ``sse_consumer`` does so the
-    wait path shares its disconnect semantics: each wake-up polls
-    ``request.is_disconnected()``; on a real disconnect it cancels the
-    background run when ``record.on_disconnect`` is ``cancel``.  The bridge's
-    heartbeat sentinels guarantee at least one wake-up per
-    ``heartbeat_interval`` even when the agent emits no events for a while.
 
-    Returns:
-        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
-        state), ``False`` when the loop exited because the client
-        disconnected.  Callers must skip checkpoint serialization on
-        ``False`` so a partial checkpoint is not returned as a normal
-        response.
+async def _stop_helper_tasks(*tasks: asyncio.Future) -> None:
+    """Cancel *tasks* and return only after each has finished.
+
+    The cancel is repeated until each task ends, because a layer under
+    ``receive()`` can absorb one cancellation and block again in the same
+    call. Caller cancellation that arrives meanwhile (anyio level
+    cancellation repeats it at every await) is held until the helpers are
+    done and then re-raised, so no watcher or bridge subscription outlives
+    the request. Outcomes are retrieved to avoid "exception never retrieved".
+    """
+    caller_cancelled: asyncio.CancelledError | None = None
+    while pending := [task for task in tasks if not task.done()]:
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.wait(pending, timeout=0.05)
+        except asyncio.CancelledError as exc:
+            caller_cancelled = exc
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+    if caller_cancelled is not None:
+        raise caller_cancelled
+
+
+async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_mgr: RunManager) -> bool:
+    """Consume the run's bridge until it reaches a terminal state; return True.
 
     Raises:
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    completed = False
-    disconnect_observed = False
-    if await _terminal_record_stream_missing(bridge, record):
-        return True
-
     resume_from_event_id: str | None = None
     expired_heartbeat_seen = False
-    try:
-        while True:
-            gap_seen = False
-            async for entry in bridge.subscribe(record.run_id, last_event_id=resume_from_event_id):
-                # END_SENTINEL means the run reached a terminal state; honour it
-                # even if the client just disconnected so the caller still serializes
-                # the real final checkpoint.
+    while True:
+        gap_seen = False
+        entries = bridge.subscribe(record.run_id, last_event_id=resume_from_event_id)
+        try:
+            async for entry in entries:
                 if entry is END_SENTINEL:
-                    completed = True
                     return True
                 if isinstance(entry, StreamGap):
                     # The wait API only needs terminal completion, not a complete
@@ -3685,7 +3811,6 @@ async def wait_for_run_completion(
                     if entry.latest_available_event_id is None:
                         current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
                         if current is not None and await _terminal_record_stream_missing(bridge, current):
-                            completed = True
                             return True
                     resume_from_event_id = entry.latest_available_event_id
                     gap_seen = True
@@ -3703,23 +3828,103 @@ async def wait_for_run_completion(
                         ):
                             expired_heartbeat_seen = False
                             continue
-                        completed = True
                         return True
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
                     expired_heartbeat_seen = False
-                if await request.is_disconnected():
-                    disconnect_observed = True
-                    return False
                 # Heartbeats and regular events: keep waiting for END_SENTINEL.
-            if not gap_seen:
-                raise RuntimeError("stream bridge subscription ended before a terminal event")
+        finally:
+            # Close the subscription now rather than leaving it to the event
+            # loop's async-generator finalizer after this task is gone.
+            aclose = getattr(entries, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        if not gap_seen:
+            raise RuntimeError("stream bridge subscription ended before a terminal event")
+
+
+async def wait_for_run_completion(
+    bridge: StreamBridge,
+    record: RunRecord,
+    request: Request,
+    run_mgr: RunManager,
+    *,
+    apply_on_disconnect: bool,
+) -> bool:
+    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+
+    *apply_on_disconnect* is the caller's statement that this request created
+    the run (``RunStart.created``). Only then does a disconnect apply the
+    record's ``on_disconnect`` policy. A same-key retry, a request on a
+    managed worker thread, and the cancel-then-wait paths, which have already
+    requested cancellation, pass False. The value must come from the request,
+    not from ``record.idempotency_reused``: a same-worker retry receives the
+    creator's own cached record, and its flag stays set once any retry has
+    matched.
+
+    The non-streaming ``/wait`` endpoints used to ``await record.task``
+    directly with no disconnect handling.  When the client (or an
+    intermediate HTTP proxy) timed out during a long tool call such as
+    ``pip install``, the handler would swallow ``CancelledError`` and
+    serialize whatever checkpoint happened to exist — masking a half-finished
+    run as a normal completion (issue #3265).
+
+    The bridge is consumed in one task while a second task blocks on the
+    request's ASGI ``receive`` channel. Whichever finishes first decides:
+
+    - The run reaches a terminal state first (or both at once): return
+      ``True`` and apply no disconnect policy.
+    - ``http.disconnect`` arrives first, or the request task is cancelled:
+      return ``False`` (or re-raise the cancellation). The run is cancelled
+      once when *apply_on_disconnect* is set, ``record.on_disconnect`` is
+      ``cancel``, the run is still pending or running, and this worker owns
+      it. ``continue`` leaves it running. A ``store_only`` handle is never
+      cancelled here, matching ``sse_consumer``.
+
+    Both helper tasks are stopped before this function returns.
+
+    Returns:
+        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
+        state), ``False`` when the client disconnected first.  Callers must
+        skip checkpoint serialization on ``False`` so a partial checkpoint
+        is not returned as a normal response.
+
+    Raises:
+        RuntimeError: The bridge subscription ended without a terminal event.
+        Other bridge failures propagate unchanged.
+    """
+    if await _terminal_record_stream_missing(bridge, record):
+        return True
+
+    completed = False
+    disconnect_observed = False
+    stop_watching = asyncio.Event()
+    consumer = asyncio.ensure_future(_consume_until_terminal(bridge, record, run_mgr))
+    watcher = asyncio.ensure_future(_wait_for_client_disconnect(request, stop_watching))
+    waiting: set[asyncio.Future] = {consumer, watcher}
+    try:
+        while True:
+            done, _pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if consumer in done:
+                completed = consumer.result()
+                return completed
+            if not watcher.cancelled() and watcher.exception() is None:
+                disconnect_observed = True
+                return False
+            # A request that cannot be watched is not a disconnect; keep
+            # waiting for the run instead of failing the response.
+            logger.warning("Run %s: cannot watch the wait request for disconnects: %r", record.run_id, "cancelled" if watcher.cancelled() else watcher.exception())
+            waiting = {consumer}
     except asyncio.CancelledError:
         # Request-task cancellation is the non-streaming equivalent of
         # Starlette closing an SSE response generator.
         disconnect_observed = True
         raise
     finally:
-        if disconnect_observed and not completed and record.status in (RunStatus.pending, RunStatus.running):
-            if record.on_disconnect == DisconnectMode.cancel:
-                await await_drained(run_mgr.cancel(record.run_id))
+        stop_watching.set()
+        try:
+            await _stop_helper_tasks(consumer, watcher)
+        finally:
+            if disconnect_observed and apply_on_disconnect and not completed and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
+                if record.on_disconnect == DisconnectMode.cancel:
+                    await await_drained(run_mgr.cancel(record.run_id))

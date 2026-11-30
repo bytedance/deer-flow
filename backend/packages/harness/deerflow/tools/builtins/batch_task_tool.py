@@ -13,10 +13,12 @@ from typing import Annotated, Any, cast
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain.tools import InjectedToolCallId, tool
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import Command
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictInt, create_model
 
+from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.authz.principal import normalize_authz_attributes
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
@@ -27,11 +29,13 @@ from deerflow.mcp_scope import (
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.subagents.batch_runtime import (
+    BATCH_SUBMISSION_KEY_PREFIX,
     BatchItemInput,
     BatchSubmitRequest,
     SubagentBatchSubmitter,
     get_subagent_batch_submitter,
 )
+from deerflow.subagents.config import resolve_subagent_skills
 from deerflow.subagents.registry import get_available_subagent_names, get_subagent_config
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
@@ -120,6 +124,13 @@ def bind_batch_tools(
     return tuple(_bind_batch_tool(tool, provider, app_config) for tool in (batch_task, batch_status, cancel_batch, read_batch_result))
 
 
+def restrict_batch_continuation(tools: list[BaseTool], *, available: bool) -> list[BaseTool]:
+    """Hide the follow-up argument from the model when authority is absent."""
+    if available:
+        return tools
+    return [_BatchTaskWithoutAdvertisedContinuation(**dict(tool)) if tool.name == batch_task.name and tool.args_schema is batch_task.args_schema else tool for tool in tools]
+
+
 def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = None, error: bool = False) -> Command:
     metadata: dict[str, Any] = {"subagent_batch_error": error}
     if batch is not None:
@@ -143,15 +154,6 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
             ]
         }
     )
-
-
-def _merge_skill_allowlists(parent: list[str] | None, child: list[str] | None) -> list[str] | None:
-    if parent is None:
-        return child
-    if child is None:
-        return list(parent)
-    allowed = set(parent)
-    return [name for name in child if name in allowed]
 
 
 @tool("batch_task", parse_docstring=True)
@@ -213,6 +215,14 @@ async def batch_task(
     context = runtime.context if runtime is not None and isinstance(runtime.context, dict) else {}
     if context.get(THREAD_INCARNATION_METADATA_GUARD_KEY) is True:
         runtime_thread_incarnation(runtime)
+    state = getattr(runtime, "state", None)
+    messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+    dispatch = next((message for message in reversed(messages or ()) if isinstance(message, AIMessage)), None)
+    if dispatch is None or not isinstance(dispatch.id, str) or not dispatch.id.strip():
+        return _result(tool_call_id, content="Batch submission requires an originating model message with an ID.", error=True)
+    calls = [call for call in dispatch.tool_calls if isinstance(call, dict) and call.get("id") == tool_call_id]
+    if not tool_call_id or len(calls) != 1 or calls[0].get("name") != "batch_task":
+        return _result(tool_call_id, content="Batch submission requires a unique tool call in the originating model message.", error=True)
     metadata = runtime.config.get("metadata", {}) if runtime is not None else {}
     app_config = _batch_app_config(runtime)
     allowed_subagents = metadata.get("allowed_subagents")
@@ -229,9 +239,12 @@ async def batch_task(
             error=True,
         )
 
-    parent_skills = metadata.get("available_skills")
-    if parent_skills is not None:
-        config = replace(config, skills=_merge_skill_allowlists(list(parent_skills), config.skills))
+    interaction_policy = resolve_run_interaction_policy({"configurable": runtime.config.get("configurable", {}) if runtime is not None else {}, "context": context})
+    config = interaction_policy.apply_to_subagent(config)
+
+    resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    if resolved_skills != config.skills:
+        config = replace(config, skills=resolved_skills)
 
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
@@ -239,7 +252,6 @@ async def batch_task(
     user_id = resolve_runtime_user_id(runtime)
     continuation_context = None
     if continuation:
-        state = getattr(runtime, "state", None)
         goal = state.get("goal") if isinstance(state, dict) else None
         continuation_context = {
             "goal": {key: goal.get(key) for key in ("created_at", "status", "objective")} if isinstance(goal, dict) else None,
@@ -249,7 +261,8 @@ async def batch_task(
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]
     run_id = context.get("run_id")
-    submission_key = f"{run_id or thread_id}:{tool_call_id}"
+    identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
+    submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     execution_spec = {
         "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
         "parent_model": metadata.get("model_name"),
@@ -292,15 +305,33 @@ async def batch_task(
         )
     except Exception as exc:
         return _result(tool_call_id, content=f"Batch submission failed: {exc}", error=True)
+    if batch["status"] not in {"queued", "running"}:
+        return _result(
+            tool_call_id,
+            batch=batch,
+            content=f"Batch {batch['id']} already contains these {batch['total_items']} items. Current status: {batch['status']}. Use batch_status for details.",
+        )
+    followup_scheduled = batch.get("continuation_status") in {"pending", "dispatching"} or (continuation and "continuation_status" not in batch)
     return _result(
         tool_call_id,
         batch=batch,
         content=(
             f"Batch {batch['id']} accepted with {batch['total_items']} items. It is running independently and survives Gateway restarts. "
-            + ("The requested follow-up is scheduled after completion; this turn can finish without polling. " if continuation else "Use batch_status for progress. ")
+            + ("The requested follow-up is scheduled after completion; this turn can finish without polling. " if followup_scheduled else "Use batch_status for progress. ")
             + "Do not launch ordinary task calls for these items."
         ),
     )
+
+
+_BATCH_MODEL_SCHEMA = cast(type[BaseModel], batch_task.tool_call_schema)
+_BATCH_MODEL_FIELDS: dict[str, Any] = {name: (field.annotation, field) for name, field in _BATCH_MODEL_SCHEMA.model_fields.items() if name != "continuation"}
+_BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION = create_model(batch_task.name, __doc__=batch_task.description, **_BATCH_MODEL_FIELDS)
+
+
+class _BatchTaskWithoutAdvertisedContinuation(StructuredTool):
+    @property
+    def tool_call_schema(self) -> type[BaseModel]:
+        return _BATCH_MODEL_SCHEMA_WITHOUT_CONTINUATION
 
 
 @tool("batch_status", parse_docstring=True)

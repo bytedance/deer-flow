@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from _router_auth_helpers import make_authed_test_app
 from langgraph_sdk.client import LangGraphClient
+from support.run_start import reporting_reuse
 
 from app.gateway.routers import thread_runs
 from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
@@ -38,6 +39,8 @@ async def wait_client(monkeypatch):
         return record
 
     monkeypatch.setattr(thread_runs, "start_run", start_run)
+
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(start_run))
     monkeypatch.setattr(thread_runs, "abuild_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {})))
     app = make_authed_test_app()
     app.include_router(thread_runs.router)
