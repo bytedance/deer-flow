@@ -415,6 +415,8 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 Read marks identify the source version returned by `read_file`, including ranged and truncated views. An external change requires a new read before writing. Custom tools without snapshot evidence must return the exact complete file to authorize writes. Source line labels affect only the displayed view, never the original-source hash.
 
+When implementing a provider, derive the displayed range and version hash from one complete read. Record the final view with `record_read_snapshot`, preserving the producer status and the string response for calls without an ID. Providers with text-based read errors use `confirmed_file_text` for successful reads so logs beginning with `Error:` remain file content. See `test_read_snapshot_capture.py` and `test_read_mark_snapshot.py` for the contract.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
