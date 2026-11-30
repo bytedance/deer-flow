@@ -37,21 +37,44 @@ class Session:
     def resolve_ref(self, ref: str) -> str:
         """Resolve a thread reference (id or title) to a thread id.
 
-        Matches an existing thread by id first, then by exact title. Falls back to
-        the literal ref (treated as an id) when nothing matches, so an unknown id
-        still continues/creates that namespace — provided it satisfies the
-        canonical thread ID contract.
+        An exact existing id wins over a title match. The title search is bounded
+        to recent threads; checking the id independently keeps a listed id from
+        resolving to a newer thread whose title happens to equal that id.
         """
+        if self._thread_exists(ref):
+            return ref
         try:
             threads = self.client.list_threads(limit=100).get("thread_list", [])
         except Exception:  # noqa: BLE001 - resolution is best-effort
             return self._validated_literal_ref(ref)
-        if any(t.get("thread_id") == ref for t in threads):
-            return ref
         for thread in threads:
             if (thread.get("title") or "") == ref:
                 return thread.get("thread_id") or self._validated_literal_ref(ref)
         return self._validated_literal_ref(ref)
+
+    def _thread_exists(self, ref: str) -> bool:
+        """Whether *ref* is an existing root-namespace thread id.
+
+        Test doubles that only expose ``list_threads`` keep the old bounded
+        exact-id lookup; the embedded client checks the checkpointer directly.
+        """
+        from deerflow.utils.thread_id import validate_thread_id
+
+        try:
+            validate_thread_id(ref)
+        except ValueError:
+            return False
+        checker = getattr(self.client, "has_thread", None)
+        if checker is None:
+            try:
+                threads = self.client.list_threads(limit=100).get("thread_list", [])
+            except Exception:  # noqa: BLE001 - resolution is best-effort
+                return False
+            return any(thread.get("thread_id") == ref for thread in threads)
+        try:
+            return bool(checker(ref))
+        except Exception:  # noqa: BLE001 - resolution is best-effort
+            return False
 
     @staticmethod
     def _validated_literal_ref(ref: str) -> str:
@@ -65,6 +88,10 @@ class Session:
 
     def recent_threads(self, limit: int = 20) -> list[dict]:
         return self.client.list_threads(limit=limit).get("thread_list", [])
+
+    def list_threads(self, limit: int = 20, *, sort_by: str = "updated_at") -> dict:
+        """Return the client's thread listing, newest activity first by default."""
+        return self.client.list_threads(limit=limit, sort_by=sort_by)
 
     def close(self) -> None:
         """Stop the background DB loop and dispose the engine (best-effort)."""
