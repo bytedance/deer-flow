@@ -248,7 +248,9 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             return _missing_image_result(image_path, tool_call_id)
         except OSError as e:
             return Command(
-                update={"messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
+                update={
+                    "messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")],
+                },
             )
 
         if not S_ISREG(metadata.st_mode):

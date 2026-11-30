@@ -5,6 +5,7 @@ context -> model references the handle in a later tool call -> resolution
 rewrites it to the real reference at the tool-call boundary.
 """
 
+import errno
 import importlib
 import json
 import os
@@ -145,24 +146,29 @@ def test_handle_projected_into_model_context():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_at", ["initially", "stat", "open"])
-async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_path, monkeypatch, missing_at):
+@pytest.mark.parametrize("failure", ["initially-missing", "removed-before-stat", "removed-before-open", "stat-eio"])
+async def test_image_lookup_failure_creates_no_artifact_before_or_after_compaction(tmp_path, monkeypatch, failure):
     uploads = tmp_path / "uploads"
     uploads.mkdir()
-    missing_path = "/mnt/user-data/uploads/missing.png"
-    local_path = uploads / "missing.png"
-    if missing_at != "initially":
+    image_path = "/mnt/user-data/uploads/chart.png"
+    local_path = uploads / "chart.png"
+    error_text = f"Error: Image file not found: {image_path}"
+    if failure != "initially-missing":
         view_image_module = importlib.import_module("deerflow.tools.builtins.view_image_tool")
         Image.new("RGB", (1, 1)).save(local_path)
         # Keep the OS diagnostic path maskable on Windows as well as POSIX.
-        if missing_at == "stat":
+        if failure in ("removed-before-stat", "stat-eio"):
+            if failure == "stat-eio":
+                error_text = f"Error reading image metadata: OSError: [Errno {errno.EIO}] Input/output error: '{image_path}'"
 
-            def stat_after_removal():
+            def stat_with_failure():
+                if failure == "stat-eio":
+                    raise OSError(errno.EIO, "Input/output error", local_path.as_posix())
                 local_path.unlink()
                 return os.stat(local_path.as_posix())
 
             tool_path = Mock(wraps=local_path)
-            tool_path.stat.side_effect = stat_after_removal
+            tool_path.stat.side_effect = stat_with_failure
             monkeypatch.setattr(view_image_module, "Path", lambda path: tool_path if Path(path) == local_path else Path(path))
         else:
 
@@ -174,7 +180,7 @@ async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_
     summary = "The first request finished."
     model = RecordingToolCallingModel(
         responses=[
-            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": missing_path}, "id": "call_view"}]),
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": image_path}, "id": "call_view"}]),
             AIMessage(content="The image was unavailable."),
             AIMessage(content="Ready to continue."),
         ],
@@ -204,20 +210,19 @@ async def test_missing_image_creates_no_artifact_before_or_after_compaction(tmp_
         context=context,
     )
     before = (await agent.aget_state(config)).values
-    assert not local_path.exists()
+    assert local_path.exists() == (failure == "stat-eio")
 
     await agent.ainvoke({"messages": [HumanMessage(content="Continue with the next request.")]}, config, context=context)
     after = (await agent.aget_state(config)).values
     compacted_request = model.received[-1]
     assert after["summary_text"] == summary
     assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
-    assert not any("missing.png [available]" in message.content for message in compacted_request)
+    assert not any("chart.png [available]" in message.content for message in compacted_request)
     assert not before.get("tool_artifacts")
     assert not after.get("tool_artifacts")
 
     stored_result = next(message for message in before["messages"] if isinstance(message, ToolMessage))
     model_result = next(message for message in model.received[1] if isinstance(message, ToolMessage))
-    error_text = f"Error: Image file not found: {missing_path}"
     assert stored_result.status == "error"
     assert stored_result.content == error_text
     assert json.loads(model_result.content) == {TOOL_META_KEY: {"status": "error", "source": "tool_return"}, "content": error_text}
