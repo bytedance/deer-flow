@@ -1,8 +1,8 @@
 """The extension contracts and their data types.
 
 Compatibility rules enforced throughout this module:
-  * every Protocol method carries a default implementation, so adding a method
-    later stays additive for already-released extensions;
+  * Protocol method defaults help subclasses, but new capabilities use their
+    own protocols to preserve existing structural implementations;
   * every optional dataclass field carries a default, so adding a field stays
     additive.
 """
@@ -25,7 +25,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from deerflow_extension_api.placement import AgentBuildContext, MiddlewarePlacement
     from deerflow_extension_api.run_evidence import RunEvidenceReader
     from deerflow_extension_api.skill_mutations import SkillMutationService
-    from deerflow_extension_api.webhooks import SignedWebhook
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -276,8 +275,8 @@ class ExtensionService(Protocol):
 class ExtensionRegistry(Protocol):
     """The write-only registration surface handed to ``install()``.
 
-    Structural and minimal on purpose. Every method has a default so additive
-    contract releases remain compatible with older registry implementations.
+    Structural and minimal on purpose. Keep optional capabilities in separate
+    protocols so older registries still satisfy this contract.
     The host's concrete registry additionally carries host-only machinery
     (attribution, positional rollback, build) that is deliberately absent here.
     """
@@ -326,10 +325,6 @@ class ExtensionRegistry(Protocol):
         runtime resources belong in a separately registered service.
         """
         return None
-
-    def signed_webhook(self, webhook: SignedWebhook) -> bool:
-        """Register one signed webhook if the installation has its exact name grant."""
-        return False
 
 
 #: The install() entry point signature every extension exposes.

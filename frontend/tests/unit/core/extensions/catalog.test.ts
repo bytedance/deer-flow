@@ -181,6 +181,25 @@ test("LightRAG discovery is localized without claiming a runtime registration", 
   }
 });
 
+test("Jira Cloud discovery is localized and does not activate the extension", () => {
+  for (const [copy, title] of [
+    [enUS.extensions.catalog, "Jira Cloud issue summaries"],
+    [zhCN.extensions.catalog, "Jira Cloud 工单摘要"],
+  ] as const) {
+    const entry = extensionDirectory([], copy).find(
+      (item) => item.package === "deerflow-extension-jira-summary",
+    );
+    expect(entry).toMatchObject({
+      id: "catalog/jiraSummary",
+      title,
+      guide:
+        "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-jira-summary#readme",
+    });
+    expect(entry?.requirements).toHaveLength(1);
+    expect(entry?.loaded).toBeUndefined();
+  }
+});
+
 test("knowledge management discovery merges its namespace without implying activation", () => {
   const management = { ...contribution, namespace: "knowledge-management" };
   for (const [copy, title] of [

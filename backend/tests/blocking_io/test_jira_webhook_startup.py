@@ -13,8 +13,9 @@ from deerflow.extensions.loader import ExtensionSpec, load_extensions
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples/deerflow-extension-jira-summary"
 
 
-@pytest.mark.asyncio
-async def test_jira_service_loads_tls_off_loop(monkeypatch):
+@pytest.fixture
+def loaded_jira_extension(monkeypatch):
+    # As in create_app(), load package metadata before starting the async lifespan.
     monkeypatch.syspath_prepend(str(EXAMPLE))
     settings = {
         "SITE": "https://test-workbench.atlassian.net",
@@ -27,16 +28,6 @@ async def test_jira_service_loads_tls_off_loop(monkeypatch):
     }
     for name, value in settings.items():
         monkeypatch.setenv(f"DEER_FLOW_JIRA_{name}", value)
-    loop_thread = threading.get_ident()
-    calls = []
-    create_default_context = ssl.create_default_context
-
-    def create_context(*args, **kwargs):
-        assert threading.get_ident() != loop_thread
-        calls.append("tls")
-        return create_default_context(*args, **kwargs)
-
-    monkeypatch.setattr(ssl, "create_default_context", create_context)
     extension = ExtensionSpec.model_validate(
         {
             "name": "jira-summary",
@@ -47,6 +38,21 @@ async def test_jira_service_loads_tls_off_loop(monkeypatch):
     )
     loaded, diagnostics = load_extensions([extension])
     assert not diagnostics
-    assert not await start_services(loaded, SimpleNamespace(), None)
-    assert not await stop_services(loaded)
+    return loaded
+
+
+@pytest.mark.asyncio
+async def test_jira_service_loads_tls_off_loop(monkeypatch, loaded_jira_extension):
+    loop_thread = threading.get_ident()
+    calls = []
+    create_default_context = ssl.create_default_context
+
+    def create_context(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        calls.append("tls")
+        return create_default_context(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", create_context)
+    assert not await start_services(loaded_jira_extension, SimpleNamespace(), None)
+    assert not await stop_services(loaded_jira_extension)
     assert "tls" in calls

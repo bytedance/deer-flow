@@ -53,6 +53,11 @@ export const extensionCatalog = [
     namespace: "community.bookmarks",
   },
   {
+    key: "jiraSummary",
+    package: "deerflow-extension-jira-summary",
+    namespace: null,
+  },
+  {
     key: "reportSections",
     package: "deerflow-extension-report-sections",
     namespace: "community.report-sections",

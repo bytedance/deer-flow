@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from deerflow_extension_api import ExtensionRegistry, SignedWebhook, extension
+from deerflow_extension_api import ExtensionRegistry, SignedWebhook, SignedWebhookRegistry, extension
 
 from .summary import JiraIssueSummaries, JiraIssueSummaryConfig
 
@@ -12,6 +12,8 @@ from .summary import JiraIssueSummaries, JiraIssueSummaryConfig
 def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
     if config.get("enabled") is not True:
         return
+    if not isinstance(registry, SignedWebhookRegistry):
+        raise ValueError("Jira summaries require a host with signed webhook support")
     settings = JiraIssueSummaryConfig.from_env()
     if settings is None:
         raise ValueError("Jira summaries are enabled but the required Jira environment is missing or invalid")

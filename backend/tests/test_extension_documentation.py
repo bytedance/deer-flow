@@ -213,7 +213,8 @@ def test_bundled_documentation_snapshot_is_current():
     script = runpy.run_path(str(root / "scripts/sync_extension_documentation.py"))
     assert script["DESTINATION"].read_text(encoding="utf-8") == script["render"]()
     pages = json.loads(script["render"]())
-    assert len(pages) == 19
+    assert set(pages) == {path.name for path in (root / "examples").glob("deerflow-extension-*") if path.is_dir()}
+    assert pages["deerflow-extension-jira-summary"]["id"] == "catalog/jiraSummary"
     assert pages["deerflow-extension-office-preview"]["id"] == "office-preview"
     assert all(page.get("category") in CATEGORIES and page.get("icon") in ICONS for page in pages.values())
 

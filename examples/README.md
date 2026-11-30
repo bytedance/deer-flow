@@ -113,7 +113,8 @@ the package tests and the installed feature after packaging checks pass.
 
 ### Signed provider webhooks
 
-Extensions that receive provider callbacks may register a `SignedWebhook` with
+Extensions that receive provider callbacks first check that their registry
+satisfies `SignedWebhookRegistry`, then register a `SignedWebhook` with
 `registry.signed_webhook(...)`. A deployment operator grants the installation
 each exact endpoint name through `host_access.signed_webhooks`. Only registered,
 granted names expose a POST route under `/api/webhooks/extensions/<name>`.

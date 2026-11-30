@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -26,3 +26,12 @@ class SignedWebhook:
     secret: str = field(repr=False)
     handler: Callable[[bytes], Awaitable[SignedWebhookResponse]]
     single_process_only: bool = False
+
+
+@runtime_checkable
+class SignedWebhookRegistry(Protocol):
+    """Optional registration capability; the host still checks the operator grant."""
+
+    def signed_webhook(self, webhook: SignedWebhook) -> bool:
+        """Return True only when the host accepts this signed webhook registration."""
+        return False

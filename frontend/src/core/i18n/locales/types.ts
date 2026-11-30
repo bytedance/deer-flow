@@ -174,6 +174,7 @@ export interface Translations {
       | "reportSections"
       | "agentTeams"
       | "bookmarks"
+      | "jiraSummary"
       | "context"
       | "classify"
       | "screening"

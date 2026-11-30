@@ -101,7 +101,7 @@ from deerflow_extension_api.runtime_bridge import (
 from deerflow_extension_api.settings import SettingsField
 from deerflow_extension_api.skill_mutations import AssessmentRef, AssetRevision, BundleFile, HostCheckResult, MutationCapabilities, Operation, Proposal, ProposalBundle, SkillMutationService, SkillRevisionView
 from deerflow_extension_api.state import ExtensionData
-from deerflow_extension_api.webhooks import SignedWebhook, SignedWebhookResponse
+from deerflow_extension_api.webhooks import SignedWebhook, SignedWebhookRegistry, SignedWebhookResponse
 
 #: Contract version. Before 1.0, minors may break and patches are additive.
 #: From 1.0 on, bump the major for breaking changes.
@@ -124,6 +124,7 @@ __all__ = [
     "ModelInvocationUnavailable",
     "ModelInvoker",
     "SignedWebhook",
+    "SignedWebhookRegistry",
     "SignedWebhookResponse",
     "ModelMessage",
     "ModelOutputValidationError",

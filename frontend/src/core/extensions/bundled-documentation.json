@@ -253,6 +253,41 @@
     },
     "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-jev-screening#readme"
   },
+  "deerflow-extension-jira-summary": {
+    "schema_version": 1,
+    "id": "catalog/jiraSummary",
+    "category": "workspace",
+    "icon": "bell",
+    "locales": {
+      "zh-CN": {
+        "title": "Jira Cloud 工单摘要",
+        "description": "获授权的用户在 Jira Cloud 工单评论中 @机器人后，机器人会在同一工单下回复摘要。",
+        "usage": [
+          {
+            "title": "在工单评论中 @机器人",
+            "description": "请在管理员配置的 Jira 项目中发表评论并 @机器人，再到同一工单查看摘要回复。"
+          }
+        ],
+        "requirements": [
+          "管理员须安装此扩展，在单进程 Gateway 中配置 Jira Cloud 项目、签名 Webhook 和摘要模型授权。"
+        ]
+      },
+      "en-US": {
+        "title": "Jira Cloud issue summaries",
+        "description": "When an authorized user mentions the bot in a Jira Cloud comment, it replies with a summary on the same issue.",
+        "usage": [
+          {
+            "title": "Mention the bot in an issue comment",
+            "description": "Mention the bot in a new comment on the configured Jira project, then look for its summary on the same issue."
+          }
+        ],
+        "requirements": [
+          "An administrator must install this extension and configure the Jira Cloud project, signed webhook and summary model grant on a single-process Gateway."
+        ]
+      }
+    },
+    "docs_url": "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-jira-summary#readme"
+  },
   "deerflow-extension-knowledge": {
     "schema_version": 1,
     "id": "catalog/knowledge",
