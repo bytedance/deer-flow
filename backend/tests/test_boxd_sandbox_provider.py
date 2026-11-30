@@ -199,6 +199,9 @@ class _FakeClient:
             listing = b"".join(path.encode() + b"\0" for path in sorted(files) if path.startswith("/mnt/user-data/outputs/"))
             return _Result(0, listing if encoding == "buffer" else listing.decode())
         if self.local_shell:
+            # The fake enforces its own subprocess timeout on the host.
+            if argv[:2] == ["timeout", "-k"]:
+                argv = argv[4:]
             completed = subprocess.run(argv, env={**os.environ, **env}, capture_output=True, timeout=60)
             if encoding == "buffer":
                 return _Result(completed.returncode, completed.stdout, completed.stderr)
