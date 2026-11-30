@@ -77,6 +77,7 @@ _UPDATE_BLOCK_OPEN = "<durable_context_update>"
 _UPDATE_BLOCK_CLOSE = "</durable_context_update>"
 _SKILL_SECTION_HEADER = "## Active skills (loaded earlier - re-read the file before applying its instructions)"
 _ARTIFACT_SECTION_HEADER = "## Available artifact handles"
+_TASK_NOTES_SECTION_HEADER = "## Task working notes"
 _SUMMARY_RENDER_CHAR_BUDGET = 6000
 # Same cap as ``runtime.goal.MAX_GOAL_OBJECTIVE_CHARS``. The goal routes enforce
 # it, but ``POST /threads/{id}/state`` can write the channel without them.
@@ -315,6 +316,50 @@ def _project_artifact_injection_in_content(content: object, artifacts_digest: st
     for block in content:
         if isinstance(block, dict) and isinstance(block.get("text"), str):
             text = _project_artifact_injection(block["text"], artifacts_digest)
+            projected.append({**block, "text": text} if text != block["text"] else block)
+        else:
+            projected.append(block)
+    return projected
+
+
+def _project_task_continuity(text: str, task_notes_digest: str | None) -> str:
+    """Remove only the renderer-owned task-notes section from a model projection."""
+    if _TASK_NOTES_SECTION_HEADER not in text:
+        return text
+    lines = text.split("\n")
+    projected: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index] != _TASK_NOTES_SECTION_HEADER:
+            projected.append(lines[index])
+            index += 1
+            continue
+        end = index + 1
+        while end < len(lines) and not lines[end].startswith("## ") and lines[end] not in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE}:
+            end += 1
+        section_lines = lines[index:end]
+        digest_source = section_lines[:]
+        while digest_source and not digest_source[-1]:
+            digest_source.pop()
+        if task_notes_digest is not None and _section_digest("\n".join(digest_source)) != task_notes_digest:
+            projected.extend(section_lines)
+        elif end < len(lines) and lines[end] in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE} and projected and not projected[-1]:
+            projected.pop()
+        index = end
+    return "\n".join(projected)
+
+
+def _project_task_continuity_in_content(content: object, task_notes_digest: str | None) -> object:
+    if isinstance(content, str):
+        return _project_task_continuity(content, task_notes_digest)
+    if not isinstance(content, list):
+        return content
+    projected = []
+    for block in content:
+        if isinstance(block, str):
+            projected.append(_project_task_continuity(block, task_notes_digest))
+        elif isinstance(block, dict) and isinstance(block.get("text"), str):
+            text = _project_task_continuity(block["text"], task_notes_digest)
             projected.append({**block, "text": text} if text != block["text"] else block)
         else:
             projected.append(block)
@@ -714,8 +759,10 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             return entries
         return [entry for entry in entries if isinstance(entry, dict) and decisions.get(posixpath.normpath(entry.get("path") or ""), False)]
 
-    def _project_outgoing_content(self, content: object, runtime: Runtime | None, skills_digest: str | None, artifacts_digest: str | None) -> object:
+    def _project_outgoing_content(self, content: object, runtime: Runtime | None, skills_digest: str | None, artifacts_digest: str | None, task_notes_digest: str | None) -> object:
         """Apply current visibility before PII projection, without changing state."""
+        if not self._task_continuity_enabled:
+            content = _project_task_continuity_in_content(content, task_notes_digest)
         if not self._inject_tool_artifacts:
             content = _project_artifact_injection_in_content(content, artifacts_digest)
         decisions = self._skill_entry_decisions(runtime)
@@ -823,6 +870,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
                     runtime,
                     (snapshot.get("sections") or {}).get("skills"),
                     (snapshot.get("sections") or {}).get("artifacts"),
+                    (snapshot.get("sections") or {}).get("task_notes"),
                 ),
                 additional_kwargs={
                     "hide_from_ui": True,
@@ -913,6 +961,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
                     request.runtime,
                     _recorded_section_digests(message).get("skills"),
                     _recorded_section_digests(message).get("artifacts"),
+                    _recorded_section_digests(message).get("task_notes"),
                 )
                 if content != message.content:
                     placed[index] = message.model_copy(update={"content": content})

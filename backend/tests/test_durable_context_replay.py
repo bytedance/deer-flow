@@ -224,3 +224,50 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
     assert result["durable_context_snapshot"] == snapshot
     assert result["tool_artifacts"] == saved["tool_artifacts"]
     assert {message.id: message.content for message in result["messages"] if message.id in old_updates} == old_updates
+
+
+@pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
+def test_task_continuity_switch_filters_replayed_notes_without_rewriting_state(history_blocks):
+    config = {"configurable": {"thread_id": f"task-notes-switch-{history_blocks}"}}
+    saver = InMemorySaver()
+    old_model = RecordingModel(responses=[AIMessage(content="saved reply")] * 2)
+    old_agent = create_agent(model=old_model, tools=[], middleware=[DurableContextMiddleware(task_continuity_enabled=True)], state_schema=ThreadState, checkpointer=saver)
+    old_agent.invoke(
+        {
+            "messages": [HumanMessage(content="first")],
+            "summary_text": "kept summary",
+            "task_notes": {"next": {"content": "first-private-note", "source_ids": [], "authority": "model_report"}},
+        },
+        config,
+    )
+    old_agent.invoke(
+        {
+            "messages": [HumanMessage(content="second")],
+            "task_notes": {"next": {"content": "second-private-note", "source_ids": [], "authority": "model_report"}},
+        },
+        config,
+    )
+    if history_blocks:
+        history = old_agent.get_state(config).values["messages"]
+        old_agent.update_state(config, {"messages": [message.model_copy(update={"content": [{"type": "text", "text": message.content}]}) for message in history if message.additional_kwargs.get("durable_context_data")]})
+    saved = old_agent.get_state(config).values
+    snapshot = deepcopy(saved["durable_context_snapshot"])
+    old_updates = {message.id: message.content for message in saved["messages"] if message.additional_kwargs.get("durable_context_data")}
+    assert "first-private-note" in snapshot["content"]
+    assert any("second-private-note" in str(content) for content in old_updates.values())
+
+    resumed_model = RecordingModel(responses=[AIMessage(content="resumed reply")] * 2)
+    resumed = create_agent(model=resumed_model, tools=[], middleware=[DurableContextMiddleware(task_continuity_enabled=False)], state_schema=ThreadState, checkpointer=saver)
+    resumed.invoke({"messages": [HumanMessage(content="resume without task notes")]}, config)
+    result = resumed.invoke({"messages": [HumanMessage(content="keep task notes hidden")]}, config)
+
+    for received in resumed_model.received[-2:]:
+        visible = "\n".join(str(message.content) for message in received)
+        assert "first-private-note" not in visible
+        assert "second-private-note" not in visible
+        assert "## Task working notes" not in visible
+        assert "Task working notes are model reports" not in visible
+        assert "kept summary" in visible
+    assert result["durable_context_snapshot"] == snapshot
+    assert result["task_notes"] == saved["task_notes"]
+    assert {message.id: message.content for message in result["messages"] if message.id in old_updates} == old_updates
