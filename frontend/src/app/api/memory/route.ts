@@ -10,7 +10,10 @@ const BACKEND_BASE_URL =
   "http://127.0.0.1:8001";
 
 function buildBackendUrl(request: NextRequest, pathname: string) {
-  const url = new URL(pathname, BACKEND_BASE_URL);
+  // Resolve under the configured base directory so a Gateway mounted under a
+  // sub-path (for example https://host/deerflow) keeps that prefix.
+  const base = `${BACKEND_BASE_URL.replace(/\/+$/, "")}/`;
+  const url = new URL(pathname.replace(/^\/+/, ""), base);
   url.search = request.nextUrl.search;
   return url;
 }
