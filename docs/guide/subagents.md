@@ -228,15 +228,19 @@ sandboxes. Local file-tool sandboxes and AIO with shared thread mounts support
 separate views. Copy-based providers such as OpenSandbox, Boxd, E2B, and veFaaS
 return a sandbox tool error when a separate view is required.
 
-On these copy-based providers, configure an explicit `skills` list on the lead
-that produces the same effective view as the restricted sub-agent. For example,
-if the child has `skills: ["data-analysis"]`, set the lead Agent's `skills` to
-`["data-analysis"]` too. This lets a live `task` share the sandbox and its
-workspace files. The default unrestricted lead leaves its skill view unverified
-for reuse, even when the installed files happen to match. Use a provider with
-shared thread storage when the two agents need different skill views. Durable
-`batch_task` workers have no live parent sandbox to reuse and require a provider
-with shared thread storage for restricted views.
+On these copy-based providers, a live `task` can share the lead's sandbox when
+both agents use the default shared skill catalog and the lead has an explicit
+`skills` list that produces the same effective view as the restricted
+sub-agent. For example, if the child has `skills: ["data-analysis"]`, set the
+lead Agent's `skills` to `["data-analysis"]` too. The default unrestricted lead
+leaves its skill view unverified for reuse, even when the installed files happen
+to match.
+
+Embedded hosts that inject request-scoped `skill_storage` into
+`assemble_lead_agent()` need a provider with shared thread storage for restricted
+sub-agents, even with matching explicit lists. A provider with shared thread
+storage is also required for agents with different skill views and for durable
+`batch_task` workers with restricted views.
 
 Their internal AI and tool messages stay scoped to the delegated graph instead of entering the parent chat stream. Reloaded thread history enforces the same boundary: callback-captured sub-agent AI responses remain available in run-event diagnostics but are excluded from the parent transcript, while the parent `task` result remains attached to its subtask card. Long-running sub-agents compact older history when summarization is enabled and re-inject the summary as guarded, hidden durable context before continuing, so recent assistant/tool activity remains grounded in the task. Their system instructions, including the role and report contract, survive compaction; if only those instructions and the current request would be summarized, compaction is skipped. Provider/model request failures are reported as failed sub-agent tasks rather than successful results, so the lead agent and Web UI can react to them correctly. Concurrent parent runs also receive independent server-side sub-agent execution IDs, so a provider that reuses a tool-call ID cannot make one run poll, cancel, or clean up another run's background task. Collapsed sub-agent cards show the effective model and, when the provider returns usage metadata, a cumulative token total that updates after each completed sub-agent LLM call and persists after a reload. When token usage tracking is enabled, completed sub-agent usage is attributed back to the dispatching step from that run's terminal tool-message metadata rather than a process-global provider-ID cache.
 

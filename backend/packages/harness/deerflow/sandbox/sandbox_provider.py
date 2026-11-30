@@ -39,8 +39,8 @@ class SandboxProvider(ABC):
         if not self.uses_thread_data_mounts:
             raise SandboxRuntimeError(
                 f"Sandbox provider {provider_name} cannot share the thread workspace with a separate subagent skill view. "
-                "For a task with a live lead, configure an explicit matching skills list on the lead to reuse its sandbox. "
-                "For separate skill views, use a provider with shared thread storage."
+                "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
+                "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
             )
 
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
