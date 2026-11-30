@@ -58,6 +58,36 @@ def test_compaction_preserves_exact_source_and_excludes_it_from_summary(scoped):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+async def test_compaction_without_archivable_text_preserves_history(role_runtime, async_mode):
+    import json
+
+    middleware = compacting(TaskContinuityConfig(enabled=True, max_batches=1))
+    compact = middleware.acompact_state if async_mode else middleware.compact_state
+    image_turn = [HumanMessage(content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}], id="image"), AIMessage(content="", id="empty-response")]
+    initial = {"messages": [*conversation()[:2], *image_turn]}
+    first = await compact(initial, role_runtime) if async_mode else compact(initial, role_runtime)
+    assert first is not None
+    role_runtime.state = {"messages": list(first.preserved_messages), "task_history": first.task_history}
+    search_args = {"runtime": role_runtime, "query": "Citrine"}
+    before = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))["results"]
+    assert len(before) == 1
+
+    follow_up = {**role_runtime.state, "messages": [*first.preserved_messages, *conversation()[2:]], "summary_text": first.summary_text}
+    second = await compact(follow_up, role_runtime) if async_mode else compact(follow_up, role_runtime)
+    assert second is not None
+    assert [message.id for message in second.messages_to_summarize] == ["image", "empty-response"]
+    role_runtime.state = {"messages": list(second.preserved_messages), "task_history": second.task_history}
+
+    after = json.loads(await history_search.ainvoke(search_args) if async_mode else history_search.invoke(search_args))
+    assert after == {"results": before, "status": "available"}
+    read_args = {"runtime": role_runtime, "source_id": before[0]["id"]}
+    source = json.loads(await history_read.ainvoke(read_args) if async_mode else history_read.invoke(read_args))
+    assert "ZX-731" in source["text"]
+    assert second.task_history == first.task_history
+
+
+@pytest.mark.asyncio
 async def test_async_compaction_and_source_pagination(scoped):
     messages = conversation()
     messages[0].content = "Citrine " + "x" * 9000

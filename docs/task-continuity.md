@@ -156,7 +156,8 @@ Retention is bounded by the configured batch/record/text limits and a 32,768-pag
 SQLite ceiling (128 MiB for the default page size). Each capture keeps its own
 batch and gives priority to the most recent references from the input
 checkpoint. Any remaining slots keep other stored batches in insertion order,
-newest first. A recapture moves its reference to the end of the next checkpoint
+newest first. A compaction with no archivable sources leaves the archive and its
+retention order intact. A recapture moves its reference to the end of the next checkpoint
 without duplicating sources. If that checkpoint is never saved, later captures
 still use the last saved order. Older checkpoints may return
 `partially_expired` or `unavailable`; missing sources must be re-verified.

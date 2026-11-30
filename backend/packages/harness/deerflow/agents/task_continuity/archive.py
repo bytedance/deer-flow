@@ -145,8 +145,11 @@ def capture(state: dict, runtime, messages, config) -> dict:
     history = normalize_task_history(state.get("task_history"))
     try:
         path, owner = scope(runtime)
-        old = reachable(state, owner)
         sources = records(messages, config.max_record_chars)
+        if not sources:
+            # An empty capture has nothing to retain and must not displace sources.
+            return history
+        old = reachable(state, owner)
         omitted = max(0, len(sources) - config.max_records_per_batch)
         sources = sources[-config.max_records_per_batch :]
         batch = digest([owner, sources])
