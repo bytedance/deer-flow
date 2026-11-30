@@ -2135,21 +2135,53 @@ class TestRunScopedReminderCleanup:
         config = {"configurable": {"thread_id": "thread-a"}}
         monkeypatch.setattr(todo_module, "get_config", lambda: config)
         first = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
-        other_thread = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-b"))
+        # Same run id, so only the resolved thread differs from ``first``.
+        same_run_other_thread = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        # Same thread, so only the resolved run differs from ``first``.
+        same_thread_next_run = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a2"))
 
         state = {"messages": [_ai_no_tool_calls()], "todos": _incomplete_todos()}
         assert mw.after_model(state, first) is not None
 
-        # A different SDK thread must not drain the queued reminder.
+        # The thread fallback alone must keep another SDK thread from draining it.
         config["configurable"]["thread_id"] = "thread-b"
-        assert mw._drain_completion_reminders(other_thread) == []
+        assert mw._drain_completion_reminders(same_run_other_thread) == []
 
-        # Neither must another run of the same thread.
-        next_run = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a2"))
-        assert mw._drain_completion_reminders(next_run) == []
-
+        # The run fallback alone must keep another run of the thread from draining it.
         config["configurable"]["thread_id"] = "thread-a"
+        assert mw._drain_completion_reminders(same_thread_next_run) == []
+
         assert mw._drain_completion_reminders(first)
+
+    def test_compiled_graph_scopes_direct_runs_by_config_thread_and_invocation(self):
+        """A direct graph supplies configurable.thread_id; each invoke gets its own run anchor."""
+        seen: list[tuple[str, str]] = []
+
+        class _CapturingTodoMiddleware(TodoMiddleware):
+            def wrap_model_call(self, request, handler):
+                seen.append(self._pending_key(request.runtime))
+                return super().wrap_model_call(request, handler)
+
+        middleware = _CapturingTodoMiddleware()
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="first"), AIMessage(content="second")])
+        graph = create_agent(
+            model=model,
+            tools=[],
+            middleware=[middleware],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+        config = {"configurable": {"thread_id": "sdk-thread"}}
+
+        graph.invoke({"messages": [("user", "hi")]}, config=config)
+        graph.invoke({"messages": [("user", "again")]}, config=config)
+
+        assert [thread_id for thread_id, _ in seen] == ["sdk-thread", "sdk-thread"]
+        # A direct create_agent graph has no execution_info.run_id, so the
+        # invocation anchor must isolate the two runs of this one thread.
+        assert seen[0][1].startswith("__invocation__:")
+        assert seen[0][1] != seen[1][1]
+        assert middleware._fallback_run_ids == {}
 
 
 class TestAwrapModelCall:
