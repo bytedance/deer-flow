@@ -321,6 +321,22 @@ if [ "$ACTION" = "stop" ]; then
     exit 0
 fi
 
+# The Gateway starts in backend/. Check an explicit selector there, and use
+# that same directory for extras detection so a checkout file cannot shadow it.
+CONFIG_LOOKUP_DIR="$REPO_ROOT"
+if [ -n "$DEER_FLOW_CONFIG_PATH" ]; then
+    CONFIG_LOOKUP_DIR="$REPO_ROOT/backend"
+    if ! (cd "$CONFIG_LOOKUP_DIR" && [ -f "$DEER_FLOW_CONFIG_PATH" ]); then
+        echo "✗ No DeerFlow config file found at DEER_FLOW_CONFIG_PATH=$DEER_FLOW_CONFIG_PATH (checked from $CONFIG_LOOKUP_DIR)."
+        exit 1
+    fi
+elif [ ! -f "${DEER_FLOW_PROJECT_ROOT:-$REPO_ROOT}/config.yaml" ] && \
+     [ ! -f backend/config.yaml ] && [ ! -f config.yaml ]; then
+    echo "✗ No DeerFlow config file found."
+    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
+    exit 1
+fi
+
 ALREADY_STOPPED=false
 if [ "$ACTION" = "restart" ]; then
     stop_all
@@ -397,19 +413,6 @@ if ! $ALREADY_STOPPED; then
     sleep 1
 fi
 
-# ── Config check ─────────────────────────────────────────────────────────────
-
-if ! { \
-        [ -n "$DEER_FLOW_CONFIG_PATH" ] && [ -f "$DEER_FLOW_CONFIG_PATH" ] || \
-        [ -f "$DEER_FLOW_PROJECT_ROOT/config.yaml" ] || \
-        [ -f backend/config.yaml ] || \
-        [ -f config.yaml ]; \
-    }; then
-    echo "✗ No DeerFlow config file found."
-    echo "  Run 'make setup' (recommended) or 'make config' to generate config.yaml."
-    exit 1
-fi
-
 bash "$REPO_ROOT/scripts/config-upgrade.sh"
 
 # ── Install dependencies ────────────────────────────────────────────────────
@@ -432,7 +435,12 @@ DETECT_PYTHON="$(_pick_python || true)"
 # the result is just an empty UV_EXTRAS_FLAGS, which means "no extras".
 UV_EXTRAS_FLAGS=""
 if [ -n "$DETECT_PYTHON" ]; then
-    UV_EXTRAS_FLAGS=$("$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || { echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2; echo ""; })
+    UV_EXTRAS_FLAGS=$(
+        cd "$CONFIG_LOOKUP_DIR" && "$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || {
+            echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2
+            echo ""
+        }
+    )
 fi
 
 if ! $SKIP_INSTALL; then

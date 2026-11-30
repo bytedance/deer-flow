@@ -32,7 +32,7 @@ source "$1" "$2"
 
 
 @pytest.mark.parametrize("mode", ["--dev", "--prod"])
-@pytest.mark.parametrize("config_source", ["project-env", "project-dotenv", "explicit", "checkout", "legacy", "missing", "project-directory"])
+@pytest.mark.parametrize("config_source", ["project-env", "project-dotenv", "explicit", "relative", "relative-shadowed", "relative-missing", "checkout", "legacy", "missing", "project-directory"])
 def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str, config_source: str) -> None:
     bash = require_script_bash()
     checkout = tmp_path / "checkout"
@@ -68,6 +68,17 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
         if config_source == "project-dotenv":
             env.pop("DEER_FLOW_PROJECT_ROOT")
             (checkout / ".env").write_text(f"DEER_FLOW_PROJECT_ROOT={shlex.quote(project.as_posix())}\n", encoding="utf-8")
+    elif config_source in {"relative", "relative-shadowed", "relative-missing"}:
+        filename = "custom config.yaml"
+        if config_source == "relative-shadowed":
+            (checkout / ".env").write_text(f"DEER_FLOW_CONFIG_PATH={shlex.quote(filename)}\n", encoding="utf-8")
+        else:
+            env["DEER_FLOW_CONFIG_PATH"] = filename
+        if config_source != "relative":
+            (checkout / filename).write_text("database:\n  backend: sqlite\n", encoding="utf-8")
+        if config_source != "relative-missing":
+            (checkout / "backend" / filename).write_text("database:\n  backend: postgres\n", encoding="utf-8")
+            expected_extras = ["--extra", "postgres"]
     elif config_source == "project-directory":
         (project / "config.yaml").mkdir()
     elif config_source != "missing":
@@ -91,8 +102,9 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
     )
 
     assert result.returncode == 1, result.stdout + result.stderr
-    if config_source in {"missing", "project-directory"}:
+    if config_source in {"missing", "project-directory", "relative-missing"}:
         assert "No DeerFlow config file found" in result.stdout
+        assert "Stopping all services" not in result.stdout
         assert not marker.exists()
         assert not uv_args.exists()
     else:

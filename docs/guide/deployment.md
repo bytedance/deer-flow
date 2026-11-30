@@ -372,8 +372,10 @@ If you prefer running services locally:
 Before starting local development, follow the [configuration guide](configuration.md)
 to run `make setup` from the repository root or prepare `config.yaml` manually.
 
-`make dev` needs a valid configuration file. Set `DEER_FLOW_CONFIG_PATH` to
-point at a specific file. Otherwise, DeerFlow looks for `config.yaml` under
+`make dev` and `make start` need a valid configuration file. Set
+`DEER_FLOW_CONFIG_PATH` to select a specific file. Relative paths start in
+`backend/`, so `DEER_FLOW_CONFIG_PATH=custom.yaml` selects
+`backend/custom.yaml`. With no explicit path, DeerFlow looks for `config.yaml` under
 `DEER_FLOW_PROJECT_ROOT`, which defaults to the checkout root. It then falls back
 to the checkout's `backend/config.yaml` and `config.yaml` in that order.
 
