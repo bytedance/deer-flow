@@ -29,6 +29,7 @@ JIRA_ENV = {
     "DEER_FLOW_JIRA_WEBHOOK_SECRET": "example-secret",
 }
 ISSUE_PATH = "/rest/api/3/issue/10001"
+PROJECT_PATH = "/rest/api/3/project/30003"
 COMMENT_PATH = ISSUE_PATH + "/comment/20002"
 WEBHOOK_PATH = "/api/webhooks/jira"
 
@@ -77,8 +78,12 @@ async def test_gateway_rejects_jira_webhook_without_valid_signature(jira_env):
 
 
 @pytest.mark.asyncio
-async def test_gateway_does_not_mount_jira_webhook_if_a_setting_is_missing(jira_env, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("DEER_FLOW_JIRA_WEBHOOK_SECRET")
+@pytest.mark.parametrize("secret", [None, ""])
+async def test_gateway_does_not_mount_jira_webhook_if_a_required_setting_is_unset(jira_env, monkeypatch: pytest.MonkeyPatch, secret):
+    if secret is None:
+        monkeypatch.delenv("DEER_FLOW_JIRA_WEBHOOK_SECRET")
+    else:
+        monkeypatch.setenv("DEER_FLOW_JIRA_WEBHOOK_SECRET", secret)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(gateway.create_app()), base_url="http://gateway.test") as client:
         assert (await client.post(WEBHOOK_PATH, **_signed_request(_event()))).status_code == 404
 
@@ -89,7 +94,11 @@ class _FakeJira:
     posts: list[dict] = field(default_factory=list)
     public_issue: bool = True
     canonical_project: str = "DEMO"
-    canonical_project_type: str = "software"
+    canonical_project_type: str | None = "software"
+    canonical_project_id: str | None = "30003"
+    omit_project_type: bool = False
+    project_details: dict = field(default_factory=lambda: {"id": "30003", "key": "DEMO", "projectTypeKey": "business"})
+    description: dict = field(default_factory=lambda: _doc({"type": "text", "text": "The example fixture has been requested."}))
     comment_body: dict = field(default_factory=lambda: _doc(_mention()))
     canonical_visibility: dict | None = None
     post_times_out: bool = False
@@ -100,19 +109,24 @@ class _FakeJira:
         assert request.headers.get("authorization", "").startswith("Basic ")
         if request.method == "GET" and request.url.path == ISSUE_PATH:
             assert set(request.url.params["fields"].split(",")) == {"project", "security", "summary", "status", "description"}
+            project = {"key": self.canonical_project, "id": self.canonical_project_id}
+            if not self.omit_project_type:
+                project["projectTypeKey"] = self.canonical_project_type
             return httpx.Response(
                 200,
                 json={
                     "id": "10001",
                     "fields": {
-                        "project": {"key": self.canonical_project, "projectTypeKey": self.canonical_project_type},
+                        "project": project,
                         "security": None if self.public_issue else {"id": "restricted"},
                         "summary": "Replace the missing test fixture",
                         "status": {"name": "In progress"},
-                        "description": _doc({"type": "text", "text": "The example fixture has been requested."}),
+                        "description": self.description,
                     },
                 },
             )
+        if request.method == "GET" and request.url.path == PROJECT_PATH:
+            return httpx.Response(200, json=self.project_details)
         if request.method == "GET" and request.url.path == COMMENT_PATH:
             return httpx.Response(
                 200,
@@ -225,6 +239,15 @@ async def test_unsupported_or_restricted_webhooks_never_contact_jira(integration
         ({"public_issue": False}, [ISSUE_PATH]),
         ({"canonical_project": "OUTSIDE"}, [ISSUE_PATH]),
         ({"canonical_project_type": "service_desk"}, [ISSUE_PATH]),
+        ({"canonical_project_type": None}, [ISSUE_PATH]),
+        ({"omit_project_type": True, "public_issue": False}, [ISSUE_PATH]),
+        ({"omit_project_type": True, "canonical_project": "OUTSIDE"}, [ISSUE_PATH]),
+        ({"omit_project_type": True, "canonical_project_id": None}, [ISSUE_PATH]),
+        ({"omit_project_type": True, "canonical_project_id": "not-an-id"}, [ISSUE_PATH]),
+        ({"omit_project_type": True, "project_details": {"id": "wrong-id", "key": "DEMO", "projectTypeKey": "business"}}, [ISSUE_PATH, PROJECT_PATH]),
+        ({"omit_project_type": True, "project_details": {"id": "30003", "key": "OUTSIDE", "projectTypeKey": "business"}}, [ISSUE_PATH, PROJECT_PATH]),
+        ({"omit_project_type": True, "project_details": {"id": "30003", "key": "DEMO", "projectTypeKey": "service_desk"}}, [ISSUE_PATH, PROJECT_PATH]),
+        ({"omit_project_type": True, "project_details": {"id": "30003", "key": "DEMO"}}, [ISSUE_PATH, PROJECT_PATH]),
     ],
 )
 async def test_canonical_jira_scope_and_typed_mention_are_required(integration_app, settings, expected_paths):
@@ -310,3 +333,63 @@ async def test_queue_full_does_not_claim_a_delivery_it_did_not_accept(integratio
         await app.state.jira_issue_summaries.wait_idle()
     summarize.assert_awaited_once()
     assert len(jira.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_type_fallback_uses_id_from_canonical_issue_and_summarizes_mention(integration_app):
+    app, jira, summarize = integration_app
+    jira.omit_project_type = True
+    event = _event()
+    event["issue"]["fields"]["project"]["id"] = "90009"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+        response = await client.post(WEBHOOK_PATH, **_signed_request(event))
+        await app.state.jira_issue_summaries.wait_idle()
+    assert response.status_code == 202
+    assert jira.requests == [("GET", ISSUE_PATH), ("GET", PROJECT_PATH), ("GET", COMMENT_PATH), ("POST", ISSUE_PATH + "/comment")]
+    summarize.assert_awaited_once()
+    assert len(jira.posts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (
+            {
+                "type": "doc",
+                "version": 1,
+                "content": [
+                    {
+                        "type": "paragraph",
+                        "content": [
+                            {"type": "text", "text": "Roll back to "},
+                            {"type": "text", "text": "v2.", "marks": [{"type": "strong"}]},
+                            {"type": "text", "text": "1 today."},
+                            {"type": "hardBreak"},
+                            {"type": "text", "text": "Use "},
+                            {"type": "text", "text": "release", "marks": [{"type": "code"}]},
+                            {"type": "text", "text": ".json."},
+                        ],
+                    },
+                    {"type": "paragraph", "content": [{"type": "text", "text": "See DEMO-12."}]},
+                ],
+            },
+            "Roll back to v2.1 today.\nUse release.json.\nSee DEMO-12.",
+        ),
+        (
+            _doc({"type": "text", "text": "x" * 5998}, {"type": "hardBreak"}, {"type": "text", "text": "yz"}),
+            "x" * 5998 + "\ny",
+        ),
+    ],
+    ids=["inline-and-block-separators", "length-budget"],
+)
+async def test_adf_description_keeps_inline_text_and_breaks_within_budget(integration_app, description, expected):
+    app, jira, summarize = integration_app
+    jira.description = description
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+        response = await client.post(WEBHOOK_PATH, **_signed_request(_event()))
+        await app.state.jira_issue_summaries.wait_idle()
+    assert response.status_code == 202
+    summarize.assert_awaited_once()
+    _, user = summarize.await_args.args[0]
+    assert json.loads(user.content)["description"] == expected

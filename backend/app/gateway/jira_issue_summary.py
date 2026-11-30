@@ -24,6 +24,9 @@ _PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
 _NUMERIC_ID = re.compile(r"[0-9]{1,20}")
 _MAX_JIRA_RESPONSE_BYTES = 256 * 1024
 _MAX_PENDING = 16
+_MAX_DESCRIPTION_CHARS = 6000
+_SUPPORTED_PROJECT_TYPES = ("software", "business")
+_ADF_TEXT_BLOCKS = ("blockquote", "codeBlock", "heading", "listItem", "paragraph", "tableCell", "tableHeader", "taskItem")
 _SYSTEM_INSTRUCTION = (
     "Summarize the Jira issue in plain text. State its current status and what remains unclear. "
     "Use only the supplied title, status and description; do not invent activity. "
@@ -117,19 +120,33 @@ def _mentions(body: Any, account_id: str) -> bool:
 
 def _description(body: Any) -> str:
     if isinstance(body, str):
-        return body[:6000]
+        return body[:_MAX_DESCRIPTION_CHARS]
     pieces = []
-    remaining = 6000
+    remaining = _MAX_DESCRIPTION_CHARS
+    block_break = False
     for node in _adf_nodes(body):
-        if node.get("type") != "text":
+        node_type = node.get("type")
+        if node_type in _ADF_TEXT_BLOCKS:
+            # Nested block wrappers should add only one separator before the
+            # next visible fragment. Inline formatting doesn't add separators.
+            block_break = bool(pieces)
             continue
-        value = _text(node.get("text"), remaining)
-        if value:
-            pieces.append(value)
-            remaining -= len(value) + 1
-            if remaining <= 0:
-                break
-    return " ".join(pieces)
+        if node_type == "hardBreak":
+            value = "\n"
+        elif node_type == "text":
+            value = _text(node.get("text"), remaining)
+            if not value:
+                continue
+        else:
+            continue
+        if block_break:
+            value = ("\n" + value)[:remaining]
+            block_break = False
+        pieces.append(value)
+        remaining -= len(value)
+        if remaining == 0:
+            break
+    return "".join(pieces)
 
 
 def create_jira_client(config: JiraIssueSummaryConfig) -> httpx.AsyncClient:
@@ -194,13 +211,27 @@ class JiraIssueSummaries:
                 body.extend(chunk)
         return _object(json.loads(body))
 
+    async def _is_supported_project(self, project: dict[str, Any]) -> bool:
+        if "projectTypeKey" not in project:
+            # Jira's Get issue response can omit the type. Resolve the
+            # canonical numeric ID against the same authenticated site.
+            project_id = project.get("id")
+            if not isinstance(project_id, str) or not _NUMERIC_ID.fullmatch(project_id):
+                return False
+            project = await self._get_json(f"/rest/api/3/project/{project_id}")
+            if project.get("id") != project_id or project.get("key") != self.config.project:
+                return False
+        return project.get("projectTypeKey") in _SUPPORTED_PROJECT_TYPES
+
     async def _summarize(self, event: JiraMention) -> str:
         issue_path = f"/rest/api/3/issue/{event.issue_id}"
         # Resolve the issue's project using Jira itself rather than a payload URL.
         issue = await self._get_json(issue_path, params={"fields": "project,security,summary,status,description"})
         fields = _object(issue.get("fields"))
         project = _object(fields.get("project"))
-        if issue.get("id") != event.issue_id or project.get("key") != self.config.project or project.get("projectTypeKey") not in ("software", "business") or fields.get("security") is not None:
+        if issue.get("id") != event.issue_id or project.get("key") != self.config.project or fields.get("security") is not None:
+            return ""
+        if not await self._is_supported_project(project):
             return ""
         # A canonical v3 API read gives typed ADF mentions even when the inbound
         # hook used Jira's legacy markup. Never use a plain text @name match.
