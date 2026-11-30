@@ -125,11 +125,75 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
+# ── Runtime paths ────────────────────────────────────────────────────────────
+# Compose interpolates DEER_FLOW_HOME, DEER_FLOW_CONFIG_PATH and
+# DEER_FLOW_EXTENSIONS_CONFIG_PATH into the bind mounts from the shell first and
+# --env-file second. This script creates the home, persists secrets in it and
+# seeds the config files before Compose runs, so it must use the same paths:
+# exporting a default while $ENV_FILE sets the key would replace the operator's
+# value. Each path is the shell value, else what Compose resolves from $ENV_FILE,
+# else the default. A relative path is rooted at this checkout, like the
+# DEER_FLOW_COMPOSE_ENV_FILE selector, and exported absolute so the script and
+# the mounts name one location (Compose would root it at docker/).
+
+# Print the value Compose interpolates for one key, read from the JSON
+# rendering of a stub project. The YAML rendering may quote a value, and a path
+# is used verbatim. Go escapes `"`, `\` and `&`, `<`, `>`; any other escape is a
+# control character, which no path here may hold.
+compose_dotenv_path() {
+    local key="$1"
+    local rendered=""
+    local rest=""
+    local value=""
+
+    if ! rendered="$(printf 'services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${%s}\n' "$key" \
+        | docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
+        echo -e "${RED}✗ docker compose could not resolve $key from the environment and $ENV_FILE:${NC}" >&2
+        printf '%s\n' "$rendered" >&2
+        exit 1
+    fi
+    rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
+    while [[ "$rest" == *\\* ]]; do
+        value+="${rest%%\\*}"
+        rest="${rest#*\\}"
+        case "$rest" in
+            \"*) value+='"' ;;
+            \\*) value+='\' ;;
+            u0026*) value+='&'; rest="${rest:4}" ;;
+            u003c*) value+='<'; rest="${rest:4}" ;;
+            u003e*) value+='>'; rest="${rest:4}" ;;
+            *)
+                echo -e "${RED}✗ $key in $ENV_FILE contains a control character.${NC}" >&2
+                exit 1
+                ;;
+        esac
+        rest="${rest:1}"
+    done
+    printf '%s' "$value$rest"
+}
+
+resolve_runtime_path() {
+    local key="$1"
+    local value="${!1:-}"
+
+    # A dotenv entry spells out its key, so a file that never names the key
+    # cannot set it, and the common case needs no Compose call.
+    if [ -z "$value" ] && [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE"; then
+        # The probe runs in a subshell, so its exit 1 must be re-raised here.
+        value="$(compose_dotenv_path "$key")" || exit 1
+    fi
+    value="${value:-$2}"
+    if command -v cygpath >/dev/null 2>&1; then
+        value="$(cygpath -au -- "$value")"
+    elif [[ "$value" != /* ]]; then
+        value="$REPO_ROOT/$value"
+    fi
+    export "$key=$value"
+}
+
 # ── DEER_FLOW_HOME ────────────────────────────────────────────────────────────
 
-if [ -z "$DEER_FLOW_HOME" ]; then
-    export DEER_FLOW_HOME="$REPO_ROOT/backend/.deer-flow"
-fi
+resolve_runtime_path DEER_FLOW_HOME "$REPO_ROOT/backend/.deer-flow"
 echo -e "${BLUE}DEER_FLOW_HOME=$DEER_FLOW_HOME${NC}"
 mkdir -p "$DEER_FLOW_HOME"
 
@@ -158,9 +222,7 @@ export DEER_FLOW_REPO_ROOT="$REPO_ROOT"
 
 # ── config.yaml ───────────────────────────────────────────────────────────────
 
-if [ -z "$DEER_FLOW_CONFIG_PATH" ]; then
-    export DEER_FLOW_CONFIG_PATH="$REPO_ROOT/config.yaml"
-fi
+resolve_runtime_path DEER_FLOW_CONFIG_PATH "$REPO_ROOT/config.yaml"
 
 if  [ "$CMD" != "down" ] && [ ! -f "$DEER_FLOW_CONFIG_PATH" ]; then
     # Try to seed from repo (config.example.yaml is the canonical template)
@@ -181,9 +243,7 @@ fi
 
 # ── extensions_config.json ───────────────────────────────────────────────────
 
-if [ -z "$DEER_FLOW_EXTENSIONS_CONFIG_PATH" ]; then
-    export DEER_FLOW_EXTENSIONS_CONFIG_PATH="$REPO_ROOT/extensions_config.json"
-fi
+resolve_runtime_path DEER_FLOW_EXTENSIONS_CONFIG_PATH "$REPO_ROOT/extensions_config.json"
 
 if [ ! -f "$DEER_FLOW_EXTENSIONS_CONFIG_PATH" ]; then
     if [ -f "$REPO_ROOT/extensions_config.json" ]; then
