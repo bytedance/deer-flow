@@ -417,11 +417,6 @@ bash "$REPO_ROOT/scripts/config-upgrade.sh"
 
 # ── Install dependencies ────────────────────────────────────────────────────
 
-# Pick a runnable Python for the extras detector. On Windows/Git Bash,
-# `python3` can resolve to the Microsoft Store alias in WindowsApps, which is
-# present on PATH but not executable from Bash.
-DETECT_PYTHON="$(_pick_python || true)"
-
 # Resolve uv extras (postgres, etc.) from UV_EXTRAS or config.yaml so that
 # `uv sync` does not wipe out optional dependencies on every restart. See
 # scripts/detect_uv_extras.py and Issue #2754 for context. The detector
@@ -431,10 +426,15 @@ DETECT_PYTHON="$(_pick_python || true)"
 # Stderr is intentionally NOT redirected so the user sees:
 #   - whitelist warnings (e.g. "ignoring invalid UV_EXTRAS entry ';'");
 #   - detector crashes (e.g. unexpected Python error).
-# `|| true` keeps `set -e` from killing dev startup on a detector failure;
-# the result is just an empty UV_EXTRAS_FLAGS, which means "no extras".
+# If the detector fails, startup continues without extras.
 UV_EXTRAS_FLAGS=""
-if [ -n "$DETECT_PYTHON" ]; then
+# Resolve the probed Python before changing directories so a relative PATH
+# entry still points to the executable we probed at the checkout root.
+if DETECT_PYTHON="$(_pick_python)" && DETECT_PYTHON="$(command -v "$DETECT_PYTHON")"; then
+    case "$DETECT_PYTHON" in
+        /*|[A-Za-z]:/*) ;;
+        */*) DETECT_PYTHON="$REPO_ROOT/$DETECT_PYTHON" ;;
+    esac
     UV_EXTRAS_FLAGS=$(
         cd "$CONFIG_LOOKUP_DIR" && "$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || {
             echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2
