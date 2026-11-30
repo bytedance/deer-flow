@@ -30,11 +30,16 @@ def thread_version(incarnation: str | None, created_at: datetime | str | None) -
     return incarnation or coerce_iso(created_at)
 
 
-def rule_candidates(memory: dict, query: str) -> tuple[list[str], date | None]:
+def rule_candidates(memory: dict, query: str | list[str]) -> tuple[list[str], date | None]:
     """Search the original rule texts, including the terms used before retirement."""
     from deerflow.agents.memory.backends.deermem.deermem.core.retrieval import FTS5Retrieval
 
-    dates = {english or chinese for english, chinese in _AS_OF.findall(query)}
+    parts = [query] if isinstance(query, str) else query
+    dates = set()
+    for part in parts:
+        # A clarification may explicitly revise the requested date.
+        if matches := _AS_OF.findall(part):
+            dates = {english or chinese for english, chinese in matches}
     today = datetime.now(UTC).date()
     try:
         as_of = today if not dates else None
@@ -45,7 +50,7 @@ def rule_candidates(memory: dict, query: str) -> tuple[list[str], date | None]:
 
     facts = {fact["id"]: fact["content"] for fact in memory["facts"] if fact.get("id")}
     facts.update({key: fact["content"] for key, fact in memory[RULE_VERSIONS].items()})
-    query = _AS_OF.sub("", query)
+    query = "\n".join(_AS_OF.sub("", part) for part in parts)
     # A transient, project-local index. Equal timestamps keep version selection
     # out of lexical ranking. Resolution below uses only confirmed transitions.
     created = datetime.now(UTC).isoformat()
@@ -63,6 +68,15 @@ class RuleResolution:
     version_id: str
     path: tuple[str, ...]
     evidence: tuple[RuleEvidence, ...]
+
+
+def _transition_evidence(retirement: dict, successor: dict | None) -> tuple[RuleEvidence, ...]:
+    """Following a successor attached after a withdrawal requires both decisions."""
+    decision = retirement["evidence"]
+    introduction = successor.get("introduction") if successor is not None else None
+    if introduction is None or introduction == decision:
+        return (decision,)
+    return decision, introduction
 
 
 def resolve_version(versions: dict, seed: str, as_of: date | None) -> RuleResolution:
@@ -85,12 +99,7 @@ def resolve_version(versions: dict, seed: str, as_of: date | None) -> RuleResolu
         if len(parents) != 1 or current in path:
             return result("unavailable")
         parent = parents[0]
-        retirement_evidence = versions[parent]["retirement"]["evidence"]
-        evidence.append(retirement_evidence)
-        # Attaching a successor after a withdrawal records a separate decision.
-        introduction = versions[current].get("introduction")
-        if introduction is not None and introduction != retirement_evidence:
-            evidence.append(introduction)
+        evidence.extend(_transition_evidence(versions[parent]["retirement"], versions[current]))
         path.append(current)
         current = parent
 
@@ -104,14 +113,13 @@ def resolve_version(versions: dict, seed: str, as_of: date | None) -> RuleResolu
         if not retired or retired["on"] > day:
             path[:0] = backward_path
             return result("effective")
-        evidence.append(retired["evidence"])
-        successor = retired.get("successor_id")
-        if successor is None:
+        successor_id = retired.get("successor_id")
+        successor = versions.get(successor_id)
+        if successor_id is None or (successor is not None and successor["starts_on"] > day):
+            evidence.append(retired["evidence"])
             path[:0] = backward_path
             return result("withdrawn")
-        if successor in versions and versions[successor]["starts_on"] > day:
-            path[:0] = backward_path
-            return result("withdrawn")
-        current = successor
+        evidence.extend(_transition_evidence(retired, successor))
+        current = successor_id
 
     return result("unavailable")

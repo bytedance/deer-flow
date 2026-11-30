@@ -89,14 +89,17 @@ adjacent procedure or an exception with narrower conditions.
 
 The Gateway stores approved versions and their sources alongside the project's
 working set. A later decision can attach a successor to a withdrawal while
-preserving the interval during which the old rule was unavailable. When a user
+preserving the interval during which the old rule was unavailable. A lookup
+crossing that transition verifies both decisions. When a user
 asks for the rule in effect `as of YYYY-MM-DD`, `截至 YYYY-MM-DD`, or
 `YYYY-MM-DD 当时`, the Gateway looks up that date. Current queries use the
 current UTC day. With an unknown initial effective date, the initial version
 covers the period before its first recorded retirement.
 
 Resumed runs recover the active turn's requested date from the selected
-checkpoint. Scheduled runs use the owner's current permission to read runs.
+checkpoint. Clarification replies use the originating task and the user's
+answers, including the latest explicit date. Scheduled runs use the owner's
+current permission to read runs.
 
 For a new run, the highest-ranked withdrawn or unavailable rule produces a
 status and any accessible withdrawal evidence. The lookup stops before it can

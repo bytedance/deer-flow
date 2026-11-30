@@ -4415,14 +4415,14 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("entry_point", "can_read"),
-    [("resume", True), ("selected-checkpoint", True), ("scheduled", True), ("scheduled", False)],
-    ids=["approval-resume", "null-input-history", "scheduled-owner-allowed", "scheduled-owner-denied"],
+    ("entry_point", "expect_rules"),
+    [("resume", True), ("selected-checkpoint", True), ("clarification", True), ("stale-card", False), ("scheduled", True), ("scheduled", False)],
+    ids=["approval-resume", "null-input-history", "clarification-chain", "unknown-clarification", "scheduled-owner-allowed", "scheduled-owner-denied"],
 )
-async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, can_read):
+async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, expect_rules):
     from unittest.mock import AsyncMock, patch
 
-    from langchain_core.messages import HumanMessage
+    from langchain_core.messages import HumanMessage, ToolMessage
 
     from app.gateway.authz import AuthContext
     from app.gateway.run_models import RunCreateRequest
@@ -4440,16 +4440,30 @@ async def test_project_rule_projection_uses_the_source_turn_and_owner_permission
     if entry_point == "resume":
         await _seed_generic_resume_checkpoint(checkpoint, thread_id, prompt=prompt)
         body = RunCreateRequest(command={"resume": "continue"})
-    elif entry_point == "selected-checkpoint":
+    elif entry_point != "scheduled":
         accessor = CheckpointStateAccessor.bind(build_state_mutation_graph("seed", "full"), checkpoint, mode="full")
         config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-        selected = await accessor.aupdate(config, {"messages": [HumanMessage(content=prompt)]}, as_node="seed")
-        await accessor.aupdate(config, {"messages": [HumanMessage(content="Check unrelated material today")]}, as_node="seed")
-        body = RunCreateRequest(input=None, checkpoint_id=selected["configurable"]["checkpoint_id"])
+        if entry_point == "selected-checkpoint":
+            selected = await accessor.aupdate(config, {"messages": [HumanMessage(content=prompt)]}, as_node="seed")
+            await accessor.aupdate(config, {"messages": [HumanMessage(content="Check unrelated material today")]}, as_node="seed")
+            body = RunCreateRequest(input=None, checkpoint_id=selected["configurable"]["checkpoint_id"])
+        else:
+
+            def card(key):
+                return ToolMessage(content=key, tool_call_id=key, artifact={"human_input": {"kind": "human_input_request", "request_id": key, "source": "ask_clarification"}})
+
+            def answer(key, value):
+                response = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": key, "response_kind": "text", "value": value}
+                return HumanMessage(content=f'For your clarification "BadgeDesk?", my answer is: {value}', additional_kwargs={"hide_from_ui": True, "human_input_response": response})
+
+            history = [HumanMessage(content="Apply BadgeDesk as of 2023-01-15"), card("date"), answer("date", "as of 2024-01-15"), card("format")]
+            await accessor.aupdate(config, {"messages": history}, as_node="seed")
+            reply = answer("format" if entry_point == "clarification" else "unknown", "CSV")
+            body = RunCreateRequest(input={"messages": [reply.model_dump(exclude_none=True)]})
 
     rule = {"id": "badge", "content": "BadgeDesk renewal is at the east desk.", "source_thread_id": thread_id, "source_version": "visible", "starts_on": None}
     project = {"project_id": "p1", "memory": {"enabled": True, "facts": [rule], "rule_versions": {rule["id"]: rule}}}
-    permissions = AsyncMock(return_value=["runs:read"] if can_read else [])
+    permissions = AsyncMock(return_value=["runs:read"] if expect_rules else [])
     captured = {}
 
     async def fake_run_agent(*_args, **kwargs):
@@ -4475,7 +4489,7 @@ async def test_project_rule_projection_uses_the_source_turn_and_owner_permission
             permissions.assert_not_awaited()
 
     assert "rule_versions" not in captured["memory"]
-    if can_read:
+    if expect_rules:
         assert "Project rule lookup for 2024-01-15." in captured["rules"]
         assert f"Effective rule badge: {rule['content']}" in captured["rules"]
     else:

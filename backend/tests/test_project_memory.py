@@ -530,7 +530,7 @@ async def test_chained_withdrawal_cites_the_final_decision(repo, monkeypatch, la
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("with_gap", [False, True], ids=["replacement", "replacement-after-gap"])
-async def test_backward_rule_lookup_requires_the_visible_decision(repo, monkeypatch, with_gap):
+async def test_rule_lookup_validates_decisions_in_both_directions(repo, monkeypatch, with_gap):
     from datetime import date
     from types import SimpleNamespace
 
@@ -541,17 +541,19 @@ async def test_backward_rule_lookup_requires_the_visible_decision(repo, monkeypa
         session.commit()
     old_text = "Legacybadge renewal at reception"
     new_text = "Accesscard renewal on the portal"
-    apply(repo, [fact(old_text), fact(new_text)])
-    old, new = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    latest_text = "Keypass renewal by mail"
+    apply(repo, [fact(old_text), fact(new_text), fact(latest_text)])
+    old, new, latest = [item["id"] for item in repo.get("p1", "u1")["facts"]]
     retirement_day = date(2024, 2, 1)
     withdrawal = _confirmed_rule_evidence(repo, 1, thread_id="decision")
     introduction = _confirmed_rule_evidence(repo, 2, thread_id="decision")
     if with_gap:
         repo.retire_rule("p1", "u1", old, effective_on=retirement_day, evidence=withdrawal)
     repo.retire_rule("p1", "u1", old, effective_on=date(2024, 3, 1) if with_gap else retirement_day, evidence=introduction, successor_id=new)
+    repo.retire_rule("p1", "u1", new, effective_on=date(2024, 4, 1), evidence=_confirmed_rule_evidence(repo, 3), successor_id=latest)
 
     versions = {"t1": _confirmed_rule_evidence(repo)["thread_version"], "decision": introduction["thread_version"]}
-    quotes = {1: "Reception renewals are withdrawn with no successor yet.", 2: "Renew access cards on the portal."}
+    quotes = {1: "Reception renewals are withdrawn with no successor yet.", 2: "Renew access cards on the portal.", 3: "Switch to keypass renewal by mail."}
 
     class Sources:
         def __init__(self, *_):
@@ -573,6 +575,8 @@ async def test_backward_rule_lookup_requires_the_visible_decision(repo, monkeypa
         return snapshot["rules"]
 
     historical_question = "Accesscard as of 2024-01-15"
+    forward_question = "Legacybadge as of 2024-05-01"
+    assert f"Effective rule {latest}: {latest_text}" in await lookup(forward_question)
     assert f"Effective rule {old}: {old_text}" in await lookup(historical_question)
     if with_gap:
         assert f"Withdrawn (no effective successor): {quotes[1]}" in await lookup("Accesscard as of 2024-02-15")
@@ -580,6 +584,10 @@ async def test_backward_rule_lookup_requires_the_visible_decision(repo, monkeypa
     unavailable = await lookup(historical_question)
     assert "Unavailable: the matching rule" in unavailable
     assert old_text not in unavailable
+    unavailable = await lookup(forward_question)
+    assert "Unavailable: the matching rule" in unavailable
+    assert latest_text not in unavailable
+    assert f"Effective rule {latest}: {latest_text}" in await lookup("Keypass as of 2024-05-01")
     assert f"Effective rule {old}: {old_text}" in await lookup("Legacybadge as of 2024-01-15")
 
 

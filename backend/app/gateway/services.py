@@ -44,13 +44,13 @@ from app.gateway.run_models import RunCreateRequest
 from app.gateway.run_origin import resolve_request_origin
 from app.gateway.utils import sanitize_log_param
 from app.mcp_tasks.errors import PermanentNotificationError
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
-from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message
+from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
@@ -2310,6 +2310,27 @@ def _is_checkpoint_user_message(message: Any) -> bool:
     return not _skips_input_guardrail(dict(_message_additional_kwargs(message)), message.get("name"))
 
 
+def _clarification_reply(message: Any) -> HumanInputResponse | None:
+    reply = read_human_input_response(_message_additional_kwargs(message))
+    return reply if reply and reply["source"] == "ask_clarification" else None
+
+
+def _checkpoint_rule_query(messages: list, reply: HumanInputResponse | None) -> list[str]:
+    """Follow each clarification's request ID back to its originating user task."""
+    answers = []
+    for message in reversed(messages):
+        if reply is not None:
+            request = extract_unanswered_human_input_request([message])
+            if request and request["source"] == reply["source"] and request["request_id"] == reply["request_id"]:
+                answers.append(reply["value"])
+                reply = None
+        elif _is_checkpoint_user_message(message):
+            reply = _clarification_reply(message)
+            if reply is None:
+                return [part for part in (message_to_text(message), *reversed(answers)) if part]
+    return []
+
+
 async def _recover_run_knowledge_scope(
     request: Request,
     *,
@@ -2915,7 +2936,10 @@ async def start_run(
         if project_context is not None:
             from app.gateway.project_rules import pin_project_rules
 
-            async def read_checkpoint_query() -> str:
+            present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
+            clarification = _clarification_reply(latest_genuine_user_message(present_messages))
+
+            async def read_checkpoint_query() -> list[str]:
                 configurable = config.get("configurable") or {}
                 source_accessor, source_config = await build_thread_checkpoint_state_accessor(
                     request,
@@ -2926,18 +2950,14 @@ async def start_run(
                 source = await source_accessor.aget(source_config)
                 values = getattr(source, "values", None)
                 messages = values.get("messages") if isinstance(values, Mapping) else None
-                if not isinstance(messages, list):
-                    return ""
-                current = next((message for message in reversed(messages) if _is_checkpoint_user_message(message)), None)
-                return message_to_text(current)
+                return _checkpoint_rule_query(messages, clarification) if isinstance(messages, list) else []
 
-            present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
             await pin_project_rules(
                 project_context,
                 present_messages,
                 request,
                 owner_user_id or (str(user.id) if user is not None else None),
-                checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) else None,
+                checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) or clarification else None,
                 scheduled_owner=internal_owner_user if is_internal_caller and admitted_origin == "scheduled" else None,
             )
             config["context"][PROJECT_CONTEXT_KEY] = project_context

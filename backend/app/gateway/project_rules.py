@@ -88,7 +88,7 @@ async def pin_project_rules(
     request: Request,
     user_id: str | None,
     *,
-    checkpoint_query: Callable[[], Awaitable[str]] | None = None,
+    checkpoint_query: Callable[[], Awaitable[str | list[str]]] | None = None,
     scheduled_owner: User | None = None,
 ) -> None:
     """Pin two resolved candidates and exclude the version archive from run context."""
@@ -113,8 +113,7 @@ async def pin_project_rules(
             if auth is None or str(getattr(getattr(auth, "user", None), "id", "")) != user_id or not auth.has_permission("runs", "read"):
                 return
 
-        current = latest_genuine_user_message(messages)
-        query = await checkpoint_query() if current is None and checkpoint_query is not None else message_to_text(current)
+        query = await checkpoint_query() if checkpoint_query is not None else message_to_text(latest_genuine_user_message(messages))
         if not query:
             return
 
@@ -139,7 +138,7 @@ async def pin_project_rules(
             if not visible or any(quote is None for quote in quotes):
                 status = "Unavailable: the matching rule cannot be established from accessible sources."
             elif resolved.status == "withdrawn":
-                withdrawal_quote = quotes[len(resolved.evidence) - 1]
+                withdrawal_quote = quotes[references.index(version["retirement"]["evidence"])]
                 status = f"Withdrawn (no effective successor): {withdrawal_quote}"
             else:
                 line = f"Effective rule {resolved.version_id}: {version['content']}"
