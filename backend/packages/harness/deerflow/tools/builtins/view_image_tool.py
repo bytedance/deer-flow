@@ -3,6 +3,7 @@ import logging
 import mimetypes
 from collections.abc import Mapping
 from pathlib import Path
+from stat import S_ISREG
 from typing import Annotated
 
 from langchain.tools import InjectedToolCallId
@@ -145,6 +146,12 @@ def _view_image(
         return _view_image_authorized(runtime, image_path, tool_call_id)
 
 
+def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
+    return Command(
+        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
+    )
+
+
 def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
     """Read image bytes only after the sandbox execution gate has passed."""
     from deerflow.sandbox.exceptions import SandboxRuntimeError
@@ -224,39 +231,33 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
                     if recovered is not None:
                         image_data = recovered
                     else:
-                        return Command(
-                            update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                        )
+                        return _missing_image_result(image_path, tool_call_id)
                 else:
-                    return Command(
-                        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                    )
+                    return _missing_image_result(image_path, tool_call_id)
             elif _is_file_not_found_error(e):
-                return Command(
-                    update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                )
+                return _missing_image_result(image_path, tool_call_id)
             else:
                 return Command(
                     update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
                 )
         image_size = len(image_data)
     else:
-        path = Path(actual_path)
-        if not path.exists():
+        try:
+            metadata = Path(actual_path).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return _missing_image_result(image_path, tool_call_id)
+        except OSError as e:
             return Command(
-                update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                update={
+                    "messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")],
+                },
             )
-        if not path.is_file():
+
+        if not S_ISREG(metadata.st_mode):
             return Command(
                 update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
             )
-
-        try:
-            image_size = path.stat().st_size
-        except OSError as e:
-            return Command(
-                update={"messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
-            )
+        image_size = metadata.st_size
         if image_size > _MAX_IMAGE_BYTES:
             return Command(
                 update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
@@ -265,6 +266,8 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         try:
             with open(actual_path, "rb") as f:
                 image_data = f.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return _missing_image_result(image_path, tool_call_id)
         except Exception as e:
             return Command(
                 update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
