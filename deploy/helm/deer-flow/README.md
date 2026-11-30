@@ -260,6 +260,9 @@ curl http://localhost:2026/health          # gateway liveness via nginx
 curl http://localhost:2026/health/ready    # readiness: database, checkpointer, stream_bridge, provisioner
 ```
 
+If you changed `nginx.service.port` in your values, use that port on both
+sides of `port-forward` and in the URLs above.
+
 `/health/ready` is what the gateway `readinessProbe` hits. It answers 503 while
 Postgres or the Redis stream bridge is unreachable (`stream_bridge: unreachable`),
 so those pods leave the Service instead of accepting runs they cannot stream.

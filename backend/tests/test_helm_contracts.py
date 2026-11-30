@@ -980,3 +980,57 @@ def test_external_redis_does_not_deploy_a_bundled_instance(setting: str) -> None
     else:
         secret = next(document for document in documents if document.get("kind") == "Secret" and document["metadata"]["name"] == ref["name"])
         assert secret["stringData"] == {"redis-url": setting.split("=", 1)[1]}
+
+
+# --- test_helm_nginx_service_port ---
+
+
+def _render_notes(tmp_path: Path, *settings: str, release: str = "deer-flow") -> str:
+    """Render ``NOTES.txt`` through Helm's engine without a cluster.
+
+    ``helm template`` never emits notes, and ``helm install --dry-run=client``
+    still asks the cluster for capabilities. Copy the chart, expose the notes
+    as a regular chart file, and render them through ``tpl`` inside a
+    throwaway ConfigMap so the real values, named templates, and trim markers
+    all apply.
+    """
+    helm = shutil.which("helm")
+    if helm is None:
+        pytest.skip("helm is unavailable")
+    chart = tmp_path / "chart"
+    shutil.copytree(CHART, chart)
+    (chart / "notes-source.txt").write_text(NOTES.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    (chart / "templates" / "zz-rendered-notes.yaml").write_text(
+        'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rendered-notes\ndata:\n  notes: |\n{{ tpl (.Files.Get "notes-source.txt") . | indent 4 }}',
+        encoding="utf-8",
+        newline="\n",
+    )
+    command = [helm, "template", release, str(chart), "--namespace", "deer-flow"]
+    for setting in settings:
+        command.extend(["--set", setting])
+    rendered = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    documents = [document for document in yaml.safe_load_all(rendered) if isinstance(document, dict)]
+    notes = next(document for document in documents if document.get("kind") == "ConfigMap" and document["metadata"]["name"] == "rendered-notes")
+    return notes["data"]["notes"]
+
+
+@pytest.mark.parametrize("port", [2026, 8080], ids=["default-port", "custom-port"])
+def test_ingress_targets_the_nginx_service_named_port(port: int) -> None:
+    documents = _render_chart("ingress.enabled=true", f"nginx.service.port={port}")
+    service = _by_kind(documents, "Service", "nginx")
+    assert service["spec"]["ports"][0]["name"] == "http"
+    assert service["spec"]["ports"][0]["port"] == port
+
+    ingress = next(document for document in documents if document.get("kind") == "Ingress")
+    backend = ingress["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]
+    assert backend == {"name": "nginx", "port": {"name": "http"}}, "the Ingress must follow the Service's named port, not a hard-coded number"
+
+
+@pytest.mark.parametrize("port", [2026, 8080], ids=["default-port", "custom-port"])
+def test_rendered_notes_use_the_configured_nginx_port(tmp_path: Path, port: int) -> None:
+    notes = _render_notes(tmp_path, "ingress.enabled=true", f"nginx.service.port={port}")
+    assert f"kubectl -n deer-flow port-forward svc/nginx {port}:{port}" in notes
+    assert f"# then open http://localhost:{port}" in notes
+    assert "DeerFlow has been deployed.\n\n  namespace: deer-flow\n" in notes, "the deployment banner and namespace must stay on separate lines"
+    if port != 2026:
+        assert "2026:2026" not in notes
