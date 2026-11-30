@@ -48,6 +48,8 @@ def test_every_contract_kind_added_for_the_0_2_series_is_exported():
         "AgentAssemblyObserver",
         "CompactionEvent",
         "ContentKind",
+        "SignedWebhook",
+        "SignedWebhookResponse",
         "ContextCompactionObserver",
         "ExtensionPrincipal",
         "MessageProvenance",
@@ -76,6 +78,7 @@ def test_registry_protocol_declares_every_registration_method():
         "context_compaction_observer",
         "service",
         "routers",
+        "signed_webhook",
         "plugin",
     ):
         assert hasattr(ExtensionRegistry, method), f"ExtensionRegistry must declare {method}()"

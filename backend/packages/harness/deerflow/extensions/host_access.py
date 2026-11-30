@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from deerflow.extensions.model_access import ExtensionHostAccess
 
+SIGNED_WEBHOOK_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
+
 
 class EvidenceAccess(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -55,9 +57,18 @@ class HostAccess(ExtensionHostAccess):
     evidence: EvidenceAccess = Field(default_factory=EvidenceAccess)
     skill_mutations: SkillMutationAccess = Field(default_factory=SkillMutationAccess)
 
+    signed_webhooks: tuple[str, ...] = ()
+
+    @field_validator("signed_webhooks")
+    @classmethod
+    def exact_webhook_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        if len(names) > 32 or len(set(names)) != len(names) or any(not SIGNED_WEBHOOK_NAME.fullmatch(name) for name in names):
+            raise ValueError("signed_webhooks requires a bounded list of unique literal webhook names")
+        return names
+
     @property
     def granted(self):
-        return bool(self.evidence.owners or self.skill_mutations.owners or self.skill_mutations.operations)
+        return bool(self.evidence.owners or self.skill_mutations.owners or self.skill_mutations.operations or self.signed_webhooks)
 
 
 @dataclass(frozen=True)

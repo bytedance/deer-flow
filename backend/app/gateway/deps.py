@@ -1094,6 +1094,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 host_capabilities=host_capabilities.bindings,
                 attempted_services=attempted_services,
                 agent_runs_restore=restore_agent_runs_authority,
+                multi_process=multi_process_deployment(config),
             )
         )
 

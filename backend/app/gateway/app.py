@@ -38,7 +38,6 @@ from app.gateway.routers import (
     im_notification_preferences,
     input_polish,
     integrations,
-    jira_webhooks,
     knowledge,
     mcp,
     mcp_agent_auth,
@@ -1355,9 +1354,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # runs at import time, and lifespan still performs strict config loading
     # before serving.
     try:
-        configured_plugins = get_app_config().plugins
+        extension_config = get_app_config()
+        configured_plugins = extension_config.plugins
     except FileNotFoundError:
         logger.debug("config.yaml not found while constructing Gateway app; loading no extensions for this app instance")
+        extension_config = None
         configured_plugins = []
 
     try:
@@ -1503,8 +1504,6 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     else:
         logger.warning("GitHub webhooks route NOT mounted: GITHUB_WEBHOOK_SECRET unset and DEER_FLOW_ALLOW_UNVERIFIED_GITHUB_WEBHOOKS not set. /api/webhooks/github will respond 404. Configure either env var to enable the route.")
 
-    jira_webhooks.include_jira_webhook(app)
-
     @app.get("/health", tags=["health"])
     async def health_check() -> dict[str, str]:
         """Health check endpoint.
@@ -1543,9 +1542,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # registration order, so every host route (including conditional routes
     # and /health) keeps precedence. Definite shadows are rejected with an
     # attributed diagnostic while unrelated extension routers still mount.
-    from deerflow.extensions.gateway import include_contributed_routers
+    from deerflow.extensions.gateway import include_contributed_routers, include_contributed_signed_webhooks
 
     record_runtime_diagnostics(include_contributed_routers(app, loaded_extensions))
+    if loaded_extensions.signed_webhooks:
+        record_runtime_diagnostics(include_contributed_signed_webhooks(app, loaded_extensions, multi_process=multi_process_deployment(extension_config)))
 
     return app
 

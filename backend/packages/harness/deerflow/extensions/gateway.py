@@ -573,6 +573,40 @@ def include_contributed_routers(app: Any, extensions: LoadedExtensions) -> list[
     return diagnostics
 
 
+def include_contributed_signed_webhooks(app: Any, extensions: LoadedExtensions, *, multi_process: bool = False) -> list[Diagnostic]:
+    """Mount only host-owned literal POST routes with explicit secret verification."""
+    if not extensions.signed_webhooks:
+        return []
+    from fastapi import APIRouter
+
+    from deerflow.extensions.host_access import SIGNED_WEBHOOK_NAME
+    from deerflow.extensions.signed_webhooks import signed_webhook_endpoint
+
+    owners: _RouteOwners = []
+    for route in app.routes:
+        if (claim := _route_claim(route)) is not None:
+            owners.append((claim, "host"))
+
+    diagnostics = []
+    for source, webhook in extensions.signed_webhooks:
+        if webhook.single_process_only and multi_process:
+            diagnostics.append(Diagnostic.warning(source, f"signed webhook {webhook.name} requires a single Gateway process; not mounted"))
+            continue
+        if not SIGNED_WEBHOOK_NAME.fullmatch(webhook.name):
+            diagnostics.append(Diagnostic.error(source, "signed webhook name was not a literal slug; not mounted"))
+            continue
+        path = f"/api/webhooks/extensions/{webhook.name}"
+        router = APIRouter()
+        router.add_api_route(path, signed_webhook_endpoint(webhook, source), methods=["POST"], include_in_schema=False)
+        claim = _route_claim(router.routes[0])
+        if claim is None or _find_route_clash([claim], owners, source) is not None:
+            diagnostics.append(Diagnostic.error(source, f"signed webhook path {path} conflicts with a mounted route"))
+            continue
+        app.include_router(router)
+        owners.append((claim, source))
+    return diagnostics
+
+
 async def start_services(
     extensions: LoadedExtensions,
     app_config: Any,
@@ -582,6 +616,7 @@ async def start_services(
     host_capabilities: dict[str, tuple[Any | None, Any | None]] | None = None,
     attempted_services: list[tuple[str, Any]] | None = None,
     agent_runs_restore: Any | None = None,
+    multi_process: bool = False,
 ) -> list[Diagnostic]:
     """Start extension services in registration order, failing open per item."""
     diagnostics: list[Diagnostic] = []
@@ -594,6 +629,7 @@ async def start_services(
         session_factory=session_factory,
         run_evidence_reader=run_evidence_reader,
         agent_runs_restore=agent_runs_restore,
+        multi_process=multi_process,
     )
     source_deps = {}
     for entry in extensions.services:

@@ -20,12 +20,14 @@ from deerflow_extension_api import (
     ExtensionData,
     ExtensionService,
     MiddlewareContributor,
+    SignedWebhook,
     SystemModelCallObserver,
     TaskLifecycleContributor,
 )
 from deerflow_extension_api import ExtensionRegistry as ExtensionRegistryContract
 from deerflow_extension_api.plugins import BrowserAssets, BrowserModule, PluginContribution
 
+from deerflow.extensions.host_access import SIGNED_WEBHOOK_NAME
 from deerflow.extensions.model_access import ModelInvocationScope, ModelInvocationService
 
 _Entry = tuple[str, Any]
@@ -55,6 +57,7 @@ class LoadedExtensions:
     context_compaction_observers: tuple[tuple[str, ContextCompactionObserver], ...] = ()
     services: tuple[tuple[str, ExtensionService], ...] = ()
     routers: tuple[tuple[str, Any], ...] = ()
+    signed_webhooks: tuple[tuple[str, SignedWebhook], ...] = ()
     plugins: tuple[tuple[str, PluginContribution], ...] = ()
     knowledge_providers: tuple[tuple[str, tuple[str, Any]], ...] = ()
     workspace_search_providers: tuple[tuple[str, Any], ...] = ()
@@ -86,24 +89,29 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._context_compaction_observers: list[_Entry] = []
         self._services: list[_Entry] = []
         self._routers: list[_Entry] = []
+        self._signed_webhooks: list[_Entry] = []
         self._plugins: list[_Entry] = []
         self._knowledge_providers: list[_Entry] = []
         self._workspace_search_providers: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
+        self._webhook_grants: tuple[str, ...] = ()
 
     @contextmanager
-    def attributed_to(self, source: str, *, model_access: ModelInvocationScope | None = None) -> Iterator[None]:
+    def attributed_to(self, source: str, *, model_access: ModelInvocationScope | None = None, signed_webhooks: tuple[str, ...] = ()) -> Iterator[None]:
         """Attribute everything registered inside the block to ``source``."""
         previous = self._current_source
         previous_access = self._model_access
+        previous_webhook_grants = self._webhook_grants
         self._current_source = source
         self._model_access = model_access
+        self._webhook_grants = signed_webhooks
         try:
             yield
         finally:
             self._current_source = previous
             self._model_access = previous_access
+            self._webhook_grants = previous_webhook_grants
 
     def _source(self) -> str:
         if self._current_source is None:
@@ -194,6 +202,18 @@ class ExtensionRegistry(ExtensionRegistryContract):
         source = self._source()
         self._routers.extend((source, router) for router in routers)
 
+    def signed_webhook(self, webhook: SignedWebhook) -> bool:
+        if not isinstance(webhook, SignedWebhook) or not isinstance(webhook.name, str) or not SIGNED_WEBHOOK_NAME.fullmatch(webhook.name):
+            raise ValueError("signed webhooks require a literal name")
+        if webhook.name not in self._webhook_grants:
+            return False
+        if not isinstance(webhook.secret, str) or not webhook.secret.strip() or not inspect.iscoroutinefunction(webhook.handler):
+            raise ValueError("signed webhooks require a nonempty operator secret and an async handler")
+        if any(item.name == webhook.name for _, item in self._signed_webhooks):
+            raise ValueError("Duplicate signed webhook name")
+        self._signed_webhooks.append((self._source(), webhook))
+        return True
+
     def discard(self, source: str) -> None:
         """Remove every entry registered by ``source``.
 
@@ -215,6 +235,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             self._context_compaction_observers,
             self._services,
             self._routers,
+            self._signed_webhooks,
             self._plugins,
             self._knowledge_providers,
             self._workspace_search_providers,
@@ -231,6 +252,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             len(self._context_compaction_observers),
             len(self._services),
             len(self._routers),
+            len(self._signed_webhooks),
             len(self._plugins),
             len(self._knowledge_providers),
             len(self._workspace_search_providers),
@@ -252,6 +274,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
                 self._context_compaction_observers,
                 self._services,
                 self._routers,
+                self._signed_webhooks,
                 self._plugins,
                 self._knowledge_providers,
                 self._workspace_search_providers,
@@ -271,6 +294,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             context_compaction_observers=tuple(self._context_compaction_observers),
             services=tuple(self._services),
             routers=tuple(self._routers),
+            signed_webhooks=tuple(self._signed_webhooks),
             plugins=tuple(self._plugins),
             knowledge_providers=tuple(self._knowledge_providers),
             workspace_search_providers=tuple(self._workspace_search_providers),

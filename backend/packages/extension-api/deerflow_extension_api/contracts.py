@@ -25,6 +25,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from deerflow_extension_api.placement import AgentBuildContext, MiddlewarePlacement
     from deerflow_extension_api.run_evidence import RunEvidenceReader
     from deerflow_extension_api.skill_mutations import SkillMutationService
+    from deerflow_extension_api.webhooks import SignedWebhook
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -257,6 +258,7 @@ class ExtensionRuntimeDeps:
     # expiry/revocation stay the extension's contract via the validator. None on
     # hosts without the delegated-restore capability.
     agent_runs_restore: Any | None = None
+    multi_process: bool = False
 
 
 class ExtensionService(Protocol):
@@ -324,6 +326,10 @@ class ExtensionRegistry(Protocol):
         runtime resources belong in a separately registered service.
         """
         return None
+
+    def signed_webhook(self, webhook: SignedWebhook) -> bool:
+        """Register one signed webhook if the installation has its exact name grant."""
+        return False
 
 
 #: The install() entry point signature every extension exposes.

@@ -1,16 +1,21 @@
-"""Jira webhook startup resolves config and TLS without blocking the Gateway loop."""
+"""The operator-installed Jira worker builds HTTPX/TLS off the Gateway loop."""
 
 import ssl
 import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
 
-from app.gateway.routers import jira_webhooks
+from deerflow.extensions.gateway import start_services, stop_services
+from deerflow.extensions.loader import ExtensionSpec, load_extensions
+
+EXAMPLE = Path(__file__).resolve().parents[3] / "examples/deerflow-extension-jira-summary"
 
 
 @pytest.mark.asyncio
-async def test_jira_webhook_loads_config_and_tls_off_loop(monkeypatch):
+async def test_jira_service_loads_tls_off_loop(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXAMPLE))
     settings = {
         "SITE": "https://test-workbench.atlassian.net",
         "PROJECT": "DEMO",
@@ -26,24 +31,22 @@ async def test_jira_webhook_loads_config_and_tls_off_loop(monkeypatch):
     calls = []
     create_default_context = ssl.create_default_context
 
-    def load_config():
-        assert threading.get_ident() != loop_thread
-        calls.append("config")
-        return object()
-
     def create_context(*args, **kwargs):
         assert threading.get_ident() != loop_thread
         calls.append("tls")
         return create_default_context(*args, **kwargs)
 
-    monkeypatch.setattr(jira_webhooks, "get_app_config", load_config)
-    monkeypatch.setattr(jira_webhooks, "multi_process_deployment", lambda _config: False)
     monkeypatch.setattr(ssl, "create_default_context", create_context)
-
-    app = FastAPI()
-    jira_webhooks.include_jira_webhook(app)
-    async with app.router.lifespan_context(app):
-        assert app.state.jira_issue_summaries is not None
-    assert app.state.jira_issue_summaries is None
-    assert calls[0] == "config"
+    extension = ExtensionSpec.model_validate(
+        {
+            "name": "jira-summary",
+            "use": "deerflow_extension_jira_summary:install",
+            "config": {"enabled": True},
+            "host_access": {"signed_webhooks": ["jira-summary"], "model_invocation": {"roles": {"summary": "synthetic-model"}}},
+        }
+    )
+    loaded, diagnostics = load_extensions([extension])
+    assert not diagnostics
+    assert not await start_services(loaded, SimpleNamespace(), None)
+    assert not await stop_services(loaded)
     assert "tls" in calls

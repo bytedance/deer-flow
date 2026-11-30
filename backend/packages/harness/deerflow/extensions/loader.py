@@ -253,7 +253,7 @@ def load_extensions(specs: Sequence[ExtensionSpec]) -> tuple[LoadedExtensions, l
         try:
             grant = spec.host_access.model_invocation
             scope = ModelInvocationScope(spec.use, grant) if grant is not None else None
-            with registry.attributed_to(spec.use, model_access=scope):
+            with registry.attributed_to(spec.use, model_access=scope, signed_webhooks=spec.host_access.signed_webhooks):
                 install(registry, _frozen_config(spec.config))
         except Exception as exc:
             registry.rollback_to(mark)

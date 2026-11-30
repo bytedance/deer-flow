@@ -990,3 +990,78 @@ def test_router_custom_lifespan_is_rejected_in_favor_of_extension_service():
     assert [diagnostic.source for diagnostic in diagnostics] == ["lifespan:install"]
     assert "ExtensionService" in diagnostics[0].message
     assert not any(getattr(route, "path", None) == "/custom-lifespan" for route in app.routes)
+
+
+@pytest.mark.asyncio
+async def test_granted_signed_webhook_is_exact_and_authenticates_before_dispatch():
+    import hashlib
+    import hmac
+
+    import httpx
+    from deerflow_extension_api import SignedWebhook, SignedWebhookResponse
+    from fastapi import FastAPI
+
+    from deerflow.extensions.gateway import include_contributed_signed_webhooks
+
+    calls = []
+
+    async def handle(body):
+        calls.append(body)
+        return SignedWebhookResponse(status_code=202, body={"queued": True})
+
+    registry = ExtensionRegistry()
+    hook = SignedWebhook("example", "test signing secret", handle)
+    with registry.attributed_to("ungranted:install"):
+        assert registry.signed_webhook(hook) is False
+    with registry.attributed_to("granted:install", signed_webhooks=("example",)):
+        assert registry.signed_webhook(hook) is True
+
+    app = FastAPI()
+    assert include_contributed_signed_webhooks(app, registry.build()) == []
+    payload = b'{"example":true}'
+    signature = "sha256=" + hmac.new(b"test signing secret", payload, hashlib.sha256).hexdigest()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+        path = "/api/webhooks/extensions/example"
+        assert (await client.post(path, content=payload)).status_code == 401
+        assert (await client.post(path, content=payload + b" ", headers={"X-Hub-Signature": signature})).status_code == 401
+        assert (await client.get(path)).status_code == 405
+        assert (await client.post(path + "-uninstalled", content=payload, headers={"X-Hub-Signature": signature})).status_code == 404
+        response = await client.post(path, content=payload, headers={"X-Hub-Signature": signature})
+    assert (response.status_code, response.json()) == (202, {"queued": True})
+    assert calls == [payload]
+
+
+@pytest.mark.asyncio
+async def test_signed_grant_does_not_expand_router_permissions_or_replace_host_routes():
+    import httpx
+    from deerflow_extension_api import SignedWebhook, SignedWebhookResponse
+    from fastapi import APIRouter, FastAPI
+
+    from deerflow.extensions.gateway import include_contributed_routers, include_contributed_signed_webhooks
+
+    app = FastAPI()
+    host_path = "/api/webhooks/extensions/existing"
+
+    @app.post(host_path)
+    async def host():
+        return {"host_owned": True}
+
+    ordinary = APIRouter()
+
+    @ordinary.post("/api/webhooks/extensions/not-granted")
+    async def rejected():
+        return {"should_not_run": True}
+
+    async def handle(body):
+        pytest.fail("A host-owned route must not dispatch to an extension handler")
+        return SignedWebhookResponse()
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("example:install", signed_webhooks=("existing",)):
+        registry.routers([ordinary])
+        assert registry.signed_webhook(SignedWebhook("existing", "test signing secret", handle))
+    assert "public namespace" in include_contributed_routers(app, registry.build())[0].message
+    assert "conflicts" in include_contributed_signed_webhooks(app, registry.build())[0].message
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+        assert (await client.post(host_path)).json() == {"host_owned": True}
+        assert (await client.post("/api/webhooks/extensions/not-granted")).status_code == 404

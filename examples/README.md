@@ -110,3 +110,15 @@ checker does not import the extension, call `install()`, install the extension, 
 change deployment configuration. Registration/configuration behavior and the
 `@extension` version marker are verified when loading the plugin; continue to run
 the package tests and the installed feature after packaging checks pass.
+
+### Signed provider webhooks
+
+Extensions that receive provider callbacks may register a `SignedWebhook` with
+`registry.signed_webhook(...)`. A deployment operator grants the installation
+each exact endpoint name through `host_access.signed_webhooks`. Only registered,
+granted names expose a POST route under `/api/webhooks/extensions/<name>`.
+The host limits the raw body to 256 KiB and requires a valid HMAC-SHA256
+`X-Hub-Signature` before passing bytes to the handler. Keep provider-specific
+event validation and worker lifecycle in the extension. This does not make
+ordinary contributed routers eligible for public paths. See the
+[Jira summary example](deerflow-extension-jira-summary/README.md).
