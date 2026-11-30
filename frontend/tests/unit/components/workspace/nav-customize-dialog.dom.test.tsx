@@ -412,9 +412,7 @@ function menuCollisionArgs(
     droppableRects: new Map([
       ["primary", rect(0, 0, 300, 280)],
       ["more", rect(0, 300, 300, 60)],
-      ...keys.map(
-        (key, index) => [key, rect(0, index * 46, 300, 40)] as const,
-      ),
+      ...keys.map((key, index) => [key, rect(0, index * 46, 300, 40)] as const),
     ]),
     droppableContainers: [
       droppable("primary"),
@@ -505,8 +503,6 @@ test("resolves a cross-group gap slot excluding the dragged row", () => {
   } as unknown as CollisionArgs;
 
   const collisions = groupBoundedCollision(args);
-  expect(collisions.map((collision) => collision.id)).toEqual([
-    "capabilities",
-  ]);
+  expect(collisions.map((collision) => collision.id)).toEqual(["capabilities"]);
   expect(collisionGapIndex(collisions)).toBe(1);
 });
