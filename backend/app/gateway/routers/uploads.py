@@ -36,12 +36,12 @@ from deerflow.uploads.manager import (
     list_files_in_dir,
     normalize_filename,
     upload_artifact_url,
+    upload_copy_lock,
     upload_virtual_path,
     validate_path_traversal,
 )
 from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
 from deerflow.utils.file_io import run_file_io
-from deerflow.utils.file_lock import exclusive_file_lock
 from deerflow.utils.thread_id import ThreadId
 
 logger = logging.getLogger(__name__)
@@ -357,8 +357,7 @@ def _sync_upload_to_sandbox(sandbox, file_path: os.PathLike[str] | str, virtual_
 
 
 def _upload_copy_lock(uploads_dir: Path):
-    # Keep the stable sidecar out of upload listings and remote copies.
-    return exclusive_file_lock(uploads_dir.with_name(".upload-copy.lock"))
+    return upload_copy_lock(uploads_dir)
 
 
 def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:

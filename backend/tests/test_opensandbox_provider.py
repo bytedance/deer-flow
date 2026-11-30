@@ -926,10 +926,130 @@ def test_deleted_upload_stays_deleted_after_the_sandbox_is_recreated(opensandbox
     # Deleted while no sandbox runs: the next sandbox drops the claim's copy.
     provider.shutdown()
     (gateway_uploads / "later.txt").unlink()
-    opensandbox_server.make({"thread_workspace": {"size": "2Gi"}}).acquire("thread-1", user_id="user-1")
+    restarted = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    restarted.delete_thread_upload("thread-1", "later.txt", user_id="user-1")
+    restarted.acquire("thread-1", user_id="user-1")
 
     assert sorted(entry.name for entry in (claim / "uploads").iterdir()) == ["-dash.txt", "kept file.txt"]
     assert (claim / "workspace" / "notes.md").read_text() == "agent work"
+    # Applied deletions are not replayed on later sandboxes.
+    assert list(restarted._upload_deletions_dir("thread-1", "user-1").iterdir()) == []
+
+
+def test_fresh_gateway_uploads_dir_keeps_retained_uploads(opensandbox_server) -> None:
+    # The Gateway's thread data was lost or restored while the claim survived.
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "report.pdf").write_text("pdf")
+    opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1").mkdir(parents=True)
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert (claim / "uploads" / "report.pdf").read_text() == "pdf"
+
+
+def test_upload_deleted_then_uploaded_again_stays(opensandbox_server) -> None:
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "data.csv").write_text("new")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    provider.delete_thread_upload("thread-1", "data.csv", user_id="user-1")
+    (gateway_uploads / "data.csv").write_text("new")
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert (claim / "uploads" / "data.csv").read_text() == "new"
+    assert list(provider._upload_deletions_dir("thread-1", "user-1").iterdir()) == []
+
+
+def test_upload_deletion_waits_for_an_in_flight_acquire(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    (gateway_uploads / "old.txt").write_text("old")
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "old.txt").write_text("old")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    preparing, resume = threading.Event(), threading.Event()
+
+    def slow_skill_view(*args, **kwargs) -> None:
+        preparing.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_prepare_new_skill_view", slow_skill_view)
+    acquiring = threading.Thread(target=provider.acquire, args=("thread-1",), kwargs={"user_id": "user-1"})
+    acquiring.start()
+    assert preparing.wait(5)
+    # The new remote has reconciled the claim but is not published yet.
+    (gateway_uploads / "old.txt").unlink()
+    deleting = threading.Thread(target=provider.delete_thread_upload, args=("thread-1", "old.txt"), kwargs={"user_id": "user-1"})
+    deleting.start()
+    deleting.join(0.2)
+    assert deleting.is_alive()
+
+    resume.set()
+    acquiring.join(5)
+    deleting.join(5)
+
+    assert not deleting.is_alive()
+    assert not (claim / "uploads" / "old.txt").exists()
+
+
+def test_failed_live_upload_deletion_retires_the_remote(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = opensandbox_server.server
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    claim = server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "secret.txt").write_text("x")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    provider.release(sandbox_id)
+    real_run_strict = OpenSandboxProvider._run_strict
+
+    def failing_rm(sandbox, command: str, *, failure: str) -> None:
+        if command.startswith("rm "):
+            raise RuntimeError(failure)
+        real_run_strict(sandbox, command, failure=failure)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_run_strict", staticmethod(failing_rm))
+
+    provider.delete_thread_upload("thread-1", "secret.txt", user_id="user-1")
+
+    # The warm remote that still holds the copy is never reused.
+    assert provider._warm_pool == {} and provider._sandboxes == {} and server.sandboxes == {}
+    assert provider._retiring == {}
+    provider.acquire("thread-1", user_id="user-1")
+    assert len(server.create_bodies) == 2
+    assert not (claim / "uploads" / "secret.txt").exists()
+
+
+@pytest.mark.parametrize("destroy_fails", [False, True])
+def test_thread_deletion_keeps_the_slot_counted_until_the_remote_is_gone(opensandbox_server, monkeypatch: pytest.MonkeyPatch, destroy_fails: bool) -> None:
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 3600})
+    provider.acquire("thread-1", user_id="user-1")
+    real_run_strict = OpenSandboxProvider._run_strict
+    blocked: list[Exception] = []
+
+    def cleanup_while_another_thread_acquires(sandbox, command: str, *, failure: str) -> None:
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-2", user_id="user-1")
+        blocked.append(caught.value)
+        real_run_strict(sandbox, command, failure=failure)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_run_strict", staticmethod(cleanup_while_another_thread_acquires))
+    if destroy_fails:
+        monkeypatch.setattr(OpenSandboxSandbox, "destroy", lambda self: (_ for _ in ()).throw(RuntimeError("server unavailable")))
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    assert len(blocked) == 1
+    assert provider._sandboxes == {} and provider._warm_pool == {} and provider._reserved_creates == set()
+    # A remote whose deletion is unconfirmed keeps its slot until its lifetime ends.
+    assert len(provider._retiring) == (1 if destroy_fails else 0)
 
 
 def test_reused_workspace_keeps_uploads_without_a_gateway_uploads_dir(opensandbox_server) -> None:

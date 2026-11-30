@@ -407,13 +407,35 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 if sandbox_id in self._retiring:
                     self._retiring[sandbox_id] = None if lifetime is None else time.monotonic() + lifetime
             if lifetime is None:
-                logger.warning("Error destroying OpenSandbox %s (warm pool, reason=%s): %s; its slot stays occupied until the Gateway restarts", sandbox.id, reason, exc)
+                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until the Gateway restarts", sandbox.id, reason, exc)
             else:
-                logger.warning("Error destroying OpenSandbox %s (warm pool, reason=%s): %s; its slot stays occupied until its server-side lifetime ends", sandbox.id, reason, exc)
+                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until its server-side lifetime ends", sandbox.id, reason, exc)
             return False
         with self._lock:
             self._retiring.pop(sandbox_id, None)
         return True
+
+    def _mark_retiring_locked(self, sandbox: OpenSandboxSandbox) -> str:
+        """Count an untracked remote against the hard cap until ``_retire`` confirms its deletion."""
+        key = f"{sandbox.id}#{uuid.uuid4().hex[:8]}"
+        self._retiring[key] = None
+        return key
+
+    def _retire_scope_sandbox(self, sandbox: OpenSandboxSandbox, *, reason: str) -> None:
+        """Untrack this exact active or warm remote so nothing reuses it, then destroy it."""
+        sandbox_id = sandbox.id
+        with self._lock:
+            warm_entry = self._warm_pool.get(sandbox_id)
+            if self._sandboxes.get(sandbox_id) is sandbox:
+                self._sandboxes.pop(sandbox_id)
+            elif warm_entry is not None and warm_entry[0] is sandbox:
+                self._warm_pool.pop(sandbox_id)
+            else:
+                return
+            for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
+                self._thread_sandboxes.pop(key, None)
+            retiring_key = self._mark_retiring_locked(sandbox)
+        self._retire(retiring_key, sandbox, reason=reason)
 
     def _retiring_count_locked(self) -> int:
         now = time.monotonic()
@@ -699,24 +721,37 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             manager.close()
 
     @staticmethod
-    def _drop_deleted_uploads(remote: Any, run_command_opts_cls: Any, *, thread_id: str, user_id: str) -> None:
-        """Remove uploads from a reused workspace that the Gateway has deleted.
+    def _upload_deletions_dir(thread_id: str, user_id: str) -> Path:
+        """Host record of upload deletions a retained workspace still has to apply."""
+        from deerflow.config.paths import get_paths
 
-        The Gateway copy of ``uploads`` is authoritative. Only top-level regular
-        files are compared; without a Gateway uploads directory nothing is removed.
+        return get_paths().sandbox_uploads_dir(thread_id, user_id=user_id).with_name(".upload-deletions")
+
+    @classmethod
+    def _drop_deleted_uploads(cls, remote: Any, run_command_opts_cls: Any, *, thread_id: str, user_id: str) -> None:
+        """Remove uploads from a reused workspace that the user deleted.
+
+        Only explicitly recorded deletions are applied, so a lost or restored
+        Gateway uploads directory never erases retained files. A recorded name
+        that the Gateway has again was uploaded anew and stays.
         """
         from deerflow.config.paths import get_paths
 
+        deletions = cls._upload_deletions_dir(thread_id, user_id)
         try:
-            keep = sorted(entry.name for entry in get_paths().sandbox_uploads_dir(thread_id, user_id=user_id).iterdir() if entry.is_file())
+            names = sorted(entry.name for entry in deletions.iterdir() if entry.is_file())
         except FileNotFoundError:
             return
-        patterns = "|".join(shlex.quote(name) for name in keep)
-        keep_case = f"{patterns}) continue ;; " if patterns else ""
-        command = f'cd {shlex.quote(_UPLOADS_DIR)} || exit 1; for _f in * .[!.]* ..?*; do [ -f "$_f" ] && [ ! -L "$_f" ] || continue; case "$_f" in {keep_case}*) rm -f -- "$_f" || exit 1 ;; esac; done'
-        result = remote.commands.run(command, opts=run_command_opts_cls(timeout=timedelta(seconds=_BOOTSTRAP_TIMEOUT)))
-        if getattr(result, "exit_code", None) != 0:
-            raise RuntimeError("OpenSandbox could not remove deleted uploads from the thread workspace")
+        uploads = get_paths().sandbox_uploads_dir(thread_id, user_id=user_id)
+        drop = [name for name in names if not (uploads / name).exists()]
+        if drop:
+            quoted = " ".join(shlex.quote(name) for name in drop)
+            command = f'cd {shlex.quote(_UPLOADS_DIR)} 2>/dev/null || exit 0; for _f in {quoted}; do [ -f "$_f" ] && [ ! -L "$_f" ] || continue; rm -f -- "$_f" || exit 1; done'
+            result = remote.commands.run(command, opts=run_command_opts_cls(timeout=timedelta(seconds=_BOOTSTRAP_TIMEOUT)))
+            if getattr(result, "exit_code", None) != 0:
+                raise RuntimeError("OpenSandbox could not remove deleted uploads from the thread workspace")
+        for name in names:
+            (deletions / name).unlink(missing_ok=True)
 
     def _live_scope_sandbox(self, thread_id: str, user_id: str | None) -> OpenSandboxSandbox | None:
         """The scope's active or warm remote, read from process memory only."""
@@ -735,16 +770,32 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
         """Delete the upload from this scope's live remote, if any.
 
-        A remote created later never sees it: a reused workspace drops uploads
-        the Gateway no longer has when its sandbox starts.
+        Waits for an in-flight acquire of the scope, so a remote it is about to
+        publish cannot keep the file. With ``thread_workspace`` the deletion is
+        recorded first, and the next remote on the retained workspace applies it.
+        A live remote that cannot delete its copy is retired instead of reused.
         """
         if not filename or "/" in filename or filename in (".", ".."):
             raise ValueError("Invalid upload filename")
-        sandbox = self._live_scope_sandbox(thread_id, user_id)
-        if sandbox is None:
-            return
-        path = shlex.quote(f"{_UPLOADS_DIR}/{filename}")
-        self._run_strict(sandbox, f"rm -f -- {path}", failure="OpenSandbox could not delete the upload")
+        sandbox_id = self._sandbox_id(thread_id, user_id or "")
+        with self._acquire_serializer.hold(sandbox_id):
+            recorded = self._config["thread_workspace"] is not None and bool(user_id)
+            if recorded:
+                deletions = self._upload_deletions_dir(thread_id, user_id)
+                deletions.mkdir(parents=True, exist_ok=True)
+                (deletions / filename).touch()
+            sandbox = self._live_scope_sandbox(thread_id, user_id)
+            if sandbox is None:
+                return
+            path = shlex.quote(f"{_UPLOADS_DIR}/{filename}")
+            try:
+                self._run_strict(sandbox, f"rm -f -- {path}", failure="OpenSandbox could not delete the upload")
+            except Exception:
+                logger.warning("Retiring OpenSandbox %s: it could not delete a deleted upload", sandbox_id, exc_info=True)
+                self._retire_scope_sandbox(sandbox, reason="upload deletion failed")
+                return
+            if recorded:
+                (deletions / filename).unlink(missing_ok=True)
 
     def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
         """Empty the thread's workspace claim and destroy the remote that mounts it.
@@ -760,19 +811,24 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         sandbox_id = self._sandbox_id(thread_id, user_id or "")
         with self._acquire_serializer.hold(sandbox_id):
             with self._lock:
-                sandbox = self._sandboxes.pop(sandbox_id, None)
+                active = self._sandboxes.pop(sandbox_id, None)
                 warm = self._warm_pool.pop(sandbox_id, None)
+                popped = [remote for remote in (active, warm[0] if warm is not None else None) if remote is not None]
                 for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
                     self._thread_sandboxes.pop(key, None)
-            if sandbox is None and warm is not None:
-                sandbox = warm[0]
-            elif warm is not None:
-                self._destroy_quietly(warm[0], context="thread deleted")
+                # Untracked remotes stay counted against the hard cap until their deletion is confirmed.
+                retiring = [(self._mark_retiring_locked(remote), remote) for remote in popped]
+            for key, extra in retiring[1:]:
+                self._retire(key, extra, reason="thread deleted")
             with ExitStack() as stack:
-                if sandbox is None:
+                if retiring:
+                    key, sandbox = retiring[0]
+                else:
                     # Keep the slot reserved until the short-lived remote is gone.
                     stack.enter_context(self._create_capacity(sandbox_id))
                     sandbox = self._create_sandbox(sandbox_id, thread_id=thread_id, user_id=user_id, purge=True)
+                    with self._lock:
+                        key = self._mark_retiring_locked(sandbox)
                 try:
                     self._run_strict(
                         sandbox,
@@ -780,7 +836,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                         failure="OpenSandbox could not delete the thread workspace files",
                     )
                 finally:
-                    self._destroy_quietly(sandbox, context="thread deleted")
+                    self._retire(key, sandbox, reason="thread deleted")
 
     def _reclaim_warm_pool(self, sandbox_id: str) -> OpenSandboxSandbox | None:
         with self._lock:

@@ -23,10 +23,16 @@ offline HTTPX transport (`_FakeOpenSandboxServer`).
 
 ## Deletion
 
-The Gateway orders upload deletion with remote sync so a replacement can
-reuse the filename safely. Delete retained workspace files before local thread
-data and raise on cleanup failure so the user can retry. Only a configured
-thread workspace can require provider startup for a cold deletion.
+Every remote upload copy (Gateway or channel) and the upload DELETE hold the
+thread's upload copy lock, so a replacement can reuse the filename safely.
+Upload deletion waits for the scope's in-flight acquire. With a workspace it
+is recorded on the host; the next remote removes only recorded names the
+Gateway no longer has, so a lost uploads directory erases nothing. A remote
+that cannot delete its copy is retired, never reused. Delete retained
+workspace files before local thread data and raise on cleanup failure so the
+user can retry. Remotes leaving the registry stay counted against the hard cap
+until their deletion is confirmed. Only a configured thread workspace can
+require provider startup for a cold deletion.
 
 ## Command deadlines
 
