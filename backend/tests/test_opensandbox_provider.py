@@ -820,7 +820,7 @@ async def test_deferred_skill_view_rejects_unshared_workspace_before_acquiring(m
         tool_state = {**lead_state, **(state_update or {})}
         tool_runtime = types.SimpleNamespace(context=runtime.context, state=tool_state, config={})
         async with tools.sandbox_authorization_scope_async(tool_runtime):
-            with pytest.raises(SandboxRuntimeError, match="cannot share the thread workspace"):
+            with pytest.raises(SandboxRuntimeError, match="configure an explicit matching skills list on the lead"):
                 await tools.ensure_sandbox_initialized_async(tool_runtime)
         assert "sandbox_id" not in runtime.context
         assert len(sdk.create_calls) == 1
