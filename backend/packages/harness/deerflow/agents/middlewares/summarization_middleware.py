@@ -20,7 +20,7 @@ from langchain.agents.middleware import SummarizationMiddleware
 from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
 from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, get_buffer_string
 from langchain_core.runnables import RunnableBinding
-from langgraph.config import get_config
+from langgraph.config import get_config, get_stream_writer
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
@@ -39,6 +39,7 @@ from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
 from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.custom_events import aemit_custom_event, emit_custom_event
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
 logger = logging.getLogger(__name__)
@@ -197,10 +198,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         run_model_name: str | None = None,
         anchor_model_name: str | None = _UNSET,  # type: ignore[assignment]
         prebuilt_models: Mapping[str | None, Any | None] | None = None,
+        emit_archived_messages_event: bool = True,
         extensions=None,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self._emit_archived_messages_event_enabled = emit_archived_messages_event
         run_model = self.model
         seen_bindings: set[int] = set()
         while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
@@ -1083,6 +1086,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         result = self.compact_state(state, runtime, force=False)
         if result is None:
             return None
+        if self._emit_archived_messages_event_enabled:
+            self._emit_archived_messages_event(list(result.messages_to_summarize))
         return {
             "messages": [
                 RemoveMessage(id=REMOVE_ALL_MESSAGES),
@@ -1096,6 +1101,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         result = await self.acompact_state(state, runtime, force=False)
         if result is None:
             return None
+        if self._emit_archived_messages_event_enabled:
+            await self._aemit_archived_messages_event(list(result.messages_to_summarize))
         return {
             "messages": [
                 RemoveMessage(id=REMOVE_ALL_MESSAGES),
@@ -1186,6 +1193,22 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if not self._before_summarization_hooks:
             return
         await asyncio.to_thread(partial(self._fire_hooks, imported_history=imported_history), messages_to_summarize, preserved_messages, runtime)
+
+    def _emit_archived_messages_event(self, messages_to_summarize: list[AnyMessage]) -> None:
+        """Emit a custom stream event so the frontend preserves archived messages live."""
+        try:
+            writer = get_stream_writer()
+            emit_custom_event({"type": "messages_archived", "messages": messages_to_summarize}, writer=writer)
+        except Exception:
+            logger.debug("Failed to emit messages_archived stream event", exc_info=True)
+
+    async def _aemit_archived_messages_event(self, messages_to_summarize: list[AnyMessage]) -> None:
+        """Async counterpart of :meth:`_emit_archived_messages_event`."""
+        try:
+            writer = get_stream_writer()
+            await aemit_custom_event({"type": "messages_archived", "messages": messages_to_summarize}, writer=writer)
+        except Exception:
+            logger.debug("Failed to emit async messages_archived stream event", exc_info=True)
 
 
 def _imported_history(state: object) -> str | None:
@@ -1315,6 +1338,7 @@ def create_summarization_middleware(
     keep: tuple[str, int | float] | None = None,
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
+    archive_messages: bool = True,
     run_model_name: str | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
@@ -1417,6 +1441,10 @@ def create_summarization_middleware(
         from deerflow.agents.memory.summarization_hook import memory_flush_hook
 
         hooks.append(partial(memory_flush_hook, pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None)))
+    if archive_messages:
+        from deerflow.agents.middlewares.message_archive_hook import message_archive_hook
+
+        hooks.append(message_archive_hook)
 
     return DeerFlowSummarizationMiddleware(
         **kwargs,
@@ -1427,5 +1455,6 @@ def create_summarization_middleware(
         run_model_name=run_model_name,
         anchor_model_name=anchor_name,
         prebuilt_models=prebuilt_models,
+        emit_archived_messages_event=archive_messages,
         extensions=extensions,
     )

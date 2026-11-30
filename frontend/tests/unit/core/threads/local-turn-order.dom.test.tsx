@@ -798,13 +798,25 @@ test("hidden human-input reply never borrows an older visible human as its turn 
 test("keeps the new turn in place when the history page resolves after submit", async () => {
   rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let resolveHistory: ((response: Response) => void) | undefined;
-  rs.stubGlobal(
-    "fetch",
-    () =>
-      new Promise<Response>((resolve) => {
-        resolveHistory = resolve;
-      }),
-  );
+  rs.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (url.includes("/message-archive")) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: [], has_more: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }
+    return new Promise<Response>((resolve) => {
+      resolveHistory = resolve;
+    });
+  });
   streamMockState.messages = checkpointMessages();
   const { useThreadStream } = await import("@/core/threads/hooks");
   const queryClient = new QueryClient({

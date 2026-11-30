@@ -808,6 +808,40 @@ export function getThreadHistoryNextPageParam(
 export const threadHistoryQueryKey = (threadId: string) =>
   ["thread-messages", threadId] as const;
 
+export const threadMessageArchiveQueryKey = (threadId: string) =>
+  ["thread-message-archive", threadId] as const;
+
+export function buildThreadMessageArchiveUrl(
+  baseUrl: string,
+  threadId: string,
+) {
+  const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
+  const path = `/api/threads/${encodeURIComponent(threadId)}/message-archive`;
+  return normalizedBaseUrl ? `${normalizedBaseUrl}${path}` : path;
+}
+
+export function combineArchivedAndJournalMessages(
+  archivedMessages: readonly Message[],
+  journalMessages: readonly Message[],
+): Message[] {
+  if (archivedMessages.length === 0) {
+    return journalMessages as Message[];
+  }
+  const journalIdentities = new Set(
+    journalMessages.map(messageIdentity).filter(isNonEmptyString),
+  );
+  const missingArchived = dedupeMessagesByIdentity(
+    archivedMessages.filter((message) => {
+      const identity = messageIdentity(message);
+      return !identity || !journalIdentities.has(identity);
+    }),
+  );
+  if (missingArchived.length === 0) {
+    return journalMessages as Message[];
+  }
+  return [...missingArchived, ...journalMessages];
+}
+
 export function buildThreadMessagesPageUrl(
   baseUrl: string,
   threadId: string,
@@ -2014,6 +2048,9 @@ export function invalidateStoppedThreadCaches(
     queryKey: threadHistoryQueryKey(threadId),
   });
   void queryClient.invalidateQueries({
+    queryKey: threadMessageArchiveQueryKey(threadId),
+  });
+  void queryClient.invalidateQueries({
     queryKey: ["thread", "metadata", threadId, isMock],
   });
   void queryClient.invalidateQueries({
@@ -2566,6 +2603,35 @@ export function useThreadStream({
         return;
       }
 
+      if (
+        eventType === "messages_archived" &&
+        "messages" in (event as object) &&
+        Array.isArray((event as { messages: unknown }).messages)
+      ) {
+        const archivedMessages = (event as { messages: Message[] }).messages;
+        if (archivedMessages.length > 0) {
+          const currentThreadId = threadIdRef.current;
+          if (currentThreadId) {
+            queryClient.setQueryData<Message[]>(
+              threadMessageArchiveQueryKey(currentThreadId),
+              (previous = EMPTY_MESSAGES) =>
+                dedupeMessagesByIdentity([...previous, ...archivedMessages]),
+            );
+          }
+          transientHistoryOrderRef.current = mergeTransientHistoryBridgeOrder(
+            transientHistoryOrderRef.current,
+            archivedMessages,
+          );
+          transientHistoryBridgeRef.current = mergeTransientHistoryBridge(
+            transientHistoryBridgeRef.current,
+            archivedMessages,
+          );
+          transientHistoryThreadIdRef.current = currentThreadId;
+        }
+        messagesRef.current = [];
+        return;
+      }
+
       const taskUpdate = taskEventToSubtaskUpdate(event);
       if (taskUpdate) {
         updateSubtask(taskUpdate);
@@ -2642,6 +2708,9 @@ export function useThreadStream({
         });
         void queryClient.invalidateQueries({
           queryKey: threadHistoryQueryKey(threadIdRef.current),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: threadMessageArchiveQueryKey(threadIdRef.current),
         });
         void queryClient.invalidateQueries({
           queryKey: threadTokenUsageQueryKey(threadIdRef.current),
@@ -4168,12 +4237,55 @@ export function useThreadHistory(
     });
   }, [messageRows, threadId]);
 
-  const messages = useMemo(() => {
+  const archiveQuery = useQuery<Message[]>({
+    ...THREAD_HISTORY_QUERY_POLICY,
+    queryKey: threadMessageArchiveQueryKey(threadId),
+    enabled: enabled && Boolean(threadId),
+    retry: false,
+    queryFn: async ({ signal }) => {
+      try {
+        const response = await fetch(
+          buildThreadMessageArchiveUrl(getBackendBaseURL(), threadId),
+          {
+            method: "GET",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            credentials: "include",
+            signal,
+          },
+        );
+        if (!response.ok) {
+          return EMPTY_MESSAGES;
+        }
+        const payload = (await response.json()) as { data?: unknown };
+        return Array.isArray(payload?.data)
+          ? (payload.data as Message[])
+          : EMPTY_MESSAGES;
+      } catch (error) {
+        if (signal?.aborted) {
+          throw error;
+        }
+        return EMPTY_MESSAGES;
+      }
+    },
+  });
+
+  const journalMessages = useMemo(() => {
     return buildVisibleHistoryMessages(
       messageRows,
       pendingSupersededRunIds ?? new Set<string>(),
     );
   }, [messageRows, pendingSupersededRunIds]);
+
+  const archivedMessages = archiveQuery.data ?? EMPTY_MESSAGES;
+  const hasMore = Boolean(historyQuery.hasNextPage);
+  const messages = useMemo(() => {
+    if (historyQuery.isPending || hasMore) {
+      return journalMessages;
+    }
+    return combineArchivedAndJournalMessages(archivedMessages, journalMessages);
+  }, [archivedMessages, hasMore, historyQuery.isPending, journalMessages]);
 
   useEffect(() => {
     if (historyQuery.error) {
@@ -4185,7 +4297,7 @@ export function useThreadHistory(
   return {
     messages,
     loading: historyQuery.isLoading || historyQuery.isFetchingNextPage,
-    hasMore: Boolean(historyQuery.hasNextPage),
+    hasMore,
     loadMore: historyQuery.fetchNextPage,
   };
 }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import shutil
 import uuid
@@ -103,7 +104,7 @@ from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, admit_origin
 from deerflow.runtime.runs.manager import ConflictError, RunRecord
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
-from deerflow.runtime.serialization import serialize_lc_object
+from deerflow.runtime.serialization import serialize_lc_object, strip_data_url_image_blocks
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.uploads.companions import register_companion, resolve_companion
 from deerflow.utils.file_io import await_drained, run_file_io
@@ -2445,3 +2446,39 @@ async def get_thread_history(
         raise HTTPException(status_code=500, detail="Failed to get thread history")
 
     return entries
+
+
+def _read_message_archive_sync(thread_id: str, *, user_id: str) -> list[dict[str, Any]]:
+    try:
+        archive_path = get_paths().thread_dir(thread_id, user_id=user_id) / "message_archive.jsonl"
+    except ValueError:
+        return []
+    if not archive_path.exists():
+        return []
+    messages: list[dict[str, Any]] = []
+    try:
+        with archive_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Skipping corrupt line in message archive for thread %s", sanitize_log_param(thread_id))
+                    continue
+                if isinstance(item, dict):
+                    messages.append(item)
+    except OSError:
+        logger.exception("Failed to read message archive for thread %s", sanitize_log_param(thread_id))
+        return []
+    return strip_data_url_image_blocks(messages)
+
+
+@router.get("/{thread_id}/message-archive")
+@require_permission("threads", "read", owner_check=True)
+async def get_message_archive(thread_id: ThreadId, request: Request) -> dict[str, Any]:
+    """Return messages archived by summarization. Empty list if thread has never been summarized."""
+    user_id = get_effective_user_id()
+    messages = await run_file_io(_read_message_archive_sync, thread_id, user_id=user_id)
+    return {"data": messages, "has_more": False}
