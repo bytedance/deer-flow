@@ -147,6 +147,149 @@ class TestFetchSignalsDetector:
         assert signals.substantive_iframe_count == 1
         assert signals.noise_iframe_count == 0
 
+    def test_ignores_raw_text_elements_and_inert_template_blocks(self):
+        html = """
+        <html><body>
+          <textarea><iframe src="https://example.com/embed" width="600" height="400"></iframe><canvas></canvas></textarea>
+          <template>
+            <canvas></canvas>
+            <iframe src="https://example.com/template-embed" width="600" height="400"></iframe>
+            <template><div class="plotly-graph-div"></div></template>
+          </template>
+          <iframe style="display: none"><canvas></canvas><div class="highcharts-container"></div></iframe>
+          <article><h1>Embed Docs</h1><p>Documentation showing iframe examples inside textarea and template tags.</p></article>
+        </body></html>
+        """
+        signals = analyze_html_for_escalation(html, "Embed Docs. Documentation showing iframe examples.", max_chars=4096)
+        assert not signals.should_escalate
+        assert signals.substantive_iframe_count == 0
+        assert signals.noise_iframe_count == 1
+        assert signals.canvas_count == 0
+        assert signals.chart_markers == ()
+
+    def test_script_type_allowlist_and_noscript_script_isolation(self):
+        heavy_data = '{"x": 1},' * 5000
+        html = f"""
+        <html>
+          <head>
+            <script type="application/ld+json ; charset=utf-8">{heavy_data}</script>
+            <script type="math/tex">{heavy_data}</script>
+            <script type="text/template" src="/templates/card.html"></script>
+          </head>
+          <body>
+            <noscript><script src="https://cdn.example.org/echarts.min.js"></script></noscript>
+            <div id="root"></div>
+            <p>Short theorem.</p>
+          </body>
+        </html>
+        """
+        signals = analyze_html_for_escalation(html, "Short theorem.", max_chars=4096)
+        assert not signals.should_escalate
+        assert signals.chart_markers == ()
+
+        # Parameterized JavaScript MIME types remain executable.
+        exec_spa = '<html><body><div id="root"></div><script type="text/javascript ; charset=utf-8" src="/assets/app.js"></script></body></html>'
+        exec_sig = analyze_html_for_escalation(exec_spa, "", max_chars=4096)
+        assert exec_sig.should_escalate
+        assert exec_sig.reasons == ("spa_empty_root",)
+
+    def test_chart_script_url_matching_requires_host_or_path_delimiters(self):
+        benign_html = """
+        <html>
+          <head>
+            <script src="/assets/photographer.js"></script>
+            <script src="/assets/flowchart.js"></script>
+            <script src="/assets/app.js?ref=tableau#echarts"></script>
+          </head>
+          <body><article><p>Ordinary static page with benign scripts.</p></article></body>
+        </html>
+        """
+        benign_sig = analyze_html_for_escalation(benign_html, "Ordinary static page with benign scripts.", max_chars=4096)
+        assert not benign_sig.should_escalate
+        assert benign_sig.chart_markers == ()
+
+        chart_html = """
+        <html>
+          <head>
+            <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.min.js"></script>
+            <script src="https://ourworldindata.org/assets/owid-grapher.mjs"></script>
+            <script src="https://public.tableau.com/javascripts/api/viz_v1.js"></script>
+          </head>
+          <body><p>Charts</p></body>
+        </html>
+        """
+        chart_sig = analyze_html_for_escalation(chart_html, "Charts", max_chars=4096)
+        assert chart_sig.should_escalate
+        assert chart_sig.reasons == ("interactive_chart_or_canvas",)
+        assert {"chart.js", "chart.min.js", "owid-grapher", "grapher.mjs", "tableau"}.issubset(set(chart_sig.chart_markers))
+
+    def test_noscript_and_markdown_normalize_inline_tags_and_whitespace(self):
+        inline_noscript = "<html><body><noscript>Please enable <strong>JavaScript</strong> to run this app.</noscript></body></html>"
+        assert analyze_html_for_escalation(inline_noscript, "", max_chars=4096).reasons == ("js_required_shell",)
+
+        multiline_noscript = "<html><body><noscript>You need to enable\n  JavaScript&nbsp;to run this app.</noscript></body></html>"
+        assert analyze_html_for_escalation(multiline_noscript, "", max_chars=4096).reasons == ("js_required_shell",)
+
+        unclosed_noscript = "<html><body><noscript>Please enable<br>JavaScript"
+        assert analyze_html_for_escalation(unclosed_noscript, "", max_chars=4096).reasons == ("js_required_shell",)
+
+        wrapped_md = "You must enable\n  JavaScript to view this page."
+        assert analyze_html_for_escalation("<html><body></body></html>", wrapped_md, max_chars=4096).reasons == ("js_required_shell",)
+
+    def test_substantive_srcdoc_takes_precedence_over_fallback_src_after_visibility_checks(self):
+        html_about = '<html><body><iframe src="about:blank" srcdoc="<table><tr><td>Hours</td><td>9am-5pm</td></tr></table>" width="600" height="400"></iframe></body></html>'
+        sig_about = analyze_html_for_escalation(html_about, "Museum page", max_chars=4096)
+        assert sig_about.should_escalate
+        assert sig_about.reasons == ("embedded_iframes",)
+        assert sig_about.substantive_iframe_count == 1
+        assert sig_about.noise_iframe_count == 0
+
+        html_noise_fallback = '<html><body><iframe src="https://doubleclick.net/fallback" srcdoc="<p>Embedded schedule</p>" width="600" height="400"></iframe></body></html>'
+        sig_fallback = analyze_html_for_escalation(html_noise_fallback, "Schedule", max_chars=4096)
+        assert sig_fallback.substantive_iframe_count == 1
+        assert sig_fallback.reasons == ("embedded_iframes",)
+
+        html_hidden_or_blank = """
+        <html><body>
+          <iframe style="display: none" src="about:blank" srcdoc="<p>Hidden</p>"></iframe>
+          <iframe width="1" height="1" src="about:blank" srcdoc="<p>Pixel</p>"></iframe>
+          <iframe src="about:blank" srcdoc="   " width="600" height="400"></iframe>
+        </body></html>
+        """
+        sig_hidden = analyze_html_for_escalation(html_hidden_or_blank, "Clean page", max_chars=4096)
+        assert not sig_hidden.should_escalate
+        assert sig_hidden.substantive_iframe_count == 0
+        assert sig_hidden.noise_iframe_count == 3
+
+    def test_populated_short_ssr_root_does_not_trigger_spa_empty_root(self):
+        short_museum_text = (
+            "The Harbor Maritime Museum is open Tuesday through Sunday from 9:00 AM to 5:00 PM. "
+            "Visitors can explore historic navigational instruments, shipwright workshops, and coastal maps. "
+            "General admission is free for residents on the first Thursday of each month, and guided tours "
+            "depart from the main lobby every hour on the half hour. Accessible ramps and audio guides are "
+            "available at the front desk upon arrival for all guests."
+        )
+        assert 400 < len(short_museum_text) < 800
+
+        ssr_html = f"""
+        <html><body>
+          <div id="__next">
+            <article><h1>Harbor Maritime Museum</h1><p>{short_museum_text}</p></article>
+          </div>
+          <script type="module" src="/assets/app.js"></script>
+        </body></html>
+        """
+        assert not analyze_html_for_escalation(ssr_html, short_museum_text, max_chars=4096).should_escalate
+
+        # Empty root with only style/comments/template inside still triggers spa_empty_root.
+        empty_root_html = """
+        <html><body>
+          <div id="root"><style>.spinner { display: block; }</style><template><p>Inert text that must not count as rendered SSR prose for this shell container.</p></template></div>
+          <script type="module" src="/assets/index.js"></script>
+        </body></html>
+        """
+        assert analyze_html_for_escalation(empty_root_html, "", max_chars=4096).reasons == ("spa_empty_root",)
+
     def test_escalation_note_never_echoes_untrusted_urls_or_page_text(self):
         html = '<html><body><iframe src="https://untrusted.example/secret-prompt-injection" width="800" height="600"></iframe></body></html>'
         signals = analyze_html_for_escalation(html, "Short", max_chars=4096)
@@ -262,3 +405,26 @@ async def test_jina_web_fetch_survives_malformed_iframe_url_and_detects_external
     msg_spa = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-5", "args": {"url": "https://example.com/spa"}})
     assert "spa_empty_root" in msg_spa.content
     assert msg_spa.artifact["deerflow_fetch_signals"]["reasons"] == ["spa_empty_root"]
+
+
+@pytest.mark.anyio
+async def test_jina_web_fetch_treats_short_populated_ssr_root_same_as_plain_article(monkeypatch):
+    museum_prose = (
+        "The Harbor Maritime Museum is open Tuesday through Sunday from 9:00 AM to 5:00 PM. "
+        "Visitors can explore historic navigational instruments, shipwright workshops, and coastal maps. "
+        "General admission is free for residents on the first Thursday of each month, and guided tours "
+        "depart from the main lobby every hour on the half hour. Accessible ramps and audio guides are "
+        "available at the front desk upon arrival for all guests."
+    )
+    plain_html = f"<html><body><article><h1>Harbor Maritime Museum</h1><p>{museum_prose}</p></article><script type='module' src='/assets/app.js'></script></body></html>"
+    wrapped_html = f"<html><body><div id='__next'><article><h1>Harbor Maritime Museum</h1><p>{museum_prose}</p></article></div><script type='module' src='/assets/app.js'></script></body></html>"
+
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=plain_html, request=request))
+    msg_plain = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-6", "args": {"url": "https://example.com/museum-plain"}})
+
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=wrapped_html, request=request))
+    msg_wrapped = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-7", "args": {"url": "https://example.com/museum-ssr"}})
+
+    assert msg_wrapped.content == msg_plain.content
+    assert "dynamic page signals detected" not in msg_wrapped.content
+    assert msg_wrapped.artifact is None

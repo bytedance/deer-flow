@@ -3,13 +3,7 @@ import logging
 
 from langchain.tools import tool
 
-from deerflow.community.fetch_signals import (
-    DEFAULT_MAX_CHARS as DEFAULT_MAX_CHARS,
-)
-from deerflow.community.fetch_signals import (
-    coerce_max_chars,
-    truncate_markdown,
-)
+from deerflow.community.fetch_signals import coerce_max_chars, truncate_markdown
 from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config

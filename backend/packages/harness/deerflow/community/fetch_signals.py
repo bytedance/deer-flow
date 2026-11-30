@@ -78,7 +78,55 @@ _JS_REQUIRED_PHRASES = (
 )
 
 _SPA_ROOT_IDS = frozenset({"root", "app", "__next", "__nuxt", "svelte"})
-_DATA_SCRIPT_TYPES = frozenset({"application/ld+json", "application/json", "importmap", "speculationrules"})
+# HTML Living Standard executable <script> type allowlist (empty/omitted,
+# "module", and standard JavaScript MIME type essences). Any other type such as
+# application/ld+json, importmap, math/tex, or text/template is an inert data
+# block and must not inflate executable script counters.
+_EXECUTABLE_SCRIPT_TYPES = frozenset(
+    {
+        "",
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
+_VOID_ELEMENTS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_RAW_TEXT_ELEMENTS = frozenset({"script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"})
+_NOSCRIPT_BREAK_ELEMENTS = frozenset({"br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"})
+_CHART_SCRIPT_URL_TOKEN_RES = tuple((token, re.compile(rf"(?:^|[/._@-]){re.escape(token)}(?:$|[/._@-])")) for token in _CHART_SCRIPT_URL_TOKENS)
+_MAX_NOSCRIPT_CHARS = 4096
+_SPA_EMPTY_ROOT_MAX_TEXT_CHARS = 80
 _PX_RE = re.compile(r"^\s*(\d+)(?:px)?\s*$", re.IGNORECASE)
 
 
@@ -161,6 +209,18 @@ def _is_noise_host(host: str) -> bool:
     return bool(host) and any(_host_matches_suffix(host, suffix) for suffix in _NOISE_IFRAME_HOST_SUFFIXES)
 
 
+def _match_chart_script_tokens(src: str) -> list[str]:
+    """Match chart library tokens on host/path delimiter boundaries, ignoring query/fragment."""
+    try:
+        parsed = urlsplit(src)
+    except ValueError:
+        return []
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    target = f"{host}/{path}" if host else path
+    return [token for token, pattern in _CHART_SCRIPT_URL_TOKEN_RES if pattern.search(target)]
+
+
 def _parse_px(raw: str | None) -> int | None:
     if not raw:
         return None
@@ -171,41 +231,94 @@ def _parse_px(raw: str | None) -> int | None:
 class _HTMLSignalParser(HTMLParser):
     """Single-pass linear HTML inspector for scripts, iframes, canvases, and SPA shells."""
 
+    # Match _DestinationRewriter in readability.py so fallback markup inside
+    # <textarea>, <iframe>, <title>, etc. is treated as raw text rather than
+    # live elements while still invoking handle_starttag for the outer tag.
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext")
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._in_executable_script = False
-        self._in_noscript = False
+        self._in_raw_tag: str | None = None
+        self._template_depth = 0
+        self._noscript_depth = 0
+        self._noscript_chunks: list[str] = []
+        self._noscript_len = 0
+        self._spa_root_stack: list[str] = []
+        self._active_spa_root_idx: int | None = None
         self.script_bytes = 0
         self.external_script_count = 0
         self.canvas_count = 0
         self.substantive_iframe_count = 0
         self.noise_iframe_count = 0
-        self.spa_roots: set[str] = set()
+        self.spa_root_text_chars: list[int] = []
         self.chart_markers: set[str] = set()
         self.noscript_js_warning = False
 
+    @property
+    def has_empty_spa_root(self) -> bool:
+        """True when an SPA root container was seen and holds little or no rendered text."""
+        return bool(self.spa_root_text_chars) and max(self.spa_root_text_chars) < _SPA_EMPTY_ROOT_MAX_TEXT_CHARS
+
+    def close(self) -> None:
+        super().close()
+        self._flush_noscript()
+
+    def _append_noscript(self, text: str) -> None:
+        if self.noscript_js_warning or self._noscript_len >= _MAX_NOSCRIPT_CHARS:
+            return
+        remaining = _MAX_NOSCRIPT_CHARS - self._noscript_len
+        chunk = text[:remaining]
+        self._noscript_chunks.append(chunk)
+        self._noscript_len += len(chunk)
+
+    def _flush_noscript(self) -> None:
+        if not self.noscript_js_warning and self._noscript_chunks:
+            normalized = " ".join("".join(self._noscript_chunks).split()).lower()
+            if any(phrase in normalized for phrase in _JS_REQUIRED_PHRASES):
+                self.noscript_js_warning = True
+        self._noscript_chunks.clear()
+        self._noscript_len = 0
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag_l == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth > 0:
+            return
 
         if tag_l == "noscript":
-            self._in_noscript = True
+            if self._noscript_depth == 0:
+                self._noscript_chunks.clear()
+                self._noscript_len = 0
+            self._noscript_depth += 1
             return
+
+        if self._noscript_depth > 0:
+            if tag_l in _RAW_TEXT_ELEMENTS:
+                self._in_raw_tag = tag_l
+            elif tag_l in _NOSCRIPT_BREAK_ELEMENTS:
+                self._append_noscript(" ")
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag_l in _RAW_TEXT_ELEMENTS:
+            self._in_raw_tag = tag_l
+
+        if self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
+            self._spa_root_stack.append(tag_l)
 
         if tag_l == "script":
-            script_type = attr_map.get("type", "").strip().lower().split(";", 1)[0]
-            self._in_executable_script = script_type not in _DATA_SCRIPT_TYPES
+            script_type = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+            self._in_executable_script = script_type in _EXECUTABLE_SCRIPT_TYPES
             src = attr_map.get("src", "").strip()
             if src and self._in_executable_script:
-                src_lower = src.lower()
                 if not _is_noise_host(_safe_hostname(src)):
                     self.external_script_count += 1
-                for token in _CHART_SCRIPT_URL_TOKENS:
-                    if token in src_lower:
-                        self.chart_markers.add(token)
-            return
-
-        if self._in_noscript:
+                self.chart_markers.update(_match_chart_script_tokens(src))
             return
 
         if tag_l == "canvas":
@@ -216,9 +329,14 @@ class _HTMLSignalParser(HTMLParser):
             self._classify_iframe(attr_map)
             return
 
+        if tag_l in _RAW_TEXT_ELEMENTS:
+            return
+
         elem_id = attr_map.get("id", "").strip().lower()
-        if elem_id in _SPA_ROOT_IDS:
-            self.spa_roots.add(elem_id)
+        if elem_id in _SPA_ROOT_IDS and not self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
+            self._active_spa_root_idx = len(self.spa_root_text_chars)
+            self.spa_root_text_chars.append(0)
+            self._spa_root_stack.append(tag_l)
 
         for key, value in attr_map.items():
             if key in {"id", "class"} or key.startswith("data-"):
@@ -229,18 +347,56 @@ class _HTMLSignalParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag_l = tag.lower()
+
+        if tag_l == "template":
+            if self._template_depth > 0:
+                self._template_depth -= 1
+            return
+        if self._template_depth > 0:
+            return
+
+        if self._in_raw_tag == tag_l:
+            self._in_raw_tag = None
+
+        if tag_l == "noscript":
+            if self._noscript_depth > 0:
+                self._noscript_depth -= 1
+                if self._noscript_depth == 0:
+                    self._flush_noscript()
+            return
+        if self._noscript_depth > 0:
+            if tag_l in _NOSCRIPT_BREAK_ELEMENTS:
+                self._append_noscript(" ")
+            return
+
         if tag_l == "script":
             self._in_executable_script = False
-        elif tag_l == "noscript":
-            self._in_noscript = False
+
+        if self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
+            if tag_l in self._spa_root_stack:
+                idx = len(self._spa_root_stack) - 1 - self._spa_root_stack[::-1].index(tag_l)
+                del self._spa_root_stack[idx:]
+                if not self._spa_root_stack:
+                    self._active_spa_root_idx = None
+            elif tag_l in {"body", "html"} and self._spa_root_stack[0] not in {"body", "html"}:
+                self._spa_root_stack.clear()
+                self._active_spa_root_idx = None
 
     def handle_data(self, data: str) -> None:
+        if self._template_depth > 0:
+            return
         if self._in_executable_script:
             self.script_bytes += len(data)
-        elif self._in_noscript and not self.noscript_js_warning:
-            low = data.lower()
-            if any(phrase in low for phrase in _JS_REQUIRED_PHRASES):
-                self.noscript_js_warning = True
+            return
+        if self._in_raw_tag is not None:
+            return
+        if self._noscript_depth > 0:
+            self._append_noscript(data)
+            return
+        if self._active_spa_root_idx is not None:
+            collapsed = " ".join(data.split())
+            if collapsed:
+                self.spa_root_text_chars[self._active_spa_root_idx] += len(collapsed)
 
     def _classify_iframe(self, attr_map: dict[str, str]) -> None:
         if "hidden" in attr_map or attr_map.get("aria-hidden", "").strip().lower() == "true":
@@ -258,9 +414,15 @@ class _HTMLSignalParser(HTMLParser):
             self.noise_iframe_count += 1
             return
 
-        src = attr_map.get("src", "").strip()
+        # Per HTML Standard, nonblank srcdoc overrides fallback src attributes
+        # such as src="about:blank", so evaluate inline srcdoc before src URL filters.
         srcdoc = attr_map.get("srcdoc", "").strip()
-        if not src and not srcdoc:
+        if srcdoc:
+            self.substantive_iframe_count += 1
+            return
+
+        src = attr_map.get("src", "").strip()
+        if not src:
             self.noise_iframe_count += 1
             return
         if src.lower().startswith(("about:", "javascript:")):
@@ -289,15 +451,14 @@ def analyze_html_for_escalation(
     total_chars = len(extracted_markdown)
     retained_chars = min(total_chars, max_chars)
     truncated = total_chars > max_chars
-    low_markdown = extracted_markdown.lower()
 
     reasons: list[str] = []
 
     # Require short extracted text for JS-shell prose phrases so long static
     # tutorials discussing JavaScript do not false-positive.
-    if total_chars < 1200 and (parser.noscript_js_warning or any(phrase in low_markdown for phrase in _JS_REQUIRED_PHRASES)):
+    if total_chars < 1200 and (parser.noscript_js_warning or any(phrase in " ".join(extracted_markdown.split()).lower() for phrase in _JS_REQUIRED_PHRASES)):
         reasons.append("js_required_shell")
-    elif parser.spa_roots and total_chars < 800 and (parser.script_bytes > 15_000 or parser.external_script_count > 0):
+    elif parser.has_empty_spa_root and total_chars < 800 and (parser.script_bytes > 15_000 or parser.external_script_count > 0):
         reasons.append("spa_empty_root")
     elif total_chars < 250 and parser.script_bytes > 30_000:
         reasons.append("low_text_heavy_script")
