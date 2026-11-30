@@ -50,6 +50,22 @@ changing its configuration. Other memory backends do not consume these
 DeerMem-specific fields. Existing external memory templates remain the mechanism
 for complete template replacement; this feature adds no editing endpoint or UI.
 
+## DeepSeek cache accounting
+
+Models configured with `langchain_deepseek:ChatDeepSeek` or
+`deerflow.models.patched_deepseek:PatchedChatDeepSeek` retain DeepSeek's native
+`usage.prompt_cache_hit_tokens` as `input_token_details.cache_read` when the
+standard `prompt_tokens_details.cached_tokens` field is absent or null. An
+explicit standard count, including zero, takes precedence. Invalid native
+counts are ignored; they do not fail an otherwise successful response.
+
+This applies to synchronous, asynchronous and streaming calls. The existing
+lead-agent journal and subagent usage handoff retain that count for per-model
+cache-aware cost estimates. Cached tokens are a subset of input tokens, so
+normalization never adds them or `prompt_cache_miss_tokens` to the input total.
+Responses that already supply the standard field are unchanged. These are
+provider-reported usage estimates, not a measurement of money saved by DeerFlow.
+
 ## Model request admission
 
 For request-per-minute limits, opt into pacing on each relevant `models[]`
@@ -81,6 +97,15 @@ lead agents, subagents and auxiliary models using the standard LangChain
 BaseChatModel invoke/stream hooks. Restart the Gateway after changing,
 disabling or regrouping active policies; conflicting settings fail model
 construction instead of resetting a live budget.
+
+When Agent middleware receives HTTP 429 with a valid `Retry-After` (seconds or
+HTTP date) or `retry-after-ms` of up to 24 hours, new requests in that admission
+group also wait for the provider's cooldown, even if the failed call has no
+retries left. A shorter subsequent hint cannot shorten the pause. Already
+dispatched calls and independent groups are unaffected. Queue bounds, FIFO,
+cancellation and `max_wait_seconds` still apply, so a waiting call can time out
+before the cooldown ends. Missing or invalid hints and other statuses do not
+pause peers. Calls outside Agent middleware do not publish cooldown feedback.
 
 When enabled, exposed SDK `max_retries` settings are set to zero: SDK retries
 would bypass the admission hook. Claude and Codex also set their provider-internal
@@ -247,6 +272,16 @@ models:
     temperature: 1.0  # MiniMax requires temperature in (0.0, 1.0]
     supports_vision: true
 
+  - name: minimax-m3.1-flash
+    display_name: MiniMax M3.1 Flash
+    use: langchain_openai:ChatOpenAI
+    model: MiniMax-M3.1-Flash
+    api_key: $MINIMAX_API_KEY
+    base_url: https://api.minimax.io/v1
+    max_tokens: 4096
+    temperature: 1.0  # MiniMax requires temperature in (0.0, 1.0]
+    supports_vision: true  # Thinking is always on (like M2.7); thinking.type=disabled is rejected
+
   - name: minimax-m2.7
     display_name: MiniMax M2.7
     use: langchain_openai:ChatOpenAI
@@ -272,6 +307,14 @@ models:
     model: google/gemini-2.5-flash-preview
     api_key: $OPENAI_API_KEY
     base_url: https://openrouter.ai/api/v1
+
+  - name: nvidia-nemotron-3.5-super-vl
+    display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+    use: langchain_openai:ChatOpenAI
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    api_key: $NVIDIA_API_KEY
+    base_url: https://integrate.api.nvidia.com/v1
+    supports_vision: true
 ```
 
 If your OpenRouter key lives in a different environment variable name, point `api_key` at that variable explicitly (for example `api_key: $OPENROUTER_API_KEY`).
@@ -329,6 +372,7 @@ are:
 | `qwen-cn` | Alibaba Cloud Bailian / Qwen, China | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Chat Completions / Bearer |
 | `doubao` | Volcengine Beijing, ordinary API | `https://ark.cn-beijing.volces.com/api/v3` | Chat Completions / Bearer |
 | `doubao-coding` | Volcengine Coding Plan, separate key/plan | `https://ark.cn-beijing.volces.com/api/coding/v3` | Chat Completions / Bearer |
+| `byteplus-agent-plan` | BytePlus Agent Plan (Personal & Enterprise), separate key/plan | `https://ark.ap-southeast.bytepluses.com/api/plan/v3` | Chat Completions / Bearer |
 | `moonshot-cn` | Moonshot / Kimi, China API | `https://api.moonshot.cn/v1` | Chat Completions / Bearer |
 | `zhipu-cn` | Zhipu, China ordinary API | `https://open.bigmodel.cn/api/paas/v4` | Chat Completions / Bearer |
 | `zai` | Z.AI, international ordinary API | `https://api.z.ai/api/paas/v4` | Chat Completions / Bearer |
@@ -933,6 +977,16 @@ agent_storage:
 - `agent_storage` is restart-required (the backend is captured at Gateway lifespan startup).
 - In a multi-worker Postgres deployment (`GATEWAY_WORKERS > 1`), leaving `agent_storage.backend: file` logs a startup warning — agents written to one node's local disk are invisible to the others, which is exactly the divergence the `db` backend fixes.
 
+Managed subagents also follow this backend selection. With `file`, their directory
+must support hard links: creation atomically publishes a fully written temporary
+file without replacing an existing name. Workers sharing that directory therefore
+return one HTTP 201 and one HTTP 409 for concurrent same-name creates. Other
+filesystem errors propagate rather than falling back to an overwrite.
+Gateway startup probes hard-link creation once per worker in that directory,
+off the event loop, and logs a warning if the probe fails. Startup continues;
+use a volume with working hard links or migrate to `backend: db` before creating
+managed subagents on an incompatible volume. Probe files are removed afterward.
+
 Migrating an existing install from `file` to `db`:
 
 Run from the repository root using the backend's `uv` environment. The importer
@@ -973,6 +1027,8 @@ tools:
     # api_key: $TAVILY_API_KEY  # Optional
 ```
 
+Tavily search and fetch initialize their HTTPS clients on a worker thread so TLS trust loading does not block other agent runs. A tool cancelled during initialization closes its client before returning without sending a request.
+
 For Tavily, `include_domains` and `exclude_domains` are deployment-only options
 read from the `web_search` tool entry and passed directly to `TavilyClient.search`.
 For a non-empty `include_domains`, DeerFlow also sends `include_domains_mode: filter`
@@ -983,6 +1039,17 @@ or no excluded domains, respectively. No `include_domains_mode` is sent for an
 empty or omitted `include_domains`. These filters compose with `max_results`
 and the model's optional `time_range`. The model-visible arguments remain `query`
 and `time_range`; the filters do not apply to `web_fetch` or other search providers.
+
+#### Hosted reader URLs
+
+GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse and the
+official Exa API accept absolute HTTP(S) URLs for `web_fetch`. The tool checks
+the URL locally before contacting the reader.
+Malformed URLs, embedded user credentials, local hostnames such as `localhost`,
+known metadata hosts and non-public IP literals return a tool error.
+The reader receives an accepted URL exactly as supplied, including encoded paths
+and repeated query parameters such as `tag[]=api&tag[]=guides`. The reader
+resolves the hostname in its own network.
 
 #### Jina fetch retries
 
@@ -1014,6 +1081,11 @@ uses the same hints, falling back to local backoff when they are absent or inval
 Authentication, payment/credit and other statuses remain terminal even with hints;
 error-body prose never enables retries. Empty successful responses, read/write
 timeouts and arbitrary exceptions are not retried.
+
+When Jina returns a terminal HTTP error, `web_fetch` passes its status code to
+the harness for error classification. On HTTP 401, the tool result points to
+`JINA_API_KEY` and advises the agent to use another available source or report
+the fetch limitation.
 
 `Retry-After` accepts non-negative ASCII integer seconds or an HTTP-date
 (including obsolete HTTP date forms); past dates mean a zero server floor.
@@ -1121,10 +1193,11 @@ Enabled fetches stream and count actual content-decoded bytes (after decompressi
 before text decoding), ignoring `Content-Length`. Exactly the limit is accepted.
 The first chunk exceeding it stops consumption and closes the response, returning
 an explicit size `Error:` without body content, partial success or readability
-extraction. This applies to all statuses, including 502/503/504, and oversize never
-retries. Each retry response has its own counter within the existing shared time
-budget. Streams close on success, errors, cancellation and read failures. Responses
-within the limit retain charset decoding and existing status/retry handling.
+extraction. The tool result retains the received HTTP status. Oversize responses
+are terminal for all statuses, including 502/503/504. Each retry response has its
+own counter within the existing shared time budget. Streams close on success,
+errors, cancellation and read failures. Responses within the limit retain charset
+decoding and existing status/retry handling.
 
 This limits response retention/consumption, not wire-byte bandwidth or allocations
 inside HTTPX's decompressor; it is not a hard process-memory bound. The final
@@ -1303,9 +1376,83 @@ operator handling has not been verified here. Upstream operators are best-effort
 offline mocked tests verify request composition and local filtering, not provider
 retrieval behavior. No paid API calls are needed for the regression suite.
 
+#### DeepSeek Web Search
+
+DeepSeek's `web_search` provider calls the official Chat Completions endpoint
+with the server-side `deepseek_web_search` tool. Set `DEEPSEEK_API_KEY` in the
+Gateway environment and replace the active search provider in `config.yaml`:
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.deepseek.tools:web_search_tool
+    api_key: $DEEPSEEK_API_KEY
+    model: deepseek-flash
+    thinking: false
+    max_results: 5
+    timeout_seconds: 180
+    max_tokens: 8192
+```
+
+Set `thinking: true` to enable DeepSeek's multi-step thinking search. This
+controls the model inside the search tool independently of the main DeerFlow
+model. Boolean strings such as `"false"` are accepted for environment-variable
+configuration. The default model is `deepseek-flash`; use a model that supports
+DeepSeek's server-side web tools. See the official
+[web tools documentation](https://api-docs.deepseek.com/zh-cn/guides/web_tools/).
+
+The tool accepts `query` and `max_results` and returns JSON with `query`,
+`total_results`, `results` (`title`, `url`, `snippet`), `answer`, and `truncated`.
+Source URLs use the shared public-URL policy and are deduplicated. Sources cited
+by the generated answer take priority, with search snippets preserved when
+available. When retained sources have valid citation ranges, each result also
+has a response-local `source_id`, and a top-level `citations` list pairs each
+`excerpt` with its supporting `source_ids`. Resolve those IDs to the returned
+source titles and URLs when citing a claim. For example:
+
+```json
+{"excerpt": "A claim supported by two pages.", "source_ids": [1, 2]}
+```
+
+Each distinct original range is represented once, in answer order, even when
+several sources cite it. Identical text at different ranges remains separate.
+Excerpts stay paired with their sources through tool-result sanitization and
+optional PII redaction. If either boundary falls inside a redacted value, the
+excerpt includes the whole placeholder. Responses without valid retained ranges
+omit `citations` and `source_id`, keeping their usual fields. Long answers or
+distinct long overlapping excerpts still use the normal tool-output budget and
+externalization policy. `max_results` defaults to 5 and is capped at 50.
+A configured value takes precedence over the tool argument. It limits returned
+source links, while DeepSeek controls how many searches it executes and what
+answer it generates.
+
+`timeout_seconds` bounds the request, including server-side search and reasoning.
+`max_tokens` bounds generated output, including thinking. Both accept positive
+numeric values or environment-variable strings. Boolean limits are rejected.
+The API key can also be set directly through the tool's `api_key` field.
+Configured keys take precedence over `DEEPSEEK_API_KEY`.
+
+DeepSeek decides whether to search. A completed response with no usable public
+sources returns `No results found`. Provider failures, malformed payloads,
+timeouts and output-budget exhaustion return structured errors. A partial
+response with usable sources sets `truncated: true` when it reaches its output
+limit. Cancellation waits for HTTP transport cleanup to complete, including when
+the caller is cancelled repeatedly during client teardown. Requests have no
+automatic retries. DeepSeek bills model inference and server-side search/fetch
+calls.
+
+Offline regression tests use HTTPX mock transports. To explicitly run the paid
+API checks for both thinking modes, export `DEEPSEEK_API_KEY` and run from
+`backend/`:
+
+```bash
+DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
+```
+
 **Built-in Tools**:
-- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
-- `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Unbrowse)
+- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
+- `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse)
 - `web_capture` - Capture rendered webpage screenshots as artifacts (Browserless)
 - `image_search` - Search for reference images (DuckDuckGo, InfoQuest, Serper, Brave)
 - `ls` - List directory contents
@@ -1371,6 +1518,14 @@ default it refuses URLs that resolve to private, loopback, link-local,
 shared (`100.64.0.0/10`, used by CGNAT and Tailscale), other non-global, or
 cloud-metadata addresses; set `allow_private_addresses: true` only when you
 intentionally point the tool at an internal target.
+
+Each Browserless tool entry reads its request timeout from `timeout_s`, with
+`timeout` as an alias when `timeout_s` is absent. The default is 30 seconds.
+Zero, negative, and non-finite values fall back to the default with a warning.
+Strings that cannot be parsed as numbers also trigger this fallback. HTTPX can
+time out immediately for non-positive values. It raises an error for NaN and
+applies no deadline for positive infinity. Browserless preserves positive finite
+values in seconds, including very large values.
 
 Both `web_fetch` (Browserless provider) and `web_capture` need a running
 Browserless instance. You can point `base_url` at [Browserless Cloud](https://www.browserless.io/)
@@ -1441,11 +1596,10 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
-**Local Execution** (runs sandbox code directly on the host machine):
+**Local Workspace** (provides workspace file tools):
 ```yaml
 sandbox:
    use: deerflow.sandbox.local:LocalSandboxProvider # Local execution
-   allow_host_bash: false # default; host bash is disabled unless explicitly re-enabled
 ```
 
 **Docker Execution** (runs sandbox code in isolated Docker containers):
@@ -1475,7 +1629,7 @@ is attempted, and the container is recycled instead of being returned to the
 warm pool. Session-level cleanup does not clear that quarantine because a
 timed-out create may commit after cleanup has already returned.
 
-`prewarm` is disabled by default and applies only to asynchronous AIO runs with
+`prewarm` is disabled by default and applies only to asynchronous AIO and veFaaS runs with
 an unconditional outer execution-lease cleanup: the Gateway/embedded run worker
 and native subagent executor. Direct `create_deerflow_agent(...).ainvoke()` and
 `.astream()` calls retain ordinary lazy acquisition even when this setting is on.
@@ -1535,9 +1689,16 @@ This mode runs each sandbox in an isolated Kubernetes Pod on your **host machine
 sandbox:
    use: deerflow.community.aio_sandbox:AioSandboxProvider
    provisioner_url: http://provisioner:8002
+   provisioner_api_key: $PROVISIONER_API_KEY
 ```
 
 When using Docker development (`make docker-start`), DeerFlow starts the `provisioner` service only if this provisioner mode is configured. In local or plain Docker sandbox modes, `provisioner` is skipped.
+
+The provisioner answers `401` to every `/api/*` request without a matching
+`X-API-Key`, and to every request while its `PROVISIONER_API_KEY` is empty. Set
+`PROVISIONER_API_KEY` in the root `.env` (`openssl rand -hex 32`).
+`make docker-start` passes it to the provisioner and the Gateway, and
+`provisioner_api_key` sends it with every provisioner request.
 
 Remote/provisioner backends default to explicit file synchronization because
 DeerFlow cannot infer whether their `/mnt/user-data` mount points reference the
@@ -1548,6 +1709,7 @@ the same thread user-data directories, opt out of that extra transfer:
 sandbox:
   use: deerflow.community.aio_sandbox:AioSandboxProvider
   provisioner_url: http://provisioner:8002
+  provisioner_api_key: $PROVISIONER_API_KEY
   thread_data_mounts: true
 ```
 
@@ -1638,13 +1800,34 @@ sandbox:
    request_timeout: 30                # management request timeout seconds
    ready_timeout: 30                  # create/readiness timeout seconds
    use_server_proxy: false            # proxy execd/file traffic through server
+   secure_access: false               # per-sandbox endpoint token; Kubernetes + gateway mode only
+   resource: {cpu: "2", memory: 4Gi}  # sandbox limits; omitted = SDK default 1 CPU / 2Gi
+   resource_requests: {cpu: "1", memory: 2Gi}  # sandbox requests; omitted = server default
    sandbox_timeout: 14400             # remote lifetime; 0 = explicit cleanup
    bash_command_timeout: 600          # default remote command timeout seconds
    replicas: 3                        # active + warm cap per gateway process
+   overflow_policy: wait              # optional: reject adds a process-local hard cap
    idle_timeout: 600                  # warm seconds before destroy; 0 disables
    environment:
       PYTHONUNBUFFERED: "1"
 ```
+
+`use_server_proxy` and `secure_access` accept YAML booleans. Omitted or `null`
+values default to `false`. Quoted values such as `"false"` cause a provider
+startup error.
+
+`resource` and `resource_requests` map resource names to Kubernetes quantities
+(`cpu`, `memory`, or any name the OpenSandbox runtime accepts). They become the
+sandbox's limits and requests. Without `resource`, the SDK asks for 1 CPU and
+2Gi; without `resource_requests`, the server decides the requests.
+
+Only Kubernetes runtimes apply `resource_requests`; the Docker runtime ignores
+them. On Kubernetes, a request you omit defaults to its limit, and every request
+must fit within its limit. That includes the SDK default limits: setting only
+`resource_requests: {cpu: "2", memory: 4Gi}` sends limits of 1 CPU and 2Gi, and
+the sandbox creation fails. Set `resource` whenever requests exceed those
+defaults. Blank names or quantities and zero, negative or non-finite numbers
+cause a provider startup error.
 
 Install the optional SDK before selecting this provider:
 
@@ -1665,7 +1848,112 @@ horizon. File transfer uses OpenSandbox's native filesystem API; bounded
 `find`/`grep` commands implement the directory and content-search surface.
 Downloads are restricted to `/mnt/user-data` and all file paths reject
 traversal. Multi-process discovery and ownership coordination are not yet
-implemented, so `replicas` is a per-Gateway-process soft cap.
+implemented, so `replicas` is a per-Gateway-process soft cap by default. With
+`overflow_policy: reject`, it becomes a process-local hard cap that also counts
+in-flight creates. If all slots are occupied and no warm sandbox can be evicted,
+acquisition raises `SandboxCapacityExceededError` before calling the SDK. This
+can protect a namespace ResourceQuota only when one Gateway process owns the
+provider and `replicas` does not exceed the quota's pod capacity.
+
+**boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
+
+```yaml
+sandbox:
+   use: deerflow.community.boxd_sandbox:BoxdSandboxProvider
+   boxd_api_key: $BOXD_API_KEY        # falls back to the BOXD_API_KEY env var
+   # org: my-org                      # optional; the key's own org when omitted
+   # region: fra                      # optional; fra or nyc
+   # vcpu: 2                          # optional; 1, 2, 4 or 8 (memory 4G, 8G, 16G or 32G follows)
+   # from_snapshot: my-snapshot       # optional; start machines from a prepared snapshot
+   # auto_suspend_timeout: 300        # optional; idle seconds before a machine goes to standby
+   # ready_timeout: 120               # seconds to wait for a new machine to boot
+   # name_prefix: deer-flow-          # machine names are <prefix><scope>-<random suffix>
+   # labels:                          # extra labels on every machine
+   #    team: research
+   replicas: 3                        # active + warm cap per gateway process
+   idle_timeout: 600                  # warm seconds before the machine is deleted; 0 disables
+   environment:
+      PYTHONUNBUFFERED: "1"
+```
+
+Install the optional SDK before selecting this provider:
+
+```bash
+pip install "deerflow-harness[boxd]"
+```
+
+Each `(user_id, thread_id)` scope gets its own Ubuntu machine, created with
+`isolated: true`, so it joins no private network and holds no boxd
+credentials. The API key stays in the Gateway. Machines carry the labels
+`deer-flow: sandbox` and `deer-flow-scope: <scope id>`, so you can find them in
+the boxd console or with the CLI. The provider creates `/mnt/user-data` and the
+skills root (`skills.container_path`) as real directories on the machine, so
+shell commands and file tools use the same paths.
+
+A new machine for a thread receives the thread's uploads, workspace and outputs
+files and the skills projection before `acquire()` returns, each as one archive
+of at most 5,000 files and 128 MiB; files past that limit are skipped with a
+warning, and a failed transfer deletes the machine and raises. An Agent with a
+skill policy gets its own skills projection, and the machine sees only what was
+uploaded. Work outside `/mnt/user-data` is lost when the idle reaper deletes a
+machine. At the end of a turn, release copies
+`/mnt/user-data/outputs` back to the thread's output directory (bounded by file
+count, bytes and one shared 120-second deadline), then parks the machine in an
+in-process warm pool. A stopped machine's output copy is skipped until a normal
+sandbox call restarts it. The same scope reclaims it after a health check;
+the idle reaper deletes it after
+`idle_timeout`. Shutdown deletes every machine the provider tracks and can be
+retried when a delete fails.
+Machines discovered after a failed create use the same tracked deletion retries.
+
+Commands run through `bash -lc`. Per-call environment variables travel as exec
+options, never inside the command string. The command deadline (the caller's
+timeout, else `bash_command_timeout`) is enforced in the machine, so a command
+that runs over it ends with `Exit Code: 124` and keeps its partial output. A
+stopped machine is started on the next call; a command that hit the stopped
+machine is not repeated and returns an error. Machines in standby or
+hibernation wake on the call. Downloads are restricted to `/mnt/user-data` and
+capped while streaming. Like the other remote providers, `replicas` is a
+per-Gateway-process soft cap.
+
+**BytePlus veFaaS Cloud Sandbox** (runs each thread sandbox in a serverless [BytePlus veFaaS](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) AIO sandbox; see the [veFaaS documentation](https://docs.byteplus.com/en/docs/vefaas/what-is-vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)):
+
+```yaml
+sandbox:
+  use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+  # prewarm: true                      # optional: overlap sandbox creation with the first model turn
+  vefaas:
+    region: ap-southeast-1
+    endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
+    function_id: $BYTEPLUS_VEFAAS_SANDBOX_APP_ID
+    sandbox_base_url: $BYTEPLUS_VEFAAS_SANDBOX_BASE_URL
+    access_key_env: BYTEPLUS_ACCESS_KEY_ID
+    secret_key_env: BYTEPLUS_SECRET_ACCESS_KEY
+    cpu_milli: 1000
+    memory_mb: 2048
+    timeout_minutes: 60
+    # pause_on_idle: true              # optional: pause idle sandboxes and auto-resume
+    # snapshot_on_idle: true           # optional: thread-scoped snapshots with retention pruning
+    # snapshot_retention_days: 7
+    # max_snapshots_per_sandbox: 3
+    # precache_images:
+    #   - cr-ap-southeast-1.cr.bytepluses.com/namespace/all-in-one-sandbox:latest
+    # precache_on_startup: true
+    tos_mount:
+      enabled: false
+      bucket: $BYTEPLUS_TOS_BUCKET
+      prefix: deerflow-user-data
+  replicas: 3
+  idle_timeout: 600
+  # ownership:                         # required when more than one gateway shares a veFaaS app
+  #   type: redis
+```
+
+No extra Python SDK is needed — `VeFaaSSandboxProvider` talks to the veFaaS
+OpenAPI (`Version=2024-06-06`, SigV4) over `httpx` and reuses `agent-sandbox`
+for the AIO data plane. See the
+[veFaaS sandbox provider README](../packages/harness/deerflow/community/vefaas_sandbox/README.md)
+for the complete option reference, snapshot retention guidance, and TOS mount details.
 
 Choose between local execution or Docker-based isolation:
 
@@ -1673,10 +1961,12 @@ Choose between local execution or Docker-based isolation:
 ```yaml
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
-  allow_host_bash: false
 ```
 
-`allow_host_bash` is intentionally `false` by default. DeerFlow's local sandbox is a host-side convenience mode, not a secure shell isolation boundary. If you need `bash`, prefer `AioSandboxProvider`. Only set `allow_host_bash: true` for fully trusted single-user local workflows.
+The local provider serves workspace file operations. To run shell commands, set
+`sandbox.use` to an isolated provider such as `AioSandboxProvider`. Existing
+configurations can still contain the deprecated `allow_host_bash` setting. The
+local provider ignores it and logs migration guidance when it is set to `true`.
 
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 
@@ -1771,11 +2061,34 @@ With `approval: prompt`, a denied public domain becomes a Human Input card with
 **Deny**, **Allow temporarily**, and **Allow for this sandbox** choices. DeerFlow
 does not replay the failed command after approval because it may already have
 performed local side effects; the agent must retry it explicitly. Non-interactive
-runs auto-deny without opening a card or waiting for input. The sidecar rejects
-hostnames that policy does not allow before DNS resolution; allowed hostnames
-that resolve to loopback, private, link-local, multicast, IPv6 ULA/site-local,
-or cloud metadata destinations are rejected and can never be approved. Raw
-TCP/UDP, Git-over-SSH, and other non-HTTP protocols remain unavailable in
+runs auto-deny without opening a card or waiting for input.
+
+The sidecar records denials in a fixed-size tmpfs, so it keeps that history
+bounded: a sandbox can request an unlimited number of unique hosts, and a full
+tmpfs would stop both denial recording and approval handling. Once the limit is
+reached it drops denials that were superseded by another approval card, then
+trims resolved history — ordered by when each decision was applied, so a card
+answered just now is kept — to leave room for pending approvals. A card that is
+currently awaiting a decision is never dropped, so a burst of unanswered cards
+can exceed the limit, but reaching that needs one poll per tool call rather
+than a flood. Persisted request fields are truncated (the method to 16
+characters), so the row limit also bounds the bytes on disk. Recording is best
+effort: if the policy database cannot be read or written, the request is still
+denied with the policy message instead of the connection being closed. A failed
+policy lookup denies without recording, so a transient database error cannot
+create an approval card for a destination that already holds a grant.
+
+The sidecar rejects hostnames that policy does not allow before DNS resolution;
+allowed hostnames that resolve to loopback, private, link-local, multicast,
+IPv6 ULA/site-local, or cloud metadata destinations are rejected and can never
+be approved. This screening also unwraps IPv6 spellings that carry an IPv4
+destination — IPv4-mapped, 6to4, NAT64 (`64:ff9b::/96`), IPv4-translated
+(`::ffff:0:0:0/96`), and the deprecated IPv4-compatible form — and judges the
+embedded IPv4 address, while NAT64 spellings of public IPv4 targets stay
+reachable. The RFC 8215 local-use translation prefix (`64:ff9b:1::/48`) is
+rejected explicitly. Operator-defined NAT64 prefixes outside `64:ff9b::/96`
+are not recognized.
+Raw TCP/UDP, Git-over-SSH, and other non-HTTP protocols remain unavailable in
 restricted modes.
 
 Restricted modes currently require the local Docker backend and Docker Engine
@@ -1901,9 +2214,9 @@ If you rebuild the runtime from scratch instead of extending the published image
 - `file.read_file(...)`
 - `file.write_file(...)`, including base64 writes for binary content
 - streamed `file.download_file(...)`
-- `file.find_files(...)`
+- `file.glob_files(...)`
+- `file.grep_files(...)`
 - `file.list_path(...)`
-- `file.search_in_file(...)`
 
 Custom images must also keep these compatibility constraints:
 
@@ -1973,7 +2286,7 @@ while WSL resolves it to `/mnt/d/data/report.csv`. WSL-native files can instead
 use `/home/alice/...`. Native Windows paths can use forward slashes as above,
 or single-quoted backslashes (`'D:\data'`). Plain, unquoted YAML scalars also keep
 backslashes literal; only double-quoted scalars interpret backslash escapes.
-These are path examples; the [local development prerequisites](../../README.md#option-2-local-development)
+These are path examples; the [local development prerequisites](../../docs/guide/deployment.md#option-2-local-development)
 still apply, including the documented WSL limitations of the startup scripts.
 
 **Gateway in Docker:** both bundled Compose files mount the repository's
@@ -2026,11 +2339,9 @@ This field is a discovery and activation allowlist; a listed skill's `allowed-to
 
 The same semantics apply to `subagents.agents.<name>.skills` and `subagents.custom_agents.<name>.skills`: omitted or `null` exposes all enabled skills, `[]` exposes none, and a list limits discovery and activation. A skill's `allowed-tools` declaration never removes baseline tools; it is compatibility metadata for other agent frameworks.
 
-`LocalSandboxProvider` enforces this filesystem view through its managed virtual
-path mappings only. Explicit per-Agent skill policies therefore fail closed when
-`sandbox.allow_host_bash` is enabled, because host subprocesses can bypass those
-mappings. Keep host bash disabled (the default), or use AIO/provisioner/E2B when
-shell access and filesystem isolation are both required.
+`LocalSandboxProvider` applies this view through the workspace file tools and
+managed virtual path mappings. Use AIO, provisioner or E2B for workflows that
+also require shell commands.
 
 ### Title Generation
 
@@ -2068,6 +2379,7 @@ models:
 - `MIMO_API_KEY` - Xiaomi MiMo API key
 - `NOVITA_API_KEY` - Novita API key (OpenAI-compatible endpoint)
 - `OPPER_API_KEY` - Opper API key (OpenAI-compatible endpoint)
+- `NVIDIA_API_KEY` - NVIDIA API key for hosted or self-hosted NIM endpoints
 - `TAVILY_API_KEY` - Tavily search API key
 - `BRAVE_SEARCH_API_KEY` - Brave Search API key for `web_search` and `image_search`
 - `SERPER_API_KEY` - Serper (Google Search/Images API) key for `web_search` and `image_search`
@@ -2088,6 +2400,8 @@ models:
 - `DEER_FLOW_CREDENTIALS_KEY` - At-rest encryption key(s) for stored credentials; comma-separate to rotate. See [Credentials encryption key](#credentials-encryption-key-deer_flow_credentials_key)
 - `DEER_FLOW_SKILLS_PATH` - Skills directory when `skills.path` is omitted
 - `GATEWAY_ENABLE_DOCS` - Set to `false` to disable Swagger UI (`/docs`), ReDoc (`/redoc`), and OpenAPI schema (`/openapi.json`) endpoints (default: `true`)
+
+Search, fetch and capture providers treat an example value that `.env.example` ships (such as `your-jina-api-key`, matched exactly) as unset, in `config.yaml` and in the environment alike: a keyless provider such as the Jina Reader uses its free tier, and a provider that needs a key reports it missing. Any other value is sent as written, so a self-hosted token you chose keeps working. Browserless reads `BROWSERLESS_TOKEN` only when its `token` field is omitted, so a blank or placeholder `token` is not replaced by the variable. `make doctor` applies the same rules and names the variable or field that still holds a placeholder, including `JINA_API_KEY` and `YDC_API_KEY` for the keyless providers.
 
 ## Backend dotenv selection
 
@@ -2185,7 +2499,7 @@ before exposing an instance to untrusted input.
 
 | Mode | `config.yaml` | Host Docker socket | Isolation |
 |------|---------------|--------------------|-----------|
-| `local` (default) | `deerflow.sandbox.local:LocalSandboxProvider` | Not mounted | Commands run **inside the gateway container** on its filesystem. Not a strong boundary — `allow_host_bash` is `false` by default and should stay off for untrusted workloads. |
+| `local` (default) | `deerflow.sandbox.local:LocalSandboxProvider` | Not mounted | Workspace file operations use the Gateway filesystem and configured mounts. |
 | `aio` (pure DooD) | `deerflow.community.aio_sandbox:AioSandboxProvider` (no `provisioner_url`) | **Mounted** (opt-in overlay) | Sandbox containers are started via the host Docker daemon. |
 | `provisioner` (Kubernetes) | `AioSandboxProvider` + `provisioner_url` | Not mounted | Sandbox pods are created through the provisioner's K8s API over HTTP. Strongest isolation. |
 
@@ -2254,51 +2568,130 @@ Leave `auto_approve_permissions` disabled for untrusted tasks, and enable it
 only when the agent is expected to edit files or run commands for a trusted
 task.
 
+Pi can run as an external coding agent through the community `pi-acp` adapter.
+The adapter launches the separate `pi` executable, so install both packages in
+the Gateway environment before starting DeerFlow. `pi-acp` currently requires
+Node.js 22+ and pi 0.81.0+:
+
+```bash
+npm install --global @earendil-works/pi-coding-agent
+npm install --global pi-acp
+```
+
+Configure pi's model provider and API key separately for the user that runs the
+Gateway. For interactive providers, start `pi` in that same environment, then run
+`/login` in Pi's terminal UI and select your provider. Alternatively, provide the
+provider's documented environment variables. The `pi` executable and its credentials must
+be available inside the Gateway container; installing or authenticating them
+only on the Docker host is not sufficient.
+
+```yaml
+acp_agents:
+  pi:
+    command: pi-acp
+    args: []
+    description: Pi coding agent for repository tasks and code generation
+    auto_approve_permissions: false
+```
+
+Node.js, `pi-acp`, and `pi` must be available on the Gateway process's `PATH`. When
+the Gateway runs in Docker, install them inside the Gateway image or container.
+Pi executes its filesystem and shell tools directly in its working environment.
+`auto_approve_permissions` only controls permission requests sent through ACP;
+leaving it disabled does not sandbox these direct operations. Run untrusted Pi
+tasks in an independently isolated process, container, or VM with only the
+required files, credentials, and network access. Keep
+`auto_approve_permissions` disabled for untrusted tasks. Alternatively,
+set `command: npx` and `args: ["-y", "pi-acp"]` to fetch the adapter on demand;
+this requires `npx` on the Gateway's `PATH` and may require network access at
+startup. Preinstalling the adapter lets deployment tooling control its version
+without fetching it during an invocation.
+
 
 ## HITL Tool Approval
 
-`hitl_approval` pauses high-risk tool calls for human approval before execution.
-It is disabled by default; enabling it without a tool list changes nothing.
+Set `hitl_approval.enabled: true` to gate bound tools immediately before execution.
+The default is disabled for existing installations. When enabled, unknown tools,
+file writes, shell commands, and both personal and deployment MCP tools are
+reviewed. Concrete host read/navigation tools can run directly; an MCP server's
+read-only annotation never grants permission.
 
 ```yaml
 hitl_approval:
   enabled: true
-  tools: [write_file, str_replace, bash]
-  non_interactive: deny  # deny | allow
-  max_actions: 32  # 0 disables the approval-batch count limit
+  default_mode: ask
+  allowed_modes: [ask, auto]
+  review_unknown_tools: true
+  tools: []
+  allow_tools: []
+  deny_tools: []
+  always_ask_tools: []
+  reviewer_model: null
+  reviewer_timeout_seconds: 30
+  reviewer_max_input_bytes: 65536
+  max_payload_bytes: 524288
+  child_approval_timeout_seconds: 300
+  non_interactive: deny
+  max_actions: 32
 ```
 
-- `enabled`: master switch. `false` leaves all behavior unchanged.
-- `tools`: host-owned high-risk list edited by the operator. Unknown names log
-  a warning at assembly (a typo would otherwise silently disable approval).
-- `non_interactive`: behavior for IM channels, GitHub runs, scheduled tasks,
-  and other non-interactive entry points. `deny` rejects the call with an
-  error ToolMessage; `allow` executes it directly. Subagents and runtimes
-  assembled without resume support always reject matching calls regardless of
-  this setting.
-- `max_actions`: maximum matching tool calls in one approval batch. Batches
-  above the limit are rejected without executing any call; `0` disables this
-  count limit. The approval payload size limit still applies.
+| Mode | Behavior |
+| --- | --- |
+| `ask` | Present an approval card for operations requiring review. |
+| `auto` | Independently assess the concrete operation against user intent. Allow low/medium-risk authorized operations; ask for uncertainty or high risk; deny critical violations. |
+| `full` | Skip individual approvals within mandatory deployment and account restrictions. |
 
-Approval is **not** authorization. `read_before_write`, guardrails, and sandbox
-authorization still apply after approval — "approve to try executing", not
-"approve to guarantee execution". Approval requires a resume-capable entry:
-the Web UI and SDK support it. IM channels, GitHub runs, and scheduled tasks
-follow `non_interactive`; subagents and runtimes without resume support always
-fail closed.
+Clients select `context.tool_approval_mode` per run from the operator's `allowed_modes`.
+The default ceiling permits Ask and Auto. Full requires explicitly adding `full`
+to that operator-owned list; the client selection is not persisted server-side
+and cannot extend the ceiling.
+This setting is separate from Flash/Thinking/Pro/Ultra. `deny_tools` blocks in
+every mode. `always_ask_tools` requires a human in every mode and cannot receive
+a chat grant. Uninspectable tool implementations cannot receive chat grants.
+Implementation fingerprints include both execution callables and their callable
+adapters, so changing an asynchronous implementation requires fresh approval. `allow_tools` is an explicit operator exception. `tools` adds
+otherwise routine tools to review; disabling `review_unknown_tools` restores a
+selected-tool policy. These are trusted deployment settings, never model output.
 
-Argument summaries are display-only. Fields other than `path`, `command`, `url`,
-`old_str`, and `new_str` are truncated when they exceed the display budget; the
-summary includes a `chars omitted` marker. Approving executes the original,
-complete arguments, including content hidden by that marker. The payload-size
-limit bounds the approval summary, not the tool arguments.
+Auto uses a separate, tool-free model invocation. `reviewer_model` names an
+existing configured profile; null reuses the effective execution profile. No new
+provider or credentials are required. Review input contains original user intent,
+tool identity/schema, and complete arguments, treating tool material as untrusted
+data. Reviewer callbacks cannot enter the Agent message stream; the host records
+its token usage. Each review adds model latency and usage. Invalid output,
+timeout, provider failure, or oversized input requests human approval. In an
+unattended run these outcomes deny execution. Model review supplements the host's
+rules and sandbox; it is not a security isolation boundary.
 
-Pending approvals do not expire. While the thread remains paused at the current
-checkpoint, its approval stays resumable and blocks new runs on that thread,
-including scheduled runs, until every action is approved or rejected. Operators
-must resolve stale approvals explicitly. Disabling HITL while paused still
-allows the all-reject response as a safe escape hatch; other configuration
-changes fail closed.
+Cards show complete arguments and support approve, reject with a reason, edit
+and approve, or allow the exact operation for this chat. Edits are validated
+against the public tool schema and rerun through mandatory authorization. Injected
+runtime fields cannot be edited. Grants bind owner, thread incarnation, tool
+implementation/schema/connection, arguments, and policy. A changed MCP connection
+requires fresh approval. Revoke grants from the Tool permissions menu. SQL-backed
+deployments persist grants; memory-only deployments keep them for the process.
+
+Root pauses use native checkpoints and block fresh runs until resolved. Native
+parallel interrupts resume by their individual IDs; decisions cannot approve a
+stale proposal. Root pauses have no time expiry; policy/tool changes fail closed,
+and disabling the feature still permits the existing all-reject escape hatch.
+The full card must fit `max_payload_bytes`; oversized cards deny execution rather
+than hiding part of the operation. `max_actions` bounds calls in a model turn;
+zero removes that count limit.
+
+Delegated calls use an owner-scoped live approval endpoint and suspend the original
+child invocation. The wait expires after `child_approval_timeout_seconds`, or the
+child's execution deadline if earlier. Cancellation, lost run ownership and worker
+restart invalidate pending child approvals; they do not replay the delegated task.
+The UI polls pending child cards while the parent is active. Authenticated session
+ownership is required to answer these cards. Requests and audit records are deleted
+with their thread. Scheduled, webhook and other unattended origins cannot open a
+human wait. The legacy `non_interactive: allow` explicitly bypasses Ask for those
+root runs; it never overrides mandatory deny/ask rules, Auto uncertainty, or an
+unresumable child.
+
+Approval permits an execution attempt. Guardrails, read-before-write rules,
+sandbox restrictions and tool-account authorization still run afterward.
 
 
 ## Best Practices

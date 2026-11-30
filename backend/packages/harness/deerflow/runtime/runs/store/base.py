@@ -128,7 +128,12 @@ class RunStore(abc.ABC):
         """
         raise NotImplementedError("Run inputs are unavailable in this store")
 
-    async def list_input_runs(self, thread_id, *, user_id=None, limit=10):
+    async def list_input_runs(self, thread_id, *, user_id=None, limit=10, ignore_scope_case=False):
+        """List runs with input receipts, newest first. None removes the limit.
+
+        Filesystem reconciliation can ignore ASCII case in path identifiers to
+        preserve receipts that alias the same directory on some volumes.
+        """
         raise NotImplementedError("Run inputs are unavailable in this store")
 
     async def active_input_run(self, thread_id, *, user_id=None):
@@ -438,6 +443,23 @@ class RunStore(abc.ABC):
         return the winning action, or ``None`` when no active row matched.
         """
         raise NotImplementedError
+
+    async def merge_owned_metadata(
+        self,
+        run_id: str,
+        metadata: dict[str, Any],
+        *,
+        owner_worker_id: str,
+    ) -> bool:
+        """Merge top-level keys into an active run's metadata under a live owner lease.
+
+        Atomically require ``owner_worker_id``, an unexpired lease and a
+        ``pending``/``running`` row; change no other field. Return True only
+        after the write commits. False means a peer took over, the lease
+        expired or the run is no longer active. Legacy stores cannot enforce
+        these conditions and fail closed instead of writing a full snapshot.
+        """
+        raise NotImplementedError("Store must implement owner/lease-fenced metadata merge")
 
     async def finalize_if_not_cancelled(
         self,
