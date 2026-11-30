@@ -198,7 +198,7 @@ load_proxy_env_from_dotenv() {
     for var in "${wanted[@]}"; do
         if _compose_probe_field "$rendered" "DOTENV_${var}" && [ -n "$_DOTENV_FIELD" ]; then
             if ! _decode_compose_json_string "$_DOTENV_FIELD"; then
-                echo -e "${YELLOW}✗ ${var} in $env_file contains a control character. Export it in the shell instead.${NC}" >&2
+                echo -e "${YELLOW}✗ ${var} in $env_file contains a NUL character. Export it in the shell instead.${NC}" >&2
                 exit 1
             fi
             export "${var}=${_DOTENV_VALUE}"
@@ -230,25 +230,52 @@ EOF
     return 1
 }
 
-# Set _DOTENV_VALUE to the decoded JSON string. Go escapes `"`, `\` and the
-# HTML characters `&`, `<`, `>`; any other escape stands for a control
-# character, which no key, proxy or address here holds, so it fails.
+# Set _DOTENV_VALUE to the value Compose resolved. `config` writes every `$` as
+# `$$` so its output stays literal, and the JSON string escapes `"`, `\`, `&`,
+# `<`, `>`, control characters and U+2028/U+2029. Undo both, so a key keeps its
+# dollar signs and the surrounding whitespace the Gateway and the provisioner
+# strip. A NUL, which no environment variable can hold, fails.
 _decode_compose_json_string() {
-    local rest="$1"
+    local dollar='$'
+    local rest="${1//"$dollar$dollar"/$dollar}"
+    local char
+    local code
 
     _DOTENV_VALUE=""
     while [[ "$rest" == *\\* ]]; do
         _DOTENV_VALUE+="${rest%%\\*}"
         rest="${rest#*\\}"
-        case "$rest" in
-            \"*) _DOTENV_VALUE+='"' ;;
-            \\*) _DOTENV_VALUE+='\' ;;
-            u0026*) _DOTENV_VALUE+='&'; rest="${rest:4}" ;;
-            u003c*) _DOTENV_VALUE+='<'; rest="${rest:4}" ;;
-            u003e*) _DOTENV_VALUE+='>'; rest="${rest:4}" ;;
+        char="${rest:0:1}"
+        rest="${rest:1}"
+        case "$char" in
+            \" | \\ | /) _DOTENV_VALUE+="$char" ;;
+            b) _DOTENV_VALUE+=$'\b' ;;
+            f) _DOTENV_VALUE+=$'\f' ;;
+            n) _DOTENV_VALUE+=$'\n' ;;
+            r) _DOTENV_VALUE+=$'\r' ;;
+            t) _DOTENV_VALUE+=$'\t' ;;
+            u)
+                code="${rest:0:4}"
+                rest="${rest:4}"
+                [[ "$code" == [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f] ]] || return 1
+                code=$((16#$code))
+                # NUL and lone UTF-16 surrogates have no byte form to export.
+                if [ "$code" -eq 0 ] || { [ "$code" -ge 55296 ] && [ "$code" -le 57343 ]; }; then
+                    return 1
+                fi
+                # Encode the code point as UTF-8 through octal printf escapes,
+                # which Bash 3.2 supports where `\u` does not.
+                if [ "$code" -lt 128 ]; then
+                    printf -v char "\\$(printf '%03o' "$code")"
+                elif [ "$code" -lt 2048 ]; then
+                    printf -v char "\\$(printf '%03o' $((192 | code >> 6)))\\$(printf '%03o' $((128 | code & 63)))"
+                else
+                    printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
+                fi
+                _DOTENV_VALUE+="$char"
+                ;;
             *) return 1 ;;
         esac
-        rest="${rest:1}"
     done
     _DOTENV_VALUE+="$rest"
 }
