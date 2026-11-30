@@ -104,6 +104,15 @@ test.describe("sidebar customization", () => {
     await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
+    // Seven rows overflow the dialog's 80vh cap at this viewport, so it
+    // scrolls. Releasing near its bottom edge makes dnd-kit auto-scroll the
+    // content, which slides the empty More group up out from under a pointer
+    // measured before the drag, and the release counts as outside both groups.
+    // Scroll to the end first, as a user does to reach More, so the drop
+    // target keeps its position.
+    await dialog.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
     await dragByHandle(
       page,
       dialog.getByRole("button", { name: "Reorder Token usage" }),
