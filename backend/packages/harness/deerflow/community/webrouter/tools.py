@@ -179,6 +179,9 @@ async def web_fetch_tool(url: str) -> str:
         return target_error
     settings = await asyncio.to_thread(_tool_settings, "web_fetch")
     provider = _provider(settings)
+    # Mode-free routing aliases must use the same cache entry the SDK warms.
+    if provider.casefold() in {"extract:auto", "extract:max"}:
+        provider = provider.split(":")[1].lower()
     qualified = ":" in provider
     try:
         router = await _open_router(provider, warm_defaults=not qualified)

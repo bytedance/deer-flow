@@ -215,6 +215,34 @@ async def test_mode_qualified_webrouter_fetch_builds_tls_offloop(monkeypatch: py
     assert threading.get_ident() not in contexts
 
 
+@pytest.mark.parametrize("provider", ["auto", "max", "extract:auto", "extract:max"])
+async def test_delegating_webrouter_fetch_builds_tls_offloop(provider: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    contexts: list[int] = []
+    requests: list[str] = []
+    create_context = ssl.create_default_context
+
+    def record_context(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        contexts.append(threading.get_ident())
+        return create_context(*args, **kwargs)
+
+    async def jina_response(self, request: httpx.Request, **_kwargs: Any) -> httpx.Response:
+        requests.append(request.url.host)
+        if request.url.host != "r.jina.ai":
+            raise httpx.ConnectError("offline backend", request=request)
+        return httpx.Response(200, json={"code": 200, "data": {"url": _HOSTED_URL, "title": "Page", "content": "Page body"}}, request=request)
+
+    monkeypatch.setattr(webrouter_tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra={"provider": provider})))
+    monkeypatch.setattr(ssl, "create_default_context", record_context)
+    monkeypatch.setattr(httpx.AsyncClient, "send", jina_response)
+
+    result = await webrouter_tools.web_fetch_tool.ainvoke({"url": _HOSTED_URL})
+
+    assert result == "# Page\n\nPage body"
+    assert "r.jina.ai" in requests
+    assert contexts
+    assert threading.get_ident() not in contexts
+
+
 async def test_blocking_probe_inline_config_read_actually_trips_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Meta-check: the loader reached from tool code on the loop is caught by the gate.
 
