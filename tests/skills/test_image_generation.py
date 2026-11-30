@@ -158,6 +158,32 @@ def test_minimax_builds_payload_and_writes(monkeypatch, tmp_path):
     assert "Successfully generated image" in msg
 
 
+def test_minimax_image_01_uses_legacy_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kw):
+        captured["url"] = url
+        captured["json"] = json
+        return FakeResp(
+            {
+                "data": {"image_base64": [base64.b64encode(b"x").decode()]},
+                "base_resp": {"status_code": 0},
+            }
+        )
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "p.txt"
+    prompt_file.write_text("scene", encoding="utf-8")
+    out = tmp_path / "o.jpg"
+    img.generate_image(str(prompt_file), [], str(out), "1:1")
+
+    assert captured["url"].endswith("/v1/image_generation")
+    assert captured["json"]["model"] == "image-01"
+    assert out.read_bytes() == b"x"
+
+
 def test_minimax_reference_image_as_data_url(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     captured = {}

@@ -384,8 +384,42 @@ def _generate_image_minimax(
     if not bearer_value:
         raise ValueError("MINIMAX_API_KEY is not set")
     prompt = _minimax_prompt(prompt)
+    model = os.getenv("MINIMAX_IMAGE_MODEL", MINIMAX_DEFAULT_MODEL)
+    headers = {
+        "Authorization": f"Bearer {bearer_value}",
+        "Content-Type": "application/json",
+    }
+    if model == "image-01":
+        body = {
+            "model": model,
+            "prompt": prompt,
+            "aspect_ratio": aspect_ratio,
+            "response_format": "base64",
+            "n": 1,
+            "prompt_optimizer": True,
+        }
+        if reference_images:
+            body["subject_reference"] = [
+                {"type": "character", "image_file": _to_data_url(p)}
+                for p in reference_images
+            ]
+        response = _post_image(
+            f"{_minimax_host()}/v1/image_generation",
+            headers=headers,
+            json=body,
+            timeout=60,
+        )
+        payload = response.json()
+        _check_base_resp(payload)
+        images = (payload.get("data") or {}).get("image_base64") or []
+        if not images:
+            raise Exception("MiniMax returned no image data")
+        _ensure_output_dir(output_file)
+        with open(output_file, "wb") as f:
+            f.write(base64.b64decode(images[0]))
+        return f"Successfully generated image to {output_file}"
     body = {
-        "model": os.getenv("MINIMAX_IMAGE_MODEL", MINIMAX_DEFAULT_MODEL),
+        "model": model,
         "prompt": prompt,
         "aspect_ratio": aspect_ratio,
         "response_format": "b64_json",
@@ -398,10 +432,7 @@ def _generate_image_minimax(
         path = "/v1/images/generations"
     response = _post_image(
         f"{_minimax_host()}{path}",
-        headers={
-            "Authorization": f"Bearer {bearer_value}",
-            "Content-Type": "application/json",
-        },
+        headers=headers,
         json=body,
         timeout=MINIMAX_REQUEST_TIMEOUT,
     )

@@ -161,7 +161,8 @@ empty output file is left behind.
 
 The OpenAI-compatible and MiniMax paths reject an empty download or an empty
 data URL before the output directory or file is created, so an existing image
-is preserved too.
+is preserved too. With `MINIMAX_IMAGE_MODEL=image-01`, the legacy MiniMax writer
+can erase an existing image if decoding fails; use a fresh `--output-file` path.
 
 After generation:
 
@@ -239,7 +240,8 @@ preserve the POST body, including reference images.
 MiniMax optional overrides: `MINIMAX_API_HOST` (default `https://api.minimaxi.com`),
 `MINIMAX_IMAGE_MODEL` (default `MiniMax-H3-Image`). Text-to-image uses
 `POST /v1/images/generations`. Reference-image calls use JSON
-`POST /v1/images/edits` with `images[].image_url` data URLs. The CLI and
+`POST /v1/images/edits` with `images[].image_url` data URLs. Setting
+`MINIMAX_IMAGE_MODEL=image-01` keeps the legacy `POST /v1/image_generation` route. The CLI and
 `--prompt-file` / `--reference-images` / `--output-file` / `--aspect-ratio`
 arguments are identical for all providers.
 
