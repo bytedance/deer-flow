@@ -32,10 +32,17 @@ Pending claims rotate so busy conversations do not starve others. Manual item re
 hold an unadmitted follow-up but do not re-arm one already dispatched. Without a Goal,
 a follow-up cannot request another automatic follow-up.
 
+When the source Run ends in error without a token or loop hard stop, accepted
+batch items continue and any pending or dispatching follow-up is suppressed.
+This includes errors at the step limit. A token or loop hard stop still cancels
+the batch if a subsequent delivery error marks the source Run as failed. Use
+the batch's cancellation control to stop its items directly.
+
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion
-suppress pending work; a failed, cancelled or hard-stopped source Run cannot restart.
+suppress pending follow-ups. A failed, cancelled or hard-stopped source Run cannot
+wake a Goal.
 
 ## Authority, cancellation and recovery
 

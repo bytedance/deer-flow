@@ -132,13 +132,18 @@ class BatchContinuations:
     async def source_finished(self, record):
         if record.stop_reason == "goal_wakeup_superseded":
             return
-        if record.status == "success" and record.stop_reason not in GOAL_RUN_HARD_STOP_REASONS:
+        hard_stopped = record.stop_reason in GOAL_RUN_HARD_STOP_REASONS
+        if record.status == "success" and not hard_stopped:
             return
-        for batch in await self.app.state.subagent_batch_repo.list_continuation_batches_for_run(record.run_id):
-            try:
-                await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
-            except Exception:
-                logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
+        repo = self.app.state.subagent_batch_repo
+        if record.status == "error" and not hard_stopped:
+            await repo.suppress_run_continuations(record.run_id)
+        else:
+            for batch in await repo.list_continuation_batches_for_run(record.run_id):
+                try:
+                    await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
+                except Exception:
+                    logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
         goal = await read_thread_goal(self.app.state.checkpointer, record.thread_id)
         if goal and goal.get("status") == "active" and goal.get("created_at"):
-            await self.app.state.subagent_batch_repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])
+            await repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])

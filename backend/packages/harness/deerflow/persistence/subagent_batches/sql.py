@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
+from sqlalchemy.sql.expression import ColumnElement
 
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
@@ -379,10 +380,18 @@ class SubagentBatchRepository:
 
     async def suppress_thread_continuations(self, thread_id: str, *, goal_created_at: str | None = None) -> None:
         """Called while the host owns the thread's Goal/deletion operation."""
+        scope = SubagentBatchRow.thread_id == thread_id
+        if goal_created_at is not None:
+            scope = scope & (SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at) & (SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+        await self._suppress_continuations(scope)
+
+    async def suppress_run_continuations(self, run_id: str) -> None:
+        """Revoke an errored source run's follow-ups while its batch items continue."""
+        await self._suppress_continuations(SubagentBatchRow.run_id == run_id)
+
+    async def _suppress_continuations(self, scope: ColumnElement[bool]) -> None:
         async with self._sf() as session:
-            batches = select(SubagentBatchRow.id).where(SubagentBatchRow.thread_id == thread_id, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
-            if goal_created_at is not None:
-                batches = batches.where(SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at, SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+            batches = select(SubagentBatchRow.id).where(scope, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
             # Match claim/cancel lock order: batch first, then execution fence.
             ids = list((await session.scalars(batches.order_by(SubagentBatchRow.completed_at, SubagentBatchRow.id).with_for_update())).all())
             if not ids:
