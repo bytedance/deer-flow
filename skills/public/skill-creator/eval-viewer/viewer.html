@@ -1175,7 +1175,9 @@
       const a = statsFor(configA);
       const b = statsFor(configB);
 
-      html += "<thead><tr><th>Metric</th><th>" + escapeHtml(labelA) + "</th><th>" + escapeHtml(labelB) + "</th><th>Delta (equal weight per shared eval)</th></tr></thead>";
+      const deltaLabel = metadata.delta_method === "equal_weight_per_shared_eval"
+        ? "Delta (equal weight per shared eval)" : "Delta";
+      html += "<thead><tr><th>Metric</th><th>" + escapeHtml(labelA) + "</th><th>" + escapeHtml(labelB) + "</th><th>" + deltaLabel + "</th></tr></thead>";
       html += "<tbody>";
 
       html += "<tr><td><strong>Pass Rate</strong></td>";

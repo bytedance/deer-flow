@@ -652,12 +652,38 @@ def test_cli_delta_weighs_each_shared_eval_equally(tmp_path, benchmark_script):
     completed = run_cli(benchmark_script, tmp_path)
 
     assert completed.returncode == 0, completed.stderr
-    delta = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))[
-        "run_summary"
-    ]["delta"]
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert report["metadata"]["delta_method"] == "equal_weight_per_shared_eval"
+    delta = report["run_summary"]["delta"]
     assert delta == {"pass_rate": "+0.00", "time_seconds": "+0.0", "tokens": "+0"}
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
     assert "| Delta (equal weight per shared eval) |" in markdown
+
+
+def render_benchmark_viewer(benchmark):
+    viewer = (
+        Path(__file__).resolve().parents[2]
+        / "skills/public/skill-creator/eval-viewer/viewer.html"
+    ).read_text(encoding="utf-8")
+    start = viewer.index("function renderBenchmark()")
+    end = viewer.index("\n    }\n", start) + len("\n    }\n")
+    data = {"benchmark": benchmark}
+    script = f"""
+const elements = {{}};
+const document = {{ getElementById: id => (elements[id] ??= {{ style: {{}} }}) }};
+const escapeHtml = text => String(text);
+const EMBEDDED_DATA = {json.dumps(data)};
+{viewer[start:end]}
+renderBenchmark();
+console.log(elements["benchmark-content"].innerHTML);
+"""
+
+    completed = subprocess.run(
+        ["node", "-e", script], capture_output=True, text=True, check=False
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -679,28 +705,30 @@ def test_cli_delta_weighs_each_shared_eval_equally(tmp_path, benchmark_script):
     ],
 )
 def test_viewer_shows_run_counts(metadata, expected):
-    viewer = (
-        Path(__file__).resolve().parents[2]
-        / "skills/public/skill-creator/eval-viewer/viewer.html"
-    ).read_text(encoding="utf-8")
-    start = viewer.index("function renderBenchmark()")
-    end = viewer.index("\n    }\n", start) + len("\n    }\n")
-    data = {"benchmark": {"metadata": metadata, "run_summary": {}, "runs": []}}
-    script = f"""
-const elements = {{}};
-const document = {{ getElementById: id => (elements[id] ??= {{ style: {{}} }}) }};
-const escapeHtml = text => String(text);
-const EMBEDDED_DATA = {json.dumps(data)};
-{viewer[start:end]}
-renderBenchmark();
-console.log(elements["benchmark-content"].innerHTML);
-"""
-
-    completed = subprocess.run(
-        ["node", "-e", script], capture_output=True, text=True, check=False
+    html = render_benchmark_viewer(
+        {"metadata": metadata, "run_summary": {}, "runs": []}
     )
+    assert expected in html
+    assert "? runs per configuration" not in html
 
-    assert completed.returncode == 0, completed.stderr
-    assert expected in completed.stdout
-    assert "<th>Delta (equal weight per shared eval)</th>" in completed.stdout
-    assert "? runs per configuration" not in completed.stdout
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize(
+    "metadata,delta,heading",
+    [
+        ({}, "+0.33", "Delta"),
+        ({"delta_method": "unknown"}, "+0.33", "Delta"),
+        (
+            {"delta_method": "equal_weight_per_shared_eval"},
+            "+0.00",
+            "Delta (equal weight per shared eval)",
+        ),
+    ],
+    ids=["legacy", "unknown-method", "equal-weight"],
+)
+def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
+    html = render_benchmark_viewer(
+        {"metadata": metadata, "run_summary": {"delta": {"pass_rate": delta}}}
+    )
+    assert f"<th>{heading}</th>" in html
+    assert f">{delta}</td>" in html

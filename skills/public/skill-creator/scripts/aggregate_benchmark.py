@@ -43,6 +43,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+DELTA_METHOD = "equal_weight_per_shared_eval"
+
+
 def calculate_stats(values: list[float]) -> dict:
     """Calculate mean, stddev, min, max for a list of values."""
     if not values:
@@ -330,6 +333,7 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evals_run": eval_ids,
             "runs_per_configuration": uniform_count,
+            "delta_method": DELTA_METHOD,
             **({"run_counts_by_eval": counts_by_eval} if len(observed_counts) > 1 else {}),
             **({"delta_eval_ids": delta_eval_ids} if delta_eval_ids else {}),
         },
@@ -345,6 +349,11 @@ def generate_markdown(benchmark: dict) -> str:
     """Generate human-readable benchmark.md from benchmark data."""
     metadata = benchmark["metadata"]
     run_summary = benchmark["run_summary"]
+    delta_label = (
+        "Delta (equal weight per shared eval)"
+        if metadata.get("delta_method") == DELTA_METHOD
+        else "Delta"
+    )
 
     # Determine config names (excluding "delta")
     configs = [k for k in run_summary if k != "delta"]
@@ -373,7 +382,7 @@ def generate_markdown(benchmark: dict) -> str:
         "",
         "## Summary",
         "",
-        f"| Metric | {label_a} | {label_b} | Delta (equal weight per shared eval) |",
+        f"| Metric | {label_a} | {label_b} | {delta_label} |",
         "|--------|------------|---------------|-------|",
     ]
 
