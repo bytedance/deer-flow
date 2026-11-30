@@ -86,6 +86,12 @@ internal retry loops so middleware retries pass through request admission again.
 Middleware retries also cover HTTP 529 overload responses.
 A warning identifies `retry_max_attempts` values overridden by admission.
 
+In `make setup`, **Google Gemini** uses the native Gemini SDK. Press Enter at
+the model prompt to use `gemini-3.8-flash` or enter a different Gemini model ID.
+The generated model profile uses `api_key: $GEMINI_API_KEY`. For Gemini 3.8
+Flash, DeerFlow omits sampling parameters and candidate count, and echoes
+Gemini's call ID with each tool result.
+
 For Google's official Gemini OpenAI-compatible endpoint, use the
 [Gemini reasoning profile](../../backend/docs/CONFIGURATION.md#gemini-via-googles-openai-compatible-endpoint).
 

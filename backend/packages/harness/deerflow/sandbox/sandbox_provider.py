@@ -144,6 +144,22 @@ class SandboxProvider(ABC):
         del sandbox_id, thread_id, user_id
         return None
 
+    def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
+        """Remove the remote copy of an upload the Gateway has just deleted.
+
+        Providers that mount the Gateway's thread directory, or keep no copy
+        outside the Gateway, need nothing here.
+        """
+        del thread_id, filename, user_id
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        """Remove thread files the provider keeps outside the Gateway.
+
+        Called before a thread is deleted. Raise when the files could not be
+        removed so the deletion can be retried.
+        """
+        del thread_id, user_id
+
     @abstractmethod
     def release(self, sandbox_id: str) -> None:
         """Release a sandbox environment.
