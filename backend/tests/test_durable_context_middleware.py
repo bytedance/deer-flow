@@ -1258,6 +1258,19 @@ class TestSkillContextInjection:
 
 
 class TestDurableContextInjection:
+    def test_message_only_turn_renders_minimal_legacy_checkpoint_delegation(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "minimal-legacy-ledger"}}
+        legacy = {"id": "legacy", "status": "completed"}
+        agent.update_state(config, {"delegations": Overwrite([legacy])}, as_node="model")
+
+        agent.invoke({"messages": [HumanMessage(content="continue")]}, config)
+
+        assert agent.get_state(config).values["delegations"] == [legacy]
+        data = next(message.content for message in model.received[-1] if message.additional_kwargs.get("durable_context_data"))
+        assert "- [completed]" in data
+
     def test_message_only_turn_skips_malformed_checkpoint_delegations(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
         agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
