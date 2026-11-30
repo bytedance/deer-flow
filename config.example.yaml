@@ -459,12 +459,12 @@ models:
   #   context_window: 200000    # Total prompt + completion capacity
   #   supports_vision: true
 
-  # Example: Google Gemini model (native SDK, no thinking support)
-  # - name: gemini-2.5-pro
-  #   display_name: Gemini 2.5 Pro
+  # Example: Google Gemini model (native SDK)
+  # - name: gemini-3.8-flash
+  #   display_name: Gemini 3.8 Flash
   #   use: langchain_google_genai:ChatGoogleGenerativeAI
-  #   model: gemini-2.5-pro
-  #   gemini_api_key: $GEMINI_API_KEY
+  #   model: gemini-3.8-flash
+  #   api_key: $GEMINI_API_KEY
   #   timeout: 600.0
   #   max_retries: 2
   #   max_tokens: 8192
@@ -2119,6 +2119,7 @@ sandbox:
 #   # secure_access: false            # per-sandbox endpoint token; needs Kubernetes + ingress gateway mode
 #   # resource: {cpu: "2", memory: 4Gi}          # sandbox limits; omitted = SDK default 1 CPU / 2Gi
 #   # resource_requests: {cpu: "1", memory: 2Gi} # sandbox requests; omitted = server default
+#   # thread_workspace: {size: 2Gi}   # keep /mnt/user-data on a per-thread PVC; Kubernetes only
 #   # sandbox_timeout: 14400          # finite non-negative remote lifetime seconds; 0 = explicit cleanup
 #   # bash_command_timeout: 600       # default remote command timeout seconds
 #   # replicas: 3                     # active + warm cap per gateway process

@@ -334,13 +334,13 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="google",
         display_name="Google Gemini",
-        description="Native Gemini SDK, no thinking support",
+        description="Native Gemini SDK",
         use="langchain_google_genai:ChatGoogleGenerativeAI",
-        models=["gemini-2.5-pro", "gemini-2.0-flash"],
-        default_model="gemini-2.5-pro",
+        models=["gemini-3.8-flash"],
+        default_model="gemini-3.8-flash",
         env_var="GEMINI_API_KEY",
         package="langchain-google-genai",
-        api_key_field="gemini_api_key",
+        model_prompt="Gemini model ID",
         extra_config={
             "timeout": 600.0,
             "max_retries": 2,
