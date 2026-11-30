@@ -59,7 +59,11 @@ def classify_thread_directories(bucket: Path, thread_ids: Iterable[str], *, user
         accounted = observed.copy()
         if imported_directory is not None and not variants and len(entries) == 1:
             variants = observed  # The legacy import assigns an unrecorded directory to its default owner.
-        for missing in variants - observed:
+        missing_ids = variants - observed
+        destinations = {tid: imported_directory(tid) for tid in variants} if imported_directory is not None and missing_ids else {}
+        # Keep exact owner spellings distinct even on case-insensitive platforms.
+        multiple_owners = len({str(path.parent) for path in destinations.values()}) > 1
+        for missing in missing_ids:
             # A recorded thread may never have created files. Probe its old
             # spelling on this volume: an existing alias could contain mixed data.
             legacy = bucket / missing
@@ -67,12 +71,12 @@ def classify_thread_directories(bucket: Path, thread_ids: Iterable[str], *, user
                 legacy = legacy / "user-data"
             if os.path.lexists(legacy):
                 continue
-            if imported_directory is None:
+            if not multiple_owners:
                 accounted.add(missing)
             else:
                 # The global import can span owners. Account for siblings already
                 # moved to their owner's destination before resuming a partial batch.
-                target = imported_directory(missing)
+                target = destinations[missing]
                 if _directory(target) and any(entry.name == target.name for entry in target.parent.iterdir()):
                     accounted.add(missing)
         ambiguous = key in recovering or variants != accounted or len(observed) != len(entries)
