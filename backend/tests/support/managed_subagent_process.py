@@ -1,0 +1,66 @@
+"""Spawn entry points for managed subagent file store tests."""
+
+import errno
+import os
+
+from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
+
+
+def update_file_mcp_plugins(home, first_read, release_lock):
+    os.environ["DEER_FLOW_HOME"] = home
+
+    def update(current):
+        first_read.set()
+        if not release_lock.wait(120):
+            raise TimeoutError("First writer was not released")
+        return current.model_copy(update={"mcp_plugins": ["deployment-id"]})
+
+    FileManagedSubagentStore().update_with("researcher", update)
+
+
+def update_file_description(home, first_read, progress):
+    os.environ["DEER_FLOW_HOME"] = home
+
+    # Observe a real rejected nonblocking attempt on the descriptor chosen
+    # by the store, then let production acquire the lock as usual.
+    if os.name == "nt":
+        import msvcrt
+
+        lock = msvcrt.locking
+
+        def observe(fd, mode, count):
+            if mode == msvcrt.LK_LOCK:
+                try:
+                    lock(fd, msvcrt.LK_NBLCK, count)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    progress.send("contended")
+                else:
+                    lock(fd, msvcrt.LK_UNLCK, count)
+            lock(fd, mode, count)
+
+        msvcrt.locking = observe
+    else:
+        import fcntl
+
+        lock = fcntl.flock
+
+        def observe(fd, mode):
+            if mode == fcntl.LOCK_EX:
+                try:
+                    lock(fd, mode | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    progress.send("contended")
+                else:
+                    lock(fd, fcntl.LOCK_UN)
+            lock(fd, mode)
+
+        fcntl.flock = observe
+
+    with progress:
+        progress.send("ready")
+        if not first_read.wait(180):
+            raise TimeoutError("First writer did not reach its transform")
+        FileManagedSubagentStore().update_with("researcher", lambda current: current.model_copy(update={"description": "Updated by second writer"}))
+        progress.send("updated")

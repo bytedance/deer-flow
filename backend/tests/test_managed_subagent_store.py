@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +14,9 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.engine import make_url
+from support.managed_subagent_process import update_file_description, update_file_mcp_plugins
 
+from deerflow.config.paths import get_paths
 from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents import (
@@ -43,6 +46,48 @@ def file_store(tmp_path, monkeypatch):
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     return FileManagedSubagentStore()
+
+
+def test_file_partial_updates_are_serialized_across_processes(file_store, tmp_path):
+    original = _definition().model_copy(update={"description": "Original"})
+    file_store.create(original)
+    ctx = multiprocessing.get_context("spawn")
+    first_read, release_lock = ctx.Event(), ctx.Event()
+    progress, sender = ctx.Pipe(duplex=False)
+    first = ctx.Process(target=update_file_mcp_plugins, args=(str(tmp_path), first_read, release_lock))
+    second = ctx.Process(target=update_file_description, args=(str(tmp_path), first_read, sender))
+    try:
+        second.start()
+        sender.close()
+        assert progress.poll(180), f"Second writer did not start (exit code {second.exitcode})"
+        assert progress.recv() == "ready"
+        first.start()
+        assert first_read.wait(180), f"First writer did not reach its transform (exit code {first.exitcode})"
+        assert progress.poll(60), "Second writer neither contended nor completed"
+        observed = progress.recv()
+        release_lock.set()
+        for process in (first, second):
+            process.join(60)
+            assert process.exitcode == 0, f"{process.name} failed (exit code {process.exitcode})"
+
+        expected = original.model_copy(update={"mcp_plugins": ["deployment-id"], "description": "Updated by second writer"})
+        path = get_paths().managed_subagent_file(original.name)
+        persisted = ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8"))
+        assert persisted.description == expected.description
+        assert persisted.mcp_plugins == expected.mcp_plugins
+        assert file_store.get(original.name) == expected
+        assert file_store.list() == [expected]
+        assert observed == "contended"
+    finally:
+        release_lock.set()
+        sender.close()
+        progress.close()
+        for process in (first, second):
+            if process.pid is not None:
+                if process.is_alive():
+                    process.kill()
+                process.join(10)
+            process.close()
 
 
 @pytest.fixture()
