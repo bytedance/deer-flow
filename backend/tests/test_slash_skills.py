@@ -561,6 +561,57 @@ def test_replayed_slash_skill_counts_toward_the_compaction_trigger(monkeypatch, 
     assert all(message.id != "old-ai" for message in follow_up)
 
 
+def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_agent_graph(monkeypatch, tmp_path):
+    # The usual tool-loop follow-up: the model issues a parallel batch, and the next
+    # model call comes right after the last tool result. With the shipped keep=10 the
+    # batch is the end of the list, so the cutoff must be allowed at the end; the
+    # current-user rescue keeps the request and the skill is replayed.
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+    skill = _make_skill(tmp_path, "data-analysis", content="# Data Analysis\n" + "Use pandas. " * 250)
+    monkeypatch.setattr(middleware_module, "get_or_new_skill_storage", lambda **kwargs: _make_storage(tmp_path, [skill]))
+
+    @as_tool
+    def read_sheet(name: str) -> str:
+        """Return a large sheet."""
+        return "r" * 15_000
+
+    summary_model = MagicMock()
+    summary_model.invoke.return_value = SimpleNamespace(text="tool batch summary")
+    summary_model.with_config.return_value = summary_model
+    summarization = DeerFlowSummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    model = _WindowLimitedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_sheet", "args": {"name": "a"}, "id": "call-a"},
+                    {"name": "read_sheet", "args": {"name": "b"}, "id": "call-b"},
+                ],
+            ),
+            AIMessage(content="final answer"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[read_sheet], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
+    graph_input = {"messages": [HumanMessage(content="/data-analysis compare uploads/a.csv and uploads/b.csv", id="msg-1")]}
+
+    result = graph.invoke(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20})
+
+    assert result["messages"][-1].content == "final answer"
+    assert summary_model.invoke.called
+    follow_up = model.seen_messages[-1]
+    assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
+    assert any(getattr(message, "id", None) == "msg-1" for message in follow_up)
+    assert sum(len(str(message.content)) for message in follow_up) <= 32_768
+
+
 def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
     # The budget search lands inside a parallel tool batch. The safe-cutoff helper
     # moves back to the AI message that issued the batch, which keeps the whole

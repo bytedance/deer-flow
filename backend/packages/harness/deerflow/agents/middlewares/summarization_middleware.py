@@ -886,11 +886,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if safe < candidate and self._partial_token_counter(messages[safe:]) > target:
             # Moving back to the AI message that issued a parallel tool batch keeps
             # the whole batch, which can exceed the budget again. Cut after the batch.
+            # When the batch ends the list (the usual tool-loop follow-up), the cutoff
+            # is the end of the list: the current-user rescue keeps the active request.
             after_batch = candidate
             while after_batch < len(messages) and isinstance(messages[after_batch], ToolMessage):
                 after_batch += 1
-            if after_batch < len(messages):
-                safe = after_batch
+            safe = after_batch
         return max(safe, start)
 
     def _prepare_compaction(
