@@ -658,17 +658,17 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
 
     ``provider: auto`` (the default) falls back across keyless backends. ``max``
     (fetch only) sends each page to every configured backend at once. Any other
-    id pins one backend, with no fallback, and needs its own key. WebRouter's own
+    id pins one backend, with no fallback, and may need an explicit tool key. WebRouter's own
     class lookup checks the whole id (case, ``[search|extract:]backend[:mode]``);
     for an invalid id the first item is WebRouter's error message.
     """
-    provider = tool.get("provider")
-    provider = provider.strip() if isinstance(provider, str) else ""
-    if provider.lower() in ("", "auto"):
-        return "auto", "auto"
     import web_router
     from web_router import registry
 
+    from deerflow.community.provider_credentials import resolve_api_key
+
+    provider = tool.get("provider")
+    provider = provider.strip() if isinstance(provider, str) and provider.strip() else "auto"
     lookup = registry.get_extract_provider_class if tool_name == "web_fetch" else registry.get_provider_class
     try:
         lookup(provider)
@@ -676,10 +676,23 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
         return str(e), "invalid"
     parts = provider.lower().split(":")
     backend = parts[1] if len(parts) > 1 and parts[0] in ("search", "extract") else parts[0]
-    configured = web_router.configured_extract_providers() if tool_name == "web_fetch" else web_router.configured_providers()
-    if backend not in configured:
+    raw_key = tool.get("api_key")
+    if isinstance(raw_key, str) and raw_key.strip().startswith("$"):
+        raw_key = os.environ.get(raw_key.strip()[1:])
+    key = resolve_api_key(raw_key)
+    if key and backend in {"auto", "max"}:
+        return "Set 'provider' to one backend when configuring 'api_key'", "invalid"
+    config = {backend: {"api_key": key}} if key else {}
+    try:
+        with web_router.WebRouter(provider, use_environment=False, provider_config=config) as router:
+            get_backend = router.get_extract_provider if tool_name == "web_fetch" else router.get_provider
+            get_backend(provider)
+    except web_router.ConfigurationError:
         return backend, "unconfigured"
-    return backend, "parallel" if backend == "max" else "pinned"
+    return (
+        backend,
+        "auto" if backend == "auto" else "parallel" if backend == "max" else "pinned",
+    )
 
 
 def check_web_search(config_path: Path) -> CheckResult:
@@ -713,9 +726,9 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             "web_search": {
                 "ddg_search": "DuckDuckGo (no key needed)",
                 "youcom": "You.com (works with no key; YDC_API_KEY enables the full Search API)",
-                "webrouter": "WebRouter (no key needed; backend keys in the environment add more backends)",
+                "webrouter": "WebRouter (no key needed; only this tool’s explicit api_key is used)",
             },
-            "web_fetch": {"jina_ai": "Jina AI Reader (no key needed)", "crawl4ai": "Crawl4AI (self-hosted, no key needed)", "webrouter": "WebRouter (no key needed; backend keys in the environment add more backends)"},
+            "web_fetch": {"jina_ai": "Jina AI Reader (no key needed)", "crawl4ai": "Crawl4AI (self-hosted, no key needed)", "webrouter": "WebRouter (no key needed; only this tool’s explicit api_key is used)"},
             "image_search": {"deerflow.community.image_search.tools": "DuckDuckGo Images (no key needed)"},
         }
         key_providers = {
@@ -887,9 +900,11 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                             return CheckResult(label, "warn", "WebRouter is configured but the webrouter extra is not installed", fix="cd backend && uv sync --extra webrouter")
                         backend, route = _webrouter_route(tool, tool_name)
                         if route == "invalid":
-                            return CheckResult(label, "warn", f"WebRouter provider '{tool.get('provider')}' is not valid: {backend}", fix="Fix 'provider' to a WebRouter id such as 'exa' or 'exa:exa-instant', or remove it to route automatically")
+                            return CheckResult(
+                                label, "warn", f"WebRouter provider '{tool.get('provider')}' is not valid: {backend}", fix="Fix 'provider' to a WebRouter id such as 'exa' or 'exa:exa-instant', or remove it to route automatically"
+                            )
                         if route == "unconfigured":
-                            return CheckResult(label, "warn", f"WebRouter is pinned to '{backend}', which is not configured here", fix=f"Set the API key '{backend}' needs in .env, or remove 'provider' to route automatically")
+                            return CheckResult(label, "warn", f"WebRouter is pinned to '{backend}', which is not configured here", fix="Set api_key on this tool for the pinned backend, or remove provider to use keyless routing")
                         if route == "parallel":
                             return CheckResult(label, "ok", "WebRouter ('max': each page goes to every configured fetch backend in parallel)")
                         if route == "pinned":

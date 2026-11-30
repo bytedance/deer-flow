@@ -1100,17 +1100,16 @@ tools:
   # Web search tool (uses WebRouter; no key required)
   # WebRouter (https://github.com/Nimbleway/webrouter) puts one interface in front of
   # many search backends, with fallback between them. With no key, queries go to
-  # keyless tiers (Nimble, Tavily, You.com, Exa, Parallel, Keenable). WebRouter also
-  # uses every backend key in the process environment (TAVILY_API_KEY, EXA_API_KEY,
-  # BRAVE_SEARCH_API_KEY, NIMBLE_API_KEY, ...), including keys set for other tools:
-  # those backends are tried first and bill their own accounts. Pin `provider` to
-  # use one backend only.
+  # keyless tiers (Nimble, Tavily, You.com, Exa, Parallel, Keenable). Process
+  # environment credentials are ignored. To use a credentialed backend, pin
+  # provider and configure api_key on this tool explicitly.
   # Install: cd backend && uv sync --extra webrouter   (Docker: UV_EXTRAS=webrouter)
   # - name: web_search
   #   group: web
   #   use: deerflow.community.webrouter.tools:web_search_tool
   #   max_results: 5
   #   # provider: auto                # or one search backend: nimble, tavily, exa, brave, you, ...
+  #   # api_key: $EXA_API_KEY          # Only with provider: exa; no ambient key fallback
   #   # timeout: 60                   # Seconds
 
   # Web fetch tool (uses Browserless - headless Chrome, self-hosted or cloud)
@@ -1358,7 +1357,8 @@ tools:
   # Web fetch tool (uses WebRouter; no key required)
   # Returns the page as markdown from a hosted reader, with fallback between
   # backends. With no key, pages are read by keyless tiers (Nimble, Tavily, Jina,
-  # Firecrawl, Keenable); backend keys in the environment are used as for web_search.
+  # Firecrawl, Keenable). Only an api_key explicitly set on this tool is used.
+  # Pin provider to the backend that owns that key; environment keys are ignored.
   # Install: cd backend && uv sync --extra webrouter   (Docker: UV_EXTRAS=webrouter)
   # NOTE: Only one web_fetch provider can be active at a time.
   # Comment out the Jina AI web_fetch entry above before enabling this one.
@@ -1366,7 +1366,8 @@ tools:
   #   group: web
   #   use: deerflow.community.webrouter.tools:web_fetch_tool
   #   # provider: auto                # or one extract backend: nimble, tavily, jina, firecrawl, ...
-  #                                   # 'max' sends each page to every configured backend at once
+  #                                   # 'max' sends each page to keyless readers in parallel
+  #   # api_key: $JINA_API_KEY         # Only with provider: jina
   #   # timeout: 60                   # Seconds
 
   # Image search tool (uses DuckDuckGo)

@@ -582,7 +582,7 @@ class TestCheckWebSearch:
         assert result.status == "ok"
         assert "WebRouter" in result.detail
 
-    @pytest.mark.parametrize(("pinned", "env", "status"), [("brave", None, "warn"), ("brave", "BRAVE_SEARCH_API_KEY", "ok"), ("auto", None, "ok")])
+    @pytest.mark.parametrize(("pinned", "env", "status"), [("brave", None, "warn"), ("brave", "BRAVE_SEARCH_API_KEY", "warn"), ("auto", None, "ok")])
     def test_webrouter_pinned_backend_needs_its_key(self, tmp_path, monkeypatch, pinned, env, status):
         monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
         if env:
@@ -598,7 +598,7 @@ class TestCheckWebSearch:
     def test_webrouter_pinned_backend_accepts_webrouter_ids(self, tmp_path, monkeypatch, pinned):
         monkeypatch.setenv("EXA_API_KEY", "test-key")
         cfg = tmp_path / "config.yaml"
-        cfg.write_text(f"config_version: 5\ntools:\n  - name: web_search\n    use: deerflow.community.webrouter.tools:web_search_tool\n    provider: '{pinned}'\n")
+        cfg.write_text(f"config_version: 5\ntools:\n  - name: web_search\n    use: deerflow.community.webrouter.tools:web_search_tool\n    provider: '{pinned}'\n    api_key: $EXA_API_KEY\n")
         result = doctor.check_web_search(cfg)
         assert (result.status, result.detail) == ("ok", "WebRouter (pinned to 'exa', no fallback)")
 
@@ -932,12 +932,12 @@ class TestCheckWebFetch:
         assert (result.status, result.detail) == ("ok", "WebRouter ('max': each page goes to every configured fetch backend in parallel)")
 
     def test_webrouter_pinned_fetch_backend_without_its_key_warns(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+        monkeypatch.setenv("EXA_API_KEY", "synthetic-server-key")
         cfg = tmp_path / "config.yaml"
-        cfg.write_text("config_version: 5\ntools:\n  - name: web_fetch\n    use: deerflow.community.webrouter.tools:web_fetch_tool\n    provider: firecrawl\n")
+        cfg.write_text("config_version: 5\ntools:\n  - name: web_fetch\n    use: deerflow.community.webrouter.tools:web_fetch_tool\n    provider: exa\n")
         result = doctor.check_web_fetch(cfg)
         assert result.status == "warn"
-        assert result.detail == "WebRouter is pinned to 'firecrawl', which is not configured here"
+        assert result.detail == "WebRouter is pinned to 'exa', which is not configured here"
 
     @pytest.mark.usefixtures("delegated_backend_dns")
     def test_browserless_fetch_explicit_token_wins_over_the_environment(self, tmp_path, monkeypatch):

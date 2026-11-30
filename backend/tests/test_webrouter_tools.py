@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from deerflow.community.webrouter import tools as webrouter_tools
 
@@ -26,7 +27,7 @@ pytestmark = pytest.mark.asyncio
 
 @pytest.fixture
 def tool_config(monkeypatch):
-    # The Brave backend needs a key; WebRouter reads it from the environment.
+    # An unrelated server key must not replace the tool's explicit key.
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-brave-key")
     with patch(f"{_MODULE}.get_app_config") as mock:
         tool_config = MagicMock()
@@ -48,13 +49,15 @@ class _Backend:
         self.requests.append(request)
         return self.reply
 
-    def build(self, provider: str):
+    def build(self, provider: str, **kwargs):
         """A real router whose ``provider`` backend talks to this fake API, counting closes."""
         backend = provider.split(":")[-2] if ":" in provider else provider
         transport = httpx.MockTransport(self)
         client = httpx.AsyncClient(transport=transport, base_url="https://api.tavily.com") if backend == "tavily" else None
         config = {"client": client} if client is not None else {"transport": transport}
-        router = self._real_router(provider, provider_config={backend: config})
+        configured = kwargs.pop("provider_config", {})
+        configured[backend] = {**configured.get(backend, {}), **config}
+        router = self._real_router(provider, provider_config=configured, **kwargs)
         close = router.aclose
 
         async def counted_close() -> None:
@@ -82,6 +85,8 @@ def _hit(n: int, **fields) -> dict:
 
 async def _search(backend: _Backend, tool_config: dict, **args) -> dict:
     tool_config.setdefault("provider", "brave")
+    if tool_config["provider"] == "brave":
+        tool_config.setdefault("api_key", SecretStr("test-brave-key"))
     with backend.install():
         output = await webrouter_tools.web_search_tool.ainvoke({"query": "python tutorial", **args})
     return json.loads(output)
@@ -106,6 +111,8 @@ async def _fetch(backend: _Backend, tool_config: dict, url: str = "https://examp
 )
 async def test_repeated_cancel_still_waits_for_the_router_to_close(tool_config, provider, call):
     tool_config["provider"] = provider
+    if provider == "brave":
+        tool_config["api_key"] = SecretStr("test-brave-key")
     answer, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def never_answers(request: httpx.Request) -> httpx.Response:
@@ -115,8 +122,10 @@ async def test_repeated_cancel_still_waits_for_the_router_to_close(tool_config, 
     real_router = web_router.AsyncWebRouter
     closed: list[bool] = []
 
-    def build(name: str):
-        router = real_router(name, provider_config={name: {"transport": httpx.MockTransport(never_answers)}})
+    def build(name: str, **kwargs):
+        config = kwargs.pop("provider_config", {})
+        config.setdefault(name, {})["transport"] = httpx.MockTransport(never_answers)
+        router = real_router(name, provider_config=config, **kwargs)
         close = router.aclose
 
         async def slow_close() -> None:
@@ -168,7 +177,7 @@ class TestWebSearchTool:
     async def test_default_provider_is_auto(self, tool_config):
         built: list[str] = []
 
-        def refuse(provider: str):
+        def refuse(provider: str, **kwargs):
             built.append(provider)
             raise RuntimeError("stop before any request")
 
@@ -180,13 +189,14 @@ class TestWebSearchTool:
 
     async def test_cancel_during_construction_closes_the_router(self, tool_config):
         tool_config["provider"] = "brave"
+        tool_config["api_key"] = SecretStr("test-brave-key")
         backend = _brave([_hit(1)])
         entered, release = threading.Event(), threading.Event()
 
-        def slow_build(provider: str):
+        def slow_build(provider: str, **kwargs):
             entered.set()
             release.wait(5)
-            return backend.build(provider)
+            return backend.build(provider, **kwargs)
 
         with patch.object(web_router, "AsyncWebRouter", slow_build):
             task = asyncio.create_task(webrouter_tools.web_search_tool.ainvoke({"query": "q"}))
@@ -241,7 +251,8 @@ class TestWebSearchTool:
 
 
 class TestWebFetchTool:
-    async def test_returns_title_and_markdown(self, tool_config):
+    async def test_returns_title_and_markdown(self, tool_config, monkeypatch):
+        monkeypatch.setenv("JINA_API_KEY", "synthetic-server-jina")
         backend = _jina({"url": "https://example.com/post", "title": "Example", "content": "Hello world"})
 
         result = await _fetch(backend, tool_config)
@@ -249,6 +260,7 @@ class TestWebFetchTool:
         assert result == "# Example\n\nHello world"
         (request,) = backend.requests
         assert request.url.host == "r.jina.ai"
+        assert "authorization" not in request.headers
         assert json.loads(request.content) == {"url": "https://example.com/post"}
 
     async def test_truncates_content_and_falls_back_to_the_url_as_title(self, tool_config):
@@ -280,6 +292,7 @@ class TestWebFetchTool:
 async def test_tavily_uses_the_real_adapter(tool_config, monkeypatch, method):
     monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
     tool_config["provider"] = "tavily"
+    tool_config["api_key"] = SecretStr("test-tavily-key")
     backend = _Backend(httpx.Response(200, json={"results": [{"url": "https://example.com/post", "title": "Example", "content": "Found", "raw_content": "Page body"}]}))
 
     if method == "search":
@@ -296,6 +309,7 @@ async def test_tavily_uses_the_real_adapter(tool_config, monkeypatch, method):
 async def test_exa_fetch_falls_back_to_text(tool_config, monkeypatch):
     monkeypatch.setenv("EXA_API_KEY", "test-exa-key")
     tool_config["provider"] = "exa"
+    tool_config["api_key"] = SecretStr("test-exa-key")
     backend = _Backend(httpx.Response(200, json={"results": [{"url": "https://example.com/post", "title": "Example", "text": "Plain text"}]}))
 
     assert await _fetch(backend, tool_config) == "# Example\n\nPlain text"
@@ -309,9 +323,57 @@ async def test_exa_fetch_falls_back_to_text(tool_config, monkeypatch):
 async def test_fetch_preserves_the_configured_mode(tool_config, monkeypatch):
     monkeypatch.setenv("LINKUP_API_KEY", "test-linkup-key")
     tool_config["provider"] = "extract:linkup:linkup-pro"
+    tool_config["api_key"] = SecretStr("test-linkup-key")
     backend = _Backend(httpx.Response(200, json={"markdown": "Mode body"}))
 
     assert await _fetch(backend, tool_config) == "# https://example.com/post\n\nMode body"
     (request,) = backend.requests
     assert json.loads(request.content)["mode"] == "pro"
     assert backend.closed == 1
+
+
+@pytest.mark.parametrize(("method", "provider", "variable", "header"), [("search", "brave", "BRAVE_SEARCH_API_KEY", "X-Subscription-Token"), ("fetch", "exa", "EXA_API_KEY", "x-api-key")])
+async def test_only_the_tool_key_reaches_the_backend(tool_config, monkeypatch, method, provider, variable, header):
+    ambient = "synthetic-server-key"
+    explicit = "synthetic-tool-key"
+    monkeypatch.setenv(variable, ambient)
+    tool_config["provider"] = provider
+    backend = _brave([_hit(1)]) if method == "search" else _Backend(httpx.Response(200, json={"results": [{"url": "https://example.com/post", "text": "Page"}]}))
+
+    async def invoke():
+        with backend.install():
+            tool = webrouter_tools.web_search_tool if method == "search" else webrouter_tools.web_fetch_tool
+            return await tool.ainvoke({"query": "q"} if method == "search" else {"url": "https://example.com/post"})
+
+    missing = await invoke()
+    assert "failed" in missing
+    assert backend.requests == []
+    tool_config["api_key"] = SecretStr("  " + explicit + "\n")
+    result = await invoke()
+    assert "failed" not in result
+    (request,) = backend.requests
+    assert request.headers[header] == explicit
+    assert ambient not in str(request.headers)
+
+    backend.reply = httpx.Response(500, text="Rejected credential: " + explicit)
+    error = await invoke()
+    assert "failed" in error
+    assert explicit not in error
+
+
+async def test_auto_ignores_env_only_keyed_members(monkeypatch):
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "synthetic-server-brave")
+    monkeypatch.setenv("EXA_API_KEY", "synthetic-server-exa")
+    router = await webrouter_tools._open_router("auto")
+    try:
+        assert "brave" not in router.get_provider().members
+        assert "exa" not in router.get_provider().members
+        assert "exa" not in router.get_extract_provider().members
+    finally:
+        await router.aclose()
+
+
+async def test_key_requires_a_pinned_backend(tool_config):
+    tool_config.update(provider="auto", api_key=SecretStr("synthetic-tool-key"))
+    output = await webrouter_tools.web_search_tool.ainvoke({"query": "q"})
+    assert "Set 'provider' to one backend" in json.loads(output)["error"]

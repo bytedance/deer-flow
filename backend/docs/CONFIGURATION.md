@@ -1021,6 +1021,28 @@ empty or omitted `include_domains`. These filters compose with `max_results`
 and the model's optional `time_range`. The model-visible arguments remain `query`
 and `time_range`; the filters do not apply to `web_fetch` or other search providers.
 
+#### WebRouter credentials
+
+The optional WebRouter provider requires `webrouter>=0.17.0`. Its default
+routing uses keyless backends and ignores process environment credentials,
+including keys configured for other tools. To use a credentialed backend,
+configure both `provider` and `api_key` on that tool:
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.webrouter.tools:web_search_tool
+    provider: exa
+    api_key: $EXA_API_KEY
+```
+
+DeerFlow resolves the explicit variable reference. The key is normalized with
+the shared credential helper and passed only to the selected backend. Omit
+`api_key` for keyless operation. `auto` and fetch's parallel `max` route accept
+no key; pin one backend when setting a key. The same settings apply independently
+to `web_fetch`.
+
 #### Hosted reader URLs
 
 GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse, WebRouter and the

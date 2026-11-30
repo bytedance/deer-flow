@@ -4,10 +4,8 @@ Web search and fetch tools powered by WebRouter.
 WebRouter (https://github.com/Nimbleway/webrouter) is an open-source library
 that puts one interface in front of many search and extraction backends, with
 fallback between them. With no API key it serves search and fetch from keyless
-tiers. WebRouter reads each backend's own variable from the process environment
-(``TAVILY_API_KEY``, ``EXA_API_KEY``, ``NIMBLE_API_KEY`` and so on); every key
-it finds adds that backend, tried before the keyless ones and billed by that
-backend.
+tiers. Process environment credentials are ignored. To use a credentialed
+backend, pin ``provider`` and set that tool's ``api_key`` explicitly.
 
 Install the optional dependency with ``cd backend && uv sync --extra webrouter``.
 """
@@ -17,7 +15,9 @@ import json
 import logging
 
 from langchain.tools import tool
+from pydantic import SecretStr
 
+from deerflow.community.provider_credentials import redact_secret, resolve_api_key
 from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.search_time_range import SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url, validate_hosted_fetch_url
@@ -40,7 +40,10 @@ class _NotInstalledError(RuntimeError):
 
 def _tool_settings(tool_name: str) -> dict:
     config = get_app_config().get_tool_config(tool_name)
-    return dict(config.model_extra or {}) if config is not None else {}
+    settings = dict(config.model_extra or {}) if config is not None else {}
+    key = resolve_api_key(settings.get("api_key"))
+    settings["api_key"] = SecretStr(key) if key else None
+    return settings
 
 
 def _timeout(settings: dict) -> float:
@@ -50,13 +53,23 @@ def _timeout(settings: dict) -> float:
     return float(value)
 
 
-def _build_router(provider: str, *, warm_defaults: bool = True):
+def _build_router(provider: str, *, api_key: SecretStr | None = None, warm_defaults: bool = True):
     """Import WebRouter and build its backends with their HTTP clients (blocking: TLS setup)."""
     try:
         from web_router import AsyncWebRouter
+        from web_router.prices import prices
     except ImportError as e:
         raise _NotInstalledError(_NOT_INSTALLED) from e
-    router = AsyncWebRouter(provider)
+    config = {}
+    key = resolve_api_key(api_key)
+    if key:
+        parts = provider.casefold().split(":")
+        backend = parts[1] if parts[0] in {"search", "extract"} and len(parts) > 1 else parts[0]
+        if backend in {"auto", "max"}:
+            raise ValueError("Set 'provider' to one backend when configuring 'api_key'")
+        config[backend] = {"api_key": key}
+    prices()  # A cold mode-qualified call also reads SDK pricing metadata.
+    router = AsyncWebRouter(provider, use_environment=False, provider_config=config)
     if warm_defaults:
         router.warmup()
     return router
@@ -68,9 +81,9 @@ def _warm_extract(router, provider: str) -> None:
         warm(asynchronous=True)
 
 
-async def _open_router(provider: str, *, warm_defaults: bool = True):
+async def _open_router(provider: str, *, api_key: SecretStr | None = None, warm_defaults: bool = True):
     """Build the router off the event loop and close it if construction is cancelled."""
-    construction = asyncio.create_task(asyncio.to_thread(_build_router, provider, warm_defaults=warm_defaults))
+    construction = asyncio.create_task(asyncio.to_thread(_build_router, provider, api_key=api_key, warm_defaults=warm_defaults))
     try:
         return await asyncio.shield(construction)
     except asyncio.CancelledError:
@@ -129,7 +142,7 @@ async def web_search_tool(query: str, max_results: int | None = None, time_range
     if time_range is not None:
         search_kwargs["recency"] = time_range
     try:
-        router = await _open_router(_provider(settings))
+        router = await _open_router(_provider(settings), api_key=settings.get("api_key"))
         try:
             response = await router.search(query, **search_kwargs)
         finally:
@@ -138,7 +151,7 @@ async def web_search_tool(query: str, max_results: int | None = None, time_range
         return json.dumps({"error": str(e), "query": query}, ensure_ascii=False)
     except Exception as e:
         logger.error("WebRouter search failed: %s", type(e).__name__)
-        return json.dumps({"error": f"WebRouter search failed: {str(e)[:500]}", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": f"WebRouter search failed: {redact_secret(e, resolve_api_key(settings.get('api_key')))[:500]}", "query": query}, ensure_ascii=False)
 
     results = _response_list(response, "results")
     if results is None:
@@ -184,7 +197,7 @@ async def web_fetch_tool(url: str) -> str:
         provider = provider.split(":")[1].lower()
     qualified = ":" in provider
     try:
-        router = await _open_router(provider, warm_defaults=not qualified)
+        router = await _open_router(provider, api_key=settings.get("api_key"), warm_defaults=not qualified)
         try:
             from web_router import UnsupportedFormatError
 
@@ -202,7 +215,7 @@ async def web_fetch_tool(url: str) -> str:
         return f"Error: {e}"
     except Exception as e:
         logger.error("WebRouter fetch failed: %s", type(e).__name__)
-        return f"Error: WebRouter fetch failed: {str(e)[:500]}"
+        return f"Error: WebRouter fetch failed: {redact_secret(e, resolve_api_key(settings.get('api_key')))[:500]}"
 
     documents = _response_list(response, "documents")
     if documents is None:

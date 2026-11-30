@@ -32,6 +32,7 @@ from typing import Any
 import httpx
 import pytest
 from blockbuster import BlockingError
+from web_router.prices import prices as webrouter_prices
 
 # Import every module up front: importing on the loop is itself blocking IO.
 from deerflow.community.browser_automation import tools as browser_tools
@@ -192,6 +193,7 @@ async def test_async_community_tool_resolves_config_off_the_loop(module: ModuleT
 
 async def test_mode_qualified_webrouter_fetch_builds_tls_offloop(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = "extract:linkup:linkup-pro"
+    webrouter_prices.cache_clear()
     contexts: list[int] = []
     create_context = ssl.create_default_context
 
@@ -204,7 +206,7 @@ async def test_mode_qualified_webrouter_fetch_builds_tls_offloop(monkeypatch: py
         return httpx.Response(200, json={"markdown": "Page body"}, request=request)
 
     monkeypatch.setenv("LINKUP_API_KEY", "test-linkup-key")
-    monkeypatch.setattr(webrouter_tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra={"provider": provider})))
+    monkeypatch.setattr(webrouter_tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra={"provider": provider, "api_key": "test-linkup-key"})))
     monkeypatch.setattr(ssl, "create_default_context", record_context)
     monkeypatch.setattr(httpx.AsyncClient, "send", linkup_response)
 
