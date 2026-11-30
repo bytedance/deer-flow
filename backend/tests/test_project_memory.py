@@ -529,8 +529,64 @@ async def test_chained_withdrawal_cites_the_final_decision(repo, monkeypatch, la
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("with_gap", [False, True], ids=["replacement", "replacement-after-gap"])
+async def test_backward_rule_lookup_requires_the_visible_decision(repo, monkeypatch, with_gap):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.gateway import project_rules
+
+    with repo._sf() as session:
+        session.add(ThreadMetaRow(thread_id="decision", user_id="u1", project_id="p1"))
+        session.commit()
+    old_text = "Legacybadge renewal at reception"
+    new_text = "Accesscard renewal on the portal"
+    apply(repo, [fact(old_text), fact(new_text)])
+    old, new = [item["id"] for item in repo.get("p1", "u1")["facts"]]
+    retirement_day = date(2024, 2, 1)
+    withdrawal = _confirmed_rule_evidence(repo, 1, thread_id="decision")
+    introduction = _confirmed_rule_evidence(repo, 2, thread_id="decision")
+    if with_gap:
+        repo.retire_rule("p1", "u1", old, effective_on=retirement_day, evidence=withdrawal)
+    repo.retire_rule("p1", "u1", old, effective_on=date(2024, 3, 1) if with_gap else retirement_day, evidence=introduction, successor_id=new)
+
+    versions = {"t1": _confirmed_rule_evidence(repo)["thread_version"], "decision": introduction["thread_version"]}
+    quotes = {1: "Reception renewals are withdrawn with no successor yet.", 2: "Renew access cards on the portal."}
+
+    class Sources:
+        def __init__(self, *_):
+            pass
+
+        async def version(self, thread_id):
+            return versions.get(thread_id)
+
+        async def quote(self, reference):
+            return quotes.get(reference["message_seq"])
+
+    monkeypatch.setattr(project_rules, "ProjectRuleSources", Sources)
+    auth = SimpleNamespace(user=SimpleNamespace(id="u1"), has_permission=lambda *_: True)
+    request = SimpleNamespace(state=SimpleNamespace(auth=auth))
+
+    async def lookup(question):
+        snapshot = {"project_id": "p1", "memory": repo.get("p1", "u1")}
+        await project_rules.pin_project_rules(snapshot, [HumanMessage(content=question)], request, "u1")
+        return snapshot["rules"]
+
+    historical_question = "Accesscard as of 2024-01-15"
+    assert f"Effective rule {old}: {old_text}" in await lookup(historical_question)
+    if with_gap:
+        assert f"Withdrawn (no effective successor): {quotes[1]}" in await lookup("Accesscard as of 2024-02-15")
+    quotes.pop(2)
+    unavailable = await lookup(historical_question)
+    assert "Unavailable: the matching rule" in unavailable
+    assert old_text not in unavailable
+    assert f"Effective rule {old}: {old_text}" in await lookup("Legacybadge as of 2024-01-15")
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
-async def test_confirmed_excerpt_uses_its_source_with_an_identical_older_fact(repo, monkeypatch):
+@pytest.mark.parametrize("legacy_copy", ["Access cards at the west desk", "ACCESS CARDS AT THE WEST DESK"], ids=["same-case", "case-variant"])
+async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkeypatch, legacy_copy):
     from datetime import date
     from types import SimpleNamespace
 
@@ -542,7 +598,7 @@ async def test_confirmed_excerpt_uses_its_source_with_an_identical_older_fact(re
         session.commit()
     apply(repo, [fact("Legacybadge at the main desk"), fact("Export CSV")])
     successor_text = "Access cards at the west desk"
-    repo.apply("p1", "u1", "t3", 0, {"newFacts": [fact(successor_text)]})
+    repo.apply("p1", "u1", "t3", 0, {"newFacts": [fact(legacy_copy)]})
     old, ordinary, stale = repo.get("p1", "u1")["facts"]
     with repo._sf() as session:
         session.delete(session.get(ThreadMetaRow, "t3"))
@@ -583,7 +639,7 @@ async def test_confirmed_excerpt_uses_its_source_with_an_identical_older_fact(re
     unavailable = {"project_id": "p1", "memory": repo.get("p1", "u1")}
     await project_rules.pin_project_rules(unavailable, messages, request, "u1")
     block = render_project_block(unavailable)
-    assert successor_text not in block
+    assert successor_text.casefold() not in block.casefold()
     assert "Unavailable: the matching rule" in block
     assert available["memory"]["facts"] == [ordinary]
 

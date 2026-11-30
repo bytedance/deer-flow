@@ -84,8 +84,15 @@ def resolve_version(versions: dict, seed: str, as_of: date | None) -> RuleResolu
         parents = [key for key, version in versions.items() if (version.get("retirement") or {}).get("successor_id") == current]
         if len(parents) != 1 or current in path:
             return result("unavailable")
+        parent = parents[0]
+        retirement_evidence = versions[parent]["retirement"]["evidence"]
+        evidence.append(retirement_evidence)
+        # Attaching a successor after a withdrawal records a separate decision.
+        introduction = versions[current].get("introduction")
+        if introduction is not None and introduction != retirement_evidence:
+            evidence.append(introduction)
         path.append(current)
-        current = parents[0]
+        current = parent
 
     # Restart the forward walk at the requested date. Keep the backwards path
     # as provenance, without using it for cycle detection in this walk.

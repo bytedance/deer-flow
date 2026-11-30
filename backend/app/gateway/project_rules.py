@@ -98,8 +98,8 @@ async def pin_project_rules(
         return
     # A copy stored before confirmation must not bypass the version's
     # date resolution or source checks as an ordinary project fact.
-    confirmed_texts = {version["content"] for version in versions.values()}
-    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions and fact["content"] not in confirmed_texts]
+    confirmed_texts = {version["content"].casefold() for version in versions.values()}
+    memory["facts"] = [fact for fact in memory["facts"] if fact["id"] not in versions and fact["content"].casefold() not in confirmed_texts]
     search_state = {**memory, RULE_VERSIONS: versions}
     if user_id is None:
         return
