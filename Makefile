@@ -5,9 +5,8 @@
 BASH ?= bash
 BACKEND_UV_RUN = cd backend && uv run
 # Startup probes are opt-in; targets are explicit rather than inferred from .env.
-STARTUP_HOST ?= 127.0.0.1
 STARTUP_PORT ?= 2026
-STARTUP_DIAGNOSTIC_ARGS = $(if $(STARTUP_MODE),--startup-mode "$(STARTUP_MODE)" --startup-host "$(STARTUP_HOST)" --startup-port "$(STARTUP_PORT)")
+STARTUP_DIAGNOSTIC_ARGS = $(if $(STARTUP_MODE),--startup-mode "$(STARTUP_MODE)" $(if $(STARTUP_HOST),--startup-host "$(STARTUP_HOST)") --startup-port "$(STARTUP_PORT)")
 
 # Detect OS for Windows compatibility
 ifeq ($(OS),Windows_NT)

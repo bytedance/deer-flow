@@ -1018,7 +1018,7 @@ def check_env_file(project_root: Path) -> CheckResult:
 def main(
     *,
     startup_mode: str | None = None,
-    startup_host: str = "127.0.0.1",
+    startup_host: str | None = None,
     startup_port: int = 2026,
 ) -> int:
     # Keep reporting usable on terminals and pipes with legacy encodings.
@@ -1026,7 +1026,7 @@ def main(
         sys.stdout.reconfigure(errors="replace")
 
     startup = None
-    if startup_mode is None and (startup_host != "127.0.0.1" or startup_port != 2026):
+    if startup_mode is None and (startup_host is not None or startup_port != 2026):
         raise ValueError("select --startup-mode before overriding startup probe targets")
     if startup_mode is not None:
         from startup_diagnostics import collect_startup_diagnostics
@@ -1066,12 +1066,13 @@ def main(
     sections: list[tuple[str, list[CheckResult]]] = []
 
     # ── System Requirements ────────────────────────────────────────────────────
+    docker_mode = startup_mode == "docker"
     sys_checks = [
         check_python(),
-        check_node(),
-        check_pnpm(),
+        CheckResult("host Node.js", "skip", "Docker supplies Node.js") if docker_mode else check_node(),
+        CheckResult("host pnpm", "skip", "Docker supplies pnpm") if docker_mode else check_pnpm(),
         check_uv(),
-        CheckResult("host nginx", "skip", "Docker supplies nginx") if startup_mode == "docker" else check_nginx(),
+        CheckResult("host nginx", "skip", "Docker supplies nginx") if docker_mode else check_nginx(),
     ]
     sections.append(("System Requirements", sys_checks))
 
@@ -1135,13 +1136,15 @@ def main(
     print("═" * 40)
     if total_fails == 0 and total_warns == 0:
         print(f"Status: {green('Ready')}")
-        print(f"Run {cyan('make dev')} to start DeerFlow")
     elif total_fails == 0:
         print(f"Status: {yellow(f'Ready ({total_warns} warning(s))')}")
-        print(f"Run {cyan('make dev')} to start DeerFlow")
     else:
         print(f"Status: {red(f'{total_fails} error(s), {total_warns} warning(s)')}")
         print("Fix the errors above, then run 'make doctor' again.")
+
+    if total_fails == 0:
+        launch_command = "make docker-start" if docker_mode else "make dev"
+        print(f"Run {cyan(launch_command)} to start DeerFlow")
 
     print()
     return 0 if total_fails == 0 else 1

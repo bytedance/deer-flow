@@ -24,7 +24,16 @@ def probes(monkeypatch):
     return startup_diagnostics
 
 
-def command_double(monkeypatch, probes, *, engine=1, endpoint="npipe:////./pipe/dockerDesktopLinuxEngine", desktop=False, compose=0):
+def command_double(
+    monkeypatch,
+    probes,
+    *,
+    engine=1,
+    endpoint="npipe:////./pipe/dockerDesktopLinuxEngine",
+    desktop=False,
+    compose="2.24.0",
+    standalone_compose=None,
+):
     calls = []
 
     def run(args, **kwargs):
@@ -34,11 +43,18 @@ def command_double(monkeypatch, probes, *, engine=1, endpoint="npipe:////./pipe/
         if args[1] == "info":
             if engine == "timeout":
                 raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-            return subprocess.CompletedProcess(args, engine, '"linux"' if engine == 0 else "", "Bearer secret-not-for-report")
+            return subprocess.CompletedProcess(
+                args,
+                engine,
+                '"linux"' if engine == 0 else "",
+                "Bearer secret-not-for-report",
+            )
         if args[1:3] == ["context", "inspect"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(endpoint), "")
         if args[1:3] == ["compose", "version"]:
-            return subprocess.CompletedProcess(args, compose, "2.24.0", "")
+            return subprocess.CompletedProcess(args, int(compose is None), compose or "", "")
+        if args == ["docker-compose", "version", "--short"]:
+            return subprocess.CompletedProcess(args, int(standalone_compose is None), standalone_compose or "", "")
         if args[0] == "tasklist.exe":
             text = '"Docker Desktop.exe","123","Console","1","100 K"' if desktop else "INFO: no tasks"
             return subprocess.CompletedProcess(args, 0, text, "")
@@ -93,13 +109,29 @@ def test_engine_timeout_is_bounded_and_actionable(probes, monkeypatch):
     assert "timed out" in results[0]["detail"]
 
 
-@pytest.mark.parametrize("compose,status", [(0, "ok"), (1, "fail")])
-def test_successful_engine_checks_compose(probes, monkeypatch, compose, status):
-    command_double(monkeypatch, probes, engine=0, compose=compose)
+@pytest.mark.parametrize(
+    "compose,standalone_compose,status,uses_fallback",
+    [
+        ("2.24.0", None, "ok", False),
+        ("2.23.0", "2.27.1", "fail", False),
+        (None, "2.27.1", "ok", True),
+        (None, "2.23.0", "fail", True),
+        (None, None, "fail", True),
+    ],
+)
+def test_successful_engine_checks_compose(probes, monkeypatch, compose, standalone_compose, status, uses_fallback):
+    calls = command_double(
+        monkeypatch,
+        probes,
+        engine=0,
+        compose=compose,
+        standalone_compose=standalone_compose,
+    )
     results, _ = probes.check_docker()
     assert results[0]["status"] == "ok"
     assert results[1]["code"] == "docker_compose"
     assert results[1]["status"] == status
+    assert any(args == ["docker-compose", "version", "--short"] for args, _ in calls) is uses_fallback
 
 
 @pytest.mark.parametrize("output,status", [('"windows"', "fail"), ("unknown", "warn")])
@@ -206,6 +238,23 @@ def test_local_mode_does_not_require_docker(probes, monkeypatch):
     assert ports == [("::1", 2026), ("127.0.0.1", 3000), ("127.0.0.1", 8001)]
 
 
+def test_default_local_mode_reports_ipv6_nginx_port_conflict(probes, monkeypatch):
+    def check_port(host, port):
+        if (host, port) == ("::1", 2026):
+            return probes._finding("port_in_use", "warn", "TCP bind [::1]:2026")
+        return probes._finding("port_available", "ok", f"TCP bind {host}:{port}")
+
+    monkeypatch.setattr(probes, "check_port", check_port)
+    report = probes.collect_startup_diagnostics("local")
+    assert report["host"] == "127.0.0.1"
+    assert [(check["label"], check["status"]) for check in report["checks"]] == [
+        ("TCP bind 127.0.0.1:2026", "ok"),
+        ("TCP bind [::1]:2026", "warn"),
+        ("TCP bind 127.0.0.1:3000", "ok"),
+        ("TCP bind 127.0.0.1:8001", "ok"),
+    ]
+
+
 @pytest.mark.parametrize("kwargs", [{"mode": "invalid"}, {"mode": "docker", "port": 0}, {"mode": "docker", "port": 65536}, {"mode": "local", "port": 3001}, {"mode": "docker", "host": "user:secret@host"}])
 def test_invalid_probe_targets_are_rejected_before_commands(probes, monkeypatch, kwargs):
     monkeypatch.setattr(probes.subprocess, "run", lambda *a, **k: pytest.fail("must validate first"))
@@ -213,7 +262,8 @@ def test_invalid_probe_targets_are_rejected_before_commands(probes, monkeypatch,
         probes.collect_startup_diagnostics(**kwargs)
 
 
-def test_doctor_renders_shared_findings_and_failure_exit(probes, monkeypatch, capsys, tmp_path):
+@pytest.fixture
+def configured_doctor(monkeypatch, tmp_path):
     import doctor
 
     monkeypatch.setattr(doctor, "__file__", str(tmp_path / "scripts" / "doctor.py"))
@@ -229,6 +279,7 @@ def test_doctor_renders_shared_findings_and_failure_exit(probes, monkeypatch, ca
         "check_config_exists",
         "check_config_version",
         "check_config_loadable",
+        "check_memory_backend_config",
         "check_models_configured",
         "check_web_search",
         "check_web_fetch",
@@ -237,15 +288,61 @@ def test_doctor_renders_shared_findings_and_failure_exit(probes, monkeypatch, ca
     )
     for name in names:
         monkeypatch.setattr(doctor, name, lambda *a: doctor.CheckResult("fixture", "ok"))
-    for name in ("check_llm_api_key", "check_llm_auth", "check_llm_package", "check_sandbox"):
+    for name in (
+        "check_llm_api_key",
+        "check_llm_auth",
+        "check_llm_package",
+        "check_sandbox",
+    ):
         monkeypatch.setattr(doctor, name, lambda *a: [])
-    monkeypatch.setattr(probes, "collect_startup_diagnostics", lambda *a, **k: {"checks": [probes._finding("docker_engine_unavailable", "fail", "Docker engine", "CLI found, engine unavailable", "Check Docker Desktop Troubleshoot.")]})
-    assert doctor.main(startup_mode="docker") == 1
+    return doctor
+
+
+def test_doctor_renders_shared_findings_and_failure_exit(probes, monkeypatch, capsys, configured_doctor):
+    monkeypatch.setattr(
+        probes,
+        "collect_startup_diagnostics",
+        lambda *a, **k: {
+            "checks": [
+                probes._finding(
+                    "docker_engine_unavailable",
+                    "fail",
+                    "Docker engine",
+                    "CLI found, engine unavailable",
+                    "Check Docker Desktop Troubleshoot.",
+                )
+            ]
+        },
+    )
+    assert configured_doctor.main(startup_mode="docker") == 1
     output = capsys.readouterr().out
     assert "Startup (docker)" in output
     assert "CLI found, engine unavailable" in output
     assert "Check Docker Desktop Troubleshoot." in output
     assert "1 error(s)" in output
+
+
+@pytest.mark.parametrize("mode,expected_exit", [("docker", 0), ("local", 1), (None, 1)])
+def test_doctor_host_frontend_requirements_follow_mode(probes, monkeypatch, capsys, configured_doctor, mode, expected_exit):
+    for name in ("node", "pnpm"):
+        monkeypatch.setattr(
+            configured_doctor,
+            f"check_{name}",
+            lambda: configured_doctor.CheckResult("missing host tooling", "fail"),
+        )
+    monkeypatch.setattr(
+        probes,
+        "collect_startup_diagnostics",
+        lambda *a, **k: {"checks": [probes._finding("port_available", "ok", "TCP bind")]},
+    )
+    assert configured_doctor.main(startup_mode=mode) == expected_exit
+    output = capsys.readouterr().out
+    if mode == "docker":
+        assert "Ready" in output
+        assert "make docker-start" in output
+        assert "make dev" not in output
+    else:
+        assert "2 error(s)" in output
 
 
 def test_bundle_contains_the_same_probes_and_actionable_summary(probes, monkeypatch, tmp_path):
@@ -284,12 +381,29 @@ def test_bundle_defaults_do_not_probe_docker_or_ports(probes, monkeypatch, tmp_p
         assert "startup.json" not in bundle.namelist()
 
 
-def test_bundle_forwards_startup_mode_to_included_doctor(probes, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "node",
+    [{"ok": False, "error": "node not found"}, {"ok": True, "stdout": "v20.0.0"}],
+)
+def test_bundle_forwards_startup_mode_to_included_doctor(probes, monkeypatch, tmp_path, node):
     import support_bundle
 
     command_double(monkeypatch, probes, engine=0)
-    monkeypatch.setattr(probes, "check_port", lambda *a: probes._finding("port_available", "ok", "TCP bind"))
-    monkeypatch.setattr(support_bundle, "collect_environment", lambda *a: {"commands": [{"name": "nginx", "ok": False, "error": "nginx not found"}]})
+    monkeypatch.setattr(
+        probes,
+        "check_port",
+        lambda *a: probes._finding("port_available", "ok", "TCP bind"),
+    )
+    monkeypatch.setattr(
+        support_bundle,
+        "collect_environment",
+        lambda *a: {
+            "commands": [
+                {"name": "nginx", "ok": False, "error": "nginx not found"},
+                {"name": "node", **node},
+            ]
+        },
+    )
     monkeypatch.setattr(support_bundle, "collect_git_summary", lambda *a: {})
     calls = []
 
@@ -300,12 +414,60 @@ def test_bundle_forwards_startup_mode_to_included_doctor(probes, monkeypatch, tm
     monkeypatch.setattr(support_bundle, "_run_command", command)
     (tmp_path / "config.yaml").write_text("models: [{name: example}]", encoding="utf-8")
     (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
-    output = support_bundle.create_support_bundle(project_root=tmp_path, out_path=tmp_path / "bundle.zip", startup_mode="docker", startup_host="0.0.0.0", startup_port=3026, include_doctor=True)
-    assert calls[0][-6:] == ["--startup-mode", "docker", "--startup-host", "0.0.0.0", "--startup-port", "3026"]
+    output = support_bundle.create_support_bundle(
+        project_root=tmp_path,
+        out_path=tmp_path / "bundle.zip",
+        startup_mode="docker",
+        startup_host="0.0.0.0",
+        startup_port=3026,
+        include_doctor=True,
+    )
+    assert calls[0][-6:] == [
+        "--startup-mode",
+        "docker",
+        "--startup-host",
+        "0.0.0.0",
+        "--startup-port",
+        "3026",
+    ]
     with zipfile.ZipFile(output) as bundle:
         triage = json.loads(bundle.read("triage.json"))
         assert triage["signals"]["nginx_missing"] is False
+        assert triage["signals"]["node_missing"] is False
+        assert triage["signals"]["node_version_too_old"] is False
         assert triage["status"] == "ok"
+
+
+def test_local_bundle_and_included_doctor_keep_default_dual_stack_target(probes, monkeypatch, tmp_path):
+    import support_bundle
+
+    monkeypatch.setattr(
+        probes,
+        "check_port",
+        lambda host, port: probes._finding("port_available", "ok", f"{host}/{port}"),
+    )
+    monkeypatch.setattr(support_bundle, "collect_environment", lambda *a: {"commands": []})
+    monkeypatch.setattr(support_bundle, "collect_git_summary", lambda *a: {})
+    calls = []
+
+    def command(args, **kwargs):
+        calls.append(args)
+        return {"ok": True, "returncode": 0, "stdout": "fixture"}
+
+    monkeypatch.setattr(support_bundle, "_run_command", command)
+    output = support_bundle.create_support_bundle(
+        project_root=tmp_path,
+        out_path=tmp_path / "bundle.zip",
+        startup_mode="local",
+        include_doctor=True,
+    )
+    assert "--startup-host" not in calls[0]
+    with zipfile.ZipFile(output) as bundle:
+        startup = json.loads(bundle.read("startup.json"))
+        assert [item["label"] for item in startup["checks"]][:2] == [
+            "127.0.0.1/2026",
+            "::1/2026",
+        ]
 
 
 def startup_triage(status="fail", *, include_doctor=True, config_missing=False):

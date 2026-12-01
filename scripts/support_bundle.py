@@ -404,12 +404,15 @@ def collect_thread_summary(project_root: Path, thread_id: str) -> dict[str, Any]
     }
 
 
-def collect_doctor_output(project_root: Path, *, startup_mode: str | None = None, startup_host: str = "127.0.0.1", startup_port: int = 2026) -> dict[str, Any]:
+def collect_doctor_output(project_root: Path, *, startup_mode: str | None = None, startup_host: str | None = None, startup_port: int = 2026) -> dict[str, Any]:
     backend_dir = project_root / "backend"
     cwd = backend_dir if backend_dir.exists() else project_root
     args = [sys.executable, str(project_root / "scripts" / "doctor.py")]
     if startup_mode is not None:
-        args.extend(["--startup-mode", startup_mode, "--startup-host", startup_host, "--startup-port", str(startup_port)])
+        args.extend(["--startup-mode", startup_mode])
+        if startup_host is not None:
+            args.extend(["--startup-host", startup_host])
+        args.extend(["--startup-port", str(startup_port)])
     return _run_command(args, cwd=cwd, timeout_s=60)
 
 
@@ -613,7 +616,8 @@ def build_triage_report(
         "thread_summary_found": bool(thread_summary and thread_summary.get("found")),
     }
     if startup is not None and startup["mode"] == "docker":
-        signals["nginx_missing"] = False  # Docker supplies nginx; a host binary is unnecessary.
+        # The Docker stack supplies these tools, so host versions are evidence only.
+        signals.update(node_missing=False, node_version_too_old=False, nginx_missing=False)
     status = _status_from_signals(signals)
     report = {
         "schema_version": 1,
@@ -930,7 +934,7 @@ def create_support_bundle(
     thread_id: str | None = None,
     include_doctor: bool = False,
     startup_mode: str | None = None,
-    startup_host: str = "127.0.0.1",
+    startup_host: str | None = None,
     startup_port: int = 2026,
 ) -> Path:
     """Create a redacted support bundle and return the zip path."""
@@ -943,7 +947,7 @@ def create_support_bundle(
     if out_path.is_dir():
         raise ValueError(f"--out must be a file path, not a directory: {out_path}")
     startup = None
-    if startup_mode is None and (startup_host != "127.0.0.1" or startup_port != 2026):
+    if startup_mode is None and (startup_host is not None or startup_port != 2026):
         raise ValueError("select --startup-mode before overriding startup probe targets")
     if startup_mode is not None:
         from startup_diagnostics import collect_startup_diagnostics

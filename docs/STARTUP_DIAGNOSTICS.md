@@ -24,7 +24,7 @@ No model API requests are made by the startup probes.
 
 ## Choose the correct probe target
 
-The default bind target is **127.0.0.1:2026**. The probes do not parse `.env`,
+The default Docker bind target is **127.0.0.1:2026**. The probes do not parse `.env`,
 Compose files, or launcher environment precedence. If you changed Docker's
 published `PORT` or `BIND_HOST`, pass the effective values explicitly:
 
@@ -33,15 +33,20 @@ make doctor STARTUP_MODE=docker STARTUP_HOST=0.0.0.0 STARTUP_PORT=3026
 uv run --no-sync --project backend python scripts/support_bundle.py --startup-mode docker --startup-host 0.0.0.0 --startup-port 3026
 ```
 
-Only numeric IPv4/IPv6 bind addresses are accepted. Local mode checks nginx on
-the requested address at port 2026, plus Next.js at 127.0.0.1:3000 and the Gateway
-at 127.0.0.1:8001. Its port cannot be changed with `--startup-port`.
+Local mode checks both stock nginx listeners (**127.0.0.1:2026** and
+**[::1]:2026**) unless you pass an explicit numeric IPv4 or IPv6 bind address.
+It also checks Next.js at 127.0.0.1:3000 and the Gateway at 127.0.0.1:8001.
+The local nginx port cannot be changed with `--startup-port`.
 
 Docker mode checks the selected engine and Compose 2.24+, then the published
-port. It respects the Docker CLI's `DOCKER_CONTEXT`/`DOCKER_HOST` selection.
+port. Like `make docker-start`, it tries the Compose plugin first and checks
+standalone `docker-compose` if the plugin returns no version. It respects the
+Docker CLI's `DOCKER_CONTEXT`/`DOCKER_HOST` selection.
 For TCP/SSH or an unknown endpoint, local port checks are skipped: run the port
 diagnostic on the deployment host instead. Container-internal ports are not
-host-port requirements. Host nginx is not required in Docker mode.
+host-port requirements. Docker provides Node.js, pnpm and nginx, so missing
+host binaries do not affect readiness. A successful Docker report suggests
+`make docker-start`.
 
 ## Interpret the results
 

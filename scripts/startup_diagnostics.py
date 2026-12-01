@@ -133,6 +133,11 @@ def check_docker() -> tuple[list[dict], bool | None]:
         )
     ]
     ok, output, _ = _command([docker, "compose", "version", "--short"])
+    compose_command = "docker compose"
+    # The launcher selects the standalone binary only if the plugin gives no version.
+    if not output and (standalone := shutil.which("docker-compose")) is not None:
+        compose_command = "docker-compose"
+        ok, output, _ = _command([standalone, "version", "--short"])
     version = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?", output)
     supported = ok and version is not None and tuple(map(int, version.groups())) >= (2, 24, 0)
     results.append(
@@ -140,8 +145,8 @@ def check_docker() -> tuple[list[dict], bool | None]:
             "docker_compose",
             "ok" if supported else "fail",
             "Docker Compose",
-            "Compose 2.24+ available" if supported else "Compose 2.24+ not confirmed",
-            "" if supported else "Install/update Docker Compose v2 (2.24+) or Docker Desktop; verify docker compose version.",
+            f"Compose 2.24+ available via {compose_command}" if supported else "Compose 2.24+ not confirmed",
+            "" if supported else f"Install/update Docker Compose v2 (2.24+) or Docker Desktop; verify {compose_command} version.",
         )
     )
     return results, local
@@ -176,7 +181,7 @@ def listener_pids(host: str, port: int) -> list[int]:
 
 def check_port(host: str, port: int) -> dict:
     address = ipaddress.ip_address(host)
-    label = f"TCP bind {host}:{port}"
+    label = f"TCP bind [{host}]:{port}" if address.version == 6 else f"TCP bind {host}:{port}"
     try:
         with socket.socket(
             socket.AF_INET6 if address.version == 6 else socket.AF_INET,
@@ -217,12 +222,15 @@ def check_port(host: str, port: int) -> dict:
     return _finding("port_available", "ok", label, "available at probe time (not reserved)")
 
 
-def collect_startup_diagnostics(mode: str, *, host: str = "127.0.0.1", port: int = 2026) -> dict:
-    """Probe explicit targets only; do not guess Compose dotenv precedence."""
+def collect_startup_diagnostics(mode: str, *, host: str | None = None, port: int = 2026) -> dict:
+    """Probe the launcher defaults or an explicit bind address."""
     if mode not in {"local", "docker"}:
         raise ValueError("startup mode must be local or docker")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("startup port must be between 1 and 65535")
+    default_host = host is None
+    if host is None:
+        host = "127.0.0.1"
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -246,11 +254,15 @@ def collect_startup_diagnostics(mode: str, *, host: str = "127.0.0.1", port: int
         else:
             checks.append(check_port(host, port))
     else:
-        checks = [
-            check_port(host, 2026),
-            check_port("127.0.0.1", 3000),
-            check_port("127.0.0.1", 8001),
-        ]
+        checks = [check_port(host, 2026)]
+        if default_host:
+            checks.append(check_port("::1", 2026))
+        checks.extend(
+            [
+                check_port("127.0.0.1", 3000),
+                check_port("127.0.0.1", 8001),
+            ]
+        )
     return {
         "schema_version": 1,
         "mode": mode,
@@ -269,8 +281,7 @@ def add_startup_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--startup-host",
-        default="127.0.0.1",
-        help="Numeric bind IP to probe (default: 127.0.0.1; not inferred from .env)",
+        help="Numeric bind IP to probe (default: 127.0.0.1 for Docker; both loopbacks for local nginx)",
     )
     parser.add_argument(
         "--startup-port",
