@@ -97,6 +97,8 @@ def test_ordinary_tasks_quotes_and_conditional_text_are_not_controls(text):
         "Use a Monte Carlo model to price the option",
         "Use the Monte Carlo model to price the option",
         "Use the Monte Carlo model from the attachment to price the option",
+        "Use the Monte Carlo stochastic volatility model for this turn: price the option",
+        "Use the Bayesian hierarchical time series model for this turn: forecast demand",
         "用回归模型分析这些销售数据",
         "这次用蒙特卡洛模型帮我算一下",
     ],

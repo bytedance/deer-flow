@@ -82,21 +82,97 @@ def _matches(query: str, model: Any) -> bool:
     return False
 
 
-def _model_phrase(query: str) -> str:
-    """The words that name the model, not the qualifiers around it.
+# A noun phrase ends at a preposition, conjunction or determiner: what follows
+# is a qualifier ("the Claude Sonnet model from our Monte Carlo benchmark"),
+# while everything up to that word belongs to the name ("the Monte Carlo
+# stochastic volatility model").
+_PHRASE_STOP = frozenset(
+    {
+        "of",
+        "in",
+        "on",
+        "at",
+        "for",
+        "to",
+        "with",
+        "from",
+        "by",
+        "after",
+        "before",
+        "during",
+        "about",
+        "alongside",
+        "against",
+        "via",
+        "using",
+        "through",
+        "over",
+        "under",
+        "between",
+        "into",
+        "onto",
+        "upon",
+        "within",
+        "without",
+        "and",
+        "or",
+        "but",
+        "then",
+        "so",
+        "that",
+        "which",
+        "as",
+        "than",
+        "when",
+        "while",
+        "if",
+        "per",
+        "based",
+        "according",
+        "the",
+        "a",
+        "an",
+        "our",
+        "their",
+        "your",
+        "its",
+        "this",
+        "these",
+        "those",
+        "my",
+        "his",
+        "her",
+        "some",
+        "any",
+        "every",
+        "each",
+        "another",
+    }
+)
 
-    "the Claude Sonnet model from our Monte Carlo benchmark" names Claude
-    Sonnet; the benchmark is a qualifier and must not decide the outcome.
+
+def _model_phrase(query: str) -> str:
+    """The noun phrase that names the model, not the qualifiers around it.
+
+    "the Monte Carlo stochastic volatility model" names a method and has to read
+    as task text, while "the Claude Sonnet model from our Monte Carlo benchmark"
+    names a product whose qualifier must not decide the outcome.
     """
     match = re.search(r"\bmodels?\b|模型", query, re.IGNORECASE)
     if match is None:
         return query
     head = query[: match.end()]
     if match.group(0) == "模型":
-        # Chinese has no word boundaries, so the qualifier is bounded by
-        # characters instead of tokens.
-        return head[-8:]
-    return " ".join(head.split()[-4:])
+        # Chinese has no word boundaries, so the qualifier is bounded by the
+        # last separator before the noun instead of by tokens.
+        return re.split(r"[，。：:；;,、]", head)[-1][-12:]
+    kept: list[str] = []
+    for word in reversed(head.split()):
+        bare = word.strip("，,。.：:;；()（）").casefold()
+        if kept and bare in _PHRASE_STOP:
+            break
+        kept.append(word)
+    return " ".join(reversed(kept))
 
 
 def _names_a_model(query: str, scope: ModelScope | None) -> bool:
@@ -118,7 +194,8 @@ def _names_a_model(query: str, scope: ModelScope | None) -> bool:
     """
     if not re.search(r"\bmodels?\b|模型", query, re.IGNORECASE):
         return False
-    if _METHOD_TERMS_LATIN.search(_model_phrase(query)) or _METHOD_TERMS_CJK.search(query):
+    phrase = _model_phrase(query)
+    if _METHOD_TERMS_LATIN.search(phrase) or _METHOD_TERMS_CJK.search(phrase):
         return False
     if re.search(r"[A-Za-z][A-Za-z0-9._\-]*\d", query):
         return True
