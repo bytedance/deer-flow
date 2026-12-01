@@ -1054,7 +1054,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
-        enabled_names = list(loaded_config.get_discoverable_mcp_servers())
+        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
         missing_names = [name for name in enabled_names if name not in reusable_entries]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:

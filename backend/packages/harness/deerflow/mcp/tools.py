@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import re
+import secrets
+import threading
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -20,7 +23,7 @@ from langgraph.config import get_config
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
-from deerflow.mcp.client import build_servers_config
+from deerflow.mcp.client import build_server_params, build_servers_config, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -49,6 +52,27 @@ from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
+_MCP_CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
+_MCP_CREDENTIAL_SCOPE_LOCK = threading.Lock()
+_MCP_CREDENTIAL_SCOPES: dict[tuple[str, str], tuple[str, str]] = {}
+
+
+def _credential_scope_token(server_name: str, user_id: str, credential: str) -> str:
+    """Return an opaque in-process scope token that changes with a credential."""
+    fingerprint = hmac.new(_MCP_CREDENTIAL_SCOPE_KEY, credential.encode("utf-8"), "sha256").hexdigest()
+    key = (server_name, user_id)
+    with _MCP_CREDENTIAL_SCOPE_LOCK:
+        current = _MCP_CREDENTIAL_SCOPES.get(key)
+        if current is None or current[0] != fingerprint:
+            current = (fingerprint, secrets.token_urlsafe(18))
+            _MCP_CREDENTIAL_SCOPES[key] = current
+        return current[1]
+
+
+def _forget_credential_scope(server_name: str, user_id: str) -> None:
+    with _MCP_CREDENTIAL_SCOPE_LOCK:
+        _MCP_CREDENTIAL_SCOPES.pop((server_name, user_id), None)
+
 
 # MCP tool names arrive verbatim from external (potentially hostile/compromised)
 # servers. A tool name is only ever a function identifier: the provider's
@@ -729,6 +753,8 @@ def _make_session_pool_tool(
     *,
     pool: MCPSessionPool | None = None,
     binding: ServerBinding | None = None,
+    stdio_user_id: str | None = None,
+    stdio_user_auth_env_var: str | None = None,
 ) -> BaseTool:
     """Wrap an MCP tool so it reuses a persistent session from the pool.
 
@@ -756,11 +782,20 @@ def _make_session_pool_tool(
             domain=ownership_domain,
         )
     effective_domain = binding.domain if binding is not None else ownership_domain
+    base_connection = dict(connection)
+    if stdio_user_id is not None:
+        from deerflow.config.extensions_config import ExtensionsConfig
+
+        if not stdio_user_auth_env_var:
+            raise ValueError(f"stdio MCP server '{server_name}' has no enabled user_auth environment mapping")
+        base_connection = without_env_var(connection, stdio_user_auth_env_var)
 
     async def call_with_persistent_session(
         deerflow_runtime: Runtime | None = None,
         **arguments: Any,
     ) -> Any:
+        from langchain_core.tools import ToolException
+
         thread_id = _extract_thread_id(deerflow_runtime)
         user_id = resolve_runtime_user_id(deerflow_runtime)
         # Scope the pooled session by user *and* thread. Filesystem isolation is
@@ -773,6 +808,30 @@ def _make_session_pool_tool(
             thread_incarnation=thread_incarnation,
         )
         session_connection = dict(connection)
+        if stdio_user_id is not None:
+            if user_id != stdio_user_id:
+                raise ToolException("This MCP tool catalog belongs to another user")
+            try:
+                current_config = await asyncio.to_thread(ExtensionsConfig.from_file)
+            except Exception:
+                raise ToolException("The MCP credential configuration could not be reloaded; retry after the operator fixes it") from None
+            current_server = current_config.mcp_servers.get(server_name)
+            current_auth = current_server.user_auth if current_server is not None else None
+            if current_server is None or not current_server.enabled or current_auth is None or not current_auth.enabled or current_auth.env_var != stdio_user_auth_env_var:
+                raise ToolException("This MCP server credential configuration changed; start a new run")
+            credential = current_auth.users.get(user_id, "")
+            if not credential:
+                _forget_credential_scope(server_name, user_id)
+                raise ToolException(f"No credential is configured for your account on MCP server '{server_name}'.")
+            current_base_connection = without_env_var(build_server_params(server_name, current_server), current_auth.env_var)
+            if normalized_connection_fingerprint(current_base_connection) != normalized_connection_fingerprint(base_connection):
+                raise ToolException("This MCP server configuration changed; start a new run")
+            session_connection = build_server_params(server_name, current_server)
+            session_environment = without_env_var(session_connection, current_auth.env_var)["env"]
+            session_environment[current_auth.env_var] = credential
+            session_connection["env"] = session_environment
+            credential_scope = _credential_scope_token(server_name, user_id, credential)
+            scope_key = f"{scope_key}:credential:{credential_scope}"
         # cwd/temp pinning and the workspace snapshot only matter for stdio
         # servers, which run as local subprocesses writing to a real filesystem.
         # SSE/HTTP servers have no local cwd to pin, so skip the filesystem work
@@ -1169,6 +1228,7 @@ class _PreparedServerDiscovery:
     ownership_domain: MCPPoolDomain
     connection_scope: MCPPoolDomain
     personal_user_id: str | None = None
+    stdio_user_id: str | None = None
 
 
 def _prepare_server_client(
@@ -1290,6 +1350,7 @@ def _wrap_discovered_server_tools(
     binding: ServerBinding | None,
     ownership_domain: MCPPoolDomain,
     connection_scope: str,
+    stdio_user_id: str | None = None,
 ) -> ServerDiscoveryResult:
     """Validate, tag, wrap, and task-configure one successful discovery.
 
@@ -1330,6 +1391,8 @@ def _wrap_discovered_server_tools(
                     ownership_domain=ownership_domain,
                     pool=pool,
                     binding=binding,
+                    stdio_user_id=stdio_user_id,
+                    stdio_user_auth_env_var=(server_cfg.user_auth.env_var if server_cfg and server_cfg.user_auth else None),
                 )
             )
         else:
@@ -1408,6 +1471,7 @@ def _prepare_server_discovery(
     *,
     server_names: Collection[str] | None,
     personal_user_id: str | None,
+    stdio_user_id: str | None,
     session_pool: MCPSessionPool | None,
 ) -> _PreparedServerDiscovery | None:
     """Build selected connections and capture bindings before discovery."""
@@ -1437,6 +1501,22 @@ def _prepare_server_discovery(
         logger.info("No valid MCP connections for selected servers: %s", sorted(attempted_names))
         return None
 
+    for server_name, connection in connections.items():
+        server_config = extensions_config.mcp_servers[server_name]
+        user_auth = server_config.user_auth
+        if connection.get("transport", "stdio") != "stdio" or user_auth is None or not user_auth.enabled:
+            continue
+        if stdio_user_id is None:
+            raise ValueError(f"stdio MCP server '{server_name}' requires an authenticated user for discovery")
+        if not user_auth.env_var:
+            raise ValueError(f"stdio MCP server '{server_name}' user_auth requires env_var")
+        credential = user_auth.users.get(stdio_user_id, "")
+        if not credential:
+            raise ValueError(f"No user-scoped credential is configured for MCP server '{server_name}'")
+        environment = without_env_var(connection, user_auth.env_var)["env"]
+        environment[user_auth.env_var] = credential
+        connection["env"] = environment
+
     pool = session_pool
     if pool is None:
         pool = get_session_pool()
@@ -1444,9 +1524,14 @@ def _prepare_server_discovery(
     server_bindings: dict[str, ServerBinding] = {}
     for server_name, server_connection in connections.items():
         if server_connection.get("transport", "stdio") == "stdio":
+            binding_connection = dict(server_connection)
+            server_config = extensions_config.mcp_servers[server_name]
+            user_auth = server_config.user_auth
+            if user_auth is not None and user_auth.enabled and user_auth.env_var:
+                binding_connection = without_env_var(binding_connection, user_auth.env_var)
             server_bindings[server_name] = pool.ensure_binding(
                 server_name,
-                normalized_connection_fingerprint(server_connection),
+                normalized_connection_fingerprint(binding_connection),
                 domain=ownership_domain,
             )
 
@@ -1459,6 +1544,7 @@ def _prepare_server_discovery(
         ownership_domain=ownership_domain,
         connection_scope="personal" if personal_user_id is not None else "deployment",
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
     )
 
 
@@ -1510,10 +1596,15 @@ async def _discover_and_wrap_prepared(
         if raw_discovery is None:
             continue
         prepared_client = prepared_by_server[server_name]
+        wrapper_connection = prepared_client.connection
+        server_config = extensions_config.mcp_servers.get(server_name)
+        user_auth = server_config.user_auth if server_config is not None else None
+        if prepared.stdio_user_id is not None and user_auth is not None and user_auth.enabled and user_auth.env_var:
+            wrapper_connection = without_env_var(prepared_client.connection, user_auth.env_var)
         groups[server_name] = _wrap_discovered_server_tools(
             extensions_config,
             server_name,
-            prepared_client.connection,
+            wrapper_connection,
             raw_discovery,
             tool_name_prefix=prepared_client.tool_name_prefix,
             session_init_timeout=prepared_client.session_init_timeout,
@@ -1521,6 +1612,7 @@ async def _discover_and_wrap_prepared(
             binding=prepared.bindings.get(server_name),
             ownership_domain=prepared.ownership_domain,
             connection_scope=prepared.connection_scope,
+            stdio_user_id=prepared.stdio_user_id,
         )
 
     logger.info(
@@ -1630,6 +1722,7 @@ async def get_mcp_tools_by_server(
     *,
     server_names: Collection[str] | None = None,
     personal_user_id: str | None = None,
+    stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
 ) -> dict[str, ServerDiscoveryResult]:
     """Discover selected enabled MCP servers independently.
@@ -1664,6 +1757,7 @@ async def get_mcp_tools_by_server(
         extensions_config,
         server_names=server_names,
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
         session_pool=session_pool,
     )
     if prepared is None:
@@ -1671,10 +1765,27 @@ async def get_mcp_tools_by_server(
     return await _discover_and_wrap_prepared(adapter_symbols, prepared)
 
 
+async def get_user_scoped_stdio_mcp_tools(
+    extensions_config: ExtensionsConfig,
+    user_id: str,
+) -> list[BaseTool]:
+    """Discover deployment stdio servers whose credentials belong to one user."""
+    server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth]
+    if not server_names:
+        return []
+    groups = await get_mcp_tools_by_server(
+        extensions_config,
+        server_names=server_names,
+        stdio_user_id=user_id,
+    )
+    return _flatten_server_tool_groups(server_names, groups)
+
+
 async def get_mcp_tools(
     extensions_config: ExtensionsConfig | None = None,
     *,
     personal_user_id: str | None = None,
+    stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
 ) -> list[BaseTool]:
     """Get all tools from enabled MCP servers.
@@ -1710,6 +1821,7 @@ async def get_mcp_tools(
         extensions_config,
         server_names=None,
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
         session_pool=session_pool,
     )
     if prepared is None:

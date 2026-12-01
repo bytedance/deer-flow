@@ -370,6 +370,7 @@ class McpUserScopedAuthConfigResponse(BaseModel):
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(default_factory=dict, description="Map of DeerFlow user id to credential header value")
     on_missing: Literal["deny", "passthrough"] = Field(default="deny", description="Behavior when the calling user has no mapped credential")
     # Mirror the harness-side McpUserScopedAuthConfig (extra="allow"): without
@@ -385,6 +386,13 @@ class McpUserScopedAuthConfigResponse(BaseModel):
     def _validate_header_not_blank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("user_auth.header must not be empty")
+        return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        if value is not None and (not value.isascii() or not value.isidentifier()):
+            raise ValueError("user_auth.env_var must be a valid environment variable name")
         return value
 
 
@@ -459,7 +467,7 @@ class McpServerConfigResponse(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
     oauth: McpOAuthConfigResponse | None = Field(default=None, description="OAuth configuration for MCP HTTP/SSE servers")
     agent_auth: bool = Field(default=False, description="Require an administrator-granted agent credential on this deployment HTTP server")
-    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for MCP HTTP/SSE servers")
+    user_auth: McpUserScopedAuthConfigResponse | None = Field(default=None, description="Per-user credential injection for HTTP/SSE headers or stdio child-process environment variables")
     headers_from_context: McpContextHeadersConfigResponse | None = Field(default=None, description="Per-request credential injection for MCP HTTP/SSE servers: map header names to config.context.secrets keys")
     description: str = Field(default="", description="Human-readable description of what this MCP server provides")
     routing: McpRoutingConfig = Field(default_factory=McpRoutingConfig, description="Soft routing hints for tools from this MCP server")

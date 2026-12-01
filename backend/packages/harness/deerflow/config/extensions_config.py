@@ -105,14 +105,14 @@ class McpTaskToolsetConfig(BaseModel):
 
 
 class McpUserScopedAuthConfig(BaseModel):
-    """Per-user credential injection for a shared MCP server (HTTP/SSE transports).
+    """Per-user credential injection for a shared MCP server.
 
     Maps DeerFlow user ids to credential header values so that one configured
     MCP server can serve several users, each authenticated to the remote
-    service with their own credential. The credential for the authenticated
-    user is injected into every tool call by the built-in user-scoped auth
-    interceptor; the server entry's static ``headers`` are only used for
-    startup tool discovery.
+    service with their own credential. HTTP/SSE credentials are injected into
+    every tool call by the built-in interceptor. For stdio servers, ``env_var``
+    names the child-process environment variable that receives the caller's
+    credential.
 
     Values support the same ``$ENV_VAR`` resolution as the rest of this file,
     so raw secrets can stay in the process environment.
@@ -120,6 +120,7 @@ class McpUserScopedAuthConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
+    env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(
         default_factory=dict,
         description="Map of DeerFlow user id to full credential header value (e.g. 'Bearer <token>'); values support $ENV_VAR references",
@@ -135,6 +136,13 @@ class McpUserScopedAuthConfig(BaseModel):
     def _validate_header_not_blank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("user_auth.header must not be empty")
+        return value
+
+    @field_validator("env_var")
+    @classmethod
+    def _validate_env_var(cls, value: str | None) -> str | None:
+        if value is not None and (not value.isascii() or not value.isidentifier()):
+            raise ValueError("user_auth.env_var must be a valid environment variable name")
         return value
 
 
@@ -267,7 +275,7 @@ class McpServerConfig(BaseModel):
     user_oauth: McpUserOAuthConfig | None = Field(default=None, description="Browser-based OAuth for the caller of a deployment HTTP server")
     user_auth: McpUserScopedAuthConfig | None = Field(
         default=None,
-        description="Per-user credential injection (for sse or http type): map DeerFlow user ids to per-user credential header values",
+        description="Per-user credential injection: map DeerFlow user ids to HTTP header values or, for stdio, a configured child-process environment variable",
     )
     headers_from_context: McpContextHeadersConfig | None = Field(
         default=None,
@@ -311,6 +319,10 @@ class McpServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent_credentials(self) -> "McpServerConfig":
+        if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and not self.user_auth.env_var:
+            raise ValueError("stdio user_auth requires an env_var")
+        if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and self.user_auth.on_missing != "deny":
+            raise ValueError("stdio user_auth requires on_missing='deny'")
         if self.uses_browser_oauth:
             if self.type != "http" or not self.url or self.task_toolsets:
                 raise ValueError("user_oauth requires Streamable HTTP without durable task toolsets")
@@ -334,6 +346,10 @@ class McpServerConfig(BaseModel):
     @property
     def uses_browser_oauth(self) -> bool:
         return self.user_oauth is not None and self.user_oauth.enabled
+
+    @property
+    def uses_user_scoped_stdio_auth(self) -> bool:
+        return self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled
 
     @field_validator("headers")
     @classmethod

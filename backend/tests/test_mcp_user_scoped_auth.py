@@ -409,9 +409,7 @@ def test_user_auth_extra_array_rejects_structural_edit_while_secrets_are_masked(
     assert "providers" in exc_info.value.detail
 
 
-def test_stdio_server_user_auth_is_skipped_with_warning(caplog):
-    import logging
-
+def test_stdio_user_auth_uses_process_environment_not_http_interceptor():
     config = ExtensionsConfig(
         mcp_servers={
             "local-stdio": McpServerConfig(
@@ -419,15 +417,13 @@ def test_stdio_server_user_auth_is_skipped_with_warning(caplog):
                 type="stdio",
                 command="npx",
                 args=["-y", "some-server"],
-                user_auth=McpUserScopedAuthConfig(users={"u1": "Bearer t1"}),
+                user_auth=McpUserScopedAuthConfig(env_var="API_TOKEN", users={"u1": "Bearer t1"}),
             ),
         },
         skills={},
     )
-    with caplog.at_level(logging.WARNING, logger="deerflow.mcp.user_scoped_auth"):
-        interceptor = build_user_scoped_auth_interceptor(config)
+    interceptor = build_user_scoped_auth_interceptor(config)
     assert interceptor is None  # no eligible servers -> nothing registered, no deny errors
-    assert any("user_auth" in r.message and "stdio" in r.message for r in caplog.records)
 
 
 def test_gateway_rejects_blank_user_auth_header():

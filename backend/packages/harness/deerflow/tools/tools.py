@@ -316,6 +316,19 @@ def get_available_tools(
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                     personal_tools, personal_config = [], ExtensionsConfig()
+                if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
+                    from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
+                    from deerflow.runtime.user_context import resolve_runtime_user_id
+
+                    try:
+                        user_stdio_tools = make_sync_tool_wrapper(
+                            get_user_scoped_stdio_mcp_tools,
+                            "user-scoped stdio MCP discovery",
+                        )(extensions_config, resolve_runtime_user_id(None))
+                    except Exception as exc:
+                        logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
+                        user_stdio_tools = []
+                    mcp_tools.extend(user_stdio_tools)
                 colliding_names = extensions_config.mcp_servers.keys() & personal_config.mcp_servers.keys()
                 if colliding_names:
                     # A deployment name can match a generated personal runtime

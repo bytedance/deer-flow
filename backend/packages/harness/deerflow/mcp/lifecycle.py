@@ -107,7 +107,7 @@ def parse_mcp_lifecycle(raw_config: Mapping[str, Any] | None) -> McpLifecycleLed
 
 def _stdio_fingerprints(config) -> dict[str, str]:
     """Return the enabled stdio server names mapped to connection fingerprints."""
-    from deerflow.mcp.client import build_server_params
+    from deerflow.mcp.client import build_server_params, without_env_var
     from deerflow.mcp.session_pool import normalized_connection_fingerprint
 
     fingerprints: dict[str, str] = {}
@@ -125,6 +125,8 @@ def _stdio_fingerprints(config) -> dict[str, str]:
             continue
         if connection.get("transport", "stdio") != "stdio":
             continue
+        if server.uses_user_scoped_stdio_auth and server.user_auth.env_var:
+            connection = without_env_var(connection, server.user_auth.env_var)
         fingerprints[server_name] = normalized_connection_fingerprint(connection)
     return fingerprints
 

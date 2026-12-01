@@ -9,6 +9,13 @@ from deerflow.mcp.headers import illegal_header_value_reason
 logger = logging.getLogger(__name__)
 
 
+def without_env_var(connection: dict[str, Any], env_var: str) -> dict[str, Any]:
+    """Copy a stdio connection without a case-insensitive environment key."""
+    result = dict(connection)
+    result["env"] = {name: value for name, value in (connection.get("env") or {}).items() if name.casefold() != env_var.casefold()}
+    return result
+
+
 def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:
     """Build server parameters for MultiServerMCPClient.
 

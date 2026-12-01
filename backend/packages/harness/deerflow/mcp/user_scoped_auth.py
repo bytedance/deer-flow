@@ -1,12 +1,9 @@
 """Per-user credential injection for shared MCP servers.
 
-One configured HTTP/SSE MCP server can serve several DeerFlow users, each
-authenticated to the remote service with their own credential. A server opts in
-by declaring a ``user_auth`` block (:class:`McpUserScopedAuthConfig`) mapping
-DeerFlow user ids to credential header values. On every tool call the
-interceptor resolves the authenticated user and rewrites the configured header
-via ``request.override(headers=...)`` — the same per-call mechanism the OAuth
-interceptor uses.
+One configured MCP server can serve several DeerFlow users, each authenticated
+to the remote service with their own credential. HTTP/SSE servers inject the
+credential as a request header. Stdio servers inject it into the configured
+child-process environment variable when creating a user-scoped session.
 
 The server entry's static ``headers`` are used only for startup tool discovery
 (``tools/list``); they never authenticate a user's tool call when ``user_auth``
@@ -56,7 +53,7 @@ def _current_runtime() -> Any | None:
 def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> Any | None:
     """Build a tool interceptor injecting per-user credentials, or ``None``.
 
-    Returns ``None`` when no enabled server declares an enabled ``user_auth``
+    Returns ``None`` when no enabled HTTP/SSE server declares an enabled ``user_auth``
     block, so callers can skip registration entirely (mirrors
     ``build_oauth_tool_interceptor``).
     """
@@ -69,16 +66,8 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         if server_config.user_auth is None or not server_config.user_auth.enabled:
             continue
         if server_config.type not in ("sse", "http"):
-            # A stdio server has no HTTP headers: the pooled stdio path forwards
-            # rewritten headers as call meta, never a transport header, so the
-            # credential would go nowhere while deny errors still fired for
-            # unmapped users. Warn-and-skip matches the existing convention for
-            # transport/config mismatches (e.g. tool_call_timeout on non-stdio).
-            logger.warning(
-                "MCP server '%s' declares user_auth but uses the '%s' transport; user-scoped credentials only apply to 'sse'/'http' servers — ignoring user_auth for this server",
-                server_name,
-                server_config.type,
-            )
+            # Stdio credentials are injected by the pooled-session wrapper,
+            # rather than through HTTP request metadata.
             continue
         user_auth_by_server[server_name] = server_config.user_auth
         spellings_by_server[server_name] = header_spellings(server_config.headers)
