@@ -34,13 +34,17 @@ def normalize_mcp_server_config(server: Any, *, task_runtime: bool = False) -> d
 
     ``transport`` is an MCP-spec alias for ``type``: the model validator copies
     it onto ``type`` but keeps the raw extra key (``extra="allow"``), so dropping
-    it makes equivalent ``type``/``transport`` spellings compare equal. With
-    ``task_runtime=True`` the presentation-only fields are dropped too, matching
-    what the durable-task runtime actually depends on.
+    it makes equivalent ``type``/``transport`` spellings compare equal. Setting
+    ``task_runtime=True`` drops presentation-only fields and live stdio user
+    credentials, matching what the durable-task runtime freezes at startup.
     """
     dumped = server.model_dump(mode="json")
     dumped.pop("transport", None)
     if task_runtime:
         for field in TASK_PRESENTATION_FIELDS:
             dumped.pop(field, None)
+        if server.uses_user_scoped_stdio_auth:
+            # Stdio task calls reload the owner's credential before every call.
+            # Keep the auth policy and launch settings in the startup snapshot.
+            dumped["user_auth"].pop("users", None)
     return dumped

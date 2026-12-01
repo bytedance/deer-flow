@@ -20,7 +20,7 @@ from langgraph.config import get_config
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
-from deerflow.mcp.client import build_server_params, build_servers_config, without_env_var
+from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -31,7 +31,6 @@ from deerflow.mcp.session_pool import (
     StaleMCPBindingError,
     call_pooled_session_tool,
     get_session_pool,
-    normalized_connection_fingerprint,
 )
 from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, TaskSubmitRequest
 from deerflow.mcp.tasks.runtime import (
@@ -759,7 +758,7 @@ def _make_session_pool_tool(
     if binding is None and isinstance(pool, MCPSessionPool):
         binding = pool.ensure_binding(
             server_name,
-            normalized_connection_fingerprint(base_connection),
+            stdio_binding_fingerprint(base_connection, stdio_user_auth_env_var if stdio_user_id is not None else None),
             domain=ownership_domain,
         )
     effective_domain = binding.domain if binding is not None else ownership_domain
@@ -1490,14 +1489,11 @@ def _prepare_server_discovery(
     server_bindings: dict[str, ServerBinding] = {}
     for server_name, server_connection in connections.items():
         if server_connection.get("transport", "stdio") == "stdio":
-            binding_connection = dict(server_connection)
             server_config = extensions_config.mcp_servers[server_name]
-            user_auth = server_config.user_auth
-            if user_auth is not None and user_auth.enabled and user_auth.env_var:
-                binding_connection = without_env_var(binding_connection, user_auth.env_var)
+            env_var = server_config.user_auth.env_var if server_config.uses_user_scoped_stdio_auth else None
             server_bindings[server_name] = pool.ensure_binding(
                 server_name,
-                normalized_connection_fingerprint(binding_connection),
+                stdio_binding_fingerprint(server_connection, env_var),
                 domain=ownership_domain,
             )
 

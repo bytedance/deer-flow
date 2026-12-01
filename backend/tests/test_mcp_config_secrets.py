@@ -3339,6 +3339,63 @@ def test_api_and_runtime_mcp_models_normalize_transport_consistently(
         assert runtime_server.model_extra["transport"] == raw_server["transport"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["bulk", "targeted"])
+@pytest.mark.parametrize("change", ["rotate", "remove", "env_var", "command", "static_env", "auth_mode"])
+async def test_stdio_task_auth_updates_through_gateway(operation, change, monkeypatch, tmp_path):
+    config_path = tmp_path / "extensions_config.json"
+    server = {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["task-server"],
+        "env": {"MODE": "read"},
+        "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "old-secret", "bob": "bob-secret"}},
+        "task_toolsets": [{"name": "jobs", "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}],
+    }
+    original = {"mcpServers": {"tasks": server}, "skills": {}}
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+    original_bytes = config_path.read_bytes()
+    candidate = json.loads(json.dumps(server))
+    if change == "rotate":
+        candidate["user_auth"]["users"]["alice"] = "rotated-secret"
+    elif change == "remove":
+        candidate["user_auth"]["users"].pop("alice")
+    elif change == "env_var":
+        candidate["user_auth"]["env_var"] = "NEW_TOKEN"
+    elif change == "command":
+        candidate["command"] = "uvx"
+    elif change == "static_env":
+        candidate["env"]["MODE"] = "write"
+    else:
+        candidate["user_auth"]["enabled"] = False
+
+    monkeypatch.setattr(ExtensionsConfig, "resolve_config_path", lambda _config_path=None: config_path)
+    monkeypatch.setattr(mcp_router, "reload_extensions_config", lambda: None)
+    _track_mcp_reconciliation_handoff(monkeypatch)
+    set_mcp_task_config_snapshot(ExtensionsConfig.model_validate(original))
+    try:
+
+        async def save():
+            response = McpServerConfigResponse.model_validate(candidate)
+            if operation == "bulk":
+                return await update_mcp_configuration(_request_with_role("admin"), McpConfigUpdateRequest(mcp_servers={"tasks": response}))
+            return await update_mcp_server(_request_with_role("admin"), McpServerConfigUpdateRequest(server_name="tasks", server=response))
+
+        if change in {"rotate", "remove"}:
+            await save()
+            saved = ExtensionsConfig.from_file(config_path)
+            assert saved.mcp_servers["tasks"].user_auth.users == candidate["user_auth"]["users"]
+            assert saved.mcp_servers["tasks"].command == "npx"
+            assert saved.mcp_servers["tasks"].user_auth.env_var == "SERVICE_TOKEN"
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                await save()
+            assert exc_info.value.status_code == 409
+            assert config_path.read_bytes() == original_bytes
+    finally:
+        set_mcp_task_config_snapshot(None)
+
+
 def test_validate_mcp_update_enforces_stdio_transport_alias(monkeypatch):
     monkeypatch.delenv(_MCP_STDIO_COMMAND_ALLOWLIST_ENV, raising=False)
     request = McpConfigUpdateRequest.model_validate(

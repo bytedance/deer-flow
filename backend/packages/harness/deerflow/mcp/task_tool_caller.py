@@ -17,7 +17,7 @@ from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.constants import MCP_TMP_SUBDIR
 from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, validate_task_agent_reference
-from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.mcp.client import build_server_params, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
@@ -28,7 +28,6 @@ from deerflow.mcp.session_pool import (
     MCPSessionPool,
     call_pooled_session_tool,
     get_session_pool,
-    normalized_connection_fingerprint,
 )
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
@@ -231,7 +230,7 @@ class McpTaskToolCaller:
                 # singleton always takes the binding-aware path.
                 binding = pool.ensure_binding(
                     server_name,
-                    normalized_connection_fingerprint(binding_connection),
+                    stdio_binding_fingerprint(binding_connection, user_auth.env_var if server_config.uses_user_scoped_stdio_auth else None),
                     domain=connection_scope,
                 )
             connection = await asyncio.to_thread(
