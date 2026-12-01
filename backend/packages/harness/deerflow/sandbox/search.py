@@ -1,13 +1,18 @@
 import errno
 import fnmatch
 import os
+import posixpath
 import re
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-IGNORE_PATTERNS = [
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+
+# Repository noise: version-control metadata, dependency trees, build output
+# and editor scratch. These names are machinery, never user content.
+REPO_IGNORE_PATTERNS = [
     ".git",
     ".svn",
     ".hg",
@@ -43,14 +48,6 @@ IGNORE_PATTERNS = [
     "Thumbs.db",
     "desktop.ini",
     "*.lnk",
-    "*.log",
-    "*.tmp",
-    "*.temp",
-    ".upload-*.part",
-    "*.bak",
-    "*.cache",
-    ".cache",
-    "logs",
     ".coverage",
     "coverage",
     ".nyc_output",
@@ -60,6 +57,21 @@ IGNORE_PATTERNS = [
     ".ruff_cache",
 ]
 
+# Data-looking names that are ordinary user files. Uploads arrive as ``*.log``
+# and ``logs/`` is a directory the user made, so outside a git checkout these
+# stay searchable; inside one they are the repository noise the list is for.
+# ``.upload-*.part`` is the in-flight upload suffix and stays ignored everywhere.
+USER_DATA_PATTERNS = ["*.log", "*.tmp", "*.temp", "*.bak", "*.cache", ".cache", "logs"]
+
+# In-flight uploads are repository machinery, not content: they stay hidden in
+# user data too, until publication renames them.
+STAGING_PATTERNS = [".upload-*.part"]
+
+# ``should_ignore_name`` keeps answering with the repository defaults.
+IGNORE_PATTERNS = [*REPO_IGNORE_PATTERNS, *USER_DATA_PATTERNS, *STAGING_PATTERNS]
+
+# Directory walks skip files above this so one huge log cannot stall a search;
+# a file named as the search root is read whatever its size.
 DEFAULT_MAX_FILE_SIZE_BYTES = 1_000_000
 DEFAULT_LINE_SUMMARY_LENGTH = 200
 _GREP_RACE_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, getattr(errno, "ESTALE", errno.ENOENT)}
@@ -78,20 +90,115 @@ class GrepMatch:
 # pre-translated into a single combined regex. ``os.path.normcase`` keeps the
 # same case behavior ``fnmatch`` applies (case-sensitive on POSIX, folded on
 # Windows).
-_EXACT_IGNORE_NAMES = frozenset(os.path.normcase(p) for p in IGNORE_PATTERNS if not any(c in p for c in "*?["))
-_GLOB_IGNORE_PATTERNS = [p for p in IGNORE_PATTERNS if any(c in p for c in "*?[")]
-_GLOB_IGNORE_RE = re.compile("|".join(fnmatch.translate(os.path.normcase(p)) for p in _GLOB_IGNORE_PATTERNS)) if _GLOB_IGNORE_PATTERNS else None
+def _compile_ignore_patterns(patterns: list[str]) -> tuple[frozenset[str], re.Pattern[str] | None]:
+    exact = frozenset(os.path.normcase(p) for p in patterns if not any(c in p for c in "*?["))
+    globs = [p for p in patterns if any(c in p for c in "*?[")]
+    combined = re.compile("|".join(fnmatch.translate(os.path.normcase(p)) for p in globs)) if globs else None
+    return exact, combined
+
+
+@dataclass(frozen=True)
+class IgnoreRules:
+    """Name filter for one search root."""
+
+    exact: frozenset[str]
+    glob_re: re.Pattern[str] | None
+
+    def should_ignore(self, name: str) -> bool:
+        normalized = os.path.normcase(name)
+        if normalized in self.exact:
+            return True
+        return self.glob_re is not None and self.glob_re.match(normalized) is not None
+
+
+_REPOSITORY_RULES = IgnoreRules(*_compile_ignore_patterns(IGNORE_PATTERNS))
+# User-data roots keep hiding repository machinery and in-flight uploads; only
+# the data-looking names become content. The remote ``ls`` prune list prunes
+# exactly these names, so it must stay in sync with ``_CONTENT_RULES``.
+USER_DATA_IGNORE_PATTERNS = [*REPO_IGNORE_PATTERNS, *STAGING_PATTERNS]
+_CONTENT_RULES = IgnoreRules(*_compile_ignore_patterns(USER_DATA_IGNORE_PATTERNS))
 
 
 def should_ignore_name(name: str) -> bool:
-    normalized = os.path.normcase(name)
-    if normalized in _EXACT_IGNORE_NAMES:
-        return True
-    return _GLOB_IGNORE_RE is not None and _GLOB_IGNORE_RE.match(normalized) is not None
+    """What a search inside a git checkout hides: the repository defaults."""
+    return _REPOSITORY_RULES.should_ignore(name)
 
 
-def should_ignore_path(path: str) -> bool:
-    return any(should_ignore_name(segment) for segment in path.replace("\\", "/").split("/") if segment)
+def _names_user_data(pattern: str) -> bool:
+    return any(fnmatch.fnmatchcase(part, candidate) for part in pattern.split("/") for candidate in USER_DATA_PATTERNS)
+
+
+def search_uses_content_rules(*, glob: str | None, user_data: bool) -> bool:
+    """Whether a search treats data-looking names (``*.log``, ``logs/``) as content.
+
+    A ``user_data`` root always does; so does an explicit glob that names user
+    data, because asking for ``*.log`` is a request for logs even in a checkout.
+    The in-sandbox ``find`` prune list must make the same choice, or the walk
+    would prune away a name the caller asked for.
+    """
+    return user_data or (glob is not None and _names_user_data(glob))
+
+
+def _rules_for_search(*, glob: str | None, user_data: bool) -> IgnoreRules:
+    """The one place the user-data / explicit-glob rule split is decided."""
+    if search_uses_content_rules(glob=glob, user_data=user_data):
+        return _CONTENT_RULES
+    return _REPOSITORY_RULES
+
+
+def ignore_rules_for(search_root: Path, *, glob: str | None = None, user_data: bool = False) -> IgnoreRules:
+    """Names to skip while searching ``search_root``.
+
+    Everything except the user's own files keeps the repository filter, so a
+    skills mount or an ad-hoc host path hides ``*.log`` as it always did.
+    ``user_data`` marks a root the sandbox maps to ``/mnt/user-data``; there
+    ``*.log`` and ``logs/`` are content, so only repository noise is hidden. A
+    glob the caller spelled out wins over the defaults: asking for ``*.log`` is
+    a request for logs, even in a checkout.
+    """
+    return _rules_for_search(glob=glob, user_data=user_data)
+
+
+def normalize_sandbox_path(path: str) -> str:
+    """Collapse redundant separators and ``.`` segments in a POSIX sandbox path.
+
+    Remote tools pass the caller's path through, so ``/mnt//user-data`` and
+    ``/mnt/./user-data`` address the same tree as ``/mnt/user-data`` and must
+    receive the same ignore rules.
+    """
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    if normalized.startswith("//"):
+        # POSIX reserves a leading ``//``; the sandboxes treat it as ``/``.
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def is_user_data_path(path: str) -> bool:
+    """Whether a container path belongs to the user's own files.
+
+    Providers that keep DeerFlow's virtual paths (local mounts, AIO, Boxlite,
+    OpenSandbox, Boxd) label search roots with this. Providers that rewrite
+    ``/mnt/user-data`` into another directory (e2b, Tenki) must label the
+    original path before rewriting: their backing directory can also hold
+    non-user-data trees.
+    """
+    normalized = normalize_sandbox_path(path)
+    return normalized == VIRTUAL_PATH_PREFIX or normalized.startswith(VIRTUAL_PATH_PREFIX + "/")
+
+
+def user_data_ignore_rules(*, user_data: bool) -> IgnoreRules:
+    """The name filter a ``user_data``-labeled root uses, without glob context.
+
+    ``ls`` has no glob to spell out, so its prune list and parser only need the
+    root label; ``glob``/``grep`` go through :func:`ignore_rules_for` or
+    :func:`should_ignore_path_under_root`, which also honor an explicit glob.
+    """
+    return _CONTENT_RULES if user_data else _REPOSITORY_RULES
+
+
+def should_ignore_path(path: str, *, rules: IgnoreRules | None = None) -> bool:
+    rules = rules if rules is not None else _REPOSITORY_RULES
+    return any(rules.should_ignore(segment) for segment in path.replace("\\", "/").split("/") if segment)
 
 
 def _match_segments(pattern_parts: tuple[str, ...], path_parts: tuple[str, ...]) -> bool:
@@ -108,7 +215,7 @@ def _match_segments(pattern_parts: tuple[str, ...], path_parts: tuple[str, ...])
     return len(path_parts) in reachable
 
 
-def should_ignore_path_under_root(path: str, root: str) -> bool:
+def should_ignore_path_under_root(path: str, root: str, *, glob: str | None = None, user_data: bool = False) -> bool:
     """Apply :func:`should_ignore_path` to ``path`` as seen from ``root``.
 
     Ignore patterns are scoped to the search root, the way ``list_dir`` already
@@ -118,19 +225,27 @@ def should_ignore_path_under_root(path: str, root: str) -> bool:
     soon as the search root, or one of its ancestors, is itself an ignored
     name, so ``glob``/``grep`` reported "no matches" for a directory the local
     walk lists without any trouble.
+
+    ``user_data`` and ``glob`` pick the rule set exactly as
+    :func:`ignore_rules_for` does for the local walk: a user-data root treats
+    ``*.log`` and ``logs/`` as content, and a glob the caller spelled out wins
+    over the defaults. The caller labels the root (see :func:`is_user_data_path`).
+    Both arguments are normalized first, so ``/mnt//user-data`` and
+    ``/mnt/./user-data`` scope like their canonical spelling instead of falling
+    back to an absolute check that sees the root's own name as an ignored one.
     """
-    root_clean = root.rstrip("/")
-    if not root_clean:
-        root_clean = "/"
-    if path == root_clean:
+    rules = _rules_for_search(glob=glob, user_data=user_data)
+    root_clean = normalize_sandbox_path(root) if root else "/"
+    path_clean = normalize_sandbox_path(path) if path else path
+    if path_clean == root_clean:
         # The caller asked for this exact path. There is nothing relative to
         # test, and an ignored name must not hide what was explicitly
         # requested (a single-file ``grep`` hits this on every match).
         return False
     prefix = "/" if root_clean == "/" else f"{root_clean}/"
-    if path.startswith(prefix):
-        return should_ignore_path(path[len(prefix) :])
-    return should_ignore_path(path)
+    if path_clean.startswith(prefix):
+        return should_ignore_path(path_clean[len(prefix) :], rules=rules)
+    return should_ignore_path(path_clean, rules=rules)
 
 
 def path_matches(pattern: str, rel_path: str) -> bool:
@@ -159,7 +274,15 @@ def is_binary_file(path: Path, sample_size: int = 8192) -> bool:
         return b"\0" in handle.read(sample_size)
 
 
-def find_glob_matches(root: Path, pattern: str, *, include_dirs: bool = False, max_results: int = 200, relative_prefix: str = "") -> tuple[list[str], bool]:
+def find_glob_matches(
+    root: Path,
+    pattern: str,
+    *,
+    include_dirs: bool = False,
+    max_results: int = 200,
+    relative_prefix: str = "",
+    user_data: bool = False,
+) -> tuple[list[str], bool]:
     matches: list[str] = []
     truncated = False
     root = root.resolve()
@@ -169,6 +292,8 @@ def find_glob_matches(root: Path, pattern: str, *, include_dirs: bool = False, m
     if not root.is_dir():
         raise NotADirectoryError(root)
 
+    rules = ignore_rules_for(root, glob=pattern, user_data=user_data)
+
     def handle_walk_error(error: OSError) -> None:
         # Entries may disappear or change type during enumeration. Other
         # errors, such as permission failures, must reach the caller rather
@@ -177,7 +302,7 @@ def find_glob_matches(root: Path, pattern: str, *, include_dirs: bool = False, m
             raise error
 
     for current_root, dirs, files in os.walk(root, onerror=handle_walk_error):
-        dirs[:] = [name for name in dirs if not should_ignore_name(name)]
+        dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
         # root is already resolved; os.walk builds current_root by joining under root,
         # so relative_to() works without an extra stat()/resolve() per directory.
         rel_dir = Path(current_root).relative_to(root)
@@ -194,7 +319,7 @@ def find_glob_matches(root: Path, pattern: str, *, include_dirs: bool = False, m
                         return matches, truncated
 
         for name in files:
-            if should_ignore_name(name):
+            if rules.should_ignore(name):
                 continue
             rel_path = (rel_dir / name).as_posix()
             if relative_prefix:
@@ -250,10 +375,18 @@ def find_grep_matches(
     literal: bool = False,
     case_sensitive: bool = False,
     max_results: int = 100,
-    max_file_size: int = DEFAULT_MAX_FILE_SIZE_BYTES,
+    max_file_size: int | None = None,
     line_summary_length: int = DEFAULT_LINE_SUMMARY_LENGTH,
     relative_prefix: str = "",
+    user_data: bool = False,
+    display_line: Callable[[str], str] | None = None,
 ) -> tuple[list[GrepMatch], bool]:
+    """Search text files under ``root``.
+
+    ``display_line`` rewrites a matched line for the caller before it is
+    shortened to ``line_summary_length``; the pattern still matches the stored
+    text. Rewriting after shortening could leave a cut-off fragment behind.
+    """
     matches: list[GrepMatch] = []
     truncated = False
     root = root.resolve()
@@ -263,6 +396,9 @@ def find_grep_matches(
     root_is_file = root.is_file()
     if not root_is_file and not root.is_dir():
         raise NotADirectoryError(root)
+    # The traversal budget keeps a directory walk bounded; a file the caller
+    # named is read whatever its size, unless that caller sets its own budget.
+    size_limit = DEFAULT_MAX_FILE_SIZE_BYTES if max_file_size is None else max_file_size
 
     if literal:
         matches_line = _make_literal_matcher(pattern, case_sensitive=case_sensitive)
@@ -273,6 +409,8 @@ def find_grep_matches(
     # Only regex searches need the long-line work guard. Literal matching
     # avoids repeated-prefix rescans, including case-insensitive searches.
     _max_line_chars = line_summary_length * 10
+
+    rules = ignore_rules_for(root, glob=glob_pattern, user_data=user_data)
 
     def handle_search_error(error: OSError) -> None:
         # Entries may disappear or change type during enumeration or reading.
@@ -285,10 +423,10 @@ def find_grep_matches(
             return
 
         for current_root, dirs, files in os.walk(root, onerror=handle_search_error):
-            dirs[:] = [name for name in dirs if not should_ignore_name(name)]
+            dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
             rel_dir = Path(current_root).relative_to(root)
             for name in files:
-                if should_ignore_name(name):
+                if rules.should_ignore(name):
                     continue
                 yield Path(current_root) / name, (rel_dir / name).as_posix()
 
@@ -307,16 +445,21 @@ def find_grep_matches(
             file_stat = file_path.stat()
             if not stat.S_ISREG(file_stat.st_mode):
                 continue
-            if file_stat.st_size > max_file_size or is_binary_file(file_path):
+            if is_binary_file(file_path):
+                continue
+            if file_stat.st_size > size_limit and (not root_is_file or max_file_size is not None):
                 continue
             # newline="\n" ends lines where LocalSandbox.read_file does, so a
             # hit's line_number is the start_line that reads it back; a bare
-            # "\r" stays content. A CRLF terminator still reads as "\n", so $
-            # anchors match as before.
+            # "\r" stays content. Like native grep on Unix, local matching
+            # excludes LF. LocalSandbox also strips the CR in CRLF, so $ anchors
+            # at the end of the line text for both line endings.
             with file_path.open(encoding="utf-8", errors="replace", newline="\n") as handle:
                 for line_number, line in enumerate(handle, start=1):
                     if line.endswith("\r\n"):
-                        line = line[:-2] + "\n"
+                        line = line[:-2]
+                    elif line.endswith("\n"):
+                        line = line[:-1]
                     if not literal and len(line) > _max_line_chars:
                         continue
                     if matches_line(line):
@@ -324,7 +467,7 @@ def find_grep_matches(
                             GrepMatch(
                                 path=str(file_path),
                                 line_number=line_number,
-                                line=truncate_line(line, line_summary_length),
+                                line=truncate_line(display_line(line) if display_line is not None else line, line_summary_length),
                             )
                         )
                         if len(matches) >= max_results:
