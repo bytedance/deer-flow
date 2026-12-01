@@ -30,6 +30,7 @@ from deerflow.utils.messages import message_content_to_text
 logger = logging.getLogger(__name__)
 
 _SOURCE_LOOKUP_CACHE_BATCHES = 128
+_COLD_LOOKUP_ROWID_WINDOW = 16
 _source_lookup_cache: OrderedDict[tuple[Path, str, int], dict[str, int]] = OrderedDict()
 _source_lookup_lock = Lock()
 
@@ -201,7 +202,7 @@ async def acapture(*args) -> dict:
         raise
 
 
-def _batch_source_locators(db: sqlite3.Connection, path: Path, batch_versions: list[tuple[str, int]]) -> dict[str, dict[str, int]]:
+def _cached_source_locators(path: Path, batch_versions: list[tuple[str, int]]) -> dict[str, dict[str, int]]:
     locators: dict[str, dict[str, int]] = {}
     with _source_lookup_lock:
         for batch, created in batch_versions:
@@ -209,11 +210,11 @@ def _batch_source_locators(db: sqlite3.Connection, path: Path, batch_versions: l
             if key in _source_lookup_cache:
                 locators[batch] = _source_lookup_cache[key]
                 _source_lookup_cache.move_to_end(key)
+    return locators
 
+
+def _fill_source_locators(db: sqlite3.Connection, path: Path, batch_versions: list[tuple[str, int]], locators: dict[str, dict[str, int]]) -> None:
     missing = {batch: {} for batch, _ in batch_versions if batch not in locators}
-    if not missing:
-        return locators
-
     placeholders = ",".join("?" for _ in missing)
     for rowid, batch, source_id in db.execute(f"SELECT rowid, batch, id FROM sources WHERE batch IN ({placeholders}) ORDER BY rowid", tuple(missing)):
         missing[batch].setdefault(source_id, rowid)
@@ -228,13 +229,23 @@ def _batch_source_locators(db: sqlite3.Connection, path: Path, batch_versions: l
                 _source_lookup_cache.move_to_end(key)
         while len(_source_lookup_cache) > _SOURCE_LOOKUP_CACHE_BATCHES:
             _source_lookup_cache.popitem(last=False)
-    return locators | missing
+    locators.update(missing)
 
 
 def _exact_source_row(db: sqlite3.Connection, path: Path, batches: list[str], placeholders: str, source_id: str) -> tuple[int, tuple[str] | None]:
     db.execute("BEGIN")  # Pin batch versions, locator checks and payload to the same snapshot.
     batch_versions = db.execute(f"SELECT id, created FROM batches WHERE id IN ({placeholders})", batches).fetchall()
-    locators = _batch_source_locators(db, path, batch_versions)
+    locators = _cached_source_locators(path, batch_versions)
+    if len(locators) < len(batch_versions):
+        # Checking the oldest rowid range first preserves the first stored
+        # version and avoids populating every cold batch for an early hit.
+        early_row = db.execute(
+            f"SELECT payload FROM sources WHERE rowid <= (SELECT rowid FROM sources ORDER BY rowid LIMIT 1) + ? AND batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1",
+            [_COLD_LOOKUP_ROWID_WINDOW - 1, *batches, source_id],
+        ).fetchone()
+        if early_row is not None:
+            return len(batch_versions), early_row
+        _fill_source_locators(db, path, batch_versions, locators)
     candidates = sorted((rows[source_id], batch) for batch, rows in locators.items() if source_id in rows)
     if not candidates:
         return len(batch_versions), None
