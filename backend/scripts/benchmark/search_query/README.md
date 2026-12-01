@@ -17,7 +17,7 @@ Outcomes are `scored`, `direct_answer`, `decision_limit` or `error`. Means cover
 
 | File | Role |
 | --- | --- |
-| `prepare.py` | Verifies the caller suplied TSV's SHA-256 and derives `runs/<dd-mm-yy>/dataset/uqv100_evaluation_dataset.csv` |
+| `prepare.py` | Verifies the caller-supplied TSV's SHA-256 and derives `runs/<dd-mm-yy>/dataset/uqv100_evaluation_dataset.csv` |
 | `run.py` | Runs the evaluation and writes results |
 | `gateway.py` | In-process Gateway (default, auth disabled, fresh home) or remote Gateway (`--url`) |
 | `metrics/` | `semantic.py` and `lexical.py` similarity functions |
@@ -28,17 +28,17 @@ Run from `backend/`. Requires `config.yaml` at the repo root (`make config`) wit
 
 ### Step 1: Download the dataset
 
-Download the "uqv100-query-variations-and-estimates.tsv" file from the (https://figshare.com/articles/dataset/UQV100_An_IR_Test_Collection_With_Query_Variability/3180694)) and then pass this file in Step 2 as a `--input`.
+Download `uqv100-query-variations-and-estimates.tsv` from [UQV100 on Figshare (article 3180694, version 4)](https://figshare.com/articles/dataset/UQV100_An_IR_Test_Collection_With_Query_Variability/3180694), then pass it to Step 2 with `--input`.
 
 ### Step 2: Prepare the evaluation CSV
 
+Replace `<path>` with the file downloaded in Step 1.
 
-Run from `backend/`, and replace `<path>` with the downloaded file in Step 1.
 ```sh
 uv run python -m scripts.benchmark.search_query.prepare --input <path>
 ```
 
-Keeps the five most frequent distinct queries per backstory (NFKC, case-folded, whitespace-collapsed; ties break on query text), joined with `|`.
+Keeps the five most frequent distinct queries per backstory (NFKC, case-folded, whitespace-collapsed; ties break on query text), joined with `|`. It prints the CSV's path, row count and SHA-256. Rerunning it on the same day replaces that day's CSV.
 
 ### Step 3: Run the benchmark
 
@@ -50,9 +50,13 @@ Use `python -m` from `backend/`. Running the file directly (`python scripts/.../
 
 `run.py` uses the newest prepared dataset unless `--dataset` is given. The exit code is `1` if any backstory errored.
 
+The first run takes longer: uv installs `sentence-transformers` and its dependencies (including `torch`), and the encoder downloads the embedding model (about 90 MB) from Hugging Face. Later runs reuse both caches.
+
+Every backstory makes real model calls. Add `--limit 2` for a quick, cheap check before a full run.
+
 ### Step 4: Compare runs
 
-Make your change, rerun Step 3 with another `--name`, and compare the two `summary.json` files. Compare only runs with the same `dataset_sha256`, `case_ids` and model.
+Make your change, rerun Step 3 with another `--name`, and compare the two `summary.json` files. Compare only runs with the same `dataset_sha256`, `case_ids` and model. Without `--model`, `summary.json` records `"gateway default"`; the model actually used is in the `model` column of `results.csv` and in each `runtime-NNNN.json`.
 
 ## Options
 
@@ -66,7 +70,7 @@ Make your change, rerun Step 3 with another `--name`, and compare the two `summa
 | `--model` | Gateway default | DeerFlow model name |
 | `--max-decisions` | `8` | Assistant checkpoints inspected per backstory |
 | `--gateway-revision` | `git rev-parse HEAD` | Revision of a remote Gateway |
-| `--runtime-artifact NAME=PATH` | none | Extra file to fingerprint (hash only); repeatable |
+| `--runtime-artifact NAME=PATH` | none | File to fingerprint (hash only); repeatable. With `--url`, pass the remote Gateway's config files here |
 | `--output-dir` | `runs/<dd-mm-yy>/run-<HH-MM-SS>[-<name>]/` | Results directory; must not exist |
 
 ## Output
@@ -79,7 +83,7 @@ Each run folder (gitignored) contains:
 - `runtime-NNNN.json`: per-backstory Gateway run IDs, assembly evidence and checkpoint hashes.
 - `home/`: the isolated runtime home of the in-process Gateway. Its database and checkpoints use `home/data/deerflow.db`, so runs never share the normal Gateway database or each other's state. The Gateway reads a copy of `--config` with that storage override from a private, owner-only temporary directory that is deleted when the run ends, so credentials in the config never reach the results; `configuration.json` records the source config's hash.
 
-Provenance records the git revision, a hash of uncommitted changes, dataset and source hashes, encoder revision and package versions. The run aborts if `config.yaml` or `extensions_config.json` change during evaluation.
+Provenance records the git revision, a hash of uncommitted changes (tracked edits and untracked, non-ignored files), dataset and source hashes, encoder revision and package versions. With the in-process Gateway it also hashes the extensions config that Gateway resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. With `--url`, only `--runtime-artifact` files are hashed, because the remote Gateway loads its own config. The run aborts if any hashed file changes during evaluation.
 
 ## Relevant research
 

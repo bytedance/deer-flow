@@ -23,10 +23,15 @@ budget bounds preparation; direct answers and exhausted budgets remain visible
 as unscored outcomes alongside coverage.
 
 Each run saves its evaluation configuration, deployment artifact hashes and
-per-case Gateway assembly evidence. Supply the running Gateway's revision and
-retain the original deployment snapshots privately. The local Git revision
-identifies the runner only. Host evidence supplies effective sampling parameters
-and fingerprints; its keyed fingerprints are comparable within a worker
+per-case Gateway assembly evidence. For a remote Gateway (`--url`), supply its
+revision, pass its config files with `--runtime-artifact` and retain the
+original snapshots privately; local config files are not hashed, because the
+remote Gateway does not load them. The local Git revision identifies the runner
+only. The in-process Gateway hashes `config.yaml` and the extensions config it
+resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. The
+uncommitted-changes hash covers tracked edits and untracked, non-ignored files.
+A run aborts if a hashed file changes. Host evidence supplies effective
+sampling parameters and fingerprints; its keyed fingerprints are comparable within a worker
 lifetime. Retained artifact hashes identify deployments across restarts.
 The in-process Gateway stores its database and checkpoints under the run's
 `home/`, so runs never share the normal Gateway database or each other's state.

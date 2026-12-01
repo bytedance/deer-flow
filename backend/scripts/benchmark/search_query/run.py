@@ -24,6 +24,8 @@ from statistics import fmean
 
 import httpx
 
+from deerflow.config.extensions_config import ExtensionsConfig
+
 if __package__:
     from .gateway import local_gateway, remote_gateway
     from .metrics import lexical, semantic
@@ -36,7 +38,6 @@ RUNS_DIR = HERE / "runs"
 REPO_ROOT = HERE.parents[3]
 DATASET_NAME = "uqv100_evaluation_dataset.csv"
 DEFAULT_CONFIG = REPO_ROOT / "config.yaml"
-DEFAULT_ARTIFACTS = {"extensions_config": REPO_ROOT / "extensions_config.json"}
 COLUMNS = ("UQV100Id", "Backstory", "Top 5 SpelledNormQueries")
 CONTEXT = {"subagent_enabled": False}
 
@@ -63,10 +64,6 @@ def latest_dataset(runs_dir: Path | None = None) -> Path:
     if not found:
         raise FileNotFoundError(f"No prepared dataset found under {runs_dir}. Run prepare.py first")
     return max(found)[1]
-
-
-def load_cases(path: Path) -> list[Case]:
-    return parse_cases(path.read_bytes())
 
 
 def parse_cases(data: bytes) -> list[Case]:
@@ -257,7 +254,14 @@ def run(cases, client, model, encoder, output: Path, provenance: dict, *, max_de
 
 
 def default_artifacts(config: Path | None, extra: list[str]) -> dict:
-    defaults = {**DEFAULT_ARTIFACTS, **({"config": config} if config else {})}
+    if config is None:
+        # A remote Gateway loads its own files; local ones would misdescribe it, so only
+        # operator-supplied --runtime-artifact snapshots identify that deployment.
+        return runtime_artifacts(extra)
+    # The in-process Gateway resolves extensions with this process's environment and
+    # working directory, so fingerprint the same file it loads (env override included).
+    extensions = ExtensionsConfig.resolve_config_path()
+    defaults = {"config": config, **({"extensions_config": extensions} if extensions else {})}
     return runtime_artifacts([f"{name}={path}" for name, path in defaults.items() if Path(path).is_file()] + extra)
 
 
@@ -269,9 +273,26 @@ def run_directory(now: datetime, name: str | None = None, runs_dir: Path | None 
     return (runs_dir or RUNS_DIR) / now.strftime("%d-%m-%y") / folder
 
 
-def git(*args: str) -> str | None:
-    result = subprocess.run(["git", *args], cwd=HERE, capture_output=True, text=True, check=False)
+def git(*args: str, cwd: Path = HERE) -> str | None:
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
     return result.stdout.strip() or None
+
+
+def uncommitted_sha256(cwd: Path = HERE) -> str | None:
+    """Hash edits to tracked files plus the content of untracked, non-ignored files.
+
+    ``git diff HEAD`` alone misses new files, yet a new module, prompt or skill
+    changes what the Gateway runs.
+    """
+    diff = git("diff", "HEAD", cwd=cwd)
+    # ":/" lists the whole repository; paths come back relative to cwd.
+    untracked = sorted(filter(None, (git("ls-files", "--others", "--exclude-standard", "-z", "--", ":/", cwd=cwd) or "").split("\0")))
+    if not diff and not untracked:
+        return None
+    digest = hashlib.sha256((diff or "").encode())
+    for name in untracked:
+        digest.update(b"\0" + name.encode() + b"\0" + hashlib.sha256((cwd / name).read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def main() -> int:
@@ -321,11 +342,10 @@ def main() -> int:
     gateway = remote_gateway(args.url) if args.url else local_gateway(config, output / "home")
     with gateway as client:
         encoder = semantic.load_encoder()
-        diff = git("diff", "HEAD")
         provenance = {
             "git_revision": git_revision,
             # Uncommitted changes affect the result; hash them so runs from different working trees are distinguishable.
-            "uncommitted_diff_sha256": hashlib.sha256(diff.encode()).hexdigest() if diff else None,
+            "uncommitted_diff_sha256": uncommitted_sha256(),
             "gateway": "remote" if args.url else "in_process",
             "dataset_path": str(dataset),
             "dataset_sha256": dataset_sha256,
@@ -339,7 +359,7 @@ def main() -> int:
             "encoder_revision": semantic.REVISION,
             "sentence_transformers_version": version("sentence-transformers"),
             "python_version": sys.version,
-            "package_versions": {package: version(package) for package in ("httpx", "langchain", "langgraph", "deerflow-harness", "numpy", "torch")},
+            "package_versions": {package: version(package) for package in ("httpx", "langchain", "langgraph", "deerflow-harness", "numpy", "torch", "transformers")},
         }
         summary = run(cases, client, args.model, encoder, output, provenance, max_decisions=args.max_decisions)
         if default_artifacts(config, args.runtime_artifact) != artifacts:

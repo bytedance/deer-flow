@@ -27,10 +27,9 @@ from scripts.benchmark.search_query.metrics import lexical
 pytestmark = pytest.mark.benchmark
 
 
-def test_parse_quoted_backstories_and_separate_references(tmp_path):
-    path = tmp_path / "synthetic.csv"
-    path.write_bytes(b'UQV100Id,Backstory,Top 5 SpelledNormQueries\r\ns1,"First line,\nsecond line", moon rock |lunar rock|  \r\n')
-    assert run.load_cases(path) == [run.Case("s1", "First line,\nsecond line", ["moon rock", "lunar rock"])]
+def test_parse_quoted_backstories_and_separate_references():
+    data = b'UQV100Id,Backstory,Top 5 SpelledNormQueries\r\ns1,"First line,\nsecond line", moon rock |lunar rock|  \r\n'
+    assert run.parse_cases(data) == [run.Case("s1", "First line,\nsecond line", ["moon rock", "lunar rock"])]
 
 
 @pytest.mark.parametrize(
@@ -43,11 +42,9 @@ def test_parse_quoted_backstories_and_separate_references(tmp_path):
         b"UQV100Id,Backstory\ns1,a\n",
     ],
 )
-def test_load_cases_rejects_blank_duplicate_or_malformed_rows(tmp_path, body):
-    path = tmp_path / "bad.csv"
-    path.write_bytes(body)
+def test_parse_cases_rejects_blank_duplicate_or_malformed_rows(body):
     with pytest.raises(ValueError):
-        run.load_cases(path)
+        run.parse_cases(body)
 
 
 def test_latest_dataset_orders_folders_by_date_not_text(tmp_path):
@@ -70,7 +67,6 @@ def test_cli_unreachable_gateway_names_url(tmp_path, monkeypatch):
     dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Need,query\n")
     artifact = tmp_path / "a.yaml"
     artifact.write_bytes(b"x\n")
-    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {"config": artifact})
     monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--gateway-revision", "r", "--output-dir", str(tmp_path / "out")])
     monkeypatch.setenv("DEERFLOW_BENCHMARK_URL", "http://benchmark.test/api")
     monkeypatch.setattr(run.semantic, "load_encoder", lambda: pytest.fail("Gateway check must precede the encoder"))
@@ -86,9 +82,11 @@ def test_cli_unreachable_gateway_names_url(tmp_path, monkeypatch):
 
 def test_cli_without_prepared_dataset_says_run_prepare(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "RUNS_DIR", tmp_path)
-    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {})
     config = tmp_path / "config.yaml"
     config.write_bytes(b"x\n")
+    extensions = tmp_path / "extensions.json"
+    extensions.write_bytes(b"{}\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     monkeypatch.setattr(run, "DEFAULT_CONFIG", config)
     monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
     monkeypatch.setattr(sys, "argv", ["benchmark", "--gateway-revision", "r"])
@@ -262,14 +260,38 @@ def test_runtime_artifacts_are_content_addressed_without_copying_secrets(tmp_pat
         run.runtime_artifacts([str(path)])
 
 
+def test_uncommitted_hash_covers_untracked_files(tmp_path):
+    def git(*args):
+        run.subprocess.run(["git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text("ignored.txt\n")
+    (tmp_path / "tracked.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    nested = tmp_path / "pkg"
+    nested.mkdir()
+    assert run.uncommitted_sha256(nested) is None
+    (tmp_path / "ignored.txt").write_text("local output\n")
+    assert run.uncommitted_sha256(nested) is None
+    # A new file outside the working directory still changes what runs, so it changes the hash.
+    (tmp_path / "new_prompt.md").write_text("v1\n")
+    first = run.uncommitted_sha256(nested)
+    assert first is not None
+    (tmp_path / "new_prompt.md").write_text("v2\n")
+    assert run.uncommitted_sha256(nested) not in (None, first)
+
+
 @pytest.mark.parametrize("change_snapshot", [False, True])
 def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_path, monkeypatch, change_snapshot):
     dataset = tmp_path / "synthetic.csv"
     dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
     artifact = tmp_path / "deployment.yaml"
     artifact.write_bytes(b"api_key: private-key\n")
-    default_artifact = tmp_path / "config.yaml"
-    default_artifact.write_bytes(b"default\n")
+    # A local extensions config resolves, but the remote Gateway does not load it.
+    local_extensions = tmp_path / "extensions.json"
+    local_extensions.write_bytes(b"{}\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(local_extensions))
     output = tmp_path / "output"
     monkeypatch.setattr(
         sys,
@@ -288,12 +310,11 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
             "2",
         ],
     )
-    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {"default": default_artifact})
     monkeypatch.setenv("DEERFLOW_BENCHMARK_URL", "http://benchmark.test/api")
     monkeypatch.setenv("DEERFLOW_BENCHMARK_TOKEN", "private-token")
     monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
     monkeypatch.setattr(run, "version", lambda package: "synthetic-version")
-    monkeypatch.setattr(run.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="runner-revision\n"))
+    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: SimpleNamespace(stdout="" if "ls-files" in command else "runner-revision\n"))
 
     def transport(request):
         assert request.headers["Authorization"] == "Bearer private-token"
@@ -317,7 +338,7 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
     assert config["max_decisions"] == 2
     assert config["provenance"]["gateway_revision"] == {"value": "deployed-revision", "source": "operator"}
     assert config["provenance"]["git_revision"] == "runner-revision"
-    assert set(config["provenance"]["runtime_artifacts"]) == {"default", "config"}
+    assert set(config["provenance"]["runtime_artifacts"]) == {"config"}
     assert "dataset_revision" not in config["provenance"]
     assert config["provenance"]["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     saved = "".join(path.read_text(encoding="utf-8") for path in output.iterdir())
@@ -331,8 +352,11 @@ def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
     dataset.write_bytes(scored)
     config = tmp_path / "candidate.yaml"
     config.write_bytes(b"models: []\n")
+    # The in-process Gateway honors this override, so provenance must hash it, not the repository default.
+    extensions = tmp_path / "override-extensions.json"
+    extensions.write_bytes(b'{"skills": {}}\n')
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     monkeypatch.setattr(run, "RUNS_DIR", tmp_path / "runs")
-    monkeypatch.setattr(run, "DEFAULT_ARTIFACTS", {})
     monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
     monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--config", str(config), "--name", "candidate"])
     monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
@@ -362,7 +386,10 @@ def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
     assert hosted == [(config, output / "home")]
     provenance = json.loads((output / "summary.json").read_text())["provenance"]
     assert provenance["gateway"] == "in_process"
-    assert provenance["runtime_artifacts"] == {"config": {"sha256": hashlib.sha256(b"models: []\n").hexdigest()}}
+    assert provenance["runtime_artifacts"] == {
+        "config": {"sha256": hashlib.sha256(b"models: []\n").hexdigest()},
+        "extensions_config": {"sha256": hashlib.sha256(b'{"skills": {}}\n').hexdigest()},
+    }
     # The hash and the scored references both come from the snapshot read before startup.
     assert provenance["dataset_sha256"] == hashlib.sha256(scored).hexdigest()
     with (output / "results.csv").open(encoding="utf-8", newline="") as file:
