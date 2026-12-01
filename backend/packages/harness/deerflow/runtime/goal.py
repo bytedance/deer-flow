@@ -71,8 +71,6 @@ GOAL_FROM_CHAT_TOKEN = "from-chat"
 GOAL_OUTCOME_CHANNEL = "goal_outcome"
 
 _extract_response_text = llm_text.extract_response_text
-_strip_markdown_code_fence = llm_text.strip_markdown_code_fence
-_strip_think_blocks_outside_json_strings = llm_text.strip_think_blocks_outside_json_strings
 
 _goal_locks = AsyncKeyedLockTable[str]()
 
@@ -168,9 +166,8 @@ def build_goal_outcome(goal: GoalState, evaluation: GoalEvaluation, *, reply_mes
 
 def parse_goal_evaluation_response(text: str, *, require_assumption_attribution: bool = False) -> GoalEvaluation:
     """Parse the evaluator's JSON object response."""
-    candidate = _strip_markdown_code_fence(_strip_think_blocks_outside_json_strings(text))
     try:
-        payload = llm_text.decode_first_json_value(candidate)
+        payload = llm_text.decode_json_payload(text)
     except Exception as exc:
         raise ValueError("Goal evaluator response did not contain a valid JSON object.") from exc
     if not isinstance(payload, dict):

@@ -38,6 +38,15 @@ def test_parse_goal_evaluation_ignores_trailing_prose_with_braces():
     assert parsed["reason"] == "Done."
 
 
+def test_parse_goal_evaluation_accepts_fenced_answer_after_citation():
+    text = 'Source [1] confirms the result.\n```json\n{"satisfied": true, "reason": "Documented <think> literally."}\n```\nSee [2].'
+
+    parsed = goal.parse_goal_evaluation_response(text)
+
+    assert parsed["satisfied"] is True
+    assert parsed["reason"] == "Documented <think> literally."
+
+
 def test_parse_goal_evaluation_rejects_verdict_nested_in_array():
     with pytest.raises(ValueError, match="JSON must be an object"):
         goal.parse_goal_evaluation_response('[{"satisfied":true},{"satisfied":false}]\nNote: {not JSON}.')
@@ -499,6 +508,20 @@ def test_make_goal_continuation_message_is_hidden_from_ui():
     [
         ({"finish_reason": "stop"}, '{"satisfied":', {}, True),
         ({"stop_reason": "end_turn"}, '{"satisfied": "yes"}', {}, True),
+        pytest.param(
+            {"finish_reason": "stop"},
+            '{"satisfied":true,"reason":"Done."}\nCorrection: {"satisfied":false,"reason":"Tests remain."}',
+            {},
+            True,
+            id="conflicting-verdicts",
+        ),
+        pytest.param(
+            {"finish_reason": "stop"},
+            '```json\n{"satisfied":true}\n```\nCorrection:\n```json\n{"satisfied":false}\n```',
+            {},
+            True,
+            id="conflicting-fenced-verdicts",
+        ),
         ({"status": "completed", "finish_reason": "length"}, '{"satisfied":', {}, False),
         ({"finish_reason": "content_filter"}, "refused", {}, False),
         ({"stop_reason": "refusal"}, "refused", {}, False),

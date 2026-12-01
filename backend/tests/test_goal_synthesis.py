@@ -303,8 +303,9 @@ async def test_synthesize_malformed_output_raises_synthesis_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_synthesize_code_fenced_json_is_accepted(monkeypatch):
-    _mock_llm(monkeypatch, "```json\n" + _verdict("Finish the report.") + "\n```")
+@pytest.mark.parametrize("prefix", ["", "Source [1] confirms the objective.\r\n"], ids=["bare", "after-citation"])
+async def test_synthesize_code_fenced_json_is_accepted(monkeypatch, prefix):
+    _mock_llm(monkeypatch, prefix + "```json\r\n" + _verdict("Finish the report.") + "\r\n```")
     assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
 
 
