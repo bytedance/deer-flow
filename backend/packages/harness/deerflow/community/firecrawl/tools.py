@@ -11,6 +11,7 @@ from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.search_max_results import DEFAULT_MAX_RESULTS, coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url, validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
+from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
@@ -106,13 +107,17 @@ async def _get_firecrawl_client_async(
     construction = asyncio.create_task(asyncio.to_thread(_get_firecrawl_client, tool_name, cfg=cfg, api_url=api_url))
     try:
         return await asyncio.shield(construction)
-    except asyncio.CancelledError as cancelled:
-        try:
-            client = await asyncio.shield(construction)
-        except BaseException:
-            raise cancelled
-        await _aclose_firecrawl_client(client)
-        raise cancelled
+    except asyncio.CancelledError:
+
+        async def close_after_construction() -> None:
+            try:
+                client = await construction
+            except (Exception, asyncio.CancelledError):
+                return
+            await _aclose_firecrawl_client(client)
+
+        await await_drained(close_after_construction())
+        raise
 
 
 @tool("web_search", parse_docstring=True)
