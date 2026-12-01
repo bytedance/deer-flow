@@ -368,6 +368,54 @@ test("cancels a pointer release outside both groups", () => {
   expect(groupBoundedCollision(collisionArgs({ x: 330, y: 360 }))).toEqual([]);
 });
 
+test("cancels a pointer release above a scrolled dialog's clipped group", () => {
+  // The dialog's scrollport starts at y = 52, but the scrolled menu group's
+  // measured rect starts at y = -21. The pointer at y = 37 is inside the
+  // group's full rect but on the dialog overlay, where the browser clips the
+  // group away.
+  const scrollport = document.createElement("div");
+  scrollport.style.overflowY = "auto";
+  scrollport.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 52,
+      right: 300,
+      bottom: 468,
+      width: 300,
+      height: 416,
+      x: 0,
+      y: 52,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  const groupNode = document.createElement("ul");
+  scrollport.appendChild(groupNode);
+  document.body.appendChild(scrollport);
+
+  const args = {
+    active: { id: "capabilities" },
+    collisionRect: rect(0, 17, 300, 40),
+    droppableRects: new Map([
+      ["primary", rect(0, -21, 300, 320)],
+      ["more", rect(0, 320, 300, 120)],
+    ]),
+    droppableContainers: [
+      {
+        id: "primary",
+        node: { current: groupNode },
+        data: { current: {} },
+      },
+      droppable("more"),
+    ],
+    pointerCoordinates: { x: 150, y: 37 },
+  } as unknown as CollisionArgs;
+
+  expect(groupBoundedCollision(args)).toEqual([]);
+
+  // A pointer inside the visible scrollport still targets the group.
+  args.pointerCoordinates = { x: 150, y: 60 };
+  expect(groupBoundedCollision(args).map((c) => c.id)).toEqual(["primary"]);
+});
+
 test("keeps keyboard drags on closestCenter", () => {
   const args = collisionArgs(null);
   expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual(

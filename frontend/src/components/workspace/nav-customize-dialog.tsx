@@ -77,6 +77,40 @@ function pointInRect(
   );
 }
 
+function intersectRects(
+  a: { left: number; right: number; top: number; bottom: number },
+  b: { left: number; right: number; top: number; bottom: number },
+): { left: number; right: number; top: number; bottom: number } | null {
+  const left = Math.max(a.left, b.left);
+  const right = Math.min(a.right, b.right);
+  const top = Math.max(a.top, b.top);
+  const bottom = Math.min(a.bottom, b.bottom);
+  if (left >= right || top >= bottom) return null;
+  return { left, right, top, bottom };
+}
+
+// The dialog scrolls when the groups overflow its height cap. A group's
+// measured rect extends beyond the scrollport after a scroll: its top can
+// be above the dialog while the browser paints the overlay there. Clip the
+// group bounds to the nearest scrollable ancestor's visible rect before
+// accepting the pointer, so a release on the clipped part cancels the drag
+// like any other release outside the groups. Without a scrollable ancestor
+// the full rect is used unchanged.
+function visibleGroupRect(
+  node: HTMLElement | null | undefined,
+  rect: ClientRect,
+): { left: number; right: number; top: number; bottom: number } | null {
+  let parent = node?.parentElement ?? null;
+  while (parent) {
+    const style = getComputedStyle(parent);
+    if (/(auto|scroll|hidden|clip)/.test(style.overflowY)) {
+      return intersectRects(rect, parent.getBoundingClientRect());
+    }
+    parent = parent.parentElement;
+  }
+  return rect;
+}
+
 // Pointer drops only count inside the two group lists. closestCenter on its
 // own always returns the nearest measured droppable, so releasing on the
 // dialog backdrop would still target a row and save the move. Inside a group
@@ -107,7 +141,10 @@ export const groupBoundedCollision: CollisionDetection = (args) => {
   if (!pointer) return closestCenter(args);
   const group = (["primary", "more"] as const).find((id) => {
     const rect = args.droppableRects.get(id);
-    return rect != null && pointInRect(pointer, rect);
+    if (!rect) return false;
+    const container = args.droppableContainers.find((c) => c.id === id);
+    const visible = visibleGroupRect(container?.node?.current, rect);
+    return visible != null && pointInRect(pointer, visible);
   });
   if (!group) return [];
   const rows: { id: UniqueIdentifier; rect: ClientRect }[] = [];

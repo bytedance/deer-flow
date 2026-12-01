@@ -493,6 +493,61 @@ test.describe("sidebar customization", () => {
     ]);
   });
 
+  test("cancels a backdrop release above a scrolled dialog", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1000, height: 520 });
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const dialog = await openCustomizeDialog(page);
+    // Scroll to the end so the menu group's rect extends above the dialog.
+    await dialog.evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    const handle = dialog.getByRole("button", {
+      name: "Reorder Capability Center",
+    });
+    const handleBox = await handle.boundingBox();
+    const dialogBox = await dialog.boundingBox();
+    if (!handleBox || !dialogBox)
+      throw new Error("drag source or dialog is not visible");
+
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2,
+      handleBox.y + handleBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      handleBox.x + handleBox.width / 2 + 12,
+      handleBox.y + handleBox.height / 2 + 12,
+      { steps: 4 },
+    );
+    // Release on the overlay above the dialog. The scrolled menu group's
+    // measured rect reaches this height, but the dialog clips it away, so
+    // the drop must cancel instead of saving the entry first.
+    await page.mouse.move(dialogBox.x + dialogBox.width / 2, dialogBox.y - 15, {
+      steps: 12,
+    });
+    await page.mouse.up();
+
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+
+    await page.reload();
+    await expect(navButtons(page).first()).toContainText("Search");
+    expect(await navLabels(page)).toEqual([
+      "Search",
+      "Chats",
+      "Agents",
+      "Scheduled tasks",
+      "Token usage",
+      "Capability Center",
+      "More",
+    ]);
+  });
+
   test("drops onto the row under the pointer, not the enclosing group", async ({
     page,
   }) => {
