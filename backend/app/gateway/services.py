@@ -3730,18 +3730,19 @@ async def wait_for_run_completion(
         while True:
             gap_seen = False
             async for entry in bridge.subscribe(record.run_id, last_event_id=resume_from_event_id):
-                # Check for client disconnect at the START of each iteration, like sse_consumer does.
-                # This ensures disconnect is detected as early as possible, even during long gaps between events.
-                if await request.is_disconnected():
-                    disconnect_observed = True
-                    return False
-
                 # END_SENTINEL means the run reached a terminal state; honour it
                 # even if the client just disconnected so the caller still serializes
-                # the real final checkpoint.
+                # the real final checkpoint. Check terminal conditions FIRST.
                 if entry is END_SENTINEL:
                     completed = True
                     return True
+
+                # Check for client disconnect after terminal conditions.
+                # This ensures that if the run already finished (END_SENTINEL available),
+                # we return True even if the client is disconnected.
+                if await request.is_disconnected():
+                    disconnect_observed = True
+                    return False
                 if isinstance(entry, StreamGap):
                     # The wait API only needs terminal completion, not a complete
                     # event replay. Resume at the retained tail rather than
