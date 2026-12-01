@@ -653,13 +653,19 @@ class ScheduledTaskRunRepository:
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)
+            # Start the lease in the UPDATE, after any wait for the claim locks.
+            if dialect == "postgresql":
+                lease_expires_at = func.clock_timestamp() + timedelta(seconds=lease_seconds)
+            else:
+                # Match SQLAlchemy's six fractional digits for SQLite timestamp comparisons.
+                lease_expires_at = func.strftime("%Y-%m-%d %H:%M:%f000", "now", f"{lease_seconds} seconds")
             claimed = await session.scalar(
                 update(ScheduledTaskRunRow)
                 .where(*claim_conditions)
                 .values(
                     status="launching",
                     lease_owner=lease_owner,
-                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    lease_expires_at=lease_expires_at,
                     # attempt_count doubles as the launch-claim generation:
                     # late bookkeeping passes it back so a reclaim cannot be
                     # overwritten by an older attempt with the same owner.

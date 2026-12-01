@@ -3801,17 +3801,18 @@ async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp
             return await launch_scheduled_thread_run(app=request.app, **kwargs)
 
         service = _make_service(tasks, occurrences, delayed_launch)
-        result = await service.dispatch_task(task, now=now, trigger="manual")
+        # Queue cleanup or earlier launches can take longer than the 120 s lease.
+        poll_started_at = now - timedelta(minutes=3)
+        await occurrences.create(run_record_id="waiting", task_id=task["id"], thread_id="thread-1", scheduled_for=poll_started_at, trigger="manual", status="queued")
+        await service.run_once(now=poll_started_at)
 
         (row,) = await occurrences.list_by_task(task["id"])
         if reclaim:
-            assert result["outcome"] == "queued", result
             assert await runs.list_by_thread("thread-1", user_id="user-1") == []
             assert (row["status"], row["attempt_count"]) == ("launching", 2)
             worker.assert_not_awaited()
         else:
-            assert result["outcome"] == "launched", result
-            assert row["run_id"] == result["run_id"]
+            assert (row["status"], row["attempt_count"]) == ("running", 1)
             record = await manager.get(row["run_id"], user_id="user-1")
             await record.task
             worker.assert_awaited_once()

@@ -188,24 +188,23 @@ async def test_late_launch_bookkeeping_cannot_release_a_reclaimed_claim(reposito
     )
 
 
-@pytest.mark.parametrize("lease_age", [5, 6])
-async def test_recovery_keeps_boundary_lease_and_requeues_expired_claim(repositories, lease_age):
+async def test_recovery_keeps_boundary_lease_and_requeues_expired_claim(repositories):
     tasks, recovery, launcher = repositories
     now = datetime.now(UTC)
-    await seed_occurrence(tasks, launcher, now=now)
-    assert await launcher.claim_queued_run("occurrence-1", lease_owner="worker", now=now, lease_seconds=5, global_max_concurrent_runs=1)
+    poll_started_at = now - timedelta(minutes=1)
+    await seed_occurrence(tasks, launcher, now=poll_started_at)
+    assert await launcher.claim_queued_run("occurrence-1", lease_owner="worker", now=poll_started_at, lease_seconds=5, global_max_concurrent_runs=1)
     before = (await launcher.list_by_task("task-1"))[0]
-    recovered = await recovery.recover_expired_launch_claims(error="expired", now=now + timedelta(seconds=lease_age))
+    expires_at = datetime.fromisoformat(before["lease_expires_at"])
+    assert expires_at > now
+    assert await recovery.recover_expired_launch_claims(error="expired", now=expires_at) == 0
+    assert (await launcher.list_by_task("task-1"))[0] == before
+    assert await recovery.recover_expired_launch_claims(error="expired", now=expires_at + timedelta(microseconds=1)) == 1
     after = (await launcher.list_by_task("task-1"))[0]
-    if lease_age == 5:
-        assert recovered == 0
-        assert after == before
-    else:
-        assert recovered == 1
-        assert after["status"] == "queued"
-        assert after["lease_owner"] is None
-        assert after["lease_expires_at"] is None
-        assert after["attempt_count"] == 1
+    assert after["status"] == "queued"
+    assert after["lease_owner"] is None
+    assert after["lease_expires_at"] is None
+    assert after["attempt_count"] == 1
 
 
 async def test_recovery_requeues_legacy_launch_without_a_lease(repositories):
