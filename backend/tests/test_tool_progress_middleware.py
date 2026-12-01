@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from langchain_core.messages import HumanMessage, ToolMessage
+from _agent_e2e_helpers import FakeToolCallingModel
+from langchain.agents import create_agent
+from langchain.tools import ToolRuntime, tool
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.tool_progress_middleware import (
@@ -17,7 +21,7 @@ from deerflow.agents.middlewares.tool_progress_middleware import (
     is_near_duplicate,
     word_set,
 )
-from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.journal import RunJournal
 
@@ -211,6 +215,23 @@ def test_normal_call_no_hint_phase_active():
     assert mw._phase_states["t1"]["web_search"].consecutive_problems == 0
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_provider_exit_code_metadata_keeps_progress_tracking(exit_code):
+    mw = _make_mw()
+    request = _make_tool_request(tool_name="bash")
+    status = "error" if exit_code else "success"
+    metadata = _meta_kwargs(status=status, error_type="unknown" if exit_code else None)
+    metadata[TOOL_META_KEY]["exit_code"] = exit_code
+    message = _make_tool_message(tool_name="bash", meta_kwargs=metadata)
+    message.status = status
+
+    assert mw.wrap_tool_call(request, lambda _: message) is message
+
+    state = mw._phase_states["t1"]["bash"]
+    assert state.phase == "active"
+    assert state.consecutive_problems == (1 if exit_code else 0)
+
+
 # ---------------------------------------------------------------------------
 # Scenario 2: consecutive no_results → hint injected, phase=warned
 
@@ -292,6 +313,76 @@ def test_blocked_tool_is_intercepted_without_calling_handler():
     assert "[TOOL_BLOCKED]" in result.content
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+async def test_tool_progress_scopes_embedded_threads_by_runnable_config(async_mode):
+    loop = asyncio.get_running_loop()
+    peer_waiting = asyncio.Event()
+    release_peer = threading.Event()
+
+    @tool
+    def wait_for_peer() -> str:
+        """Pause this run while the other thread blocks its lookup tool."""
+        loop.call_soon_threadsafe(peer_waiting.set)
+        assert release_peer.wait(timeout=10)
+        return "peer finished"
+
+    @tool
+    def lookup(runtime: ToolRuntime, fail: bool = False) -> ToolMessage:
+        """Return a local result or a simulated credential rejection."""
+        if fail:
+            result = _make_non_recoverable_error_message(tool_name="lookup", error_type="auth", recommended_next_action="stop")
+        else:
+            result = _make_tool_message("lookup succeeded", tool_name="lookup")
+        return result.model_copy(update={"tool_call_id": runtime.tool_call_id})
+
+    def call(tool_name, call_id, **args):
+        return AIMessage(content="", tool_calls=[{"name": tool_name, "args": args, "id": call_id}])
+
+    model = FakeToolCallingModel(
+        responses=[
+            call("wait_for_peer", "pause"),
+            call("lookup", "failure", fail=True),
+            call("lookup", "blocked-retry"),
+            AIMessage(content="First thread finished"),
+            call("lookup", "peer-lookup"),
+            AIMessage(content="Peer thread finished"),
+            call("lookup", "next-run-lookup"),
+            AIMessage(content="Next run finished"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[wait_for_peer, lookup], middleware=[_make_mw(exempt_tools={"wait_for_peer"})])
+
+    async def invoke(thread_id):
+        state = {"messages": [HumanMessage(content="Run the lookup.")]}
+        config = {"configurable": {"thread_id": thread_id}}
+        if async_mode:
+            return await graph.ainvoke(state, config=config)
+        return await asyncio.to_thread(graph.invoke, state, config=config)
+
+    # Both graph entries must run before the failure. Otherwise the peer's
+    # entry hook could clear a shared bucket and hide the isolation bug.
+    peer_run = asyncio.create_task(invoke("sdk-b"))
+    try:
+        await asyncio.wait_for(peer_waiting.wait(), timeout=10)
+        first_result = await asyncio.wait_for(invoke("sdk-a"), timeout=10)
+    finally:
+        release_peer.set()
+        peer_result = await asyncio.wait_for(peer_run, timeout=10)
+    next_result = await invoke("sdk-a")
+
+    def lookup_results(result):
+        return [message for message in result["messages"] if isinstance(message, ToolMessage) and message.name == "lookup"]
+
+    failed, blocked = lookup_results(first_result)
+    assert failed.status == "error"
+    assert failed.additional_kwargs[TOOL_META_KEY]["error_type"] == "auth"
+    assert blocked.status == "error"
+    assert blocked.additional_kwargs[TOOL_META_KEY]["error_type"] == PROGRESS_GUARD_ERROR_TYPE
+    assert [message.status for message in lookup_results(peer_result)] == ["success"]
+    assert [message.status for message in lookup_results(next_result)] == ["success"]
+
+
 # ---------------------------------------------------------------------------
 # Scenario 4b: Recoverable errors never escalate to BLOCKED — WARNED is terminal
 
@@ -316,13 +407,20 @@ def test_recoverable_errors_stay_warned_indefinitely():
     assert state.consecutive_problems == 10
 
 
-def test_recoverable_error_re_injects_hint_past_escalation():
+@pytest.mark.parametrize(
+    ("error_type", "action", "hint_text"),
+    [
+        ("no_results", "rewrite_query", "rephrasing your search"),
+        ("capacity", "retry_later", "try again later"),
+    ],
+)
+def test_recoverable_error_re_injects_hint_past_escalation(error_type, action, hint_text):
     # After crossing threshold+escalation for a recoverable error, each additional
     # problem call should still queue a hint.
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=1, inject_assessment=True)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
-    error_msg = _make_error_message()
+    error_msg = _make_error_message(error_type=error_type, recommended_next_action=action)
 
     def handler(_r):
         return error_msg
@@ -336,7 +434,7 @@ def test_recoverable_error_re_injects_hint_past_escalation():
     # not just the initial WARNED hint at call 2.
     hints = mw._drain_pending(rt)
     assert len(hints) >= 2
-    assert all("PROGRESS HINT" in h for h in hints)
+    assert all("PROGRESS HINT" in hint and hint_text in hint for hint in hints)
 
 
 # ---------------------------------------------------------------------------
@@ -1345,7 +1443,9 @@ async def test_awrap_tool_call_malformed_meta_passthrough():
     assert mw._phase_states.get("t1", {}).get("web_search") is None
 
 
-def test_hint_survives_a_failed_sync_model_call():
+@pytest.mark.parametrize("failure", ["provider-error", "empty-response"])
+def test_hint_survives_a_failed_sync_model_call(failure):
+    """A call that raises or returns an empty stop response is retried by LLMErrorHandlingMiddleware through this wrap; the hint must still be sent."""
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
@@ -1359,19 +1459,27 @@ def test_hint_survives_a_failed_sync_model_call():
     def flaky_handler(r):
         sent.append(r.messages)
         if len(sent) == 1:
+            if failure == "empty-response":
+                return AIMessage(content="", response_metadata={"finish_reason": "stop"})
             raise RuntimeError("503 Service Unavailable")
-        return MagicMock()
+        return AIMessage(content="answer")
 
-    with pytest.raises(RuntimeError):
+    if failure == "empty-response":
         mw.wrap_model_call(model_req, flaky_handler)
+    else:
+        with pytest.raises(RuntimeError):
+            mw.wrap_model_call(model_req, flaky_handler)
+    mw.wrap_model_call(model_req, flaky_handler)
     mw.wrap_model_call(model_req, flaky_handler)
 
-    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True]
+    # The answered call spends the hint; a later call goes out without it.
+    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True, False]
 
 
 @pytest.mark.anyio
-async def test_hint_survives_a_failed_model_call():
-    """A call that raises is retried by LLMErrorHandlingMiddleware through this wrap; the hint must still be sent."""
+@pytest.mark.parametrize("failure", ["provider-error", "empty-response"])
+async def test_hint_survives_a_failed_model_call(failure):
+    """A call that raises or returns an empty stop response is retried by LLMErrorHandlingMiddleware through this wrap; the hint must still be sent."""
     mw = _make_mw(stagnation_threshold=2, warn_escalation_count=5)
     rt = _make_runtime()
     req = _make_tool_request(runtime=rt)
@@ -1385,14 +1493,21 @@ async def test_hint_survives_a_failed_model_call():
     async def flaky_handler(r):
         sent.append(r.messages)
         if len(sent) == 1:
+            if failure == "empty-response":
+                return AIMessage(content="", response_metadata={"finish_reason": "stop"})
             raise RuntimeError("503 Service Unavailable")
-        return MagicMock()
+        return AIMessage(content="answer")
 
-    with pytest.raises(RuntimeError):
+    if failure == "empty-response":
         await mw.awrap_model_call(model_req, flaky_handler)
+    else:
+        with pytest.raises(RuntimeError):
+            await mw.awrap_model_call(model_req, flaky_handler)
+    await mw.awrap_model_call(model_req, flaky_handler)
     await mw.awrap_model_call(model_req, flaky_handler)
 
-    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True]
+    # The answered call spends the hint; a later call goes out without it.
+    assert [any(isinstance(m, HumanMessage) and "PROGRESS HINT" in m.content for m in messages) for messages in sent] == [True, True, False]
 
 
 @pytest.mark.anyio
@@ -1874,7 +1989,7 @@ def test_tool_progress_and_loop_detection_coexist_without_interfering():
 
     def capture_handler(r):
         captured.extend(r.messages)
-        return MagicMock()
+        return AIMessage(content="answer")
 
     tp_mw.wrap_model_call(model_req, capture_handler)
     injected = [m for m in captured if isinstance(m, HumanMessage)]

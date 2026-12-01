@@ -2,8 +2,14 @@ import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
 
-const ARTIFACT_PATH = "/artifact-fixtures/report.html";
+const REPORT_BASENAME =
+  "InternationalTechnologyResearchAndIndustryDevelopmentsWeeklyReport";
+const DRAFT_NAME = `${REPORT_BASENAME}.html`;
+const WEEKLY_REPORT_NAME = `${REPORT_BASENAME}.md`;
+const ARTIFACT_PATH = `/artifact-fixtures/${DRAFT_NAME}`;
 const THREAD_ID = "00000000-0000-0000-0000-000000003125";
+const REPORT_NAME =
+  "AI新闻简报_2026-09-24至27日_全球人工智能行业动态与研究进展精选.md";
 
 function writeFileMessages() {
   return [
@@ -115,6 +121,25 @@ test.describe("Artifacts panel resize", () => {
       .toBeGreaterThan(widthBefore + 100);
   });
 
+  test("the full draft filename wraps in a narrow panel", async ({ page }) => {
+    // The mobile sheet leaves about 280px for the artifact card at this width.
+    await page.setViewportSize({ width: 320, height: 800 });
+    await openArtifact(page);
+    const panel = page.getByRole("dialog", { name: "Artifacts" });
+    const filename = panel.getByText(DRAFT_NAME, { exact: true });
+    const lines = await filename.evaluate((element) => {
+      const text = document.createRange();
+      text.selectNodeContents(element);
+      const lineTops = Array.from(text.getClientRects(), (rect) => rect.top);
+      return new Set(lineTops).size;
+    });
+    expect(lines).toBeGreaterThan(1);
+    await expectFilenameClearOfControls(panel, filename);
+    expect(
+      await filename.evaluate((el) => el.scrollHeight - el.clientHeight),
+    ).toBeLessThanOrEqual(1);
+  });
+
   test("drag-collapse closes the panel and it can be reopened", async ({
     page,
   }) => {
@@ -146,14 +171,14 @@ test.describe("Artifacts panel resize", () => {
 
     const artifactsPanel = page.locator("#artifacts");
     const handle = page.locator('[data-slot="resizable-handle"]');
-    await expect(artifactsPanel.getByText("report.html")).toBeVisible();
+    await expect(artifactsPanel.getByText(DRAFT_NAME)).toBeVisible();
 
     // Cross the collapse threshold, then reverse the same drag before the
     // pointer is released. The final non-zero layout should remain open.
     await dragPanel(handle, 500, -500);
 
     await expect(artifactsPanel).toHaveAttribute("aria-hidden", "false");
-    await expect(artifactsPanel.getByText("report.html")).toBeVisible();
+    await expect(artifactsPanel.getByText(DRAFT_NAME)).toBeVisible();
     await expect(handle).not.toHaveAttribute("data-separator", "disabled");
   });
 
@@ -245,3 +270,149 @@ test.describe("Artifacts panel resize", () => {
     expect(transitionDuringDrag).not.toContain("flex-grow");
   });
 });
+
+async function expectFilenameClearOfControls(
+  panel: Locator,
+  filename: Locator,
+) {
+  const controls = panel.getByRole("radio").or(panel.getByRole("button"));
+  await expect
+    .poll(async () => {
+      const title = (await filename.boundingBox())!;
+      return controls.evaluateAll(
+        (buttons, title) =>
+          buttons
+            .filter((button) => {
+              const box = button.getBoundingClientRect();
+              return (
+                box.left < title.x + title.width &&
+                box.right > title.x &&
+                box.top < title.y + title.height &&
+                box.bottom > title.y
+              );
+            })
+            .map((button) => button.ariaLabel ?? button.textContent),
+        title,
+      );
+    })
+    .toEqual([]);
+  await expect(filename).toBeInViewport({ ratio: 1 });
+  // A correctly sized trigger can still let its text paint past its own edge.
+  await expect
+    .poll(() => filename.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+}
+
+async function openSavedReport(page: Page, panel: Locator, filename: string) {
+  mockLangGraphAPI(page, {
+    threads: [
+      {
+        thread_id: THREAD_ID,
+        title: "AI 新闻简报",
+        messages: [
+          { type: "human", id: "request", content: "生成一份 AI 新闻简报。" },
+          { type: "ai", id: "answer", content: "简报已生成。" },
+        ],
+        artifacts: [REPORT_NAME, WEEKLY_REPORT_NAME].map(
+          (name) => `/mnt/user-data/outputs/${name}`,
+        ),
+      },
+    ],
+  });
+  await page.route(
+    `**/api/threads/${THREAD_ID}/artifacts/mnt/user-data/outputs/*.md`,
+    (route) =>
+      route.fulfill({ contentType: "text/markdown", body: "# AI 新闻简报" }),
+  );
+  await page.goto(`/workspace/chats/${THREAD_ID}`);
+  await page.getByTestId("artifact-trigger").click();
+  await panel
+    .getByRole("button", { name: `${filename} Markdown`, exact: true })
+    .click();
+}
+
+test("the saved file selector shows the full filename on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const panel = page.getByRole("dialog", { name: "Artifacts" });
+  await openSavedReport(page, panel, WEEKLY_REPORT_NAME);
+  const trigger = panel.getByRole("combobox");
+  await trigger.press("Enter");
+
+  const menu = page.getByRole("listbox");
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  const option = menu.getByRole("option", {
+    name: WEEKLY_REPORT_NAME,
+    exact: true,
+  });
+  const label = option.getByText(WEEKLY_REPORT_NAME, { exact: true });
+  await expect
+    .poll(() =>
+      label.evaluate((element) => {
+        const bounds = element
+          .closest('[role="listbox"]')!
+          .getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(element);
+        const lines = Array.from(text.getClientRects());
+        return {
+          wrapped: new Set(lines.map((line) => line.top)).size > 1,
+          visible: lines.every(
+            (line) =>
+              line.left >= bounds.left &&
+              line.right <= bounds.right &&
+              line.top >= bounds.top &&
+              line.bottom <= bounds.bottom,
+          ),
+        };
+      }),
+    )
+    .toEqual({ wrapped: true, visible: true });
+  await menu.getByRole("option", { name: REPORT_NAME, exact: true }).click();
+  await expect(trigger).toHaveText(REPORT_NAME);
+});
+
+for (const resize of ["divider", "browser"] as const) {
+  test(`long Markdown filenames stay clear of the controls when resizing the ${resize}`, async ({
+    page,
+  }) => {
+    const wide = { width: 1680, height: 850 };
+    await page.setViewportSize(wide);
+    const panel = page.locator("#artifacts");
+    await openSavedReport(page, panel, REPORT_NAME);
+    const heading = panel.getByRole("heading", { name: "AI 新闻简报" });
+    await expect(heading).toBeVisible();
+    const filename = panel.getByRole("combobox");
+    await expect(filename).toHaveText(REPORT_NAME);
+
+    const handle = page.locator('[data-slot="resizable-handle"]');
+    await handle.hover();
+    const originalWidth = await panelWidth(panel);
+    if (resize === "divider") {
+      await narrowPanel(handle, 180);
+    } else {
+      await page.setViewportSize({ ...wide, width: 1000 });
+    }
+    await expect
+      .poll(() => panelWidth(panel))
+      .toBeLessThan(originalWidth - 100);
+    await expectFilenameClearOfControls(panel, filename);
+    await panel.getByRole("radio", { name: "View source" }).click();
+    await expect(heading).toBeHidden();
+    await panel.getByRole("radio", { name: "Preview" }).click();
+    await expect(heading).toBeVisible();
+
+    if (resize === "divider") {
+      await widenPanel(handle, 180);
+    } else {
+      await page.setViewportSize(wide);
+    }
+    await expect
+      .poll(() => panelWidth(panel))
+      .toBeGreaterThan(originalWidth - 5);
+    await expectFilenameClearOfControls(panel, filename);
+    await panel.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(panel).toBeHidden();
+  });
+}

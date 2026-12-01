@@ -38,6 +38,10 @@ URL_USERINFO_ERROR = "base_url must not contain username or password information
 ENV_TEMPLATE_PLACEHOLDERS = frozenset(
     {
         "your-anthropic-auth-token",
+        "your-boxd-api-key",
+        "your-byteplus-access-key-id",
+        "your-byteplus-agentplan-api-key",
+        "your-byteplus-secret-access-key",
         "your-claude-code-oauth-token",
         "your-deepseek-api-key",
         "your-dingtalk-client-id",
@@ -57,6 +61,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-langsmith-api-key",
         "your-langsmith-project",
         "your-minimax-api-key",
+        "your-nvidia-api-key",
         "your-novita-api-key",
         "your-olostep-api-key",
         "your-openai-api-key",
@@ -74,6 +79,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-tavily-api-key",
         "your-telegram-bot-token",
         "your-unbrowse-api-key",
+        "your-vefaas-sandbox-app-id",
         "your-vllm-api-key",
         "your-volcengine-api-key",
         "your-webz-api-key",
