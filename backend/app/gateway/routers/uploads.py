@@ -193,7 +193,7 @@ def _cleanup_uploaded_paths(paths: list[os.PathLike[str] | str]) -> None:
             pass
         except Exception:
             with suppress(Exception):
-                logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
+                logger.warning("Failed to clean up upload path after rejected request: %s", sanitize_log_param(str(path)), exc_info=True)
 
 
 def _pure_destination(uploads_dir: os.PathLike[str] | str, display_filename: str) -> Path:

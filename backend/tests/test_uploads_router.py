@@ -2251,6 +2251,33 @@ def test_companion_cleanup_failure_log_cannot_be_forged_by_client_filename(tmp_p
     assert all("\n" not in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize("control", ["\n", "\t", "\x1b", "\x85"])
+def test_rejected_upload_file_cleanup_warning_escapes_client_filename(tmp_path, caplog, monkeypatch, control):
+    service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-rejected-file-forgery", user_id="user", app_config=SimpleNamespace())
+    forged = tmp_path / f"summary{control}forged upload.txt"
+    service._written_paths = [forged]
+    failed_paths = []
+    real_unlink = uploads.os.unlink
+
+    def fail_uploaded_file_unlink(path, *args, **kwargs):
+        if Path(path) == forged:
+            failed_paths.append(path)
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(uploads.os, "unlink", fail_uploaded_file_unlink)
+    caplog.set_level("WARNING", logger="app.gateway.routers.uploads")
+    asyncio.run(service.cleanup_written())
+
+    assert failed_paths == [forged], "the real file cleanup helper must attempt the failing unlink"
+    warnings = [record for record in caplog.records if "after rejected request" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert "forged upload.txt" in warnings[0].getMessage()
+    assert all(not (ord(character) < 0x20 or 0x7F <= ord(character) < 0xA0) for character in warnings[0].getMessage())
+    assert service._written_paths == []
+
+
 def test_delete_failure_log_cannot_be_forged_by_client_filename(caplog):
     forged = "notes\n2026-11-19 INFO forged delete.txt"
     with patch.object(uploads, "run_file_io", new=AsyncMock(side_effect=RuntimeError("device busy"))):
