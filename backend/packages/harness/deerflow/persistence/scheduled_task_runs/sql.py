@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, or_, select, text, update
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -31,6 +31,22 @@ logger = logging.getLogger(__name__)
 
 EXECUTING_RUN_STATUSES: tuple[str, ...] = ("launching", "running")
 _SCHEDULER_BUDGET_LOCK_KEY = 4694001
+
+
+def _has_older_same_thread_blocker(candidate: type[ScheduledTaskRunRow], *, created_after: datetime | None):
+    """FIFO ignores expired queue entries, but an in-flight predecessor blocks at any age."""
+    older = aliased(ScheduledTaskRunRow)
+    blockers = select(older.id).where(
+        older.thread_id == candidate.thread_id,
+        older.status.in_(ACTIVE_RUN_STATUSES),
+        or_(
+            older.created_at < candidate.created_at,
+            and_(older.created_at == candidate.created_at, older.id < candidate.id),
+        ),
+    )
+    if created_after is not None:
+        blockers = blockers.where(or_(older.status != "queued", older.created_at > created_after))
+    return blockers.exists()
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int) -> bool:
@@ -498,24 +514,7 @@ class ScheduledTaskRunRepository:
         hold them back.
         """
         candidate = aliased(ScheduledTaskRunRow)
-        older = aliased(ScheduledTaskRunRow)
-        older_conditions = [
-            older.thread_id == candidate.thread_id,
-            older.status.in_(ACTIVE_RUN_STATUSES),
-            or_(
-                older.created_at < candidate.created_at,
-                and_(
-                    older.created_at == candidate.created_at,
-                    older.id < candidate.id,
-                ),
-            ),
-        ]
-        if created_after is not None:
-            # The timeout cutoff only removes expired queue entries. A running
-            # or launching occurrence remains a same-thread FIFO blocker no
-            # matter how long it has been active.
-            older_conditions.append(or_(older.status != "queued", older.created_at > created_after))
-        older_same_thread = exists(select(older.id).where(*older_conditions))
+        older_same_thread = _has_older_same_thread_blocker(candidate, created_after=created_after)
         executing_run = aliased(ScheduledTaskRunRow)
         executing_task = aliased(ScheduledTaskRow)
         executing = (
@@ -652,24 +651,10 @@ class ScheduledTaskRunRepository:
                 if int(owner_executing or 0) >= per_user_max_concurrent_runs:
                     await session.rollback()
                     return None
-            older = aliased(ScheduledTaskRunRow)
-            older_same_thread = exists(
-                select(older.id).where(
-                    older.thread_id == ScheduledTaskRunRow.thread_id,
-                    older.status.in_(ACTIVE_RUN_STATUSES),
-                    or_(
-                        older.created_at < ScheduledTaskRunRow.created_at,
-                        and_(
-                            older.created_at == ScheduledTaskRunRow.created_at,
-                            older.id < ScheduledTaskRunRow.id,
-                        ),
-                    ),
-                )
-            )
             claim_conditions = [
                 ScheduledTaskRunRow.id == run_record_id,
                 ScheduledTaskRunRow.status == "queued",
-                ~older_same_thread,
+                ~_has_older_same_thread_blocker(ScheduledTaskRunRow, created_after=created_after),
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)

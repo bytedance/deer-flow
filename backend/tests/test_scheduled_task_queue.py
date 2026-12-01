@@ -1109,7 +1109,7 @@ async def test_expired_queue_rows_do_not_consume_capped_candidates(
     assert healthy["status"] == "running"
 
 
-async def test_expired_same_thread_head_does_not_hide_unexpired_candidate(sqlite_repos):
+async def test_expired_same_thread_head_allows_unexpired_successor_to_be_claimed(sqlite_repos):
     """An expired FIFO head cannot block a newer row once it is due for timeout."""
     sf, task_repo, run_repo = sqlite_repos
     poll_at = datetime.now(UTC).replace(microsecond=0)
@@ -1132,12 +1132,18 @@ async def test_expired_same_thread_head_does_not_hide_unexpired_candidate(sqlite
         await session.execute(update(ScheduledTaskRunRow).where(ScheduledTaskRunRow.id == "healthy-next").values(created_at=poll_at - timedelta(minutes=1)))
         await session.commit()
 
-    batch = await run_repo.list_queued_runs(
-        limit=16,
-        created_after=poll_at - timedelta(hours=1),
-    )
-
+    cutoff = poll_at - timedelta(hours=1)
+    batch = await run_repo.list_queued_runs(limit=16, created_after=cutoff)
     assert [row["id"] for row in batch] == ["healthy-next"]
+    claimed = await run_repo.claim_queued_run(
+        batch[0]["id"],
+        lease_owner="worker",
+        now=poll_at,
+        lease_seconds=30,
+        global_max_concurrent_runs=2,
+        created_after=cutoff,
+    )
+    assert claimed is not None and claimed["status"] == "launching"
 
 
 async def test_manual_queue_timeout_preserves_serialized_next_run_at(tmp_path):
@@ -1466,6 +1472,15 @@ async def test_queue_age_cutoff_keeps_active_same_thread_fifo_blocker(sqlite_rep
     # The active run still blocks its thread. Its newer queued row must not
     # consume the owner's one remaining slot ahead of unrelated healthy work.
     assert [row["id"] for row in batch] == ["a-healthy-queued"]
+    claimed = await run_repo.claim_queued_run(
+        "a-blocked-queued",
+        lease_owner="worker",
+        now=now,
+        lease_seconds=30,
+        global_max_concurrent_runs=2,
+        created_after=cutoff,
+    )
+    assert claimed is None
 
 
 async def test_orphan_queued_row_is_still_drained(sqlite_repos):
