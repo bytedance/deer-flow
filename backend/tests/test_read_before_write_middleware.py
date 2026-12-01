@@ -228,6 +228,63 @@ class TestWriteGate:
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": name}
         assert "File is larger than 100 MB" in result.content
 
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            pytest.param("write_file", {"content": "v2"}, id="write_file"),
+            pytest.param("write_file", {"content": "v2", "append": True}, id="append"),
+            pytest.param("str_replace", {"old_str": "a", "new_str": "b"}, id="str_replace"),
+        ],
+    )
+    def test_file_unreadable_as_text_blocks_instead_of_failing_open(self, name, args):
+        # A non-UTF-8 file has no text form, so read_file can never stamp a
+        # mark for it: failing open would let any write replace it unread.
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        decode_error = UnicodeDecodeError("utf-8", b"\xb7", 0, 1, "invalid start byte")
+        mw = _middleware({self.PATH: decode_error})
+        request = _make_request(name, {"description": "d", "path": self.PATH, **args})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": name}
+        assert "not valid UTF-8" in result.content
+
+    def test_real_local_sandbox_non_utf8_blocks_and_preserves_bytes(self, tmp_path, monkeypatch):
+        # Drive the default reader over a real GBK file: the gate must block
+        # before the handler and leave the original bytes untouched.
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+        from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        target = workspace / "gbk.csv"
+        original = "省份,城市\n".encode("gbk")
+        target.write_bytes(original)
+        thread_data = {
+            "workspace_path": str(workspace),
+            "uploads_path": str(tmp_path / "uploads"),
+            "outputs_path": str(tmp_path / "outputs"),
+        }
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: LocalSandbox("t1"))
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: True)
+        monkeypatch.setattr("deerflow.sandbox.tools.get_thread_data", lambda _runtime: thread_data)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        path = "/mnt/user-data/workspace/gbk.csv"
+        request = _make_request("write_file", {"description": "d", "path": path, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
+        assert "not valid UTF-8" in result.content
+        assert target.read_bytes() == original
+
     def test_other_os_errors_still_fail_open(self):
         mw = _middleware({self.PATH: OSError("connection reset")})
         request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
@@ -284,6 +341,20 @@ class TestAsyncPaths:
         result = asyncio.run(mw.awrap_tool_call(request, handler))
         assert result.status == "error"
         assert "too large to read" in result.content
+
+    def test_async_unreadable_file_blocks(self):
+        import asyncio
+
+        decode_error = UnicodeDecodeError("utf-8", b"\xb7", 0, 1, "invalid start byte")
+        mw = _middleware({self.PATH: decode_error})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+
+        async def handler(_request):
+            raise AssertionError("handler must not run when blocked")
+
+        result = asyncio.run(mw.awrap_tool_call(request, handler))
+        assert result.status == "error"
+        assert "not valid UTF-8" in result.content
 
     def test_async_blocked_write_has_deerflow_tool_meta(self):
         import asyncio
