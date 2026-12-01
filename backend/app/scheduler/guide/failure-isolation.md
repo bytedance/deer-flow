@@ -19,6 +19,11 @@ or a failed timeout sweep can starve healthy work indefinitely. Queue timeout is
 enforced again when a waiting row is claimed for launch. If timeout cleanup
 fails, the row remains queued for the next recovery pass but is no longer
 eligible to start; cleanup failure must never turn expired work into a live run.
+A same-thread launch or live run blocks every waiting occurrence, including
+an older one selected with a stale cutoff. Gateway admission validates the
+occurrence's launch lease and attempt in the transaction that creates the run.
+If recovery has already requeued the occurrence, the delayed attempt yields
+to the current claim.
 Failure to read the queue or claim due work still prevents that stage from
 progressing; the next poll retries it.
 

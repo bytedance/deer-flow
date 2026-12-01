@@ -1109,7 +1109,8 @@ async def test_expired_queue_rows_do_not_consume_capped_candidates(
     assert healthy["status"] == "running"
 
 
-async def test_expired_same_thread_head_allows_unexpired_successor_to_be_claimed(sqlite_repos):
+@pytest.mark.parametrize("successor_status", ["launching", "running"])
+async def test_expired_same_thread_head_allows_unexpired_successor_to_be_claimed(sqlite_repos, successor_status):
     """An expired FIFO head cannot block a newer row once it is due for timeout."""
     sf, task_repo, run_repo = sqlite_repos
     poll_at = datetime.now(UTC).replace(microsecond=0)
@@ -1144,6 +1145,13 @@ async def test_expired_same_thread_head_allows_unexpired_successor_to_be_claimed
         created_after=cutoff,
     )
     assert claimed is not None and claimed["status"] == "launching"
+
+    if successor_status == "running":
+        assert await run_repo.update_status("healthy-next", status="running", run_id="next-run", expected_lease_owner="worker")
+    # A delayed drain can still hold a cutoff from before the head expired.
+    for stale_cutoff in (poll_at - timedelta(hours=3), None):
+        assert await run_repo.claim_queued_run("expired-head", lease_owner="late", now=poll_at, lease_seconds=30, global_max_concurrent_runs=2, created_after=stale_cutoff) is None
+        assert await run_repo.list_queued_runs(limit=16, created_after=stale_cutoff) == []
 
 
 async def test_manual_queue_timeout_preserves_serialized_next_run_at(tmp_path):

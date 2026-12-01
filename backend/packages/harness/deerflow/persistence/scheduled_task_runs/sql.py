@@ -33,20 +33,15 @@ EXECUTING_RUN_STATUSES: tuple[str, ...] = ("launching", "running")
 _SCHEDULER_BUDGET_LOCK_KEY = 4694001
 
 
-def _has_older_same_thread_blocker(candidate: type[ScheduledTaskRunRow], *, created_after: datetime | None):
-    """FIFO ignores expired queue entries, but an in-flight predecessor blocks at any age."""
-    older = aliased(ScheduledTaskRunRow)
-    blockers = select(older.id).where(
-        older.thread_id == candidate.thread_id,
-        older.status.in_(ACTIVE_RUN_STATUSES),
-        or_(
-            older.created_at < candidate.created_at,
-            and_(older.created_at == candidate.created_at, older.id < candidate.id),
-        ),
+def _has_same_thread_blocker(candidate: type[ScheduledTaskRunRow], *, created_after: datetime | None):
+    other = aliased(ScheduledTaskRunRow)
+    queued_predecessor = and_(
+        other.status == "queued",
+        or_(other.created_at < candidate.created_at, and_(other.created_at == candidate.created_at, other.id < candidate.id)),
     )
     if created_after is not None:
-        blockers = blockers.where(or_(older.status != "queued", older.created_at > created_after))
-    return blockers.exists()
+        queued_predecessor = and_(queued_predecessor, other.created_at > created_after)
+    return select(other.id).where(other.thread_id == candidate.thread_id, or_(other.status.in_(EXECUTING_RUN_STATUSES), queued_predecessor)).exists()
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int) -> bool:
@@ -496,8 +491,8 @@ class ScheduledTaskRunRepository:
     ):
         """SELECT for the next bounded drain batch, fair to task owners.
 
-        Only same-thread FIFO heads are eligible. Older running or launching
-        rows on the same thread block newer rows regardless of age. Queued rows
+        Only same-thread FIFO heads are eligible. Any running or launching
+        occurrence on the thread blocks all waiting rows. Queued rows
         at or before ``created_after`` are due for timeout and are excluded before
         FIFO checks, owner ranking, and the batch limit.
         Eligible rows are ranked within their owner by
@@ -514,7 +509,7 @@ class ScheduledTaskRunRepository:
         hold them back.
         """
         candidate = aliased(ScheduledTaskRunRow)
-        older_same_thread = _has_older_same_thread_blocker(candidate, created_after=created_after)
+        same_thread_blocker = _has_same_thread_blocker(candidate, created_after=created_after)
         executing_run = aliased(ScheduledTaskRunRow)
         executing_task = aliased(ScheduledTaskRow)
         executing = (
@@ -526,7 +521,7 @@ class ScheduledTaskRunRepository:
             .subquery("executing")
         )
         owner_task = aliased(ScheduledTaskRow)
-        eligible_conditions = [candidate.status == "queued", ~older_same_thread]
+        eligible_conditions = [candidate.status == "queued", ~same_thread_blocker]
         if created_after is not None:
             eligible_conditions.append(candidate.created_at > created_after)
         eligible = (
@@ -654,11 +649,11 @@ class ScheduledTaskRunRepository:
             claim_conditions = [
                 ScheduledTaskRunRow.id == run_record_id,
                 ScheduledTaskRunRow.status == "queued",
-                ~_has_older_same_thread_blocker(ScheduledTaskRunRow, created_after=created_after),
+                ~_has_same_thread_blocker(ScheduledTaskRunRow, created_after=created_after),
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)
-            result = await session.execute(
+            claimed = await session.scalar(
                 update(ScheduledTaskRunRow)
                 .where(*claim_conditions)
                 .values(
@@ -670,13 +665,16 @@ class ScheduledTaskRunRepository:
                     # overwritten by an older attempt with the same owner.
                     attempt_count=ScheduledTaskRunRow.attempt_count + 1,
                 )
+                .returning(ScheduledTaskRunRow)
+                .execution_options(populate_existing=True)
             )
-            if result.rowcount != 1:
+            if claimed is None:
                 await session.rollback()
                 return None
+            # Return the generation issued by this UPDATE, even if a peer immediately reclaims it.
+            snapshot = self._row_to_dict(claimed)
             await session.commit()
-            row = await session.get(ScheduledTaskRunRow, run_record_id)
-            return self._row_to_dict(row) if row is not None else None
+            return snapshot
 
     async def requeue_claimed_run(
         self,
