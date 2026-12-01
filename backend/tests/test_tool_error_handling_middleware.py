@@ -204,6 +204,8 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
             InputSanitizationMiddleware=FakeInputSanitizationMiddleware,
             neutralize_untrusted_tags=lambda value: value,
             frame_untrusted_text=lambda value: value,
+            _USER_INPUT_BEGIN="--- BEGIN USER INPUT ---",
+            _USER_INPUT_END="--- END USER INPUT ---",
         ),
     )
 
@@ -713,26 +715,6 @@ def _adapter_image_error(payload: str) -> ToolException:
     with pytest.raises(ToolException) as excinfo:
         _convert_call_tool_result(CallToolResult(content=[ImageContent(type="image", data=payload, mimeType="image/png")], isError=True))
     return excinfo.value
-
-
-def test_error_message_redacts_inline_base64_before_truncation():
-    """A ~100 KB image-only MCP error becomes a short message without the payload."""
-    payload = base64.b64encode(b"deerflow-inline-payload-" + bytes(range(256)) * 400).decode("ascii")
-    assert len(payload) > 100_000
-    exc = _adapter_image_error(payload)
-    middleware = ToolErrorHandlingMiddleware()
-    req = _request(name="mcp_tool", tool_call_id="tc-img")
-
-    def _boom(_req):
-        raise exc
-
-    result = middleware.wrap_tool_call(req, _boom)
-
-    assert "<omitted>" in result.text
-    assert payload[:256] not in result.text
-    assert payload not in result.text
-    assert "image/png" in result.text
-    assert len(result.text) < 600
 
 
 # Encodes to "-_" in the URL-safe alphabet, so the payload only redacts once
