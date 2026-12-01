@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 #
 # Chinese headings (第三节...) are already captured as standard # headings
 # by pymupdf4llm, so they don't need this pattern.
-_BOLD_HEADING_RE = re.compile(r"^\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPENDIX|ANNEX|CHAPTER)\b[A-Z0-9 .,\-]*)\*\*\s*$", re.MULTILINE)
+# Allow 0-3 leading spaces (real headings), but not 4+ (indented code).
+_BOLD_HEADING_RE = re.compile(r"^ {0,3}\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPENDIX|ANNEX|CHAPTER)\b[A-Z0-9 .,\-]*)\*\*\s*$", re.MULTILINE)
 
 # Regex for split-bold headings produced by pymupdf4llm when a heading spans
 # multiple text spans in the PDF (e.g. section number and title are separate spans).
@@ -27,12 +28,13 @@ _BOLD_HEADING_RE = re.compile(r"^\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPEND
 # Requirements:
 #   1. Entire line consists only of **...** blocks separated by whitespace (no prose)
 #   2. First block is a section number (digits and dots, e.g. "1", "3.2", "A.1")
-#   3. Every block after the section number must contain more than numbers, punctuation,
+#   2. Every block after the section number must contain more than numbers, punctuation,
 #      or currency symbols — excludes financial table columns while allowing titles such as
 #      **1** **概述** or accented words (negative lookahead instead of [A-Za-z])
-#   4. One to three title blocks (four total) with [^*]+ (no * inside) to keep
+#   3. One to three title blocks (four total) with [^*]+ (no * inside) to keep
 #      the regex linear and avoid ReDoS on attacker-controlled content
-_SPLIT_BOLD_HEADING_RE = re.compile(r"^\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*(?![\d\s.,+\-–—/:()%$€£¥]+\*\*)[^*]+\*\*){1,3}\s*$", re.MULTILINE)
+# Allow 0-3 leading spaces (real headings), but not 4+ (indented code).
+_SPLIT_BOLD_HEADING_RE = re.compile(r"^ {0,3}\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*(?![\d\s.,+\-–—/:()%$€£¥]+\*\*)[^*]+\*\*){1,3}\s*$", re.MULTILINE)
 
 # Maximum number of outline entries injected into the agent context.
 # Keeps prompt size bounded even for very long documents.
@@ -179,32 +181,42 @@ def extract_outline(md_path: Path) -> list[dict]:
     fence_char = ""
     fence_length = 0
     in_html_comment = False
+    # Track physical line numbers that are inside code fences or HTML comments
+    code_fence_lines: set[int] = set()
+    html_comment_lines: set[int] = set()
 
     physical_lines = content.split("\n")
     physical_line_no = 0
+    in_code_fence = False
     for physical_line in physical_lines:
         physical_line_no += 1
         line = physical_line
 
         if in_html_comment:
+            html_comment_lines.add(physical_line_no)
             in_html_comment = "-->" not in line
             continue
 
         fence = _CODE_FENCE_RE.match(line.rstrip("\r"))
-        if fence_char:
+        if in_code_fence:
+            code_fence_lines.add(physical_line_no)
             if fence:
                 marker, suffix = fence.groups()
                 if marker[0] == fence_char and len(marker) >= fence_length and not suffix.strip(" \t"):
                     fence_char = ""
+                    in_code_fence = False
             continue
         if _HTML_COMMENT_START_RE.match(line):
             in_html_comment = "-->" not in line
+            html_comment_lines.add(physical_line_no)
             continue
         if fence:
             marker, info = fence.groups()
             if marker[0] == "~" or "`" not in info:
                 fence_char = marker[0]
                 fence_length = len(marker)
+                in_code_fence = True
+                code_fence_lines.add(physical_line_no)
                 continue
 
         if _INDENTED_CODE_RE.match(line):
@@ -219,6 +231,8 @@ def extract_outline(md_path: Path) -> list[dict]:
         if title:
             orig_pos = pos_map[m.start()]
             line_no = _physical_line_at(content, orig_pos)
+            if line_no in code_fence_lines or line_no in html_comment_lines:
+                continue
             outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": line_no, "_pos": m.start()})
 
     # Style 2: bold structural headings
@@ -227,6 +241,8 @@ def extract_outline(md_path: Path) -> list[dict]:
         if title:
             orig_pos = pos_map[m.start()]
             line_no = _physical_line_at(content, orig_pos)
+            if line_no in code_fence_lines or line_no in html_comment_lines:
+                continue
             outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": line_no, "_pos": m.start()})
 
     # Style 3: split-bold headings
@@ -235,6 +251,8 @@ def extract_outline(md_path: Path) -> list[dict]:
         if title:
             orig_pos = pos_map[m.start()]
             line_no = _physical_line_at(content, orig_pos)
+            if line_no in code_fence_lines or line_no in html_comment_lines:
+                continue
             outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": line_no, "_pos": m.start()})
 
     # Sort by line number, then by position in file
