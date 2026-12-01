@@ -146,10 +146,19 @@ def _view_image(
         return _view_image_authorized(runtime, image_path, tool_call_id)
 
 
-def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
+def _image_error_result(message: str, tool_call_id: str) -> Command:
+    """Return a failed image read as an error result.
+
+    ``ToolMessage.status`` gates artifact capture: a success-shaped failure
+    lets the text scan register a path that was never read as an artifact.
+    """
     return Command(
-        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
+        update={"messages": [ToolMessage(message, tool_call_id=tool_call_id, status="error")]},
     )
+
+
+def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
+    return _image_error_result(f"Error: Image file not found: {image_path}", tool_call_id)
 
 
 def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
@@ -166,31 +175,18 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
     thread_data = get_thread_data(runtime)
 
     if not _is_allowed_image_virtual_path(image_path):
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        f"Error: Only image paths under {_ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT} are allowed",
-                        tool_call_id=tool_call_id,
-                    )
-                ]
-            },
-        )
+        return _image_error_result(f"Error: Only image paths under {_ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT} are allowed", tool_call_id)
 
     try:
         validate_local_tool_path(image_path, thread_data, read_only=True)
         actual_path = resolve_and_validate_user_data_path(image_path, thread_data)
     except (PermissionError, SandboxRuntimeError) as e:
-        return Command(
-            update={"messages": [ToolMessage(f"Error: {str(e)}", tool_call_id=tool_call_id)]},
-        )
+        return _image_error_result(f"Error: {str(e)}", tool_call_id)
 
     image_suffix = Path(image_path).suffix.lower()
     expected_mime_type = _EXTENSION_TO_MIME.get(image_suffix)
     if expected_mime_type is None:
-        return Command(
-            update={"messages": [ToolMessage(f"Error: Unsupported image format: {image_suffix}. Supported formats: {', '.join(_EXTENSION_TO_MIME)}", tool_call_id=tool_call_id)]},
-        )
+        return _image_error_result(f"Error: Unsupported image format: {image_suffix}. Supported formats: {', '.join(_EXTENSION_TO_MIME)}", tool_call_id)
 
     mime_type, _ = mimetypes.guess_type(image_path)
     if mime_type is None:
@@ -210,9 +206,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             image_data = sandbox.download_file(image_path, max_bytes=_MAX_IMAGE_BYTES)
             read_source_sandbox_id = sandbox_id
         except IsADirectoryError:
-            return Command(
-                update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
-            )
+            return _image_error_result(f"Error: Path is not a file: {image_path}", tool_call_id)
         except Exception as e:
             # A replacement sandbox may be live without containing files from
             # the earlier generation. Recover only from an explicitly missing
@@ -237,9 +231,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             elif _is_file_not_found_error(e):
                 return _missing_image_result(image_path, tool_call_id)
             else:
-                return Command(
-                    update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
-                )
+                return _image_error_result(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id)
         image_size = len(image_data)
     else:
         try:
@@ -247,21 +239,13 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         except (FileNotFoundError, NotADirectoryError):
             return _missing_image_result(image_path, tool_call_id)
         except OSError as e:
-            return Command(
-                update={
-                    "messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")],
-                },
-            )
+            return _image_error_result(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id)
 
         if not S_ISREG(metadata.st_mode):
-            return Command(
-                update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
-            )
+            return _image_error_result(f"Error: Path is not a file: {image_path}", tool_call_id)
         image_size = metadata.st_size
         if image_size > _MAX_IMAGE_BYTES:
-            return Command(
-                update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
-            )
+            return _image_error_result(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id)
 
         try:
             with open(actual_path, "rb") as f:
@@ -269,29 +253,19 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         except (FileNotFoundError, NotADirectoryError):
             return _missing_image_result(image_path, tool_call_id)
         except Exception as e:
-            return Command(
-                update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
-            )
+            return _image_error_result(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id)
 
         if len(image_data) != image_size:
-            return Command(
-                update={"messages": [ToolMessage("Error: Image file changed during read", tool_call_id=tool_call_id)]},
-            )
+            return _image_error_result("Error: Image file changed during read", tool_call_id)
 
     if image_size > _MAX_IMAGE_BYTES:
-        return Command(
-            update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
-        )
+        return _image_error_result(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id)
 
     detected_mime_type = _detect_image_mime(image_data)
     if detected_mime_type is None:
-        return Command(
-            update={"messages": [ToolMessage("Error: File contents do not match a supported image format", tool_call_id=tool_call_id)]},
-        )
+        return _image_error_result("Error: File contents do not match a supported image format", tool_call_id)
     if detected_mime_type != expected_mime_type:
-        return Command(
-            update={"messages": [ToolMessage(f"Error: Image contents are {detected_mime_type}, but file extension indicates {expected_mime_type}", tool_call_id=tool_call_id)]},
-        )
+        return _image_error_result(f"Error: Image contents are {detected_mime_type}, but file extension indicates {expected_mime_type}", tool_call_id)
     mime_type = detected_mime_type
 
     image_metadata: ViewedImageData = {
@@ -314,16 +288,7 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
             image_metadata["blob_ref"] = blob_ref.model_dump(mode="json", exclude_none=True)
     except Exception:
         logger.warning("Failed to persist viewed image in shared blob storage", exc_info=True)
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        "Error: Failed to persist image in shared blob storage",
-                        tool_call_id=tool_call_id,
-                    )
-                ]
-            },
-        )
+        return _image_error_result("Error: Failed to persist image in shared blob storage", tool_call_id)
     if read_source_sandbox_id is not None:
         image_metadata["source_sandbox_id"] = read_source_sandbox_id
     new_viewed_images = {image_path: image_metadata}
