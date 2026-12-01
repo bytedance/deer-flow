@@ -320,7 +320,14 @@ describe("cached batch items", () => {
     return Response.json({ detail }, { status: 503 });
   }
 
-  it("keeps earlier rows and retries a failed page at the same offset", async () => {
+  function clickTwiceBeforeRender(button: HTMLElement) {
+    act(() => {
+      button.click();
+      button.click();
+    });
+  }
+
+  it("coalesces rapid clicks and retries a failed page without losing rows", async () => {
     const rows = Object.freeze(
       Array.from({ length: 101 }, (_, position) =>
         Object.freeze({
@@ -361,7 +368,7 @@ describe("cached batch items", () => {
     const more = await screen.findByRole("button", {
       name: enUS.common.loadMore,
     });
-    fireEvent.click(more);
+    clickTwiceBeforeRender(more);
     await waitFor(() => expect(more).toHaveProperty("disabled", true));
     fireEvent.click(more);
     expect(fetchItemPage).toHaveBeenCalledTimes(2);
@@ -372,7 +379,7 @@ describe("cached batch items", () => {
     );
     expect(screen.getByText("record-0")).toBeDefined();
     const retry = screen.getByRole("button", { name: enUS.common.loadMore });
-    fireEvent.click(retry);
+    clickTwiceBeforeRender(retry);
     await waitFor(() => expect(retry).toHaveProperty("disabled", true));
     fireEvent.click(retry);
     retried.resolve(Response.json(rows.slice(100)));

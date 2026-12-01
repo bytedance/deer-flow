@@ -12,7 +12,7 @@ import {
   LoaderCircleIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -290,6 +290,19 @@ function BatchItems({
     polling: workerRunning,
   });
   const retry = useRetrySubagentBatchItem(threadId, batch.id);
+  const nextPageInFlight = useRef(false);
+
+  async function loadNextPage() {
+    // A second click can arrive before the query observer disables the button.
+    if (nextPageInFlight.current) return;
+    nextPageInFlight.current = true;
+    try {
+      await query.fetchNextPage();
+    } finally {
+      nextPageInFlight.current = false;
+    }
+  }
+
   if (query.isLoading) {
     return (
       <div className="text-muted-foreground mt-3 border-t pt-3 text-xs">
@@ -319,7 +332,7 @@ function BatchItems({
         />
       ))}
       {query.isError && (
-        <p role="alert" className="text-destructive text-xs">
+        <p role="alert" className="text-destructive text-sm">
           {t.subagentBatches.itemsFailed}: {query.error.message}
         </p>
       )}
@@ -330,7 +343,7 @@ function BatchItems({
           variant="outline"
           className="w-full"
           disabled={query.isFetchingNextPage}
-          onClick={() => void query.fetchNextPage()}
+          onClick={() => void loadNextPage()}
         >
           {query.isFetchingNextPage && (
             <LoaderCircleIcon className="animate-spin" />
