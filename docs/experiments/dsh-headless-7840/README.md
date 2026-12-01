@@ -18,9 +18,26 @@ PYTHONPATH=../../../backend/packages/extension-api PYTHONDONTWRITEBYTECODE=1 \
 
 Every test allocates a temporary workspace, HOME and DSH_HOME. The child receives an explicit environment with a fixture-module path and no inherited model credentials. The test profile uses the built-in read-only preset, declines interactive approvals and writes an inspectable JSONL session log. Run it against synthetic inputs. A local DSH plugin executes with the privileges of its process. The PoC only supplies a trusted fixture and a fixed read request. A deployment needs its own execution boundary.
 
+### Reproduce recovery after a hard kill
+
+With the same checkout and working directory, run the crash case on its own:
+
+```sh
+PYTHONPATH=../../../backend/packages/extension-api PYTHONDONTWRITEBYTECODE=1 \
+  SPIKE_EVIDENCE=1 python3.12 -m unittest -v \
+  test_runner.HeadlessTests.test_hard_crash_then_reopen_same_session
+```
+
+1. The first runner reads a random quote ID with the DSH file tool. Its answer omits the ID. The test then deletes the source file.
+2. During the next turn the fixture kills its own runner with `SIGKILL`. The host reports `error/missing_final`. Before recovery the JSONL log contains two turn starts and only one completed turn.
+3. A new runner opens the same session with a fresh run ID. It returns the exact quote ID without a tool call. The test checks that the existing log records are intact and that the turn endings are now `completed, interrupted, completed`.
+4. Reopening once more adds only one completed turn. A fresh session given the same prompt cannot recall the quote ID.
+
+A successful standalone run ends with `Ran 1 test` and `OK`. All runners use the same temporary local session directory. Cross-machine recovery and rejection of writes from a previous owner require a separate storage experiment.
+
 ## Observations
 
-Eight tests passed in two consecutive executions (9.530 s and 9.582 s). The second run's compact observations are in [evidence.json](evidence.json). The timing includes process launch, execution, shutdown and verification, with a scripted model on one host. The suite takes no dependency on a running Gateway, database, Redis, Docker or a model endpoint.
+The original eight-test suite passed in two consecutive executions (9.530 s and 9.582 s). The second run's compact observations are in [evidence.json](evidence.json). The timing includes process launch, execution, shutdown and verification, with a scripted model on one host. The suite takes no dependency on a running Gateway, database, Redis, Docker or a model endpoint.
 
 | Path | Observed result |
 | --- | --- |

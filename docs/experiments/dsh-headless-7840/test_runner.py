@@ -182,6 +182,78 @@ class HeadlessTests(unittest.IsolatedAsyncioTestCase):
             print(json.dumps({"cancel_log_before": before_ends, "after_reopen": ends}), flush=True)
         self.assertEqual(ends, ["aborted", "completed"])
 
+    async def test_hard_crash_then_reopen_same_session(self):
+        marker = "QUOTE-" + secrets.token_hex(6)
+        source = self.work / "quote.txt"
+        source.write_text(marker)
+        first, first_events = await self.invoke("Probe: read quote")
+        self.assertEqual(first.status, "success", first_events)
+        self.assertEqual(first_events[-1]["payload"]["text"], "Quote recorded.")
+        session = first_events[-1]["payload"]["sessionId"]
+        (read_result,) = [e for e in first_events if e["kind"] == "tool_result"]
+        self.assertIn(marker, str(read_result["payload"]["result"]))
+        source.unlink()
+
+        crashed, crash_events = await self.invoke("Probe: crash", session=session)
+        self.assertEqual(crashed.returncode, -signal.SIGKILL, crash_events)
+        self.assertEqual((crashed.status, crashed.reason), ("error", "missing_final"))
+        self.assertEqual(crash_events[0]["payload"]["sessionId"], session)
+        self.assertFalse(any(e["kind"] == "final" for e in crash_events))
+
+        (log,) = (self.root / "state" / "sessions").rglob("*.jsonl")
+
+        def events_on_disk():
+            return [json.loads(line) for line in log.read_text().splitlines()]
+
+        def turn_ends(events):
+            return [e["data"]["reason"]["kind"] for e in events if e["type"] == "turn/end"]
+
+        before = events_on_disk()
+        self.assertIn(marker, json.dumps(before))
+        self.assertEqual(sum(e["type"] == "turn/start" for e in before), 2)
+        self.assertEqual(turn_ends(before), ["completed"])
+
+        def verify_recall(result, events):
+            self.assertEqual(result.status, "success", events)
+            self.assertEqual(events[-1]["payload"]["sessionId"], session)
+            self.assertEqual(events[-1]["payload"]["text"], marker)
+            self.assertFalse(any(e["kind"] == "tool_call" for e in events))
+
+        recovered, recovered_events = await self.invoke("Probe: recall quote", session=session)
+        verify_recall(recovered, recovered_events)
+        self.assertNotEqual(crash_events[0]["run_id"], recovered_events[0]["run_id"])
+        after = events_on_disk()
+        self.assertEqual(after[: len(before)], before)
+        self.assertEqual(turn_ends(after), ["completed", "interrupted", "completed"])
+
+        reopened, reopened_events = await self.invoke("Probe: recall quote", session=session)
+        verify_recall(reopened, reopened_events)
+        again = events_on_disk()
+        self.assertEqual(again[: len(after)], after)
+        self.assertEqual(turn_ends(again), ["completed", "interrupted", "completed", "completed"])
+
+        fresh, fresh_events = await self.invoke("Probe: recall quote")
+        self.assertEqual(fresh.status, "success", fresh_events)
+        self.assertNotEqual(fresh_events[-1]["payload"]["sessionId"], session)
+        self.assertEqual(fresh_events[-1]["payload"]["text"], "No quote in history.")
+        if os.environ.get("SPIKE_EVIDENCE"):
+            print(
+                json.dumps(
+                    {
+                        "before_reopen_turn_starts": 2,
+                        "before_reopen_ends": turn_ends(before),
+                        "after_reopen_ends": turn_ends(after),
+                        "second_reopen_ends": turn_ends(again),
+                        "durable_prefix_preserved": True,
+                        "exact_marker_recalled_without_tools": True,
+                        "fresh_session_control": True,
+                        "new_run_id": True,
+                        "crashed_host_outcome": [crashed.status, crashed.reason],
+                    }
+                ),
+                flush=True,
+            )
+
     async def test_unexpected_process_loss(self):
         result, events = await self.invoke("Probe: crash")
         self.assertEqual(result.returncode, -signal.SIGKILL, (result, events))
