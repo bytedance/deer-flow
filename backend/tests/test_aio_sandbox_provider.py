@@ -8,6 +8,7 @@ import os
 import stat
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -20,6 +21,8 @@ from deerflow.config.paths import Paths, SkillSandboxScope, join_host_path
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 
 _LEGACY_COLLIDING_IDENTITIES = (
     ("user-9721", "thread-9721"),
@@ -127,6 +130,7 @@ def test_register_created_sandbox_forwards_configured_command_timeout(tmp_path, 
         default_command_timeout=42,
         max_bash_sessions=bash_capacity,
         lark_cli_broker=False,
+        on_failure=provider._on_client_failure,
     )
 
 
@@ -690,6 +694,7 @@ def test_cached_sandbox_is_replaced_when_expected_identity_changes(
     manager = get_sandbox_lease_manager(provider)
     try:
         if active_holder:
+            provider._active_sandbox_identity["stale-root-id"] = ("alice", "thread-shared")
             manager.retain("live-run", "stale-root-id", thread_id="thread-shared", user_id="alice")
             with pytest.raises(aio_mod.SandboxPolicyReplacementDeferredError, match="outdated skills identity"):
                 provider._reuse_in_process_sandbox("thread-shared", user_id="alice")
@@ -1955,7 +1960,7 @@ def _make_provider_with_active_sandbox(tmp_path, sandbox_id: str):
     provider._acquire_inflight = {}
     provider._shutdown_called = False
     provider._idle_checker_thread = None
-    provider._backend = SimpleNamespace(destroy=MagicMock())
+    provider._backend = SimpleNamespace(destroy=MagicMock(), complete_absent_teardown=MagicMock(), retire_replaced_instance=MagicMock())
 
     sandbox = MagicMock()
     sandbox.id = sandbox_id
@@ -2861,7 +2866,7 @@ def test_uncertain_runtime_preserves_live_holders_until_final_release(failure_re
     provider, sandbox, _, info = failure_recovery_lifecycle
     manager = get_sandbox_lease_manager(provider)
     manager.retain("parent", info.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
-    manager.retain("fork", info.sandbox_id, thread_id="fork-thread", user_id="alice", release_on_last=False)
+    manager.reuse_or_acquire("fork", info.sandbox_id, thread_id="fork-thread", user_id="alice", release_on_last=False, allow_unscoped_borrow=True)
     sandbox._default_shell_corrupted = True
     try:
         provider.release(info.sandbox_id)
@@ -3032,6 +3037,8 @@ def test_reused_active_sandbox_requires_matching_releases(tmp_path):
     from deerflow.sandbox.lease import SandboxLeaseManager
 
     provider, sandbox, _ = _make_provider_with_active_sandbox(tmp_path, "sandbox-lease")
+    provider._active_sandbox_identity["sandbox-lease"] = ("owner-upload", "thread-lease")
+    provider._thread_sandboxes[("owner-upload", "thread-lease")] = "sandbox-lease"
     manager = SandboxLeaseManager(provider)
     try:
         for owner in ("active-run", "temporary-upload"):
@@ -3155,6 +3162,7 @@ def test_release_dirty_sandbox_branches_before_warm_pool(
         sandbox_id,
         *,
         still_reapable,
+        ref=None,
     ):
         observed["active_before_destroy"] = provider._sandboxes.get(sandbox_id) is sandbox
         observed["warm_before_destroy"] = sandbox_id in provider._warm_pool
@@ -3241,6 +3249,7 @@ def test_acquire_drops_dead_cached_sandbox(tmp_path, monkeypatch):
     provider._thread_sandboxes = {("default", "thread-dead"): "sandbox-dead"}
     provider._config = {"command_timeout": 600.0, "replicas": 3}
     provider._backend.is_alive = MagicMock(return_value=False)
+    provider._backend.probe_instance = MagicMock(return_value="gone")
     provider._backend.discover = MagicMock(return_value=None)
     provider._backend.create = MagicMock(
         return_value=aio_mod.SandboxInfo(
@@ -3259,8 +3268,8 @@ def test_acquire_drops_dead_cached_sandbox(tmp_path, monkeypatch):
     sandbox_id = provider.acquire("thread-dead", user_id="default")
 
     assert sandbox_id == "sandbox-dead"
-    sandbox.close.assert_called_once_with()
-    provider._backend.destroy.assert_called_once()
+    sandbox.close_transport.assert_called_once_with()
+    provider._backend.destroy.assert_not_called()
     provider._backend.create.assert_called_once()
     assert provider._thread_sandboxes[("default", "thread-dead")] == "sandbox-dead"
     assert provider._sandboxes["sandbox-dead"].base_url == "http://fresh-sandbox"
@@ -3272,12 +3281,261 @@ def test_acquire_keeps_cached_sandbox_when_health_check_errors(tmp_path):
     provider._thread_sandboxes = {("default", "thread-transient"): "sandbox-transient"}
     provider._backend.is_alive = MagicMock(side_effect=OSError("docker daemon busy"))
 
-    sandbox_id = provider.acquire("thread-transient", user_id="default")
+    provider._backend.probe_instance = MagicMock(return_value="unknown")
 
-    assert sandbox_id == "sandbox-transient"
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire("thread-transient", user_id="default")
+    assert provider.get("sandbox-transient") is None
     sandbox.close.assert_not_called()
     provider._backend.destroy.assert_not_called()
     assert provider._sandboxes["sandbox-transient"] is sandbox
+
+
+def test_file_operation_failure_suspends_cached_client_until_confirmed_ready(failure_recovery_lifecycle, monkeypatch):
+    from agent_sandbox import Sandbox as RealClient
+
+    import deerflow.community.aio_sandbox.aio_sandbox as client_module
+
+    provider, _, _, info = failure_recovery_lifecycle
+    calls = []
+
+    def route(request):
+        calls.append(request.url.path)
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as http:
+        monkeypatch.setattr(client_module, "AioSandboxClient", lambda **kwargs: RealClient(**{**kwargs, "httpx_client": http}))
+        provider._register_created_sandbox("thread-failure-recovery", info.sandbox_id, info, user_id="alice")
+        ref = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        provider._backend.probe_instance = MagicMock(return_value="ready")
+        assert ref.sandbox.read_file("/mnt/user-data/workspace/report").startswith("Error:")
+        assert calls == ["/v1/file/download"]
+        assert provider.get_scoped(ref.sandbox_id, thread_id="thread-failure-recovery", user_id="alice") is None
+        provider._backend.probe_instance.assert_not_called()
+        assert provider.acquire_instance("thread-failure-recovery", user_id="alice") == ref
+        provider._backend.probe_instance.assert_called_once_with(info)
+        provider.release_instance(ref)
+
+
+def test_new_failure_during_ready_probe_is_preserved(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    ref = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+
+    def fail_again(_info):
+        provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+        return "ready"
+
+    provider._backend.probe_instance = MagicMock(side_effect=fail_again)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    provider._backend.probe_instance.assert_called_once_with(info)
+    assert provider.get(ref.sandbox_id) is None
+    assert provider._sandbox_infos[ref.sandbox_id] is info
+
+
+@pytest.mark.anyio
+async def test_unknown_recovery_probe_is_throttled_and_off_loop(failure_recovery_lifecycle, monkeypatch):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+
+    clock = [100.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    ref = SandboxInstanceRef(info.sandbox_id, sandbox)
+    loop_thread = threading.get_ident()
+    workers = []
+
+    def probe(_info):
+        workers.append(threading.get_ident())
+        return "unknown"
+
+    provider._backend.probe_instance = probe
+    provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+    provider.release_instance(ref)
+    for _ in range(2):
+        with pytest.raises(SandboxRecoveryDeferredError):
+            await provider.acquire_instance_async("thread-failure-recovery", user_id="alice")
+    assert len(workers) == 1 and workers[0] != loop_thread
+    assert provider._sandboxes[ref.sandbox_id] is sandbox
+    assert not provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+    clock[0] += 2.0
+    provider._backend.probe_instance = MagicMock(return_value="ready")
+    assert await provider.acquire_instance_async("thread-failure-recovery", user_id="alice") == ref
+    provider._backend.probe_instance.assert_called_once_with(info)
+
+
+def test_replacement_rejects_late_failure_and_exact_release(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+    provider._backend.probe_instance = MagicMock(side_effect=["stopped", "replaced"])
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="second-generation")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox_id == old.sandbox_id and new.sandbox is not old.sandbox
+    provider._backend.destroy.assert_not_called()
+    provider._backend.retire_replaced_instance.assert_called_once_with(info)
+    provider.report_failure(old, SandboxFailureEvidence.GONE)
+    provider.release_instance(old)
+    assert provider.get(new.sandbox_id) is new.sandbox
+    provider.release_instance(new)
+    assert provider._warm_pool[new.sandbox_id][0] is replacement
+
+
+@pytest.mark.parametrize("after_drain", ["incompatible", "ready"])
+def test_incompatible_runtime_waits_for_existing_holders_then_replaces_it(failure_recovery_lifecycle, monkeypatch, after_drain):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    manager = get_sandbox_lease_manager(provider)
+    manager.retain("holding", info.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+    clock = [10.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    running = _observe_destroy_target(provider, info)
+    provider._backend.probe_instance = MagicMock(return_value="incompatible")
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    provider._backend.destroy.assert_not_called()
+    assert provider.get(info.sandbox_id) is None
+    manager.release("holding")
+    provider._backend.probe_instance.return_value = after_drain
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    clock[0] += 2.0
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox is not old.sandbox
+    provider._backend.destroy.assert_called_once_with(info)
+
+
+def test_shutdown_can_retry_unknown_recovery_after_runtime_disappears(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+    provider._backend.probe_instance = MagicMock(side_effect=["unknown", "gone"])
+    with pytest.raises(RuntimeError, match="shutdown"):
+        provider.shutdown()
+    assert provider._sandbox_infos[info.sandbox_id] is info
+    provider._backend.destroy.assert_not_called()
+    provider.shutdown()
+    assert not provider._sandbox_infos
+    provider._backend.complete_absent_teardown.assert_called_once_with(info.sandbox_id)
+
+
+def test_concurrent_recovery_delivers_one_replacement(failure_recovery_lifecycle):
+    provider, sandbox, _, info = failure_recovery_lifecycle
+    old = SandboxInstanceRef(info.sandbox_id, sandbox)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="second")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    provider._backend.probe_instance = MagicMock(return_value="replaced")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def reacquire():
+        provider.report_failure(old, SandboxFailureEvidence.SUSPECT)
+        barrier.wait()
+        return provider.acquire_instance("thread-failure-recovery", user_id="alice")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(reacquire) for _ in range(2)]
+        first, second = [future.result(timeout=10) for future in futures]
+    assert first == second and first.sandbox is not old.sandbox
+    provider._backend.retire_replaced_instance.assert_called_once_with(info)
+    provider._backend.discover.assert_called_once_with(info.sandbox_id)
+
+
+def test_submitted_pty_disconnect_allows_same_execution_to_reacquire(failure_recovery_lifecycle):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    sandbox._on_failure = provider._on_client_failure
+    manager = get_sandbox_lease_manager(provider)
+    old = manager.acquire_ref("same-run", "thread-failure-recovery", user_id="alice")
+    shell.exec_command.side_effect = httpx.ReadError("lost accepted command response")
+    result = old.sandbox.execute_command("generate-report")
+    assert "unknown" in result and old.sandbox.requires_container_recycle
+    assert provider.get(old.sandbox_id) is None
+    provider._backend.probe_instance = MagicMock(return_value="ready")
+    running = _observe_destroy_target(provider, info)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    provider._backend.discover = MagicMock(return_value=replacement)
+    new = manager.reuse_or_acquire_ref("same-run", old.sandbox_id, thread_id="thread-failure-recovery", user_id="alice")
+    assert new.sandbox_id == old.sandbox_id and new.sandbox is not old.sandbox
+    shell.exec_command.assert_called_once()
+    provider._backend.destroy.assert_called_once_with(info)
+    manager.release("same-run", expected_ref=old)
+    assert manager.binding_for("same-run") == new.sandbox_id
+    manager.release("same-run", expected_ref=new)
+
+
+def test_failed_quarantine_write_can_be_retried_on_exact_release(failure_recovery_lifecycle, monkeypatch):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    sandbox._on_failure = provider._on_client_failure
+    manager = get_sandbox_lease_manager(provider)
+    ref = manager.acquire_ref("same-run", "thread-failure-recovery", user_id="alice")
+    shell.exec_command.side_effect = httpx.ReadError("lost accepted command response")
+    assert "unknown" in ref.sandbox.execute_command("generate-report")
+    quarantine = provider._quarantine_store()
+    real_mark = quarantine.mark
+    attempts = []
+
+    def flaky_mark(observed):
+        attempts.append(observed)
+        if len(attempts) == 1:
+            raise OSError("disk temporarily unavailable")
+        real_mark(observed)
+
+    monkeypatch.setattr(quarantine, "mark", flaky_mark)
+    with pytest.raises(OSError, match="temporarily unavailable"):
+        manager.release("same-run", expected_ref=ref)
+    manager.release("same-run", expected_ref=ref)
+    assert attempts == [info, info]
+    assert quarantine.contains(info)
+    shell.exec_command.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["incompatible", "replaced"])
+def test_recovery_waits_for_unleased_sdk_operation_before_retiring(failure_recovery_lifecycle, monkeypatch, status):
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
+
+    provider, sandbox, shell, info = failure_recovery_lifecycle
+    clock = [10.0]
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    entered, finish = threading.Event(), threading.Event()
+
+    def execute(**_kwargs):
+        entered.set()
+        assert finish.wait(timeout=5)
+        return SimpleNamespace(data=SimpleNamespace(output="finished", exit_code=0, status="completed"))
+
+    shell.exec_command.side_effect = execute
+    provider._backend.probe_instance = MagicMock(return_value=status)
+    running = _observe_destroy_target(provider, info)
+    provider._backend.destroy.side_effect = lambda observed: running.pop(observed.sandbox_id)
+    replacement = type(info)(info.sandbox_id, info.sandbox_url, container_id="new")
+    provider._backend.discover = MagicMock(return_value=replacement)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        operation = pool.submit(sandbox.execute_command, "generate-report")
+        try:
+            assert entered.wait(timeout=5)
+            provider.report_failure(SandboxInstanceRef(info.sandbox_id, sandbox), SandboxFailureEvidence.SUSPECT)
+            with pytest.raises(SandboxRecoveryDeferredError):
+                provider.acquire_instance("thread-failure-recovery", user_id="alice")
+            provider._backend.destroy.assert_not_called()
+            provider._backend.retire_replaced_instance.assert_not_called()
+            assert provider._sandboxes[info.sandbox_id] is sandbox
+        finally:
+            finish.set()
+        assert operation.result(timeout=5) == "finished"
+    clock[0] += 2.0
+    new = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert new.sandbox is not sandbox
+    shell.exec_command.assert_called_once()
 
 
 def test_drop_unhealthy_sandbox_skips_recreated_entry(tmp_path):
@@ -3326,6 +3584,8 @@ def test_acquire_skips_dead_warm_pool_sandbox(tmp_path, monkeypatch):
     provider._config = {"command_timeout": 600.0, "replicas": 3}
     provider._backend = SimpleNamespace(
         is_alive=MagicMock(return_value=False),
+        probe_instance=MagicMock(return_value="gone"),
+        complete_absent_teardown=MagicMock(),
         destroy=MagicMock(),
         discover=MagicMock(return_value=None),
         create=MagicMock(
@@ -3346,7 +3606,7 @@ def test_acquire_skips_dead_warm_pool_sandbox(tmp_path, monkeypatch):
     sandbox_id = provider.acquire("thread-warm-dead", user_id="default")
 
     assert sandbox_id == "sandbox-warm-dead"
-    provider._backend.destroy.assert_called_once()
+    provider._backend.destroy.assert_not_called()
     provider._backend.create.assert_called_once()
     assert provider._warm_pool == {}
     assert provider._thread_sandboxes[("default", "thread-warm-dead")] == "sandbox-warm-dead"
@@ -3716,6 +3976,8 @@ def test_shutdown_retry_still_closes_unfinished_executions(tmp_path):
     info.container_id = "generation-one"
     running = _observe_destroy_target(provider, info)
     manager = get_sandbox_lease_manager(provider)
+    provider._active_sandbox_identity["unfinished"] = ("alice", "thread")
+    provider._thread_sandboxes[("alice", "thread")] = "unfinished"
     manager.retain("unfinished-run", info.sandbox_id, thread_id="thread", user_id="alice")
 
     def stop(target):

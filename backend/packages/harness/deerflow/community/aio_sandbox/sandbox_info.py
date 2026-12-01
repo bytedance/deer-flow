@@ -5,6 +5,16 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+from deerflow.sandbox.recovery import SandboxFailureEvidence
+
+
+@dataclass
+class PendingRecovery:
+    """One process-local observation; identity detects failures arriving during a probe."""
+
+    evidence: SandboxFailureEvidence
+    retry_after: float = 0.0
+
 
 @dataclass
 class SandboxInfo:
@@ -32,6 +42,9 @@ class SandboxInfo:
     requires_replacement: bool = field(default=False, repr=False, compare=False)
     # None means an older remote provisioner did not attest its actual mode.
     lark_cli_broker: bool | None = False
+
+    # Guarded by the provider registry lock. Never exported as runtime identity.
+    pending_recovery: PendingRecovery | None = field(default=None, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {

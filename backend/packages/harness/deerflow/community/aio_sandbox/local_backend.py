@@ -21,13 +21,15 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from deerflow.utils.network import get_free_port, release_port
 
-from .backend import SandboxBackend, wait_for_sandbox_ready
+from .backend import InstanceProbe, SandboxBackend, compare_generation, probe_endpoint, wait_for_sandbox_ready
 from .network_proxy import RELAY_AUTH_HEADER, RELAY_TOKEN_ENV
 from .sandbox_info import SandboxInfo
 
@@ -1010,10 +1012,10 @@ class LocalContainerBackend(SandboxBackend):
         for _attempt in range(10):
             port = get_free_port(start_port=_next_start)
             proxy_state = _RestrictedProxyState() if self._network_mode != "open" else None
-            if proxy_state is not None:
-                # Register before discovery can expose resources to teardown.
-                with self._pending_cleanup_ports_lock:
-                    self._unknown_cleanup_ports.setdefault(sandbox_id, {})[port] = proxy_state
+            token = proxy_state if proxy_state is not None else object()
+            # Register before the runtime can expose this attempt to teardown.
+            with self._pending_cleanup_ports_lock:
+                self._unknown_cleanup_ports.setdefault(sandbox_id, {})[port] = token
             try:
                 if self._network_mode == "open":
                     container_id = self._start_container(
@@ -1022,7 +1024,7 @@ class LocalContainerBackend(SandboxBackend):
                         extra_mounts,
                         config_mount_exclusion_root=config_mount_exclusion_root,
                         labels=self._sandbox_labels(sandbox_id),
-                        release_port_on_spawn_failure=True,
+                        on_spawn_failure=partial(self._release_startup_port, sandbox_id, port, token),
                     )
                 else:
                     relay_token = secrets.token_urlsafe(32)
@@ -1035,15 +1037,17 @@ class LocalContainerBackend(SandboxBackend):
                         relay_token=relay_token,
                         proxy_state=proxy_state,
                     )
+                if container_id and self._runtime == "docker":
                     with self._pending_cleanup_ports_lock:
-                        if self._unknown_cleanup_ports.get(sandbox_id, {}).get(port) is proxy_state:
+                        if self._unknown_cleanup_ports.get(sandbox_id, {}).get(port) is token:
                             self._forget_unknown_cleanup_port(sandbox_id, port)
+                            self._pending_cleanup_ports[container_id] = (sandbox_id, port)
                 break
             except _ExistingRestrictedSandbox as exc:
                 if proxy_state is not None:
                     self._release_failed_restricted_port(sandbox_id, port, proxy_state)
                 else:
-                    release_port(port)
+                    self._release_startup_port(sandbox_id, port, token)
                 return exc.info
             except BaseException as exc:
                 if proxy_state is not None:
@@ -1051,7 +1055,7 @@ class LocalContainerBackend(SandboxBackend):
                     if not released:
                         raise
                 elif isinstance(exc, RuntimeError):
-                    release_port(port)
+                    self._release_startup_port(sandbox_id, port, token)
                 if not isinstance(exc, RuntimeError):
                     raise
                 err = str(exc)
@@ -1104,11 +1108,14 @@ class LocalContainerBackend(SandboxBackend):
             except Exception:
                 logger.warning("Could not confirm proxy absence for sandbox %s; retaining its port", sandbox_id, exc_info=True)
                 return False
+        return self._release_startup_port(sandbox_id, port, proxy_state)
+
+    def _release_startup_port(self, sandbox_id: str, port: int, token: object) -> bool:
         with self._pending_cleanup_ports_lock:
-            if self._unknown_cleanup_ports.get(sandbox_id, {}).get(port) is not proxy_state:
+            if self._unknown_cleanup_ports.get(sandbox_id, {}).get(port) is not token:
                 return False
             self._forget_unknown_cleanup_port(sandbox_id, port)
-            release_port(port)
+        release_port(port)
         return True
 
     def _start_restricted_sandbox(
@@ -1451,6 +1458,14 @@ class LocalContainerBackend(SandboxBackend):
             for port in ports:
                 release_port(port)
 
+    def retire_replaced_instance(self, info: SandboxInfo) -> None:
+        # Names, sidecars and networks may now belong to the replacement.
+        with self._pending_cleanup_ports_lock:
+            entry = self._pending_cleanup_ports.get(info.container_id)
+            if entry is not None and entry[0] == info.sandbox_id:
+                self._pending_cleanup_ports.pop(info.container_id)
+                release_port(entry[1])
+
     def is_alive(self, info: SandboxInfo) -> bool:
         """Check if the container is still running (lightweight, no HTTP)."""
         if info.container_name:
@@ -1461,6 +1476,45 @@ class LocalContainerBackend(SandboxBackend):
                 return self._is_container_running(proxy_name) and self._restricted_resources_status(info.sandbox_id) == "compatible"
             return True
         return False
+
+    def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
+        name = f"{self._container_prefix}-{info.sandbox_id}"
+        proxy_name, _ = self._resource_names(info.sandbox_id)
+        names = [name] if self._network_mode == "open" else [name, proxy_name]
+        entries = self._inspect_container_entries(names, timeout=5)
+        entry = entries.get(name)
+        if entry is None:
+            return "gone"
+        identity = compare_generation(info, entry.get("Id") if self._runtime == "docker" else None)
+        if identity is not None:
+            return identity
+        state = entry.get("State")
+        status = state.get("Status") if isinstance(state, dict) else None
+        if status in ("exited", "dead"):
+            return "stopped"
+        if status != "running":
+            return "unknown"
+        config = entry.get("Config")
+        if self._network_mode != "open" and (not isinstance(config, dict) or "Labels" not in config):
+            return "unknown"
+        labels = (config or {}).get("Labels") or {}
+        if labels.get("deerflow.network_mode", "open") != self._network_mode:
+            return "incompatible"
+        if self._network_mode != "open":
+            proxy = entries.get(proxy_name)
+            if proxy is None:
+                return "incompatible"
+            proxy_status = (proxy.get("State") or {}).get("Status")
+            if proxy_status in ("exited", "dead"):
+                return "incompatible"
+            if proxy_status != "running":
+                return "unknown"
+            # Strict resource inspection raises on a daemon or parsing failure.
+            # Only an affirmative policy mismatch permits fenced replacement.
+            resource_status = self._restricted_resources_status(info.sandbox_id)
+            if resource_status != "compatible":
+                return "incompatible" if resource_status == "mismatch" else "unknown"
+        return probe_endpoint(info)
 
     def inspect_runtime(self, sandbox_id: str) -> SandboxInfo | None:
         """Inspect resource identity without requiring a running, healthy sandbox.
@@ -2031,7 +2085,7 @@ class LocalContainerBackend(SandboxBackend):
         publish_port: bool = True,
         extra_environment: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
-        release_port_on_spawn_failure: bool = False,
+        on_spawn_failure: Callable[[], bool] | None = None,
     ) -> str:
         """Start a new container.
 
@@ -2041,9 +2095,8 @@ class LocalContainerBackend(SandboxBackend):
             extra_mounts: Additional volume mounts.
             config_mount_exclusion_root: Config-level mounts at or below this
                 container root are omitted for this container only.
-            release_port_on_spawn_failure: Return the reservation when the CLI
-                is missing or cannot execute. Only open-mode creation opts in;
-                a restricted sandbox's proxy may already own the port.
+            on_spawn_failure: Release the open-mode reservation when the CLI
+                itself could not start. A later I/O error leaves the port owned.
 
         Returns:
             The container ID.
@@ -2263,8 +2316,8 @@ class LocalContainerBackend(SandboxBackend):
                 check=True,
             )
         except (FileNotFoundError, PermissionError):
-            if release_port_on_spawn_failure:
-                release_port(port)
+            if on_spawn_failure is not None:
+                on_spawn_failure()
             raise
         except subprocess.CalledProcessError as e:
             logger.error(f"Failed to start container using {self._runtime}: {e.stderr}")

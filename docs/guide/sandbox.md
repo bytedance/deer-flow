@@ -94,6 +94,27 @@ reports failure and can be retried; retries verify the runtime identity and abse
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
 
+After an AIO command or file request loses its connection, new tool calls stop
+borrowing that client. The next acquisition for the same user and thread checks
+the runtime identity and its endpoint. A healthy runtime can serve the thread
+again. A confirmed exit or disappearance allows AIO to reclaim or create a
+sandbox. A late release from the old client affects only that instance, even
+when the replacement has the same sandbox ID.
+
+If verification is inconclusive, acquisition reports a retryable error and
+preserves the remote resource. Examples include an unreachable Docker daemon,
+a Pod in transition, and a missing Kubernetes Service for a Pod that still
+exists. An older provisioner or container runtime that cannot attest which
+generation is present can also require operator inspection. Recovery happens
+on demand. A command whose response was lost may already have taken effect:
+check its outputs before submitting it again. Files in persistent thread mounts
+remain available after a container replacement. Process memory and files held
+only inside the old container are lost.
+
+The instance recovery API is currently implemented by AIO. Other providers
+continue to use their existing acquisition, release and provider-specific
+reconnection behavior.
+
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
 Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup

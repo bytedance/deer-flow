@@ -31,6 +31,17 @@ class SandboxRuntimeError(SandboxError):
     pass
 
 
+class SandboxRecoveryDeferredError(SandboxRuntimeError):
+    """Acquisition could not safely deliver this instance. Later acquisition may succeed."""
+
+    def __init__(self, sandbox_id: str, reason: str):
+        super().__init__(
+            f"Sandbox recovery deferred: {reason}. Retry acquisition shortly.",
+            {"sandbox_id": sandbox_id, "retryable": True},
+        )
+        self.sandbox_id = sandbox_id
+
+
 class SandboxCommandError(SandboxError):
     """Raised when a command execution fails in the sandbox."""
 

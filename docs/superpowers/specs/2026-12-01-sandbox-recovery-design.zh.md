@@ -2,6 +2,8 @@
 
 评审草案 · 2026-12-01 · 基于 DeerFlow `upstream/main` 的 `5c3899a6f`。
 
+2026-12-02 确定首期范围为公共租约契约与 AIO。其余七个 provider 继承明确抛出 `NotImplementedError` 的新接口。框架通过 `supports_instance_recovery` 选择调用路径。已声明支持的实现若内部抛出异常，应保留该故障，避免再走旧路径重复申请沙箱。
+
 **建议沿用现有 provider 工厂，在 harness 增加可选的实例失效通知。Provider 发现某个沙箱实例失效时，能让本进程的调用方停止复用该实例。下一次真正需要沙箱的操作按原用户和线程重新获取。** 恢复可用环境、找回文件和继续执行一条被中断的命令，是三个不同的承诺。本方案统一第一个。文件取决于各家的挂载、同步或快照，已提交的操作保留原结果或报告结果未知。
 
 ## 1. 一个故障怎样走完
@@ -31,13 +33,13 @@
 
 保留 `get_sandbox_provider()` 和 `sandbox.use`。调用方已经有统一入口，重新选择 provider 也无法判断失联的命令有没有执行。建议把通用租约约束放在 harness，把 SDK 异常解释和物理资源操作留在 provider。普通工具扩展无法原子修改 provider 注册表和当前执行租约，因此仅靠外部插件无法覆盖这个缺口。[工厂与接口](../../../backend/packages/harness/deerflow/sandbox/sandbox_provider.py) · [工具获取入口](../../../backend/packages/harness/deerflow/sandbox/tools.py)
 
-下表是拟议的内部契约。方法名供实现评审，既有 `acquire/get/release` 和第三方子类继续兼容。
+下表描述首期的内部契约。这里的“客户端”是 Gateway 或 harness 进程中实现 `Sandbox` 的 Python 对象，例如 `AioSandbox`。工具通过它读写文件、执行命令。远端容器或 Pod 可以在客户端断线后继续运行。第三方子类可以继续使用既有的 `acquire/get/release`。
 
 | 契约 | 调用方与保证 |
 |---|---|
 | 实例引用 `SandboxInstanceRef` | 接入的 provider 在交付或复用客户端时，原子返回逻辑 ID、进程内实例标记和具体客户端。新客户端占用同一 ID 时分配新标记。若平台支持，provider 另存容器 ID、Pod UID 或云实例 ID，用于远端操作。checkpoint 仍只存逻辑 ID。进程重启后按已认证身份解析。 |
 | 报告故障 `report_failure(ref, evidence)` | SDK 适配器在还能区分异常类型、知道调用是否已提交时上报。Provider 在自己的锁内核对“当前记录是否仍为 ref”。相符才标记待复核或撤下，迟到和重复通知直接忽略。现有失效回调直接接入同一路径，包括把异常转为工具结果的分支。回调离开 SDK 的 I/O 锁以后执行，内存标记使用独立短锁。 |
-| 按需获取实例 | `get/get_scoped` 以及租约快速路径只交付当前可用的实例。标记待复核后，**保留可用于重新验证的后端记录**，但快速路径返回未命中。按原有作用域串行执行的 acquire 必须先处理该记录，再决定复用或创建。并发获取共享首次复核或重建结果。复核仍不确定时记录下次可探测时间，避免流量把控制面打满。 |
+| 按需获取实例 `acquire_instance / acquire_instance_async` | `get/get_scoped` 以及租约快速路径只交付当前可用的实例。标记待复核后，**保留可用于重新验证的后端记录**，但快速路径返回未命中。按原有作用域串行执行的 acquire 必须先处理该记录，再决定复用或创建。并发获取共享首次复核或重建结果。复核仍不确定时记录下次可探测时间，避免流量把控制面打满。 |
 | 按实例结束使用 `release_instance(ref)` | 使用者记录、待释放标记和最后一次归还均关联到该实例。Provider 在自己的锁内比较实例并预留归还操作，再在锁外关闭或放入温池。旧实例的 cancel、迟到释放和取消后的 acquire 回滚只能作用于捕获的实例。同一次资源清理可重复调用。 |
 
 这里有两个需要一同改动的细节。
@@ -46,6 +48,8 @@
 - **撤下本地客户端和删除远端资源分两步。** 标记失效只需要短暂锁住进程内状态。远端销毁须复用 provider 已有的所有权租约、容量记账和隔离流程，并以旧实例的物理标识或后端支持的条件操作为准。按名称删除的后端必须在持有独占所有权期间阻止同名新实例发布，直到旧实例已安全退出。无法确认时延后清理并向本次获取报告暂不可用。替换客户端但继续使用同一个远端实例时，只清理旧连接。该事件本身不触发远端销毁。慢探测及销毁在事件循环和元数据锁之外执行。[AIO 所有权与隔离](../../../backend/packages/harness/deerflow/community/aio_sandbox/aio_sandbox_provider.py)
 
 新能力按 provider 接入。仅实现原接口的第三方 provider 仍沿用现有获取和释放路径。对于已接入的 provider，Agent、Gateway 和渠道中仍按字符串 ID 归还的旧路径须先迁移。无法判定调用者代际时，需要等旧持有者退出后才能发布同 ID 替代者。第一版由实际故障触发复核，健康路径不增加网络往返，也无需新增全局轮询器或 `auto_restart` 配置。
+
+AIO 无法确认实例状态时抛出 `SandboxRecoveryDeferredError`，Gateway 请求获取沙箱时将它映射为 HTTP 503。若确认当前终端需要隔离，已有操作先结束，再封住旧客户端的新操作入口。持有该客户端的执行可交还自己的租约，最后一个持有者离开后才能替换仍存活的容器。隔离记录写入失败时保留待归还的具体实例，下次显式归还或同一作用域的获取可以继续清理。
 
 ## 4. 各 provider 的接入范围
 
@@ -64,8 +68,8 @@
 ## 5. 分期交付与验收
 
 1. **先落公共租约契约。** 用一个复用相同逻辑 ID 的假 provider 打通实例引用、并发绑定、取消、释放及异步回滚，再覆盖旧接口的第三方 provider。同步和异步工具、Gateway 请求租约、渠道上传、预热交接及无 owner 的兼容路径都应有明确归还责任。只读取既有实例的输出溢写、历史证据和取消操作，缓存未命中时仍沿用各自原有的降级行为，不能因此创建沙箱。[租约测试](../../../backend/tests/test_sandbox_leases.py) · [异步回滚测试](../../../backend/tests/test_sandbox_lease_rebind_cancellation.py)
-2. **AIO 与 OpenSandbox 先行。** AIO 验证“连接失败后才复核”，OpenSandbox 验证“已有 SDK 回调直接报告”。用这两条路径验证接口能覆盖按需探测和主动通知。按原作用域恢复后重新应用授权、技能视图和同步约束。仅在后端就绪后交付。对已经实现降级或数据不确定性隔离的路径保留原判定。[AIO 测试](../../../backend/tests/test_aio_sandbox_provider.py) · [OpenSandbox 测试](../../../backend/tests/test_opensandbox_provider.py) · [技能视图](../../../backend/packages/harness/deerflow/sandbox/skill_view.py)
-3. **逐个接入其余后端。** E2B 优先覆盖“已标死、缓存仍命中”。随后接入 BoxLite、Tenki、boxd、veFaaS 的原生恢复逻辑。每个后端的变更在自己的套件内验证，并同步更新用户指南中的数据保留范围。日志分别记录 provider、故障分类、旧实例处理、恢复结果和耗时。这样才能区分恢复失败、普通工具失败及命令结果未知。
+2. **首期只接入 AIO。** 通过真实 SDK 的离线传输测试模拟连接中断，再验证当前作用域内的按需复核、归还和替换。恢复时重新应用授权、技能视图和同步约束，通过就绪检查后才交付。[AIO 测试](../../../backend/tests/test_aio_sandbox_provider.py) · [技能视图](../../../backend/packages/harness/deerflow/sandbox/skill_view.py)
+3. **后续按需接入其余后端。** OpenSandbox 可接入既有的失效回调，E2B 可优先覆盖“已标死、缓存仍命中”。BoxLite、Tenki、boxd、veFaaS 各自接入原生恢复逻辑。每个后端的变更在自己的套件内验证，并同步更新用户指南中的数据保留范围。
 
 | 必须通过的场景 | 可观察的结果 |
 |---|---|

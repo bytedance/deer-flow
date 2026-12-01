@@ -1961,6 +1961,63 @@ def test_inspect_runtime_observes_docker_generation_without_health_or_port(monke
     assert commands == [["docker", "inspect", "sandbox-existing"]]
 
 
+@pytest.mark.parametrize(
+    ("generation", "phase", "expected"),
+    [(None, None, "gone"), ("new", "exited", "replaced"), ("old", "exited", "stopped"), ("old", "restarting", "unknown"), ("old", "running", "ready")],
+)
+def test_probe_only_contacts_the_running_expected_generation(monkeypatch, generation, phase, expected):
+    backend = _backend_for_inspect_tests()
+    info = SandboxInfo("test", "http://sandbox", container_name="sandbox-test", container_id="old")
+    entries = {"sandbox-test": {"Id": generation, "State": {"Status": phase}}} if generation else {}
+    monkeypatch.setattr(backend, "_inspect_container_entries", lambda *args, **kwargs: entries)
+    monkeypatch.setattr(backend, "is_alive", lambda info: True)
+    probes = []
+
+    def ready(ref):
+        probes.append(ref)
+        return "ready"
+
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", ready)
+    assert backend.probe_instance(info) == expected
+    assert probes == ([info] if expected == "ready" else [])
+
+
+@pytest.mark.parametrize(
+    ("proxy_phase", "resources", "expected"),
+    [(None, None, "incompatible"), ("exited", None, "incompatible"), ("restarting", None, "unknown"), ("running", "mismatch", "incompatible"), ("running", "compatible", "ready")],
+)
+def test_recovery_distinguishes_network_policy_drift_from_transient_proxy_state(monkeypatch, proxy_phase, resources, expected):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "isolated"
+    info = SandboxInfo("test", "http://relay", container_name="sandbox-test", container_id="old")
+    proxy_name, _ = backend._resource_names(info.sandbox_id)
+    main = {"Name": "/sandbox-test", "Id": "old", "State": {"Status": "running"}, "Config": {"Labels": {"deerflow.network_mode": "isolated"}}}
+    proxy = {"Name": f"/{proxy_name}", "Id": "proxy-id", "State": {"Status": proxy_phase}}
+    entries = {"sandbox-test": main}
+    if proxy_phase is not None:
+        entries[proxy_name] = proxy
+    inspected = []
+
+    def inspect(names, **kwargs):
+        inspected.extend(names)
+        return entries
+
+    monkeypatch.setattr(backend, "_inspect_container_entries", inspect)
+    monkeypatch.setattr(backend, "_restricted_resources_status", lambda _id: resources)
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", lambda _info: "ready")
+    assert backend.probe_instance(info) == expected
+    assert inspected == ["sandbox-test", proxy_name]
+
+
+def test_restricted_probe_requires_complete_configuration_before_replacing(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "allowlist"
+    info = SandboxInfo("test", "http://relay", container_name="sandbox-test", container_id="expected")
+    entry = {"Id": "expected", "State": {"Status": "running"}}
+    monkeypatch.setattr(backend, "_inspect_container_entries", lambda *args, **kwargs: {"sandbox-test": entry})
+    assert backend.probe_instance(info) == "unknown"
+
+
 def test_inspect_runtime_keeps_apple_resource_with_unknown_generation(monkeypatch):
     backend = _backend_for_inspect_tests()
     backend._runtime = "container"
@@ -1975,6 +2032,52 @@ def test_inspect_runtime_keeps_apple_resource_with_unknown_generation(monkeypatc
     assert info.container_name == "sandbox-existing"
     assert info.container_id is None
     assert backend.is_absent("existing") is False
+
+
+@pytest.mark.parametrize("outcome", ["gone", "replaced"])
+def test_recovery_returns_only_ports_allocated_for_the_retired_generation(monkeypatch, outcome):
+    backend = _backend_for_inspect_tests()
+    ports = iter([18080, 18081])
+    generations = iter(["old", "new"])
+    released = []
+    monkeypatch.setattr(local_backend_module, "get_free_port", lambda **_: next(ports))
+    monkeypatch.setattr(local_backend_module, "release_port", released.append)
+    monkeypatch.setattr(backend, "_start_container", lambda *a, **kw: next(generations))
+    monkeypatch.setattr(backend, "_cleanup_restricted_resources", lambda *a, **kw: None)
+    old = backend.create("thread", "box")
+    if outcome == "gone":
+        backend.complete_absent_teardown("box")
+        backend.complete_absent_teardown("box")
+    else:
+        backend.create("thread", "box")
+        backend.retire_replaced_instance(old)
+        backend.retire_replaced_instance(old)
+        assert backend._pending_cleanup_ports == {"new": ("box", 18081)}
+    assert released == [18080]
+
+
+@pytest.mark.parametrize("network_mode", ["open", "isolated"])
+def test_late_start_receipt_cannot_take_back_a_reassigned_port(monkeypatch, network_mode):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = network_mode
+    monkeypatch.setattr(local_backend_module, "get_free_port", lambda **_: 18080)
+    monkeypatch.setattr(backend, "_cleanup_restricted_resources", lambda *a, **kw: None)
+    released = []
+    monkeypatch.setattr(local_backend_module, "release_port", released.append)
+    start_method = "_start_container" if network_mode == "open" else "_start_restricted_sandbox"
+
+    def late_receipt(*args, **kwargs):
+        backend.complete_absent_teardown("box")
+        monkeypatch.setattr(backend, start_method, lambda *a, **kw: "new")
+        backend.create("thread", "box")
+        return "old"
+
+    monkeypatch.setattr(backend, start_method, late_receipt)
+    old = backend.create("thread", "box")
+    assert released == [18080]
+    backend.retire_replaced_instance(old)
+    assert released == [18080]
+    assert backend._pending_cleanup_ports == {"new": ("box", 18080)}
 
 
 @pytest.mark.parametrize("stopped", [False, True])
