@@ -63,14 +63,18 @@ _memory_judge_signature: str | None = None
 #   tuple-> armed for this model set, no further checks (a key rotation needs a
 #           restart, which keeps the merged-config read off the per-turn path).
 _memory_model_armed_signature: tuple[str, ...] | None = None
-# Last failed re-arm attempt, keyed by the model set that failed (or _UNREADABLE):
-# (key, monotonic deadline). A broken entry must not rebuild and log a traceback
-# on every memory call, but a *different* model set -- typically the repaired one
-# -- is a new failure surface and is retried on the next lookup instead of waiting
-# out the window.
-_memory_model_failure: tuple[object, float] | None = None
+# Failed re-arm attempts: one monotonic deadline per model set that failed (or
+# _UNREADABLE). A broken entry must not rebuild and log a traceback on every
+# memory call, but a *different* model set -- typically the repaired one -- is a
+# new failure surface and is retried on the next lookup. Keeping a deadline per
+# set rather than one for the most recent failure is what makes the window
+# survive an operator switching catalogs: A -> B -> A must not reopen A's window
+# early just because B failed in between. Expired deadlines are pruned on write
+# and the map is capped, because the keys come from operator-controlled config.
+_memory_model_failures: dict[object, float] = {}
 _UNREADABLE = object()
 _MODEL_REBUILD_RETRY_SECONDS = 60.0
+_MAX_MODEL_FAILURE_SETS = 32
 
 
 def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> dict[str, str | None]:
@@ -1171,6 +1175,15 @@ def _read_model_set() -> tuple[Any, tuple[str, ...]] | None:
         return None
 
 
+def _model_failure_deadline(key: object) -> float:
+    """Deadline recorded for a model set whose re-arm failed, or ``0.0``.
+
+    Read without the lock: :func:`_record_model_failure` publishes a new mapping
+    instead of mutating the old one, so a lookup reads one consistent snapshot.
+    """
+    return _memory_model_failures.get(key, 0.0)
+
+
 def _record_model_failure(key: object, manager: MemoryManager) -> None:
     """Record a failed re-arm for ``key``, but only for the live manager.
 
@@ -1180,12 +1193,24 @@ def _record_model_failure(key: object, manager: MemoryManager) -> None:
     readable catalog -- skip its own re-arm for a full window. Validate under
     the same lock the successful install uses; a retired manager's failure is
     its own and dies with it.
+
+    Deadlines are per model set, so the window a set already earned is kept when
+    another set fails: an A -> B -> A catalog switch retries A only after its own
+    deadline, not immediately. The mapping is rebuilt rather than mutated
+    in place, and bounded, so the memory call path cannot grow it without limit.
     """
-    global _memory_model_failure
+    global _memory_model_failures
     with _manager_lock:
         if manager is not _memory_manager:
             return
-        _memory_model_failure = (key, time.monotonic() + _MODEL_REBUILD_RETRY_SECONDS)
+        now = time.monotonic()
+        failures = {failed: deadline for failed, deadline in _memory_model_failures.items() if deadline > now}
+        failures[key] = now + _MODEL_REBUILD_RETRY_SECONDS
+        while len(failures) > _MAX_MODEL_FAILURE_SETS:
+            # Drop the set that unblocks first; the entry just recorded has the
+            # newest deadline, so it survives unless a caller floods the map.
+            del failures[min(failures, key=failures.__getitem__)]
+        _memory_model_failures = failures
 
 
 def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
@@ -1203,11 +1228,13 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
     A failed rebuild is not recorded as armed -- that would gate off the only
     self-heal path -- but it is rate-limited *per model set*, so a broken entry
     cannot rebuild and log a traceback on every memory call while a repaired one
-    is retried on the next lookup. The install itself mirrors the judge refresh:
+    is retried on the next lookup. The window belongs to the set that failed, not
+    to the last failure, so a catalog switch that fails elsewhere does not hand
+    the earlier set a fresh attempt. The install itself mirrors the judge refresh:
     publish under the lock, after revalidating, so a config edit during the build
     cannot install a superseded client.
     """
-    global _memory_model_armed_signature, _memory_model_failure
+    global _memory_model_armed_signature, _memory_model_failures
     if not manager.needs_host_model():
         # Nothing to arm: the backend owns a model (an explicit
         # `memory.backend_config.model`, or one it armed on an earlier lookup).
@@ -1219,8 +1246,7 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
                 return
             _memory_model_armed_signature = ()
         return
-    failure = _memory_model_failure
-    if failure is not None and failure[0] is _UNREADABLE and time.monotonic() < failure[1]:
+    if _model_failure_deadline(_UNREADABLE) > time.monotonic():
         # A broken catalog is a failure like any other: retry once per window
         # rather than on every memory call (each read is a failed decrypt plus a
         # traceback). Checked before the read, because the read is what fails.
@@ -1234,7 +1260,7 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
         # No model configured yet. Not throttled: a model added from Settings
         # must be picked up on the very next lookup, which is the whole point.
         return
-    if failure is not None and failure[0] == signature and time.monotonic() < failure[1]:
+    if _model_failure_deadline(signature) > time.monotonic():
         return
     build_error: Exception | None = None
     try:
@@ -1277,7 +1303,9 @@ def _refresh_llm_for_reloaded_models(manager: MemoryManager) -> None:
             return
         manager.refresh_llm(llm)
         _memory_model_armed_signature = signature
-        _memory_model_failure = None
+        # Installing a client closes the re-arm gate for the process lifetime,
+        # so the recorded failures cannot be consulted again before a reset.
+        _memory_model_failures = {}
     logger.info("Memory host model armed after a model-config change (%d model(s) available)", len(signature))
 
 
@@ -1437,10 +1465,10 @@ def reset_memory_manager() -> None:
     The next :func:`get_memory_manager` call re-reads the config and re-scans
     backends. Use this in tests or when switching backends at runtime.
     """
-    global _memory_manager, _backends_cache, _memory_judge_signature, _memory_model_armed_signature, _memory_model_failure
+    global _memory_manager, _backends_cache, _memory_judge_signature, _memory_model_armed_signature, _memory_model_failures
     with _manager_lock:
         _memory_manager = None
         _backends_cache = None
         _memory_judge_signature = None
         _memory_model_armed_signature = None
-        _memory_model_failure = None
+        _memory_model_failures = {}

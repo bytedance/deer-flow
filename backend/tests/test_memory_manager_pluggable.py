@@ -346,10 +346,7 @@ def test_manager_retries_after_a_failed_host_model_build(monkeypatch) -> None:
     assert get_memory_manager() is manager
     assert manager._refreshed == []
     assert manager_module._memory_model_armed_signature is None
-    failure = manager_module._memory_model_failure
-    assert failure is not None
-    assert failure[0] == signature
-    assert failure[1] > 0
+    assert manager_module._memory_model_failures[signature] > 0
 
     # Still inside the retry window for this same model set: no rebuild, no
     # second traceback.
@@ -359,7 +356,7 @@ def test_manager_retries_after_a_failed_host_model_build(monkeypatch) -> None:
     assert manager._refreshed == []
 
     # Once the window elapses the repaired entry is picked up without a restart.
-    manager_module._memory_model_failure = (signature, 0.0)
+    manager_module._memory_model_failures = {signature: 0.0}
     assert get_memory_manager() is manager
     assert manager._refreshed == [host_llm]
 
@@ -376,8 +373,7 @@ def test_manager_survives_an_unreadable_model_set(monkeypatch) -> None:
 
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-    failure = manager_module._memory_model_failure
-    assert failure is not None and failure[0] is manager_module._UNREADABLE
+    assert manager_module._memory_model_failures[manager_module._UNREADABLE] > 0
 
 
 def test_deermem_refresh_llm_reaches_the_update_queue(tmp_path, monkeypatch) -> None:
@@ -571,7 +567,7 @@ def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch) -> N
     # The first lookup after the build is what attempts the re-arm.
     assert get_memory_manager() is manager
     assert manager._refreshed == []
-    assert manager_module._memory_model_failure[0] == first
+    assert manager_module._memory_model_failures[first] > 0
 
     # Same set while the window is open: skipped.
     assert get_memory_manager() is manager
@@ -584,7 +580,49 @@ def test_a_changed_model_set_retries_inside_the_failure_window(monkeypatch) -> N
 
     assert get_memory_manager() is manager
     assert manager._refreshed == [host_llm]
-    assert manager_module._memory_model_failure is None
+    assert manager_module._memory_model_failures == {}
+
+
+def test_a_failed_model_set_keeps_its_window_across_a_different_failure(monkeypatch) -> None:
+    """The window belongs to the set that failed, not to the most recent failure.
+
+    A single deadline per manager would be overwritten when another set fails:
+    an A -> B -> A catalog rollback would then retry A immediately instead of
+    waiting out the window A had already earned, rebuilding a set known to be
+    broken on the very next memory call.
+    """
+    from deerflow.agents.memory import manager as manager_module
+
+    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+    first = _model_signature("first-entry")
+    second = _model_signature("second-entry")
+    attempts: list[int] = []
+
+    def _broken(app_config=None):
+        attempts.append(1)
+        return None
+
+    monkeypatch.setattr(manager_module, "_build_host_llm", _broken)
+    _patch_model_set(monkeypatch, first)
+    manager = get_memory_manager()
+    assert get_memory_manager() is manager
+    assert len(attempts) == 1
+
+    # Same set while its window is open: skipped.
+    assert get_memory_manager() is manager
+    assert len(attempts) == 1
+
+    # A different set is a new failure surface and gets its own attempt.
+    _patch_model_set(monkeypatch, second)
+    assert get_memory_manager() is manager
+    assert len(attempts) == 2
+
+    # Back to the first set: the second failure must not have reopened its
+    # window, or a rollback rebuilds a set already known to be broken.
+    _patch_model_set(monkeypatch, first)
+    assert get_memory_manager() is manager
+    assert len(attempts) == 2, "the first set's cooldown must survive a switch to another failing set"
+    assert manager._refreshed == []
 
 
 def test_a_stale_build_does_not_land_after_a_config_change(monkeypatch) -> None:
@@ -765,7 +803,7 @@ def test_a_build_for_a_retired_manager_is_not_published(monkeypatch) -> None:
     # The replacement still arms once a client can be built for it.
     host_llm = object()
     monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
-    manager_module._memory_model_failure = None
+    manager_module._memory_model_failures = {}
     assert get_memory_manager() is replacement
     assert replacement._refreshed == [host_llm]
 
@@ -870,7 +908,7 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> Non
 
     # The retired backend's read finishes only now, and it failed.
     manager_module._refresh_llm_for_reloaded_models(stale)
-    assert manager_module._memory_model_failure is None, "a retired backend's failure must die with it"
+    assert manager_module._memory_model_failures == {}, "a retired backend's failure must die with it"
 
     # The replacement sees a readable catalog and arms immediately instead of
     # inheriting the retired backend's window.

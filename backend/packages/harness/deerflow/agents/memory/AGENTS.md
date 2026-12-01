@@ -96,8 +96,9 @@ client or the real storage, because the payload shape is the contract.
   not "the config lists models": an entry that fails to build recovers like a
   fresh install, and a backend that owns its model keeps the default `False`.
 - **A failed rebuild keeps the last good client**, retried per model set with a
-  rate limit. An explicit `backend_config.model` is never replaced, and an armed
-  manager keeps its client until a restart.
+  per-set rate limit that outlives a switch to another failing set. An explicit
+  `backend_config.model` is never replaced, and an armed manager keeps its client
+  until a restart.
 - **One config read per re-arm** — digest and client come from the same snapshot.
 
 ## Injection
