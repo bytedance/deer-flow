@@ -14,7 +14,7 @@ import inspect
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Literal, NamedTuple
 from uuid import uuid4
@@ -64,6 +64,10 @@ CONTINUABLE_GOAL_BLOCKERS: set[GoalBlocker] = {"goal_not_met_yet"}
 
 GOAL_CLEAR_ALIASES = frozenset({"clear", "reset", "off"})
 
+# The explicit subcommand that asks `/goal` to synthesize an objective from the
+# recent conversation instead of treating the text as a literal objective.
+GOAL_FROM_CHAT_TOKEN = "from-chat"
+
 GOAL_OUTCOME_CHANNEL = "goal_outcome"
 
 _extract_response_text = llm_text.extract_response_text
@@ -89,23 +93,30 @@ def goal_thread_lock(thread_id: str) -> AbstractAsyncContextManager[None]:
 class GoalCommand(NamedTuple):
     """Parsed intent of a ``/goal`` slash command argument string."""
 
-    kind: Literal["status", "clear", "set"]
+    kind: Literal["status", "clear", "set", "from_chat"]
     objective: str = ""
 
 
 def parse_goal_command(args: str) -> GoalCommand:
     """Parse the argument string of a ``/goal`` command into an intent.
 
-    Shared by the TUI and IM-channel surfaces so the three-way semantics stay in
+    Shared by the TUI and IM-channel surfaces so the command semantics stay in
     one place: empty shows the active goal, ``clear``/``reset``/``off`` clears it,
-    and anything else sets the goal to that (trimmed) objective. The frontend
-    keeps a parallel TypeScript copy in ``input-box-helpers.ts``.
+    ``from-chat [guidance]`` asks the server to synthesize an objective from the
+    recent conversation (``objective`` then carries the optional guidance), and
+    anything else sets the goal to that (trimmed) objective. The frontend keeps a
+    parallel TypeScript copy in ``input-box-helpers.ts`` — as of the from-chat
+    slice that copy still parses ``from-chat ...`` as a literal objective; the
+    web-side alignment is a documented follow-up, not a regression.
     """
     stripped = args.strip()
     if not stripped:
         return GoalCommand("status")
     if stripped.lower() in GOAL_CLEAR_ALIASES:
         return GoalCommand("clear")
+    parts = stripped.split(None, 1)
+    if parts[0].lower() == GOAL_FROM_CHAT_TOKEN:
+        return GoalCommand("from_chat", parts[1].strip() if len(parts) > 1 else "")
     return GoalCommand("set", stripped)
 
 
@@ -797,20 +808,32 @@ def _next_channel_version(checkpointer: Any, current_version: Any) -> Any:
     return 1
 
 
-async def ensure_thread_checkpoint(checkpointer: Any, thread_id: str) -> None:
+async def ensure_thread_checkpoint(checkpointer: Any, thread_id: str, *, initial_metadata: dict[str, Any] | None = None, created_at: str | None = None) -> None:
     """Create an empty root checkpoint for *thread_id* when none exists."""
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     checkpoint_tuple = await _call_checkpointer_method(checkpointer, "aget_tuple", "get_tuple", config)
-    if checkpoint_tuple is not None:
-        return
+    if checkpoint_tuple is None:
+        await write_initial_thread_checkpoint(checkpointer, config, initial_metadata=initial_metadata, created_at=created_at)
+
+
+async def write_initial_thread_checkpoint(checkpointer: Any, config: dict[str, Any], *, initial_metadata: dict[str, Any] | None = None, created_at: str | None = None, validate: Callable[[], Awaitable[None]] | None = None) -> None:
+    """Write the seed after the caller has confirmed the root checkpoint is missing."""
     metadata = {
+        **(initial_metadata or {}),
         "step": -1,
         "source": "input",
         "writes": None,
         "parents": {},
-        "created_at": now_iso(),
+        "created_at": created_at or now_iso(),
     }
-    await _call_checkpointer_method(checkpointer, "aput", "put", config, empty_checkpoint(), metadata, {})
+    checkpoint = empty_checkpoint()
+    if validate is not None:
+        from deerflow.runtime.checkpointer.seed import put_sql_seed
+
+        await validate()
+        if await put_sql_seed(checkpointer, config, checkpoint, metadata, validate):
+            return
+    await _call_checkpointer_method(checkpointer, "aput", "put", config, checkpoint, metadata, {})
 
 
 def _checkpoint_id_from_tuple(checkpoint_tuple: Any) -> str | None:

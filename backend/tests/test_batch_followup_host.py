@@ -217,11 +217,12 @@ async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_h
             interrupt("Continue?")
             record = await state.run_manager.get(runtime.context["run_id"])
             assert record.kwargs["input"] is None
+            dispatch = AIMessage(content="", id="scoped-batch-dispatch", tool_calls=[{"name": "batch_task", "id": "scoped-call", "args": {}}])
             command = await tool_module.batch_task.coroutine(
                 title="Scoped batch",
                 items=[tool_module.BatchTaskItem(key="a", prompt="Read authorized records")],
                 subagent_type="general-purpose",
-                runtime=SimpleNamespace(context=runtime.context, state=values, config=config),
+                runtime=SimpleNamespace(context=runtime.context, state={**values, "messages": [*values["messages"], dispatch]}, config=config),
                 tool_call_id="scoped-call",
                 continuation="Present the result",
             )
@@ -232,7 +233,7 @@ async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_h
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer))
     thread = await runs.create_thread(thread_id="scoped-resume")
     first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "scoped work", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]})
-    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
     resumed = await runs.resume(thread_id=thread, resume="yes")
     assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
     assert observed == [scope]
