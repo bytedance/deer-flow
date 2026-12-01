@@ -21,11 +21,16 @@ rejection path never touches a filesystem.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 
+from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
 from deerflow.sandbox import tools as tools_module
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.tools import str_replace_tool, write_file_tool
@@ -142,7 +147,7 @@ def test_placeholder_inside_a_document_is_left_alone():
     ids=["prefix-only", "leading-quote", "trailing-text", "template", "empty-count", "negative-count", "decimal-count", "text-count", "unicode-count", "missing-suffix"],
 )
 def test_placeholder_prefix_in_real_content_is_allowed(content: str) -> None:
-    assert tools_module._reject_elision_placeholder_content(content) is None
+    assert _call_write_file(content=content) == "OK"
 
 
 def test_rejection_does_not_reach_the_sandbox():
@@ -347,31 +352,39 @@ def test_str_replace_explains_unmatched_gate_placeholder_old_str() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("use_gate", [False, True], ids=["tool-only", "gate-enabled"])
 @pytest.mark.parametrize(
     "new_str",
     [GATE_PLACEHOLDER.format(chars=512, tool_name="str_replace"), PLACEHOLDER.format(chars=512)],
     ids=["read-before-write", "tool-output-budget"],
 )
-async def test_async_str_replace_rejects_placeholder_before_acquisition(monkeypatch, new_str: str) -> None:
+async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, new_str: str, use_gate: bool, asynchronous: bool) -> None:
     provider = MagicMock()
+    provider.acquire.side_effect = SandboxCapacityExceededError()
     provider.acquire_async = AsyncMock(side_effect=SandboxCapacityExceededError())
     monkeypatch.setattr(tools_module, "get_sandbox_provider", lambda: provider)
-    runtime = Runtime(
-        state={},
-        context={"thread_id": "str-replace-placeholder"},
-        config={"configurable": {}},
-        stream_writer=lambda _: None,
-        tools=[str_replace_tool],
-        tool_call_id="str-replace-placeholder",
-        store=None,
+    gate = ReadBeforeWriteMiddleware() if use_gate else None
+    node = ToolNode(
+        [str_replace_tool],
+        wrap_tool_call=gate.wrap_tool_call if gate else None,
+        awrap_tool_call=gate.awrap_tool_call if gate else None,
     )
+    graph = StateGraph(MessagesState).add_node("tools", node).add_edge(START, "tools").compile()
+    call_id = "str-replace-placeholder"
+    args = {"path": "/mnt/user-data/workspace/report.md", "old_str": "alpha", "new_str": new_str}
+    inputs = {"messages": [AIMessage(content="", tool_calls=[{"name": "str_replace", "args": args, "id": call_id}])]}
+    config = {"configurable": {"thread_id": "str-replace-placeholder"}}
 
-    result = await str_replace_tool.coroutine(runtime=runtime, path="/mnt/user-data/workspace/report.md", old_str="alpha", new_str=new_str)
+    result = await graph.ainvoke(inputs, config) if asynchronous else await asyncio.to_thread(graph.invoke, inputs, config)
 
+    provider.acquire.assert_not_called()
     provider.acquire_async.assert_not_called()
-    assert isinstance(result, str)
-    assert "str_replace new_str" in result
-    assert "placeholder" in result
+    message = result["messages"][-1]
+    assert (message.name, message.tool_call_id) == ("str_replace", call_id)
+    assert "str_replace new_str" in message.content
+    assert "placeholder" in message.content
+    assert WRITE_BLOCK_KEY not in message.additional_kwargs
 
 
 def test_str_replace_still_applies_a_real_edit() -> None:

@@ -58,6 +58,7 @@ from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.tools import (
+    elision_placeholder_error,
     read_current_file_content,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
@@ -351,6 +352,10 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         if path is None:
             return None
         tool_name = str(tool_call.get("name", "write"))
+        if tool_name == "str_replace":
+            new_str = tool_call["args"].get("new_str")
+            if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
+                return ToolMessage(content=error, tool_call_id=str(tool_call.get("id", "")), name=tool_name, status="error")
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:
