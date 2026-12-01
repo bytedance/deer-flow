@@ -148,11 +148,13 @@ def test_apply_prompt_template_preserves_interactive_clarification_guidance(monk
 
     prompt = prompt_module.apply_prompt_template(app_config=config)
 
-    assert "**WORKFLOW PRIORITY: CLARIFY → PLAN → ACT**" in prompt
-    assert "DO NOT call any other tool in the same turn as ask_clarification" in prompt
-    assert "❌ DO NOT make assumptions when information is missing - ALWAYS ask" in prompt
-    assert '**Example:**\nUser: "Deploy the application"' in prompt
-    assert 'User: "staging"\nYou: "Deploying to staging..." [proceed]' in prompt
+    assert "continue independent work where possible" in prompt
+    assert "reasonable, reversible assumptions" in prompt
+    assert "when essential information is missing" in prompt
+    assert "authorization is" in prompt
+    assert "sibling tool\ncalls in that turn are dropped" in prompt
+    assert "CLARIFY → PLAN → ACT" not in prompt
+    assert "ALWAYS ask" not in prompt
 
 
 def test_apply_prompt_template_includes_memory_tool_guidance_only_in_tool_mode(monkeypatch):
@@ -822,3 +824,30 @@ def test_apply_prompt_template_deferred_path_mentions_describe_skill(monkeypatch
     assert "describe_skill(name)" in prompt
     # Must NOT contain the legacy wording
     assert "Always load the relevant skill" not in prompt
+
+
+def test_skills_prompt_states_readonly_runtime_rule(monkeypatch):
+    config = _make_minimal_app_config()
+    config.skills = SimpleNamespace(container_path="/custom/skills")
+    skill = SimpleNamespace(
+        name="demo-skill",
+        description="Demo",
+        category="public",
+        enabled=True,
+        get_container_file_path=lambda base: f"{base}/public/demo-skill/SKILL.md",
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: [skill]))
+    monkeypatch.setattr(prompt_module, "get_enabled_skills_for_config", lambda *args, **kwargs: [skill])
+    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
+
+    legacy_prompt = prompt_module.apply_prompt_template(app_config=config)
+    deferred_prompt = prompt_module.apply_prompt_template(app_config=config, skill_names=frozenset({"demo-skill"}))
+
+    for rendered in (legacy_prompt, deferred_prompt):
+        assert "/custom/skills" in rendered
+        assert "read-only runtime assets" in rendered
+        assert "write_file" in rendered
+        assert "str_replace" in rendered
+        assert "bash" in rendered
+        assert "skill_manage" in rendered

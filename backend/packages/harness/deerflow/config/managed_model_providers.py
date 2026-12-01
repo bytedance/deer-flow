@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 _OPENAI = "langchain_openai:ChatOpenAI"
 _DEEPSEEK = "deerflow.models.patched_deepseek:PatchedChatDeepSeek"
 _MINIMAX = "deerflow.models.patched_minimax:PatchedChatMiniMax"
+_STEPFUN = "deerflow.models.patched_stepfun:PatchedChatStepFun"
 MOONSHOT_K31_MODELS = frozenset({"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"})
 OPENAI_GPT6_MODELS = frozenset({"gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"})
 
@@ -40,11 +41,13 @@ PROVIDERS = (
     ManagedModelProvider("qwen-cn", "Alibaba Cloud Bailian / Qwen (China)", "https://dashscope.aliyuncs.com/compatible-mode/v1", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("doubao", "Volcengine / Doubao (Beijing, API)", "https://ark.cn-beijing.volces.com/api/v3", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("doubao-coding", "Volcengine (Coding Plan)", "https://ark.cn-beijing.volces.com/api/coding/v3", _DEEPSEEK, endpoint_parameter="api_base"),
+    ManagedModelProvider("byteplus-agent-plan", "BytePlus (Agent Plan)", "https://ark.ap-southeast.bytepluses.com/api/plan/v3", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("moonshot-cn", "Moonshot / Kimi (China)", "https://api.moonshot.cn/v1", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("zhipu-cn", "Zhipu (China, API)", "https://open.bigmodel.cn/api/paas/v4", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("zai", "Z.AI (International, API)", "https://api.z.ai/api/paas/v4", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("minimax", "MiniMax (International, API)", "https://api.minimax.io/v1", _MINIMAX, defaults={"temperature": 1.0}),
     ManagedModelProvider("minimax-cn", "MiniMax (China, API)", "https://api.minimaxi.com/v1", _MINIMAX, defaults={"temperature": 1.0}),
+    ManagedModelProvider("stepfun", "StepFun", "https://api.stepfun.com/v1", _STEPFUN),
     ManagedModelProvider("openai-compatible", "Custom OpenAI-compatible", None),
 )
 _PROVIDER_BY_ID = {provider.id: provider for provider in PROVIDERS}
@@ -129,6 +132,19 @@ def _capabilities(provider: str, model: str) -> dict[str, Any]:
             when_thinking_enabled={"extra_body": {"thinking": {"type": "enabled"}}},
             when_thinking_disabled={"extra_body": {"thinking": {"type": "disabled"}}},
         )
+    elif provider == "byteplus-agent-plan" and model in {"dola-seed-2.1-turbo", "deepseek-v4.1-flash", "seed-2.0-lite", "seed-2.0-mini"}:
+        result.update(
+            supports_vision=True,
+            reasoning={"thinking": "optional", "dialect": "openai_extra_body", "history": "preserve"},
+            when_thinking_enabled={"extra_body": {"thinking": {"type": "enabled"}}},
+            when_thinking_disabled={"extra_body": {"thinking": {"type": "disabled"}}},
+        )
+    elif provider == "byteplus-agent-plan" and model in {"deepseek-v4-pro", "deepseek-v4.1-flash-economy"}:
+        result.update(
+            reasoning={"thinking": "optional", "dialect": "openai_extra_body", "history": "preserve"},
+            when_thinking_enabled={"extra_body": {"thinking": {"type": "enabled"}}},
+            when_thinking_disabled={"extra_body": {"thinking": {"type": "disabled"}}},
+        )
     elif provider == "moonshot-cn" and model == "kimi-k2.5":
         result.update(
             supports_vision=True,
@@ -144,6 +160,8 @@ def _capabilities(provider: str, model: str) -> dict[str, Any]:
         )
     elif provider in {"minimax", "minimax-cn"} and model in {"MiniMax-M2.7", "MiniMax-M2.7-highspeed"}:
         result["reasoning"] = {"thinking": "required", "dialect": "none", "history": "preserve"}
+    elif provider in {"minimax", "minimax-cn"} and model == "MiniMax-M3.1-Flash":
+        result.update(supports_vision=True, reasoning={"thinking": "required", "dialect": "none", "history": "preserve"})
     elif provider in {"minimax", "minimax-cn"} and model == "MiniMax-M3":
         result.update(
             supports_vision=True,
