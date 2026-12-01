@@ -61,11 +61,11 @@ Use concrete, camera-renderable descriptions rather than vague praise:
   2. `REFERENCE MAP` (`@Image 1`, `@Image 2`, ... matching `--reference-images` order)
   3. `ENVIRONMENT`
   4. `AUDIO DIRECTION` (must declare `SPEECH INVENTORY: ...`)
-  5. `SHOT LIST` (contiguous integer timecodes from `0s` to target duration; each line includes `(music cue)`, optional `<SFX>`, and optional `【caption】`)
+  5. `SHOT LIST` (contiguous integer timecodes from `0s` to target duration; each line includes a `(music: ...)` cue, optional `<SFX>`, and optional `【caption】`)
   6. `CONTINUITY AND PRODUCT CONSISTENCY`
 - **Budgets & bans**:
   - Max **3** captions (`【...】`), each <= **6 English words** or <= **10 Chinese characters**.
-  - Optional speech: max **18 English words** or <= **35 Chinese characters** total; prefix with `Voiceover:` or `On-camera dialogue (lip-synced):` and omit `{ }` when `SPEECH INVENTORY:` declares 0 speech lines.
+  - Optional speech: max **18 English words** or <= **35 Chinese characters** total; prefix with `Voiceover:` or `On-camera dialogue (lip-synced):` and omit both `{ }` and any spoken dialogue/voiceover segments when `SPEECH INVENTORY:` declares 0 speech lines.
   - Zero banned hype adjectives (`epic`, `beautiful`, `stunning`, `amazing`, `masterpiece`, `8K`, `ultra-realistic`, `award-winning`, `emotional`, `happy expression`, `唯美`, `震撼`, `史诗感`, `超高清`, `氛围感拉满`), zero camera brands (`ARRI`, `Alexa`, `Sony FX`, `Canon C300`, `RED Komodo`, `RED V-Raptor`), zero negative music cues (`no music`, `ambient only`, `music fades to silence`), and zero emoji.
 
 ### Prompt Template
@@ -82,9 +82,9 @@ ENVIRONMENT
 AUDIO DIRECTION
 Continuous original BGM at 120 BPM, [groove], [instrumentation], with its own original melody, chords and bassline, playing from 0s to 15s as the loud foreground layer (music roughly 80, SFX 20). Energy arc: intro hit at 0s, groove by 2s, lift at 8s, peak at 10s, final downbeat at 14s. Every cut lands on a downbeat or snare. SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.
 SHOT LIST
-0s-2s (shot 1, cut on downbeat of bar 1): [lens + one move] + [one action with product @Image 1] + [lighting] + (music cue) <SFX>
+0s-2s (shot 1, cut on downbeat of bar 1): [lens + one move] + [one action with product @Image 1] + [lighting] + (music: cue) <SFX>
 2s-4s (shot 2, cut on downbeat of bar 2): ...
-12s-15s (shot 8, cut on downbeat of bar 7): [product hero hold @Image 1] + 【caption】 + (music resolves on final downbeat)
+12s-15s (shot 8, cut on downbeat of bar 7): [product hero hold @Image 1] + 【caption】 + (music: resolves on final downbeat)
 CONTINUITY AND PRODUCT CONSISTENCY
 [keep product color, logo, construction and proportions identical across shots; same wardrobe and grade]
 ```
@@ -105,14 +105,14 @@ A quiet residential running path lined with trees and low white villas at sunris
 AUDIO DIRECTION
 Continuous original BGM at 120 BPM, light four-on-the-floor indie-electronic groove with crisp claps, warm sub bass and a bright plucked synth melody, its own original melody, chords and bassline, playing from 0s to 15s as the loud foreground layer (music roughly 80, SFX 20). Energy arc: kick and bass enter at 0s, full groove by 2s, filter lift at 8s, peak at 10s, final downbeat at 14s. Every cut lands on a downbeat or clap. SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.
 SHOT LIST
-0s-2s (shot 1, cut on downbeat of bar 1): 24mm low-angle close-up, locked-off; her foot in the anthracite sneaker @Image 1 lands on the dew-covered asphalt and pushes off, golden-hour backlight with a soft lens flare. (kick and sub bass enter on the downbeat) <rubber sole tapping wet asphalt>
-2s-4s (shot 2, cut on downbeat of bar 2): 35mm lateral tracking medium shot; she runs into a beam of low sunlight between two villas, ponytail swinging, warm backlight rimming her shoulders. (full groove with claps) <light footsteps> 【Morning, on repeat】
-4s-6s (shot 3, cut on downbeat of bar 3): 50mm handheld micro-jitter medium close-up; she pauses on a curb and tightens the laces of the sneaker @Image 1, soft side light from the low sun. (groove continues, plucked synth melody) <lace pull>
-6s-8s (shot 4, cut on downbeat of bar 4): 100mm macro slow push-in on the knit upper and sole @Image 2 as her foot flexes mid-stride, sunlight grazing the knit texture. (groove continues) <soft fabric flex>
-8s-9s (shot 5, cut on clap of bar 5): 35mm whip pan following her stride past a row of trees, dappled light flickering. (filter lift begins) <whoosh>
-9s-10s (shot 6, cut on clap of bar 5 beat 3): 24mm low tracking shot of both sneakers @Image 1 striking the path in rhythm, backlight flare. (lift builds) <two quick footsteps>
-10s-12s (shot 7, cut on downbeat of bar 6): 85mm f/1.4 shallow depth medium shot; she slows to a walk, exhales and looks toward the rising sun, golden-hour backlight. (peak of the groove) <breath>
-12s-15s (shot 8, cut on downbeat of bar 7): 50mm locked-off product hero; the sneaker @Image 1 rests on a sunlit stone step, path softly out of focus behind, warm low sunlight. 【Aeris Dasher Lite】 (melody resolves on the final downbeat at 14s, last note rings out)
+0s-2s (shot 1, cut on downbeat of bar 1): 24mm low-angle close-up, locked-off; her foot in the anthracite sneaker @Image 1 lands on the dew-covered asphalt and pushes off, golden-hour backlight with a soft lens flare. (music: kick and sub bass enter on the downbeat) <rubber sole tapping wet asphalt>
+2s-4s (shot 2, cut on downbeat of bar 2): 35mm lateral tracking medium shot; she runs into a beam of low sunlight between two villas, ponytail swinging, warm backlight rimming her shoulders. (music: full groove with claps) <light footsteps> 【Morning, on repeat】
+4s-6s (shot 3, cut on downbeat of bar 3): 50mm handheld micro-jitter medium close-up; she pauses on a curb and tightens the laces of the sneaker @Image 1, soft side light from the low sun. (music: groove continues, plucked synth melody) <lace pull>
+6s-8s (shot 4, cut on downbeat of bar 4): 100mm macro slow push-in on the knit upper and sole @Image 2 as her foot flexes mid-stride, sunlight grazing the knit texture. (music: groove continues) <soft fabric flex>
+8s-9s (shot 5, cut on clap of bar 5): 35mm whip pan following her stride past a row of trees, dappled light flickering. (music: filter lift begins) <whoosh>
+9s-10s (shot 6, cut on clap of bar 5 beat 3): 24mm low tracking shot of both sneakers @Image 1 striking the path in rhythm, backlight flare. (music: lift builds) <two quick footsteps>
+10s-12s (shot 7, cut on downbeat of bar 6): 85mm f/1.4 shallow depth medium shot; she slows to a walk, exhales and looks toward the rising sun, golden-hour backlight. (music: peak of the groove) <breath>
+12s-15s (shot 8, cut on downbeat of bar 7): 50mm locked-off product hero; the sneaker @Image 1 rests on a sunlit stone step, path softly out of focus behind, warm low sunlight. 【Aeris Dasher Lite】 (music: melody resolves on the final downbeat at 14s, last note rings out)
 CONTINUITY AND PRODUCT CONSISTENCY
 Keep the sneaker's anthracite knit, white sole, logo placement and proportions identical in every shot; keep her wardrobe, hair and the Portra 400 grade constant.
 ```
@@ -167,11 +167,16 @@ Use this track for multi-scene 15–30s commercial ads, product launch trailers,
 1. **Plan 3–4 scene beats (5–10s each)** with one shared visual bible (subject/product identity, wardrobe, color grade, aspect ratio, and audio style).
 2. **Create consistent reference keyframes (optional but strongly recommended)**: load the `image-generation` skill to generate 2–4 matching keyframe/product reference images (with BytePlus Agent Plan, the same `BYTEPLUS_AGENTPLAN_API_KEY` powers Seedream 5.0 Pro / 5.5 image generation).
 3. **Validate & generate clips in parallel**:
-   - When using the 6-section beat-synced format per clip, validate each clip prompt with `scripts/preflight.py --duration <clip_seconds>`.
+   - When using the 6-section beat-synced format per clip, validate each clip prompt with `scripts/preflight.py --prompt-file <clip_prompt> --image-count <num_clip_images> --duration <clip_seconds>`, passing the exact number of images supplied to that clip's `--reference-images` (default `--image-count 0` skips `@Image N` declaration, usage, and range checks).
    - `scripts/preflight.py` validates only prompt text and does **not** configure provider request parameters. On every `scripts/generate.py` call (whether via parallel sub-agents in batches of <= 3 or sequential runs), explicitly carry the exact preflight-checked duration into the provider's duration setting (`BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` for BytePlus Agent Plan, or `MINIMAX_VIDEO_DURATION=<clip_seconds>` for MiniMax) alongside consistent `--aspect-ratio` and resolution settings across all clips (render `480p` drafts first when iterating, then `720p`/`1080p` finals):
 
 ```bash
-# Example per-clip render carrying the exact 6s duration validated in preflight
+# Example per-clip preflight and render carrying both the image count and 6s duration
+python /mnt/skills/public/video-generation/scripts/preflight.py \
+  --prompt-file /mnt/user-data/workspace/scene_01_hook.txt \
+  --image-count 1 \
+  --duration 6
+
 VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
 BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5 \
 BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=720p \

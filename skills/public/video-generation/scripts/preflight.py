@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +57,7 @@ BANNED_NEGATIVE_MUSIC_TERMS = (
 )
 
 _SHOT_LINE_RE = re.compile(r"^(\d+)s-(\d+)s\s*\(([^)]+)\):\s*(.+)$")
+_MUSIC_CUE_RE = re.compile(r"\(\s*music:\s*[^)\s][^)]*\)", re.IGNORECASE)
 _IMAGE_REF_RE = re.compile(r"@Image\s+(\d+)")
 _CAPTION_RE = re.compile(r"【([^】]+)】")
 _BRACE_RE = re.compile(r"\{([^}]+)\}")
@@ -66,14 +68,10 @@ _SPEECH_MARKER_RE = re.compile(
 _SFX_RE = re.compile(r"<[^>]*>")
 _PAREN_ANNOTATION_RE = re.compile(r"\([^()]*\)|（[^（）]*）")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
-_EMOJI_RE = re.compile(
-    "["
-    "\U0001f300-\U0001faff"
-    "\U00002600-\U000027bf"
-    "\U0001f1e0-\U0001f1ff"
-    "\U0000fe0f"
-    "]+"
+_NON_CJK_WORD_CHAR = r"[^\W_\u4e00-\u9fff]"
+_WORD_RE = re.compile(
+    rf"{_NON_CJK_WORD_CHAR}(?:{_NON_CJK_WORD_CHAR}|[\u0300-\u036f])*"
+    rf"(?:['’-]{_NON_CJK_WORD_CHAR}(?:{_NON_CJK_WORD_CHAR}|[\u0300-\u036f])*)*"
 )
 
 MAX_CAPTIONS = 3
@@ -122,6 +120,31 @@ def _parse_sections(text: str, errors: list[str]) -> dict[str, list[str]]:
     return sections
 
 
+def _is_emoji_or_symbol(ch: str) -> bool:
+    """Return True for emoji, regional indicators, dingbats, or variation selector-16."""
+    cp = ord(ch)
+    return 0x1F300 <= cp <= 0x1FAFF or 0x1F1E0 <= cp <= 0x1F1FF or 0x2600 <= cp <= 0x27BF or cp == 0xFE0F
+
+
+def _count_text_units(text: str) -> tuple[int, int]:
+    """Return (cjk_char_count, unicode_word_count) after NFC normalization."""
+    normalized = unicodedata.normalize("NFC", text)
+    cjk_count = len(_CJK_RE.findall(normalized))
+    non_cjk = _CJK_RE.sub(" ", normalized)
+    word_count = len(_WORD_RE.findall(non_cjk))
+    return cjk_count, word_count
+
+
+def _mask_non_speech_annotations(text: str) -> str:
+    """Replace 【caption】 and <SFX> spans with spaces (preserving newlines)."""
+
+    def _blank(match: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+
+    masked = _CAPTION_RE.sub(_blank, text)
+    return _SFX_RE.sub(_blank, masked)
+
+
 def _check_banned_terms(text: str, errors: list[str]) -> None:
     """Flag banned adjectives, camera brands, negative music cues, and emoji."""
     for term in BANNED_EN_TERMS + BANNED_CAMERA_BRANDS + BANNED_NEGATIVE_MUSIC_TERMS:
@@ -133,9 +156,10 @@ def _check_banned_terms(text: str, errors: list[str]) -> None:
         if term in text:
             errors.append(f"Banned term detected: {term!r}")
 
-    emoji_match = _EMOJI_RE.search(text)
-    if emoji_match:
-        errors.append(f"Emoji or decorative symbol is not allowed: {emoji_match.group(0)!r}")
+    for ch in text:
+        if _is_emoji_or_symbol(ch):
+            errors.append(f"Emoji or decorative symbol is not allowed: {ch!r}")
+            break
 
 
 def _check_captions(text: str, errors: list[str]) -> int:
@@ -145,8 +169,7 @@ def _check_captions(text: str, errors: list[str]) -> int:
         errors.append(f"Too many captions: found {len(captions)}, maximum is {MAX_CAPTIONS}")
 
     for idx, caption in enumerate(captions, start=1):
-        cjk_count = len(_CJK_RE.findall(caption))
-        word_count = len(_WORD_RE.findall(caption))
+        cjk_count, word_count = _count_text_units(caption)
         if cjk_count > 0:
             if cjk_count + word_count > MAX_CAPTION_ZH_CHARS:
                 errors.append(f"Caption #{idx} ({caption!r}) exceeds Chinese budget of {MAX_CAPTION_ZH_CHARS} characters")
@@ -169,20 +192,21 @@ def _strip_speech_annotations(segment: str) -> str:
 
 
 def _extract_speech_segments(text: str) -> list[str]:
-    """Extract full spoken segments after speech markers, preserving words across parentheticals."""
+    """Extract full spoken segments after speech markers outside caption/SFX spans."""
+    masked = _mask_non_speech_annotations(text)
     segments: list[str] = []
-    matches = list(_SPEECH_MARKER_RE.finditer(text))
+    matches = list(_SPEECH_MARKER_RE.finditer(masked))
     for idx, match in enumerate(matches):
         start = match.end()
-        line_end = text.find("\n", start)
+        line_end = masked.find("\n", start)
         if line_end == -1:
-            line_end = len(text)
+            line_end = len(masked)
         if idx + 1 < len(matches) and matches[idx + 1].start() < line_end:
             seg_end = matches[idx + 1].start()
         else:
             seg_end = line_end
 
-        raw_segment = text[start:seg_end]
+        raw_segment = masked[start:seg_end]
         lstrip_seg = raw_segment.lstrip()
         if lstrip_seg.startswith("{") and "}" in lstrip_seg:
             raw_segment = lstrip_seg[1 : lstrip_seg.find("}")]
@@ -198,25 +222,24 @@ def _check_speech(text: str, audio_text: str, errors: list[str]) -> None:
     if "SPEECH INVENTORY:" not in audio_text:
         errors.append("AUDIO DIRECTION must declare 'SPEECH INVENTORY:'")
 
-    zero_speech = bool(
-        re.search(
-            r"SPEECH INVENTORY:\s*0\s+on-camera[^.\n]*\band\s+0\s+voiceover",
-            audio_text,
-            re.IGNORECASE,
-        )
-    )
-    braces = _BRACE_RE.findall(text)
+    zero_on_camera = bool(re.search(r"SPEECH INVENTORY:[^.\n]*\b0\s+on-camera\b", audio_text, re.IGNORECASE))
+    zero_voiceover = bool(re.search(r"SPEECH INVENTORY:[^.\n]*\b0\s+voiceover\b", audio_text, re.IGNORECASE))
+    zero_speech = zero_on_camera and zero_voiceover
+
+    braces = _BRACE_RE.findall(_mask_non_speech_annotations(text))
     if zero_speech and braces:
         errors.append("Curly braces '{...}' must be omitted when SPEECH INVENTORY declares 0 speech lines")
 
     speech_segments = _extract_speech_segments(text)
+    if zero_speech and speech_segments:
+        errors.append("Spoken dialogue or voiceover segments must be omitted when SPEECH INVENTORY declares 0 speech lines")
+
     if not speech_segments and not zero_speech and braces:
         speech_segments = [cleaned for raw in braces if (cleaned := _strip_speech_annotations(raw))]
 
     if speech_segments:
         combined = " ".join(speech_segments)
-        cjk_count = len(_CJK_RE.findall(combined))
-        word_count = len(_WORD_RE.findall(combined))
+        cjk_count, word_count = _count_text_units(combined)
         if cjk_count > 0:
             if cjk_count + word_count > MAX_SPEECH_ZH_CHARS:
                 errors.append(f"Spoken lines exceed Chinese budget of {MAX_SPEECH_ZH_CHARS} characters")
@@ -259,8 +282,8 @@ def _check_shots(
             errors.append(f"Shot {idx} timecode gap/overlap: expected start {prev_end}s, got {start_s}s")
         prev_end = end_s
 
-        if not re.search(r"\([^)]+\)", body):
-            errors.append(f"Shot {idx} ({start_s}s-{end_s}s) is missing a '(music cue)' marker")
+        if not _MUSIC_CUE_RE.search(_mask_non_speech_annotations(body)):
+            errors.append(f"Shot {idx} ({start_s}s-{end_s}s) is missing a '(music: ...)' cue")
 
     if parsed_count > 0 and expected_duration > 0 and prev_end != expected_duration:
         errors.append(f"SHOT LIST ends at {prev_end}s, expected {expected_duration}s")

@@ -82,7 +82,7 @@ if spec.get("fail"):
 if "-select_streams" in args:
     stream_sel = args[args.index("-select_streams") + 1]
     if stream_sel == "v:0":
-        for key in ("width", "height", "r_frame_rate", "duration"):
+        for key in ("width", "height", "sample_aspect_ratio", "r_frame_rate", "duration"):
             val = spec.get(key)
             if val is not None:
                 print(f"{{key}}={{val}}")
@@ -200,8 +200,15 @@ def test_normalize_mode_decodes_heterogeneous_clips_through_concat_filter(tmp_pa
     assert input_args == [str(clips[0].resolve()), str(clips[1].resolve()), str(clips[2].resolve())]
 
     fg = args[args.index("-filter_complex") + 1]
-    # Odd clip 0 dimensions (721x1281) must round up to even H.264 dimensions (722x1282).
-    assert "[0:v:0]fps=24,scale=722:1282:force_original_aspect_ratio=decrease,pad=722:1282:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];" in fg
+    # Odd clip 0 dimensions (721x1281) must round up to even H.264 dimensions (722x1282),
+    # scaling via display aspect ratio (dar) before padding and resetting SAR to 1:1.
+    expected_v0 = (
+        "[0:v:0]fps=24,"
+        "scale=w='if(gt(dar,722/1282),722,min(722,max(2,round(1282*dar/2)*2)))':"
+        "h='if(gt(dar,722/1282),min(1282,max(2,round(722/dar/2)*2)),1282)',"
+        "pad=722:1282:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v0];"
+    )
+    assert expected_v0 in fg
     assert "[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a0];" in fg
     # Silent clip 1 gets trimmed synthetic stereo silence matching format duration (5.5s).
     assert "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:5.5,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a1];" in fg
@@ -252,6 +259,69 @@ def test_normalize_mode_handles_all_silent_clips_without_audio_track(tmp_path):
     assert fg.endswith("[v0][v1]concat=n=2:v=1:a=0[outv]")
     assert "-an" in args
     assert "aac" not in args
+
+
+@pytest.mark.parametrize(
+    ("clip0_spec", "clip1_spec", "expected_w", "expected_h"),
+    [
+        # Square-pixel 16:9 canvas with anamorphic 720x576 (SAR 64:45 -> 16:9 DAR) second clip.
+        (
+            {"width": 1280, "height": 720, "sample_aspect_ratio": "1:1", "r_frame_rate": "24/1", "duration": "4.0", "has_audio": False},
+            {"width": 720, "height": 576, "sample_aspect_ratio": "64:45", "r_frame_rate": "25/1", "duration": "4.0", "has_audio": False},
+            1280,
+            720,
+        ),
+        # Anamorphic clip 0 (720x576, SAR 64:45) derives square-pixel 16:9 target canvas 1024x576.
+        (
+            {"width": 720, "height": 576, "sample_aspect_ratio": "64:45", "r_frame_rate": "25/1", "duration": "4.0", "has_audio": False},
+            {"width": 1280, "height": 720, "sample_aspect_ratio": "1:1", "r_frame_rate": "24/1", "duration": "4.0", "has_audio": False},
+            1024,
+            576,
+        ),
+        # Narrow-pixel anamorphic clip 0 (720x480, SAR 8:9 -> 4:3 DAR) derives square-pixel 720x540 canvas.
+        (
+            {"width": 720, "height": 480, "sample_aspect_ratio": "8:9", "r_frame_rate": "30/1", "duration": "4.0", "has_audio": False},
+            {"width": 640, "height": 480, "sample_aspect_ratio": "1:1", "r_frame_rate": "30/1", "duration": "4.0", "has_audio": False},
+            720,
+            540,
+        ),
+    ],
+    ids=["anamorphic-second-clip", "anamorphic-wide-sar-first-clip", "anamorphic-narrow-sar-first-clip"],
+)
+def test_normalize_mode_preserves_anamorphic_display_geometry(tmp_path, clip0_spec, clip1_spec, expected_w, expected_h):
+    bin_dir = tmp_path / "bin"
+    log_path = tmp_path / "ffmpeg_log.json"
+    _make_fake_media_tools(
+        bin_dir,
+        log_path,
+        clip_specs={"clip1.mp4": clip0_spec, "clip2.mp4": clip1_spec},
+    )
+    clips = _make_clips(tmp_path)
+    out_file = tmp_path / "anamorphic_stitched.mp4"
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(STITCH_SCRIPT),
+            "--output-file",
+            str(out_file),
+            "--inputs",
+            str(clips[0]),
+            str(clips[1]),
+        ],
+        env=_env_with_bin(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    recorded = json.loads(log_path.read_text(encoding="utf-8"))
+    fg = recorded["args"][recorded["args"].index("-filter_complex") + 1]
+    assert f"scale=w='if(gt(dar,{expected_w}/{expected_h}),{expected_w},min({expected_w},max(2,round({expected_h}*dar/2)*2)))':" in fg
+    assert f"h='if(gt(dar,{expected_w}/{expected_h}),min({expected_h},max(2,round({expected_w}/dar/2)*2)),{expected_h})'" in fg
+    assert f"pad={expected_w}:{expected_h}:(ow-iw)/2:(oh-ih)/2,setsar=1" in fg
+    assert "force_original_aspect_ratio" not in fg
 
 
 def test_copy_mode_uses_concat_demuxer_escapes_quotes_and_skips_ffprobe(tmp_path):
@@ -484,30 +554,82 @@ def test_reports_missing_media_tools_cleanly_without_creating_output_dir(tmp_pat
     reason="Real ffmpeg and ffprobe are not installed in this environment",
 )
 def test_real_ffmpeg_normalizes_heterogeneous_clips_end_to_end(tmp_path):
-    """Verify real ffmpeg stitches clips with different codecs, sizes, fps, and audio layouts."""
+    """Verify real ffmpeg stitches heterogeneous clips including an anamorphic SAR input."""
     clip_a = tmp_path / "clip_a.mp4"
     clip_b = tmp_path / "clip_b.mov"
+    clip_c = tmp_path / "clip_c_anamorphic.mp4"
     stitched = tmp_path / "stitched.mp4"
 
-    # Clip A: 320x240, 24fps, H.264 + 44.1kHz mono audio, 1s.
+    # Clip A: 320x180 (16:9, SAR 1:1), 24fps, H.264 + 44.1kHz mono audio, 1s.
     subprocess.run(
         [
-            "ffmpeg", "-nostdin", "-y",
-            "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=1",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "1",
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:r=24:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
             str(clip_a),
         ],
         check=True,
         capture_output=True,
     )
-    # Clip B: 240x320, 30fps, MPEG-4 video-only (no audio stream), 1s.
+    # Clip B: 180x240 (portrait 3:4), 30fps, MPEG-4 video-only (no audio stream), 1s.
     subprocess.run(
         [
-            "ffmpeg", "-nostdin", "-y",
-            "-f", "lavfi", "-i", "color=c=red:s=240x320:r=30:d=1",
-            "-c:v", "mpeg4", "-an",
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=180x240:r=30:d=1",
+            "-c:v",
+            "mpeg4",
+            "-an",
             str(clip_b),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    # Clip C: 180x144 (coded 5:4) with SAR 64:45 -> 16:9 DAR (same geometry as PAL 720x576 64:45), 25fps, 1s.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=lime:s=180x144:r=25:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1",
+            "-vf",
+            "setsar=64/45",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            str(clip_c),
         ],
         check=True,
         capture_output=True,
@@ -515,10 +637,16 @@ def test_real_ffmpeg_normalizes_heterogeneous_clips_end_to_end(tmp_path):
 
     result = subprocess.run(
         [
-            "bash", str(STITCH_SCRIPT),
-            "--output-file", str(stitched),
-            "--inputs", str(clip_a), str(clip_b),
-            "--fps", "24",
+            "bash",
+            str(STITCH_SCRIPT),
+            "--output-file",
+            str(stitched),
+            "--inputs",
+            str(clip_a),
+            str(clip_b),
+            str(clip_c),
+            "--fps",
+            "24",
         ],
         capture_output=True,
         text=True,
@@ -529,9 +657,16 @@ def test_real_ffmpeg_normalizes_heterogeneous_clips_end_to_end(tmp_path):
 
     probe = subprocess.run(
         [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-show_entries", "stream=codec_type,width,height",
-            "-of", "json", str(stitched),
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-show_entries",
+            "stream=codec_type,width,height,sample_aspect_ratio",
+            "-of",
+            "json",
+            str(stitched),
         ],
         check=True,
         capture_output=True,
@@ -541,6 +676,36 @@ def test_real_ffmpeg_normalizes_heterogeneous_clips_end_to_end(tmp_path):
     streams = info["streams"]
     assert {s["codec_type"] for s in streams} == {"video", "audio"}
     video_stream = next(s for s in streams if s["codec_type"] == "video")
-    assert (video_stream["width"], video_stream["height"]) == (320, 240)
+    assert (video_stream["width"], video_stream["height"]) == (320, 180)
+    assert video_stream.get("sample_aspect_ratio") == "1:1"
     duration = float(info["format"]["duration"])
-    assert 1.8 <= duration <= 2.3
+    assert 2.7 <= duration <= 3.3
+
+    # Verify the anamorphic 16:9 lime clip fills the full 320x180 width rather than
+    # being squeezed to 5:4 (which would leave ~48px black pillarboxes on left/right).
+    frame = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(stitched),
+            "-ss",
+            "2.5",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert len(frame) == 320 * 180 * 3
+    for x in (4, 315):
+        offset = (90 * 320 + x) * 3
+        r, g, b = frame[offset], frame[offset + 1], frame[offset + 2]
+        assert g > 150 and r < 40 and b < 40, f"Expected full-width lime frame at x={x}, got RGB=({r}, {g}, {b})"

@@ -182,13 +182,14 @@ CLIP_DURATIONS=()
 if [[ "$MODE" == "normalize" ]]; then
   for idx in "${!ABS_INPUTS[@]}"; do
     abs_clip="${ABS_INPUTS[$idx]}"
-    if ! video_probe="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,duration -of default=noprint_wrappers=1 "$abs_clip")"; then
+    if ! video_probe="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,sample_aspect_ratio,r_frame_rate,duration -of default=noprint_wrappers=1 "$abs_clip")"; then
       echo "Error: ffprobe failed to inspect video stream of '$abs_clip'" >&2
       exit 1
     fi
 
     clip_w=""
     clip_h=""
+    clip_sar=""
     clip_fps=""
     clip_dur=""
     while IFS='=' read -r key val; do
@@ -196,6 +197,7 @@ if [[ "$MODE" == "normalize" ]]; then
       case "$key" in
         width) clip_w="$val" ;;
         height) clip_h="$val" ;;
+        sample_aspect_ratio) clip_sar="$val" ;;
         r_frame_rate) clip_fps="$val" ;;
         duration) clip_dur="$val" ;;
       esac
@@ -207,8 +209,19 @@ if [[ "$MODE" == "normalize" ]]; then
     fi
 
     if [[ "$idx" -eq 0 ]]; then
-      TARGET_W=$(( clip_w + (clip_w % 2) ))
-      TARGET_H=$(( clip_h + (clip_h % 2) ))
+      disp_w="$clip_w"
+      disp_h="$clip_h"
+      if [[ "$clip_sar" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]; then
+        sar_num="${clip_sar%%:*}"
+        sar_den="${clip_sar##*:}"
+        if (( sar_num > sar_den )); then
+          disp_w=$(( (clip_w * sar_num + sar_den / 2) / sar_den ))
+        elif (( sar_num < sar_den )); then
+          disp_h=$(( (clip_h * sar_den + sar_num / 2) / sar_num ))
+        fi
+      fi
+      TARGET_W=$(( disp_w + (disp_w % 2) ))
+      TARGET_H=$(( disp_h + (disp_h % 2) ))
       if [[ -z "$TARGET_FPS" ]]; then
         if [[ "$clip_fps" =~ ^[1-9][0-9]*(/[1-9][0-9]*)?$ ]]; then
           TARGET_FPS="$clip_fps"
@@ -284,7 +297,9 @@ else
   FILTER_PARTS=""
   CONCAT_INPUTS=""
   for idx in "${!ABS_INPUTS[@]}"; do
-    FILTER_PARTS+="[${idx}:v:0]fps=${TARGET_FPS},scale=${TARGET_W}:${TARGET_H}:force_original_aspect_ratio=decrease,pad=${TARGET_W}:${TARGET_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v${idx}];"
+    # Scale using display aspect ratio (dar = iw*sar/ih) to square-pixel dimensions
+    # before padding and resetting SAR to 1:1 so anamorphic inputs keep their displayed geometry.
+    FILTER_PARTS+="[${idx}:v:0]fps=${TARGET_FPS},scale=w='if(gt(dar,${TARGET_W}/${TARGET_H}),${TARGET_W},min(${TARGET_W},max(2,round(${TARGET_H}*dar/2)*2)))':h='if(gt(dar,${TARGET_W}/${TARGET_H}),min(${TARGET_H},max(2,round(${TARGET_W}/dar/2)*2)),${TARGET_H})',pad=${TARGET_W}:${TARGET_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v${idx}];"
     if [[ "$ANY_AUDIO" -eq 1 ]]; then
       if [[ "${CLIP_HAS_AUDIO[$idx]}" -eq 1 ]]; then
         FILTER_PARTS+="[${idx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}];"

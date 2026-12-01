@@ -58,8 +58,8 @@ Bright modern kitchen counter at morning, soft window light, clean editorial gra
 AUDIO DIRECTION
 Continuous original BGM at 120 BPM, warm acoustic guitar groove, playing from 0s to 6s. SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.
 SHOT LIST
-0s-3s (shot 1, cut on downbeat of bar 1): 35mm slow push-in as steam rises from the ceramic mug @Image 1 in soft window light. (acoustic groove enters) <gentle pour>
-3s-6s (shot 2, cut on downbeat of bar 3): 50mm locked-off hero frame of @Image 1 on the counter, sunlit shadow behind. 【Brew slower】 (melody resolves on final downbeat)
+0s-3s (shot 1, cut on downbeat of bar 1): 35mm slow push-in as steam rises from the ceramic mug @Image 1 in soft window light. (music: acoustic groove enters) <gentle pour>
+3s-6s (shot 2, cut on downbeat of bar 3): 50mm locked-off hero frame of @Image 1 on the counter, sunlit shadow behind. 【Brew slower】 (music: melody resolves on final downbeat)
 CONTINUITY AND PRODUCT CONSISTENCY
 Keep the matte ceramic finish and proportions of @Image 1 identical in both shots.
 """
@@ -79,10 +79,7 @@ def test_auto_duration_skips_end_time_check():
 
 def test_blocks_banned_terms_camera_brands_negative_music_and_emoji():
     example = _extract_worked_example()
-    bad = (
-        example.replace("Kodak Portra 400", "ARRI Alexa 8K stunning masterpiece 唯美 🔥")
-        .replace("(groove continues)", "(no music, ambient only)")
-    )
+    bad = example.replace("Kodak Portra 400", "ARRI Alexa 8K stunning masterpiece 唯美 🔥").replace("(music: groove continues)", "(music: no music, ambient only)")
     result = preflight.validate_prompt(bad, image_count=2, expected_duration=15)
     assert not result.ok
     joined = "\n".join(result.errors).lower()
@@ -92,6 +89,11 @@ def test_blocks_banned_terms_camera_brands_negative_music_and_emoji():
     assert "唯美" in joined
     assert "no music" in joined
     assert "emoji" in joined
+
+    for symbol in ("🇺🇸", "✨", "\ufe0f"):
+        sym_res = preflight.validate_prompt(example.replace("Kodak Portra 400", f"Kodak Portra 400 {symbol}"), image_count=2, expected_duration=15)
+        assert not sym_res.ok
+        assert any("emoji" in err.lower() for err in sym_res.errors)
 
 
 def test_rejects_json_markdown_bullets_empty_and_duplicate_sections():
@@ -124,10 +126,22 @@ def test_blocks_timecode_gap_wrong_duration_and_missing_music_cue():
     assert "timecode gap/overlap" in joined
     assert "ends at 16s, expected 15s" in joined
 
-    no_cue = example.replace("(groove continues)", "")
+    no_cue = example.replace("(music: groove continues)", "")
     res2 = preflight.validate_prompt(no_cue, image_count=2, expected_duration=15)
     assert not res2.ok
-    assert any("missing a '(music cue)'" in err for err in res2.errors)
+    assert any("missing a '(music: ...)' cue" in err for err in res2.errors)
+
+    # An ordinary parenthesized camera direction must not satisfy the required music cue.
+    camera_paren = example.replace("(music: kick and sub bass enter on the downbeat)", "(low angle)")
+    res3 = preflight.validate_prompt(camera_paren, image_count=2, expected_duration=15)
+    assert not res3.ok
+    assert any("Shot 1 (0s-2s) is missing a '(music: ...)' cue" in err for err in res3.errors)
+
+    # A music label inside a visible caption does not count as a shot music cue.
+    caption_spoof = example.replace("(music: groove continues)", "【(music: fake)】")
+    res4 = preflight.validate_prompt(caption_spoof, image_count=2, expected_duration=15)
+    assert not res4.ok
+    assert any("missing a '(music: ...)' cue" in err for err in res4.errors)
 
 
 def test_blocks_missing_unused_and_out_of_range_image_references():
@@ -164,6 +178,40 @@ def test_blocks_caption_count_and_en_zh_budget_overflow():
     assert any("Too many captions" in err for err in res_count.errors)
 
 
+def test_counts_accented_unicode_words_as_single_words_while_preserving_cjk_budget():
+    example = _extract_worked_example()
+
+    # Exact 6-word accented English caption (NFC and NFD) must pass the 6-word caption budget.
+    for accented_six in (
+        "【Crème brûlée with fresh summer berries】",
+        "【Cre\u0300me bru\u0302le\u0301e with fresh summer berries】",
+    ):
+        ok_prompt = example.replace("【Morning, on repeat】", accented_six)
+        res_ok = preflight.validate_prompt(ok_prompt, image_count=2, expected_duration=15)
+        assert res_ok.ok, f"Expected 6-word accented caption to pass, got: {res_ok.errors}"
+
+    # Adding a 7th word must report 7 words, not split accented words into extra tokens.
+    over_accented = example.replace("【Morning, on repeat】", "【Crème brûlée with fresh ripe summer berries】")
+    res_over = preflight.validate_prompt(over_accented, image_count=2, expected_duration=15)
+    assert not res_over.ok
+    assert any("exceeds English budget of 6 words (7)" in err for err in res_over.errors)
+
+    # Accented words in voiceover also count as single words.
+    vo_prompt = example.replace(
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
+    ).replace(
+        "(music: groove continues, plucked synth melody)",
+        "Voiceover: Café crème brûlée résumé naïve façade jalapeño über entrée soufflé éclair protégé cliché touché fiancée soirée matinée attaché (music: groove continues, plucked synth melody)",
+    )
+    res_vo = preflight.validate_prompt(vo_prompt, image_count=2, expected_duration=15)
+    assert res_vo.ok, f"Expected 18 accented spoken words to pass, got: {res_vo.errors}"
+
+    # Mixed Chinese + Latin caption still enforces the Chinese character budget separately.
+    mixed_zh_ok = example.replace("【Morning, on repeat】", "【Aeris 轻盈开跑】")
+    assert preflight.validate_prompt(mixed_zh_ok, image_count=2, expected_duration=15).ok
+
+
 def test_blocks_speech_inventory_violations_and_budget_overflow():
     example = _extract_worked_example()
 
@@ -177,16 +225,65 @@ def test_blocks_speech_inventory_violations_and_budget_overflow():
     assert not res_braces.ok
     assert any("Curly braces" in err for err in res_braces.errors)
 
+    # Declaring 0 speech lines must also reject unbraced Voiceover: and On-camera dialogue segments.
+    zero_vo = example.replace(
+        "(music: groove continues, plucked synth melody)",
+        "Voiceover: Feel every morning stride. (music: groove continues, plucked synth melody)",
+    )
+    res_zero_vo = preflight.validate_prompt(zero_vo, image_count=2, expected_duration=15)
+    assert not res_zero_vo.ok
+    assert any("Spoken dialogue or voiceover segments must be omitted" in err for err in res_zero_vo.errors)
+
+    zero_dlg = example.replace(
+        "(music: groove continues, plucked synth melody)",
+        "On-camera dialogue (lip-synced): Ready to run. (music: groove continues, plucked synth melody)",
+    )
+    res_zero_dlg = preflight.validate_prompt(zero_dlg, image_count=2, expected_duration=15)
+    assert not res_zero_dlg.ok
+    assert any("Spoken dialogue or voiceover segments must be omitted" in err for err in res_zero_dlg.errors)
+
     over_vo = example.replace(
         "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
         "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
     ).replace(
-        "(groove continues, plucked synth melody)",
-        "Voiceover: one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen (groove continues, plucked synth melody)",
+        "(music: groove continues, plucked synth melody)",
+        "Voiceover: one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen (music: groove continues, plucked synth melody)",
     )
     res_vo = preflight.validate_prompt(over_vo, image_count=2, expected_duration=15)
     assert not res_vo.ok
     assert any("Spoken lines exceed English budget" in err for err in res_vo.errors)
+
+
+def test_ignores_speech_markers_inside_captions_and_sfx():
+    example = _extract_worked_example()
+
+    # A visible caption containing "Voiceover:" must not trigger zero-speech failure.
+    zero_with_caption = example.replace("【Morning, on repeat】", "【Voiceover: Sound on】")
+    res_zero = preflight.validate_prompt(zero_with_caption, image_count=2, expected_duration=15)
+    assert res_zero.ok, f"Expected caption with 'Voiceover:' to pass zero-speech check, got: {res_zero.errors}"
+
+    # Caption "【Voiceover: Sound on】" alongside a separate 16-word voiceover must not
+    # capture following camera directions as speech.
+    with_vo_and_caption = (
+        example.replace(
+            "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
+            "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
+        )
+        .replace(
+            "【Morning, on repeat】",
+            "【Voiceover: Sound on】",
+        )
+        .replace(
+            "<light footsteps>",
+            "<Voiceover: ambient hush>",
+        )
+        .replace(
+            "(music: groove continues, plucked synth melody)",
+            "Voiceover: Run lighter every single morning with breathable knit comfort built for steady city miles today (music: groove continues, plucked synth melody)",
+        )
+    )
+    res_both = preflight.validate_prompt(with_vo_and_caption, image_count=2, expected_duration=15)
+    assert res_both.ok, f"Expected caption/SFX markers to be ignored while counting 16-word voiceover, got: {res_both.errors}"
 
 
 def test_counts_speech_continuing_after_parenthetical_directions():
@@ -197,8 +294,8 @@ def test_counts_speech_continuing_after_parenthetical_directions():
 
     # Parenthetical direction must not truncate subsequent spoken words.
     overflow_after_paren = example.replace(
-        "(groove continues, plucked synth melody)",
-        f"Voiceover: Buy (pause) {' '.join(['shoes'] * 40)} (groove continues, plucked synth melody)",
+        "(music: groove continues, plucked synth melody)",
+        f"Voiceover: Buy (pause) {' '.join(['shoes'] * 40)} (music: groove continues, plucked synth melody)",
     )
     res_overflow = preflight.validate_prompt(overflow_after_paren, image_count=2, expected_duration=15)
     assert not res_overflow.ok
@@ -206,43 +303,45 @@ def test_counts_speech_continuing_after_parenthetical_directions():
 
     # Words inside parenthetical directions, SFX, and captions are excluded from speech budget.
     within_budget = example.replace(
-        "(groove continues, plucked synth melody)",
-        "Voiceover: Buy (pause briefly here with calm tone) this (softly) light runner today (groove continues, plucked synth melody) <soft click>",
+        "(music: groove continues, plucked synth melody)",
+        "Voiceover: Buy (pause briefly here with calm tone) this (softly) light runner today (music: groove continues, plucked synth melody) <soft click>",
     )
     res_ok = preflight.validate_prompt(within_budget, image_count=2, expected_duration=15)
     assert res_ok.ok, f"Expected valid voiceover with parentheticals to pass, got: {res_ok.errors}"
 
     # Braced speech still counts words after internal parenthetical directions.
     braced_overflow = example.replace(
-        "(groove continues, plucked synth melody)",
-        f"Voiceover: {{Buy (pause) {' '.join(['shoes'] * 18)}}} she smiles (groove continues, plucked synth melody)",
+        "(music: groove continues, plucked synth melody)",
+        f"Voiceover: {{Buy (pause) {' '.join(['shoes'] * 18)}}} she smiles (music: groove continues, plucked synth melody)",
     )
     res_braced_over = preflight.validate_prompt(braced_overflow, image_count=2, expected_duration=15)
     assert not res_braced_over.ok
     assert any("Spoken lines exceed English budget" in err and "(19)" in err for err in res_braced_over.errors)
 
     braced_ok = example.replace(
-        "(groove continues, plucked synth melody)",
-        "Voiceover: {Feel (pause) every stride} she walks into light (groove continues, plucked synth melody)",
+        "(music: groove continues, plucked synth melody)",
+        "Voiceover: {Feel (pause) every stride} she walks into light (music: groove continues, plucked synth melody)",
     )
     res_braced_ok = preflight.validate_prompt(braced_ok, image_count=2, expected_duration=15)
     assert res_braced_ok.ok, f"Expected braced voiceover with parenthetical to pass, got: {res_braced_ok.errors}"
 
     # Full-width Chinese parenthetical directions do not truncate Chinese speech counting.
     zh_overflow = example.replace(
-        "(groove continues, plucked synth melody)",
-        f"Voiceover: 轻盈开跑（停顿）{'每一步都很舒服' * 6} (groove continues, plucked synth melody)",
+        "(music: groove continues, plucked synth melody)",
+        f"Voiceover: 轻盈开跑（停顿）{'每一步都很舒服' * 6} (music: groove continues, plucked synth melody)",
     )
     res_zh = preflight.validate_prompt(zh_overflow, image_count=2, expected_duration=15)
     assert not res_zh.ok
     assert any("Spoken lines exceed Chinese budget" in err for err in res_zh.errors)
 
 
-def test_template_track_b_carries_preflight_duration_to_provider():
+def test_template_track_b_carries_preflight_duration_and_image_count_to_provider():
     template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
     track_b = template_text.split("Step 6: Track B", 1)[1]
     assert "BYTEPLUS_AGENTPLAN_VIDEO_DURATION" in track_b
     assert "MINIMAX_VIDEO_DURATION" in track_b
+    assert "--image-count" in track_b
+    assert "--reference-images" in track_b
 
 
 def test_rejects_invalid_numeric_parameters():
