@@ -171,8 +171,12 @@ startup banner. It includes the selector when you supply one. Relative
 profile paths resolve from the checkout root.
 `make prod-logs` requires an explicitly selected profile to be a readable
 regular file and reports the path on failure.
-YAML and runtime-state locations remain separate selectors;
+The file can also set the config and runtime-state locations
+(`DEER_FLOW_CONFIG_PATH`, `DEER_FLOW_EXTENSIONS_CONFIG_PATH`, `DEER_FLOW_HOME`),
+and a shell export still wins;
 see [production env files](../../backend/docs/CONFIGURATION.md#production-compose-env-files).
+`make down` resolves those paths for Compose and can stop the stack even when
+the runtime home or config files are unavailable.
 
 For persistent deployments, configure `database.backend` as `sqlite` or
 `postgres`. The selected backend is shared by the LangGraph checkpointer,

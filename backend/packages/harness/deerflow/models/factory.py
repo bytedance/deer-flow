@@ -725,6 +725,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # 先合并再展开，避免同名字段通过两个 **dict 传入时触发 TypeError。
     effective_model_settings = dict(model_settings_from_config)
     effective_model_settings.update({key: value for key, value in kwargs.items() if value is not None})
+    if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI" and effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash"):
+        from deerflow.models.gemini import Gemini38FlashChatModel
+
+        model_class = Gemini38FlashChatModel
     if (
         issubclass(model_class, BaseChatOpenAI)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS

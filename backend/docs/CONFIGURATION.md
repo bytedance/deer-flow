@@ -1803,6 +1803,7 @@ sandbox:
    secure_access: false               # per-sandbox endpoint token; Kubernetes + gateway mode only
    resource: {cpu: "2", memory: 4Gi}  # sandbox limits; omitted = SDK default 1 CPU / 2Gi
    resource_requests: {cpu: "1", memory: 2Gi}  # sandbox requests; omitted = server default
+   thread_workspace: {size: 2Gi}      # optional: /mnt/user-data on a per-thread PVC (Kubernetes)
    sandbox_timeout: 14400             # remote lifetime; 0 = explicit cleanup
    bash_command_timeout: 600          # default remote command timeout seconds
    replicas: 3                        # active + warm cap per gateway process
@@ -1828,6 +1829,34 @@ must fit within its limit. That includes the SDK default limits: setting only
 the sandbox creation fails. Set `resource` whenever requests exceed those
 defaults. Blank names or quantities and zero, negative or non-finite numbers
 cause a provider startup error.
+
+`thread_workspace` keeps a thread's `/mnt/user-data` (workspace, uploads,
+outputs) on a PersistentVolumeClaim instead of inside the sandbox pod, so the
+files survive a pod replacement (node drain, eviction) and a Gateway restart.
+It is off when unset. With `size` set, every sandbox that belongs to a thread
+mounts the claim `<claim_prefix><sandbox id>` (default prefix `deerflow-ws-`;
+the sandbox id is the 16-hex token of the user and thread), so the next sandbox
+of the same user and thread finds the files again and no other user shares
+them. OpenSandbox creates the claim when it is missing (`ReadWriteOnce`,
+`storage_class` or the cluster default).
+
+- **One holder per claim.** Before it creates a sandbox, the provider
+  terminates any earlier sandbox that still mounts the claim (left by a Gateway
+  restart) and waits up to `ready_timeout` until it is gone. Like the warm pool,
+  this assumes one Gateway process serves a thread at a time.
+- **Deletion.** Deleting an upload removes the live sandbox's copy at once; a
+  later sandbox drops uploads the Gateway no longer has when it starts.
+  A replacement that reuses the filename is synced after remote cleanup runs.
+  Deleting a thread empties its claim first, in the live sandbox or in a
+  short-lived one (which deletes a claim it had to create), and fails (the
+  thread stays) when that is not possible.
+- **Retention.** OpenSandbox never deletes the claims, not even emptied ones:
+  plan a job that removes claims no pod has mounted for a while.
+- **Direct sandboxes only.** The claim is a per-sandbox volume. OpenSandbox
+  rejects per-sandbox volumes for Pool-backed creates (`extensions.poolRef`),
+  and pre-warmed Pool pods keep the storage they were created with. Use a
+  non-pooled Kubernetes sandbox; a `BatchSandbox` template volume named
+  `user-data` is replaced by the claim. Kubernetes runtimes only.
 
 Install the optional SDK before selecting this provider:
 
@@ -2464,10 +2493,16 @@ DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env \
   -f docker/docker-compose.yaml config
 ```
 
-Existing shell variables retain Compose's precedence. Export
+Existing shell variables retain Compose's precedence. Set
 `DEER_FLOW_CONFIG_PATH`, `DEER_FLOW_EXTENSIONS_CONFIG_PATH`, and
-`DEER_FLOW_HOME` independently when choosing different configuration and state
-locations. This is a production Docker file-selection option. `make start` uses
+`DEER_FLOW_HOME` in the shell or in the selected file when choosing different
+configuration and state locations; unset, they default to the checkout's
+`config.yaml`, `extensions_config.json` and `backend/.deer-flow`. The launcher
+creates the runtime home, persists generated secrets there and seeds missing config
+files before Compose runs, so it reads these keys the way Compose does and
+exports the absolute paths. It resolves a relative path from the checkout root;
+direct Compose calls would resolve it from `docker/`. This is a production
+Docker file-selection option. `make start` uses
 the local
 `serve.sh --prod` launcher, and `make docker-*` uses Docker development; those
 commands keep their repo-root `.env` handling.
