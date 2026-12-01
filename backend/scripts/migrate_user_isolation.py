@@ -53,15 +53,12 @@ def migrate_thread_dirs(
         logger.info("No legacy threads directory found — nothing to migrate.")
         return report
 
-    def destination(thread_id: str) -> Path:
-        return paths.thread_dir(thread_id, user_id=thread_owner_map.get(thread_id, "default"))
-
-    for thread_id, thread_dir, ambiguous in classify_thread_directories(legacy_threads, thread_owner_map, imported_directory=destination):
+    for thread_id, thread_dir, ambiguous in classify_thread_directories(legacy_threads, thread_owner_map, allow_unrecorded=True):
         if ambiguous:
             report.append({"thread_id": thread_id, "user_id": None, "action": f"preserved -> {thread_dir}"})
             continue
         user_id = thread_owner_map.get(thread_id, "default")
-        dest = destination(thread_id)
+        dest = paths.thread_dir(thread_id, user_id=user_id)
 
         entry = {"thread_id": thread_id, "user_id": user_id, "action": ""}
 

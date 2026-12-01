@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from sqlalchemy import select
@@ -40,7 +40,7 @@ def _thread_directories(bucket: Path) -> Iterator[tuple[str, Path]]:
             yield thread_id, entry
 
 
-def classify_thread_directories(bucket: Path, thread_ids: Iterable[str], *, user_data_only: bool = False, imported_directory: Callable[[str], Path] | None = None) -> Iterator[tuple[str, Path, bool]]:
+def classify_thread_directories(bucket: Path, thread_ids: Iterable[str], *, user_data_only: bool = False, allow_unrecorded: bool = False) -> Iterator[tuple[str, Path, bool]]:
     """Compare the recorded IDs to a snapshot of the spellings actually present."""
     expected = defaultdict(set)
     for thread_id in thread_ids:
@@ -57,28 +57,16 @@ def classify_thread_directories(bucket: Path, thread_ids: Iterable[str], *, user
         observed = {tid for tid, _ in entries}
         variants = expected[key]
         accounted = observed.copy()
-        if imported_directory is not None and not variants and len(entries) == 1:
+        if allow_unrecorded and not variants and len(entries) == 1:
             variants = observed  # The legacy import assigns an unrecorded directory to its default owner.
-        missing_ids = variants - observed
-        destinations = {tid: imported_directory(tid) for tid in variants} if imported_directory is not None and missing_ids else {}
-        # Keep exact owner spellings distinct even on case-insensitive platforms.
-        multiple_owners = len({str(path.parent) for path in destinations.values()}) > 1
-        for missing in missing_ids:
+        for missing in variants - observed:
             # A recorded thread may never have created files. Probe its old
             # spelling on this volume: an existing alias could contain mixed data.
             legacy = bucket / missing
             if user_data_only:
                 legacy = legacy / "user-data"
-            if os.path.lexists(legacy):
-                continue
-            if not multiple_owners:
+            if not os.path.lexists(legacy):
                 accounted.add(missing)
-            else:
-                # The global import can span owners. Account for siblings already
-                # moved to their owner's destination before resuming a partial batch.
-                target = destinations[missing]
-                if _directory(target) and any(entry.name == target.name for entry in target.parent.iterdir()):
-                    accounted.add(missing)
         ambiguous = key in recovering or variants != accounted or len(observed) != len(entries)
         for thread_id, source in entries:
             yield thread_id, source, ambiguous
