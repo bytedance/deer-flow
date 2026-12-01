@@ -7,6 +7,7 @@ which need a live box.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import os
@@ -228,7 +229,9 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
         calls.append(argv)
         return types.SimpleNamespace(
             exit_code=0,
-            stdout="line 1\nline 2\nline 3\nline 4\nline 5",
+            # The adapter reads bytes through base64: SimpleBox.exec would
+            # otherwise decode stdout with errors="replace".
+            stdout=base64.b64encode(b"line 1\nline 2\nline 3\nline 4\nline 5").decode("ascii"),
             stderr="",
         )
 
@@ -243,7 +246,21 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=99) == ""
     assert box.read_file("/mnt/user-data/workspace/range.txt", start_line=-1) == "line 1\nline 2\nline 3\nline 4\nline 5"
     assert box.read_file("/mnt/user-data/workspace/range.txt", end_line=-1) == ""
-    assert all(call == ("cat", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
+    assert all(call == ("base64", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
+
+
+def test_read_file_raises_on_non_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The box decodes exec stdout with errors="replace", so a plain cat handed
+    # this adapter U+FFFD instead of the file's bytes.
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+    monkeypatch.setattr(
+        box,
+        "_exec",
+        lambda *argv: types.SimpleNamespace(exit_code=0, stdout=base64.b64encode("省份,城市\n".encode("gbk")).decode("ascii"), stderr=""),
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
 
 
 def test_grep_always_prints_filename_for_single_file_paths() -> None:

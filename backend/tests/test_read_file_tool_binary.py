@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.tools import read_file_tool
+from deerflow.sandbox.tools import read_file_tool, str_replace_tool
 
 
 def _local_runtime(tmp_path: Path) -> SimpleNamespace:
@@ -47,6 +47,39 @@ def test_read_file_tool_binary_file_returns_actionable_hint(tmp_path, monkeypatc
     assert "binary" in result.lower(), result
     # The model must be steered to bash + pandas/openpyxl, not another read_file.
     assert "bash" in result.lower(), result
+
+
+def test_str_replace_tool_binary_file_returns_actionable_hint_without_writing(monkeypatch) -> None:
+    # str_replace reads the current file before writing. A non-UTF-8 file has
+    # no text form, so the edit must fail with the same binary hint as
+    # read_file, and nothing may be written (a write would persist U+FFFD).
+    class StrictSandbox:
+        id = "strict-1"
+        writes = 0
+
+        def read_file(self, path: str, start_line: int | None = None, end_line: int | None = None) -> str:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            self.writes += 1
+
+    sandbox = StrictSandbox()
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "strict-1"}}, context={"thread_id": "t1"})
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="edit binary",
+        path="/mnt/user-data/workspace/gbk.csv",
+        old_str=",",
+        new_str=";",
+    )
+
+    assert "binary" in result.lower(), result
+    assert "bash" in result.lower(), result
+    assert sandbox.writes == 0
 
 
 def test_read_file_tool_text_file_unaffected(tmp_path, monkeypatch) -> None:

@@ -232,13 +232,22 @@ class BoxliteBox(Sandbox):
     ) -> str:
         resolved = self._resolve_path(path)
         try:
-            r = self._exec("cat", "--", resolved)
+            # Base64 keeps the bytes intact: SimpleBox.exec decodes stdout with
+            # errors="replace", so a plain cat would already carry U+FFFD here.
+            r = self._exec("base64", "--", resolved)
         except Exception as e:
             logger.error("read_file %s failed: %s", resolved, e)
             return f"Error: {e}"
         if r.exit_code not in (0, None):
             return f"Error: {(r.stderr or '').strip() or 'cannot read file'}"
-        content = r.stdout or ""
+        try:
+            data = base64.b64decode("".join((r.stdout or "").split()), validate=True)
+        except Exception as e:
+            logger.error("read_file %s returned undecodable base64: %s", resolved, e)
+            return f"Error: {e}"
+        # Strict decode: a UnicodeDecodeError must reach the tool layer instead
+        # of being turned into an "Error: ..." string full of U+FFFD.
+        content = data.decode("utf-8")
         if start_line is None and end_line is None:
             return content
         lines = split_file_lines(content)

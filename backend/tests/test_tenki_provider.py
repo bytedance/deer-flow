@@ -536,6 +536,18 @@ def test_read_missing_file_returns_error() -> None:
     assert box.read_file("/mnt/user-data/workspace/nope.txt").startswith("Error:")
 
 
+def test_read_file_raises_on_non_utf8() -> None:
+    # The SDK's read_text decodes with errors="replace"; the adapter must read
+    # bytes and decode strictly so str_replace cannot write U+FFFD back.
+    fake = _FakeSandbox()
+    path = "/mnt/user-data/workspace/gbk.csv"
+    fake.files["/home/tenki/workspace/gbk.csv"] = "省份,城市\n".encode("gbk")
+    box = TenkiSandbox("sb", fake)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+
 def test_read_file_supports_bounded_ranges() -> None:
     """The tools layer passes ``start_line``/``end_line`` on every ranged read."""
     box = TenkiSandbox("sb", _FakeSandbox())

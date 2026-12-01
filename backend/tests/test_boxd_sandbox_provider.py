@@ -1159,6 +1159,18 @@ def test_read_file_raises_efbig_on_oversized_file(installed, monkeypatch: pytest
     assert not box.is_closed
 
 
+def test_read_file_raises_on_non_utf8(installed) -> None:
+    # A GBK CSV used to come back as U+FFFD text with a success status, and
+    # str_replace then wrote the mojibake back over the original bytes.
+    _, fake = installed
+    box = _box(fake)
+    path = "/mnt/user-data/workspace/gbk.csv"
+    fake.files.setdefault(box.machine_id, {})[path] = "省份,城市\n".encode("gbk")
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+
 @pytest.mark.parametrize(
     ("name", "args"),
     [
