@@ -52,7 +52,8 @@ The standard lead-agent builders (including custom-agent bootstrap) and
   A matching role does not establish truth or grant current authorization.
 - `history_read`: read an exact source ID from a Unicode character offset.
   The optional integer `limit` sets the page size from 1 to 4,000 characters
-  and defaults to 4,000. Follow `next_offset` to read the next page.
+  and defaults to 4,000. Clients that serialize integers as decimal strings
+  can also pass values such as `"200"`. Follow `next_offset` to read the next page.
   The `truncated` flag describes the stored source, independently of page size.
 
 ### Search order

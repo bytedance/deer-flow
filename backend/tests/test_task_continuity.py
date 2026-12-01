@@ -773,7 +773,7 @@ async def test_history_read_short_pages_after_search_excerpt(role_runtime, archi
 
     row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle"}))["results"][0]
     offset = row["excerpt_end"]
-    args = {"runtime": role_runtime, "source_id": row["id"], "offset": offset, "limit": 3}
+    args = {"runtime": role_runtime, "source_id": row["id"], "offset": offset, "limit": "3"}
     page = json.loads(await history_read.ainvoke(args) if async_mode else history_read.invoke(args))
     assert page["text"] == text[offset : offset + 3]
     assert page["next_offset"] == offset + 3
@@ -791,6 +791,14 @@ def test_history_read_rejects_invalid_limit(role_runtime, limit):
 
     with pytest.raises(ValidationError, match="limit"):
         history_read.invoke({"runtime": role_runtime, "source_id": "r" + "a" * 32, "limit": limit})
+
+
+@pytest.mark.parametrize("limit", [0, -1, 4001, True, 2.5])
+def test_history_read_direct_call_rejects_invalid_limit(role_runtime, limit):
+    import json
+
+    result = history_read.func(role_runtime, "r" + "a" * 32, limit=limit)
+    assert json.loads(result) == {"error": "invalid_limit"}
 
 
 def test_history_read_advertises_optional_page_limit():
