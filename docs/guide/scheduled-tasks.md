@@ -25,7 +25,7 @@ original spelling when only the title is edited.
 Current MVP capabilities:
 
 - Manage tasks at `/workspace/scheduled-tasks`
-- A saved task with a missing schedule definition appears as “Invalid schedule”. Open **Edit** in the [task details](../images/scheduled-task-repair.png) to enter a replacement. Saving the repair keeps a paused task paused.
+- A saved task with a missing schedule definition appears as “Invalid schedule”. Open Edit in the task details to enter a replacement. Saving the repair keeps a paused task paused.
 - One-time task forms reject local times skipped by daylight-saving transitions; select another time before creating or saving the task.
 - Existing one-time tasks display the scheduler's execution time even when a conversation or API saved a local time skipped by daylight saving. Local times without an explicit offset use the first occurrence of a repeated hour.
 - Choose whether each scheduled task reuses a thread and its conversation history or creates a fresh thread per run
