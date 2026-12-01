@@ -418,6 +418,7 @@ def _build_runtime_middlewares(
     authorization_infrastructure_tools: Iterable[object] = (),
     available_skills: set[str] | None = None,
     owns_agent_skill_projection: bool = True,
+    isolate_skill_files: bool = False,
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
@@ -470,6 +471,8 @@ def _build_runtime_middlewares(
             available_skills=available_skills,
             owns_agent_skill_projection=owns_agent_skill_projection,
             skill_storage=skill_storage,
+            isolate_skill_files=isolate_skill_files,
+            app_config=app_config,
         )
     )
 
@@ -652,6 +655,7 @@ def build_subagent_runtime_middlewares(
     mcp_routing_middleware: AgentMiddleware | None = None,
     agent_name: str | None = None,
     available_skills: set[str] | None = None,
+    isolate_skill_files: bool = False,
     user_id: str | None = None,
     authorization_provider=None,
     skill_authorization=None,
@@ -689,6 +693,8 @@ def build_subagent_runtime_middlewares(
         authorization_provider=authorization_provider,
         authorization_infrastructure_tools=((deferred_setup.tool_search_tool,) if authorization_provider is not None and deferred_setup is not None and deferred_setup.tool_search_tool is not None else ()),
         owns_agent_skill_projection=False,
+        available_skills=available_skills if isolate_skill_files else None,
+        isolate_skill_files=isolate_skill_files,
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,

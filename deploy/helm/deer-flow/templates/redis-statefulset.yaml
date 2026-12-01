@@ -103,6 +103,7 @@ spec:
           emptyDir: {}
       {{- end }}
   {{- if .Values.redis.primary.persistence.enabled }}
+  {{- include "deer-flow.checkBundledDataClaim" (dict "root" . "component" "redis") }}
   volumeClaimTemplates:
     - metadata:
         name: data

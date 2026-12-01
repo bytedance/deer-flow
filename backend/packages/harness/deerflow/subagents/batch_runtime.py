@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict
 
 BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
+BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
+BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
 
 
 def batch_continuation_key(batch_id: str) -> str:
