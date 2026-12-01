@@ -109,6 +109,10 @@ class _ActivationResolution:
 class _RecordedActivation:
     run_key: str
     activation: _Activation
+    # A response to the activation call reached graph state. Kept here because
+    # compaction can remove that response from state later in the run, and the
+    # next call must still count as a follow-up, not a retry.
+    answered: bool = False
 
 
 def is_slash_skill_activation_reminder(message: object) -> bool:
@@ -498,7 +502,9 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         run_key = self._activation_run_key(target)
         recorded = self._recorded_activation(run_context, run_key)
         if recorded is not None:
-            resolution = _ActivationResolution(activation=recorded, replayed=True, answered=self._target_answered(messages, target_index))
+            entry = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY) if isinstance(run_context, dict) else None
+            answered = (isinstance(entry, _RecordedActivation) and entry.answered) or self._target_answered(messages, target_index)
+            resolution = _ActivationResolution(activation=recorded, replayed=True, answered=answered)
             return target_index, target, resolution, run_key
 
         content = get_original_user_content_text(target.content, target.additional_kwargs)
@@ -1032,6 +1038,30 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         if isinstance(prepared, AIMessage):
             return prepared
         return self._stamp_usage(await handler(prepared), activation)
+
+
+def note_slash_activation_answered(messages: list, run_context: object) -> None:
+    """Record that this run's slash activation was answered, before compaction removes the answer.
+
+    The usage stamp goes on the first response to the activation call only. The
+    middleware tells a tool-loop follow-up from a retry by looking for a response
+    after the slash message in state. Compaction can summarize that response away
+    while keeping the slash message, so call this before compacting ``messages``.
+    A retry of a failed activation call has no response in state, so it stays
+    eligible for the first stamp.
+    """
+    if not isinstance(run_context, dict):
+        return
+    recorded = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY)
+    if not isinstance(recorded, _RecordedActivation) or recorded.answered:
+        return
+    target_index = next((idx for idx in range(len(messages) - 1, -1, -1) if _is_user_activation_target(messages[idx])), None)
+    if target_index is None:
+        return
+    if SkillActivationMiddleware._activation_run_key(messages[target_index]) != recorded.run_key:
+        return
+    if SkillActivationMiddleware._target_answered(messages, target_index):
+        run_context[_SLASH_SKILL_ACTIVATION_RUN_KEY] = replace(recorded, answered=True)
 
 
 def replayed_slash_activation_messages(messages: list, run_context: object) -> list[HumanMessage]:

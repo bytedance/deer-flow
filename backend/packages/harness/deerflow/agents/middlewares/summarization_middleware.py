@@ -945,6 +945,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, latest_user_id=latest_user_id)
         if not messages_to_summarize:
             return None
+        if replayed:
+            # Compaction may remove the response to the slash activation call while
+            # keeping the slash message. Record that it was answered first, so the
+            # next call is not mistaken for a retry and stamped with usage again.
+            from deerflow.agents.middlewares.skill_activation_middleware import note_slash_activation_answered
+
+            note_slash_activation_answered(messages, getattr(runtime, "context", None))
         return messages_to_summarize, preserved_messages, previous_summary, total_tokens
 
     def _freeze_compaction_sources(self, messages_to_summarize: list[AnyMessage]) -> tuple[str, ...]:

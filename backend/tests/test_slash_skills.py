@@ -602,7 +602,12 @@ def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_ag
     graph = create_agent(model=model, tools=[read_sheet], middleware=[summarization, SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN)])
     graph_input = {"messages": [HumanMessage(content="/data-analysis compare uploads/a.csv and uploads/b.csv", id="msg-1")]}
 
-    result = graph.invoke(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20})
+    from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY
+
+    stamped: set[str] = set()
+    result = None
+    for result in graph.stream(graph_input, context={"thread_id": "thread-1"}, config={"recursion_limit": 20}, stream_mode="values"):
+        stamped.update(message.id for message in result["messages"] if isinstance(message, AIMessage) and SKILL_USAGE_KEY in message.additional_kwargs)
 
     assert result["messages"][-1].content == "final answer"
     assert summary_model.invoke.called
@@ -610,6 +615,10 @@ def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_ag
     assert sum(is_slash_skill_activation_reminder(message) for message in follow_up) == 1
     assert any(getattr(message, "id", None) == "msg-1" for message in follow_up)
     assert sum(len(str(message.content)) for message in follow_up) <= 32_768
+    # Only the response to the activation call carries the usage stamp, even though
+    # compaction removed it from state before the follow-up call.
+    assert len(stamped) == 1
+    assert SKILL_USAGE_KEY not in result["messages"][-1].additional_kwargs
 
 
 def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
