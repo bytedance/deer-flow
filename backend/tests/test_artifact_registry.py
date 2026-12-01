@@ -52,6 +52,10 @@ def test_generate_handle_format():
         "https://files.example/report.pdf?token=abc",
         "https://files.example/report.pdf#page=2",
         "https://files.example/report.pdf?token=part%EF%BC%89#section%EF%BC%8C",
+        pytest.param("https://files.example/lesson.ppt", id="ppt"),
+        pytest.param("https://files.example/lesson.PPT", id="uppercase-ppt"),
+        pytest.param("https://files.example/lesson.pptx", id="pptx"),
+        pytest.param("https://files.example/lesson.PPTX?token=abc#slide=2", id="signed-uppercase-pptx"),
     ],
 )
 @pytest.mark.parametrize("content_block", [False, True])
@@ -62,6 +66,7 @@ def test_text_file_urls_preserve_complete_query_and_fragment(url, content_block)
     entries = extract_artifacts_from_result(result, thread_id="thread-url")
 
     assert [entry["real_ref"] for entry in entries] == [url]
+    assert entries[0]["artifact_type"] == "file"
 
 
 @pytest.mark.parametrize(
@@ -148,6 +153,10 @@ def test_structured_url_keeps_literal_cjk_punctuation():
         "https://files.example/report.PDF/download",
         "https://files.example/report.PDFx",
         "https://REPORT.PDF",
+        "https://files.example/lesson.pptxx",
+        "https://files.example/lesson.pptx.gz",
+        "https://files.example/lesson.pptx/download",
+        "https://files.example/download?name=lesson.pptx",
     ],
 )
 def test_text_urls_require_a_file_extension_in_the_complete_path(url):
