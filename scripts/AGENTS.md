@@ -46,9 +46,11 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   value.
 - **`deploy.sh` lets Compose parse `.env`.** Compose accepts forms that a
   `KEY=VALUE` grep misses, so the script asks `docker compose config` what a key
-  resolves to. Do not export a value the script read from `.env`: that shadows
+  resolves to. Do not export a secret the script read from `.env`: that shadows
   Compose's own parsing, and `make up` then replaces the operator's secret with a
-  generated one.
+  generated one. The runtime home and config paths are exported, because the
+  script creates and seeds them before Compose runs. It exports the value
+  Compose resolved, with a relative path rooted at the checkout.
 - **Secrets resolve shell, then `.env`, then the persisted file, then a new
   value.** A failing probe stops the script; it does not guess.
 - **One dotenv selection per deployment.** `DEER_FLOW_COMPOSE_ENV_FILE` is
@@ -67,8 +69,9 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 
 - **Validate before you stop anything.** `serve.sh` resolves the bind host and
   config first, so a bad value cannot tear down a running stack.
-- **`down` skips secret and permission checks.** Permission damage in the runtime
-  home must not prevent teardown.
+- **`down` resolves the Compose paths before runtime setup.** Keep directory
+  creation, config seeding and secret checks on the build and start paths so
+  unavailable mounts cannot prevent teardown.
 - **`make clean` deletes the runtime home**, which the compose stacks mount. It
   refuses while the Gateway container runs, and it stops sandbox containers
   before the delete because their thread mounts live in that tree.

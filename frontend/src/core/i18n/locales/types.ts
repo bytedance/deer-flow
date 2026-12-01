@@ -133,10 +133,39 @@ export interface Translations {
       noPageHint: string;
       guideHint: string;
       technicalDetails: string;
+      category: string;
       package: string;
       namespace: string;
       refresh: string;
       refreshHint: string;
+    };
+    directory: {
+      allCategories: string;
+      installed: string;
+      installedTitle: string;
+      installedHint: string;
+      installedEmpty: string;
+      installedFilteredEmpty: string;
+      catalogTitle: string;
+      catalogHint: string;
+      examplesTitle: string;
+      examplesHint: string;
+      openAction: string;
+      categories: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        examples: string;
+        other: string;
+      };
+      hints: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        other: string;
+      };
     };
     catalog: Record<
       | "officePreview"
@@ -154,6 +183,7 @@ export interface Translations {
       | "knowledgePlatform"
       | "knowledgeCenter"
       | "skillEvolution"
+      | "runPostmortem"
       | "weknora"
       | "lightrag"
       | "example",
@@ -175,6 +205,21 @@ export interface Translations {
 
   capabilities: {
     toolsAndIntegrations: string;
+    mcpConnections: {
+      title: string;
+      action: (action: string, name: string) => string;
+      disconnect: string;
+      reconnect: string;
+      actionFailed: string;
+      loadFailed: string;
+      status: {
+        disconnected: string;
+        connected: string;
+        reconnect_required: string;
+        removed: string;
+        unavailable: string;
+      };
+    };
     icon: {
       title: string;
       upload: string;
@@ -524,11 +569,14 @@ export interface Translations {
     voiceInputStart: string;
     voiceInputStop: string;
     voiceInputListening: string;
+    voiceInputStarting: string;
+    voiceInputFinishing: string;
+    voiceInputCancel: string;
     voiceInputUnsupported: string;
     voiceInputPermissionDenied: string;
     voiceInputMicrophoneUnavailable: string;
-    voiceInputUnsupportedLanguage: string;
-    voiceInputNetworkError: string;
+    voiceInputTooLarge: string;
+    voiceInputUnavailable: string;
     voiceInputNoSpeech: string;
     voiceInputFailed: string;
     mode: string;
@@ -635,6 +683,7 @@ export interface Translations {
         }
     )[];
     pleaseWaitStreaming: string;
+    send: string;
     runInputMode: string;
     queueMode: string;
     steerMode: string;
@@ -642,6 +691,7 @@ export interface Translations {
     steerModeHelp: string;
     runInputSend: string;
     runInputTextOnly: string;
+    runInputUnsupported: string;
     runInputUnavailable: string;
     stopRun: string;
     runInputQueued: string;
@@ -707,6 +757,11 @@ export interface Translations {
     instructionsTooLong: (max: number) => string;
     instructionsSaved: string;
     instructionsSaveFailed: string;
+    instructionsConflict: string;
+    instructionsReloadRequired: string;
+    instructionsReload: string;
+    instructionsEmpty: string;
+    instructionsReviewed: string;
     // Project page — Documents tab shelf (Phase 2 Slice E)
     documentsShelf: string;
     documentsShelfHint: string;
@@ -1426,6 +1481,7 @@ export interface Translations {
     branchCreated: string;
     branchFailed: string;
     streamReplayGap: string;
+    sandboxBusy: string;
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;
