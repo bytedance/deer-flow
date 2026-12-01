@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deerflow_extension_api import PROVENANCE_KEYS
 from fastapi import HTTPException, Request
@@ -119,6 +119,9 @@ from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
+
+if TYPE_CHECKING:
+    from app.gateway.project_rules import ProjectRuleSources
 
 logger = logging.getLogger(__name__)
 
@@ -2315,19 +2318,42 @@ def _clarification_reply(message: Any) -> HumanInputResponse | None:
     return reply if reply and reply["source"] == "ask_clarification" else None
 
 
-def _checkpoint_rule_query(messages: list, reply: HumanInputResponse | None) -> list[str]:
-    """Follow each clarification's request ID back to its originating user task."""
+async def _checkpoint_rule_query(messages: list, reply: HumanInputResponse | None, sources: ProjectRuleSources, thread_id: str) -> list[str]:
+    """Follow linked clarifications, consulting the visible transcript only if a checkpoint lost the prefix."""
     answers = []
-    for message in reversed(messages):
+    anchor = None
+    issuing_run = None
+
+    def consume(message: Any, run_id: str | None = None) -> list[str] | None:
+        nonlocal reply, anchor, issuing_run
         if reply is not None:
             request = extract_unanswered_human_input_request([message])
             if request and request["source"] == reply["source"] and request["request_id"] == reply["request_id"]:
                 answers.append(reply["value"])
                 reply = None
+                anchor = message
+                issuing_run = run_id
         elif _is_checkpoint_user_message(message):
+            # A replay from an older checkpoint can have unrelated runs in the transcript.
+            if issuing_run is not None and run_id != issuing_run:
+                return []
             reply = _clarification_reply(message)
             if reply is None:
                 return [part for part in (message_to_text(message), *reversed(answers)) if part]
+            anchor = message
+        return None
+
+    for message in reversed(messages):
+        if (query := consume(message)) is not None:
+            return query
+    if anchor is not None:
+        history = sources.clarification_history(thread_id, anchor)
+        first = await anext(history, None)
+        if first and reply is None:
+            issuing_run = first[0]
+        async for run_id, message in history:
+            if (query := consume(message, run_id)) is not None:
+                return query
     return []
 
 
@@ -2939,7 +2965,7 @@ async def start_run(
             present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
             clarification = _clarification_reply(latest_genuine_user_message(present_messages))
 
-            async def read_checkpoint_query() -> list[str]:
+            async def read_checkpoint_query(sources: ProjectRuleSources) -> list[str]:
                 configurable = config.get("configurable") or {}
                 source_accessor, source_config = await build_thread_checkpoint_state_accessor(
                     request,
@@ -2950,7 +2976,7 @@ async def start_run(
                 source = await source_accessor.aget(source_config)
                 values = getattr(source, "values", None)
                 messages = values.get("messages") if isinstance(values, Mapping) else None
-                return _checkpoint_rule_query(messages, clarification) if isinstance(messages, list) else []
+                return await _checkpoint_rule_query(messages, clarification, sources, thread_id) if isinstance(messages, list) else []
 
             await pin_project_rules(
                 project_context,

@@ -113,8 +113,10 @@ covers the period before its first recorded retirement.
 
 Resumed runs recover the active turn's requested date from the selected
 checkpoint. Clarification replies use the originating task and the user's
-answers, including the latest explicit date. Scheduled runs use the owner's
-current permission to read runs.
+answers, including the latest explicit date. If compaction removed an earlier
+question, the Gateway follows the card or reply in that checkpoint back through
+the owner's visible transcript. Scheduled runs use the owner's current permission
+to read runs.
 
 New runs select at most two distinct rules. Historical wording participates
 in ranking, and versions in the same chain share a place. The highest-ranked

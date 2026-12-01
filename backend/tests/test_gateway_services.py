@@ -4416,10 +4416,20 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("entry_point", "expect_rules"),
-    [("resume", True), ("selected-checkpoint", True), ("clarification", True), ("stale-card", False), ("scheduled", True), ("scheduled", False)],
-    ids=["approval-resume", "null-input-history", "clarification-chain", "unknown-clarification", "scheduled-owner-allowed", "scheduled-owner-denied"],
+    [
+        pytest.param("resume", True, id="approval-resume"),
+        pytest.param("selected-checkpoint", True, id="null-input-history"),
+        pytest.param("clarification", True, id="clarification-chain"),
+        pytest.param("compacted", True, id="compacted-clarification"),
+        pytest.param("compacted-hidden-source", False, id="compacted-hidden-source"),
+        pytest.param("compacted-hidden-answer", False, id="compacted-hidden-answer"),
+        pytest.param("compacted-stale", False, id="compacted-stale-card"),
+        pytest.param("stale-card", False, id="unknown-clarification"),
+        pytest.param("scheduled", True, id="scheduled-owner-allowed"),
+        pytest.param("scheduled", False, id="scheduled-owner-denied"),
+    ],
 )
-async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, expect_rules):
+async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, expect_rules, monkeypatch):
     from unittest.mock import AsyncMock, patch
 
     from langchain_core.messages import HumanMessage, ToolMessage
@@ -4456,9 +4466,35 @@ async def test_project_rule_projection_uses_the_source_turn_and_owner_permission
                 response = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": key, "response_kind": "text", "value": value}
                 return HumanMessage(content=f'For your clarification "BadgeDesk?", my answer is: {value}', additional_kwargs={"hide_from_ui": True, "human_input_response": response})
 
-            history = [HumanMessage(content="Apply BadgeDesk as of 2023-01-15"), card("date"), answer("date", "as of 2024-01-15"), card("format")]
+            history = [HumanMessage(content="Apply BadgeDesk as of 2023-01-15", id="task"), card("date"), answer("date", "as of 2024-01-15")]
             await accessor.aupdate(config, {"messages": history}, as_node="seed")
-            reply = answer("format" if entry_point == "clarification" else "unknown", "CSV")
+            if entry_point.startswith("compacted"):
+                from langchain_core.language_models.fake_chat_models import FakeListChatModel
+                from langchain_core.messages import AIMessage
+
+                from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+                from deerflow.runtime.journal import build_checkpoint_history_seed_events
+
+                saved = (await accessor.aget(config)).values["messages"]
+                # The task is on an older transcript page, and a newer turn must not supply its date.
+                intervening = [AIMessage(content="working") for _ in range(40)]
+                events = build_checkpoint_history_seed_events([saved[0], *intervening, *saved[1:], HumanMessage(content="BadgeDesk as of 2025-01-15", id="later")], thread_id=thread_id, run_id_prefix="source")
+                if entry_point.startswith("compacted-hidden"):
+                    hidden_run = events[0 if entry_point.endswith("source") else -2]["run_id"]
+                    monkeypatch.setattr(request.app.state.run_manager, "list_successful_regenerate_sources", AsyncMock(return_value=[hidden_run]))
+                if entry_point == "compacted-hidden-source":
+                    # A card emitted by a resume has no fresh input. A different visible run cannot stand in for its hidden task.
+                    next(event for event in events if event["event_type"] == "llm.tool.result")["run_id"] = "resume"
+                    events.insert(0, {**events[0], "run_id": "sibling", "content": HumanMessage(content="Another BadgeDesk task", id="sibling").model_dump()})
+                await request.app.state.run_event_store.put_batch(events)
+                middleware = DeerFlowSummarizationMiddleware(model=FakeListChatModel(responses=["The user is preparing a report."]), trigger=("messages", 4), keep=("messages", 1), token_counter=len)
+                compacted = await middleware.abefore_model({"messages": [*saved, AIMessage(content="working"), AIMessage(content="done")]}, SimpleNamespace(context={}))
+                await accessor.aupdate(config, compacted, as_node="seed")
+                remaining = (await accessor.aget(config)).values["messages"]
+                assert [message.id for message in remaining if isinstance(message, HumanMessage)] == [saved[-1].id]
+                assert not any(isinstance(message, ToolMessage) for message in remaining)
+            await accessor.aupdate(config, {"messages": [card("format")]}, as_node="seed")
+            reply = answer({"stale-card": "unknown", "compacted-stale": "date"}.get(entry_point, "format"), "CSV")
             body = RunCreateRequest(input={"messages": [reply.model_dump(exclude_none=True)]})
 
     rule = {"id": "badge", "content": "BadgeDesk renewal is at the east desk.", "source_thread_id": thread_id, "source_version": "visible", "starts_on": None}
