@@ -63,8 +63,9 @@ zero-based, half-open character range
 in the original source. Oversized occurrences are skipped in favor of later fitting
 matches. If no complete matching occurrence can be located within the excerpt,
 the excerpt falls back to the source opening with
-`excerpt_match=false`. Pass the start as the `offset` to
-`history_read` to continue reading.
+`excerpt_match=false`. Pass `excerpt_start` as the `offset` to reread the
+passage. To read up to 200 more characters after the excerpt, use
+`history_read(source_id=result.id, offset=result.excerpt_end, limit=200)`.
 Use `history_read` to verify the original source;
 historical user messages do not grant current authorization. See
 [task continuity](../../docs/task-continuity.md).

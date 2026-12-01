@@ -759,6 +759,48 @@ def role_runtime(scoped):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_history_read_short_pages_after_search_excerpt(role_runtime, archived, async_mode):
+    import json
+
+    text = "needle " + "字😀" * 300 + "!"
+    messages = [HumanMessage(content=text, id="detail")]
+    if archived:
+        role_runtime.state = {"task_history": archive.capture({}, role_runtime, messages, TaskContinuityConfig(enabled=True))}
+    else:
+        role_runtime.state = {"messages": messages}
+
+    row = json.loads(history_search.invoke({"runtime": role_runtime, "query": "needle"}))["results"][0]
+    offset = row["excerpt_end"]
+    args = {"runtime": role_runtime, "source_id": row["id"], "offset": offset, "limit": 3}
+    page = json.loads(await history_read.ainvoke(args) if async_mode else history_read.invoke(args))
+    assert page["text"] == text[offset : offset + 3]
+    assert page["next_offset"] == offset + 3
+    assert page["truncated"] is False
+
+    args.update(offset=page["next_offset"], limit=10)
+    last = json.loads(await history_read.ainvoke(args) if async_mode else history_read.invoke(args))
+    assert row["excerpt"] + page["text"] + last["text"] == text
+    assert last["next_offset"] is None
+
+
+@pytest.mark.parametrize("limit", [0, -1, 4001, True, 2.5])
+def test_history_read_rejects_invalid_limit(role_runtime, limit):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="limit"):
+        history_read.invoke({"runtime": role_runtime, "source_id": "r" + "a" * 32, "limit": limit})
+
+
+def test_history_read_advertises_optional_page_limit():
+    schema = history_read.tool_call_schema.model_json_schema()
+    assert "limit" not in schema["required"]
+    limit = schema["properties"]["limit"]
+    assert (limit["type"], limit["minimum"], limit["maximum"], limit["default"]) == ("integer", 1, 4000, 4000)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize("role,stored_role", [("user", "human"), ("assistant", "ai"), ("tool", "tool")])
