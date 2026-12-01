@@ -46,7 +46,8 @@ dependencies = [
     "tiktoken>=0.8.0",
     "ddgs>=9.10.0",
     "duckdb>=1.4.4",
-    "langchain-google-genai>=4.2.1",
+    # 4.2.4 preserves the provider's function-call ID in LangChain messages.
+    "langchain-google-genai>=4.2.4",
     # Floor matters: 4.2.0 fixed the dropped first post-migration write, and
     # 4.3.0 makes same-superstep delta replay preserve live task-path order.
     # Older resolutions can silently reintroduce both replay defects.

@@ -1127,7 +1127,7 @@ export const enUS: Translations = {
     viewItems: "View items",
     hideItems: "Hide items",
     itemsFailed: "Couldn't load batch items",
-    progress: (completed, total) => `${completed} of ${total} terminal`,
+    progress: (completed, total) => `${completed} of ${total} finished`,
     limits: (live, running) => `Live ${live} · running ${running}`,
     status: {
       queued: "Queued",

@@ -1,3 +1,4 @@
+import { previewDataUrl } from "./binary-preview";
 import { appendHtmlPreviewBaseHref } from "./preview";
 
 const MAX_RESOURCES = 32;
@@ -260,14 +261,7 @@ export async function prepareHtmlPreview(
         blob = new Blob([css], { type: "text/css;charset=utf-8" });
       }
       controller.signal.throwIfAborted();
-      const encodedBytes = new Uint8Array(await blob.arrayBuffer());
-      let binary = "";
-      for (let start = 0; start < encodedBytes.length; start += 0x8000) {
-        binary += String.fromCharCode(
-          ...encodedBytes.subarray(start, start + 0x8000),
-        );
-      }
-      const url = `data:${blob.type};base64,${btoa(binary)}`;
+      const url = previewDataUrl(await blob.arrayBuffer(), blob.type);
       resources.set(key, url);
       return inline(url + fragment);
     } catch (error) {

@@ -18,9 +18,9 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deerflow_extension_api import PROVENANCE_KEYS
 from fastapi import HTTPException, Request
@@ -44,13 +44,13 @@ from app.gateway.run_models import RunCreateRequest
 from app.gateway.run_origin import resolve_request_origin
 from app.gateway.utils import sanitize_log_param
 from app.mcp_tasks.errors import PermanentNotificationError
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
-from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message
+from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
@@ -117,8 +117,11 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
+
+if TYPE_CHECKING:
+    from app.gateway.project_rules import ProjectRuleSources
 
 logger = logging.getLogger(__name__)
 
@@ -2299,8 +2302,8 @@ def _message_additional_kwargs(message: Any) -> Mapping[str, Any]:
     return {}
 
 
-def _is_scope_source_human_message(message: Any) -> bool:
-    """Return whether a checkpoint message can originate a recovered scope."""
+def _is_checkpoint_user_message(message: Any) -> bool:
+    """Return whether a checkpoint message is a user-authored turn."""
     if isinstance(message, HumanMessage):
         return is_genuine_user_message(message)
     if not isinstance(message, Mapping):
@@ -2308,6 +2311,50 @@ def _is_scope_source_human_message(message: Any) -> bool:
     if message.get("type") != "human" and message.get("role") not in {"human", "user"}:
         return False
     return not _skips_input_guardrail(dict(_message_additional_kwargs(message)), message.get("name"))
+
+
+def _clarification_reply(message: Any) -> HumanInputResponse | None:
+    reply = read_human_input_response(_message_additional_kwargs(message))
+    return reply if reply and reply["source"] == "ask_clarification" else None
+
+
+async def _checkpoint_rule_query(messages: list, reply: HumanInputResponse | None, sources: ProjectRuleSources, thread_id: str) -> list[str]:
+    """Follow linked clarifications, consulting the visible transcript only if a checkpoint lost the prefix."""
+    answers = []
+    anchor = None
+    issuing_run = None
+
+    def consume(message: Any, run_id: str | None = None) -> list[str] | None:
+        nonlocal reply, anchor, issuing_run
+        if reply is not None:
+            request = extract_unanswered_human_input_request([message])
+            if request and request["source"] == reply["source"] and request["request_id"] == reply["request_id"]:
+                answers.append(reply["value"])
+                reply = None
+                anchor = message
+                issuing_run = run_id
+        elif _is_checkpoint_user_message(message):
+            # A replay from an older checkpoint can have unrelated runs in the transcript.
+            if issuing_run is not None and run_id != issuing_run:
+                return []
+            reply = _clarification_reply(message)
+            if reply is None:
+                return [part for part in (message_to_text(message), *reversed(answers)) if part]
+            anchor = message
+        return None
+
+    for message in reversed(messages):
+        if (query := consume(message)) is not None:
+            return query
+    if anchor is not None:
+        history = sources.clarification_history(thread_id, anchor)
+        first = await anext(history, None)
+        if first and reply is None:
+            issuing_run = first[0]
+        async for run_id, message in history:
+            if (query := consume(message, run_id)) is not None:
+                return query
+    return []
 
 
 async def _recover_run_knowledge_scope(
@@ -2347,14 +2394,14 @@ async def _recover_run_knowledge_scope(
         )
         if target_index is not None:
             source = next(
-                (message for message in reversed(messages[:target_index]) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages[:target_index]) if _is_checkpoint_user_message(message)),
                 None,
             )
         else:
             # Interrupted assistant output may never reach a checkpoint. Its
             # source is still the terminal HumanMessage of the latest state.
             source = next(
-                (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
                 None,
             )
         if source is None:
@@ -2364,7 +2411,7 @@ async def _recover_run_knowledge_scope(
             )
     else:
         source = next(
-            (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+            (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
             None,
         )
     if source is None:
@@ -2479,6 +2526,26 @@ def _admit_scheduler_metadata(value: object, *, trusted: bool) -> dict[str, Any]
     return result
 
 
+@dataclass(frozen=True)
+class RunStart:
+    """What ``start_run_reporting_reuse`` did for one request.
+
+    ``created`` is True only when this request admitted the run and attached
+    its worker. ``reused`` is True when it matched an earlier admission under
+    the same idempotency key. ``RunRecord.idempotency_reused`` cannot say
+    either for a request: any later retry sets it on the shared cached record
+    and it is never cleared.
+
+    A managed coordination worker's run is admitted by the task driver, so a
+    request on that thread is never the creator. Its ``reused`` still comes
+    from the record, as the wait route's response shape did before.
+    """
+
+    record: RunRecord
+    created: bool
+    reused: bool
+
+
 async def start_run(
     body: RunCreateRequest,
     thread_id: str,
@@ -2492,6 +2559,39 @@ async def start_run(
     input_message_idempotency_key: str | None = None,
 ) -> RunRecord:
     """Create a RunRecord and launch the background agent task.
+
+    See ``start_run_reporting_reuse``; this returns only the record.
+    """
+    started = await start_run_reporting_reuse(
+        body,
+        thread_id,
+        request,
+        idempotency_key=idempotency_key,
+        require_existing_thread=require_existing_thread,
+        evidence_origin=evidence_origin,
+        scheduled_task_runtime=scheduled_task_runtime,
+        agent_factory_override=agent_factory_override,
+        input_message_idempotency_key=input_message_idempotency_key,
+    )
+    return started.record
+
+
+async def start_run_reporting_reuse(
+    body: RunCreateRequest,
+    thread_id: str,
+    request: Request,
+    *,
+    idempotency_key: str | None = None,
+    require_existing_thread: bool = False,
+    evidence_origin: str | None = None,
+    scheduled_task_runtime: Mapping[str, Any] | None = None,
+    agent_factory_override: Callable | None = None,
+    input_message_idempotency_key: str | None = None,
+) -> RunStart:
+    """Create a RunRecord and launch the background agent task.
+
+    Routes that apply a creator-only policy such as ``on_disconnect`` read
+    ``RunStart.created`` instead of the shared record.
 
     Parameters
     ----------
@@ -2613,7 +2713,8 @@ async def start_run(
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            return await direct_worker_run(request, task_id, body, idempotency_key)
+            record = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
@@ -2913,6 +3014,32 @@ async def start_run(
             getattr(request.app.state, "project_document_repo", None),
         )
         if project_context is not None:
+            from app.gateway.project_rules import pin_project_rules
+
+            present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
+            clarification = _clarification_reply(latest_genuine_user_message(present_messages))
+
+            async def read_checkpoint_query(sources: ProjectRuleSources) -> list[str]:
+                configurable = config.get("configurable") or {}
+                source_accessor, source_config = await build_thread_checkpoint_state_accessor(
+                    request,
+                    thread_id=thread_id,
+                    checkpoint_id=configurable.get("checkpoint_id"),
+                    checkpoint_ns=configurable.get("checkpoint_ns") or "",
+                )
+                source = await source_accessor.aget(source_config)
+                values = getattr(source, "values", None)
+                messages = values.get("messages") if isinstance(values, Mapping) else None
+                return await _checkpoint_rule_query(messages, clarification, sources, thread_id) if isinstance(messages, list) else []
+
+            await pin_project_rules(
+                project_context,
+                present_messages,
+                request,
+                owner_user_id or (str(user.id) if user is not None else None),
+                checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) or clarification else None,
+                scheduled_owner=internal_owner_user if is_internal_caller and admitted_origin == "scheduled" else None,
+            )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
 
         async def run_after_metadata(record: RunRecord) -> None:
@@ -3211,6 +3338,10 @@ async def start_run(
 
                 record = await admit_run()
 
+                # Reading the shared flag here is safe only because
+                # goal_thread_lock keeps a same-worker retry on this thread out
+                # of admission until this check is done; a peer retry gets its
+                # own store-only handle. Callers use RunStart, not the flag.
                 if record.idempotency_reused:
                     stored = record.kwargs or {}
                     stored_input = stored.get("input")
@@ -3248,9 +3379,9 @@ async def start_run(
                         record = await admit_run()
                         if record.idempotency_reused:
                             # A concurrent identical retry won the replacement.
-                            return record
+                            return RunStart(record, created=False, reused=True)
                     else:
-                        return record
+                        return RunStart(record, created=False, reused=True)
                 worker = run_after_metadata(record)
                 answered_approval = None
                 try:
@@ -3326,7 +3457,7 @@ async def start_run(
         # title from the checkpoint and calls thread_store.update_display_name
         # after the run completes.
 
-        return record
+        return RunStart(record, created=True, reused=False)
     finally:
         try:
             if producer_lease_started and not producer_lease_handed_off and admission_run_id is not None:
@@ -3680,61 +3811,66 @@ def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     return result
 
 
-async def wait_for_run_completion(
-    bridge: StreamBridge,
-    record: RunRecord,
-    request: Request,
-    run_mgr: RunManager,
-) -> bool:
-    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
+    """Return once the ASGI server delivers ``http.disconnect`` for *request*.
 
-    Creator-side only, unlike ``sse_consumer``'s observer joins: every caller
-    must be the endpoint that created the run or a path reached only after an
-    explicit, permission-gated cancel. This helper intentionally keeps
-    applying the record's ``on_disconnect`` policy on disconnect — do not
-    wire it to observer surfaces.
+    ``Request.is_disconnected()`` only peeks at the receive channel. Behind
+    ``BaseHTTPMiddleware`` (``AuthMiddleware``, ``CSRFMiddleware``) that peek
+    never sees the disconnect, so a non-streaming handler has to block on
+    ``receive()``. Any request body still unread is discarded here: no caller
+    reads the body after it starts waiting, and nothing else consumes this
+    channel while it waits.
 
-    The non-streaming ``/wait`` endpoints used to ``await record.task``
-    directly with no disconnect handling.  When the client (or an
-    intermediate HTTP proxy) timed out during a long tool call such as
-    ``pip install``, the handler would swallow ``CancelledError`` and
-    serialize whatever checkpoint happened to exist — masking a half-finished
-    run as a normal completion (issue #3265).
+    *stop* ends the loop after the current message. Cancellation alone is not
+    enough: the middleware's ``receive`` runs in an anyio task group that
+    cancels its own scope when a message arrives, and a task cancellation
+    landing at that moment is absorbed as the scope's own.
+    """
+    while not stop.is_set():
+        if (await request.receive())["type"] == "http.disconnect":
+            return
 
-    This helper consumes the same bridge that ``sse_consumer`` does so the
-    wait path shares its disconnect semantics: each wake-up polls
-    ``request.is_disconnected()``; on a real disconnect it cancels the
-    background run when ``record.on_disconnect`` is ``cancel``.  The bridge's
-    heartbeat sentinels guarantee at least one wake-up per
-    ``heartbeat_interval`` even when the agent emits no events for a while.
 
-    Returns:
-        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
-        state), ``False`` when the loop exited because the client
-        disconnected.  Callers must skip checkpoint serialization on
-        ``False`` so a partial checkpoint is not returned as a normal
-        response.
+async def _stop_helper_tasks(*tasks: asyncio.Future) -> None:
+    """Cancel *tasks* and return only after each has finished.
+
+    The cancel is repeated until each task ends, because a layer under
+    ``receive()`` can absorb one cancellation and block again in the same
+    call. Caller cancellation that arrives meanwhile (anyio level
+    cancellation repeats it at every await) is held until the helpers are
+    done and then re-raised, so no watcher or bridge subscription outlives
+    the request. Outcomes are retrieved to avoid "exception never retrieved".
+    """
+    caller_cancelled: asyncio.CancelledError | None = None
+    while pending := [task for task in tasks if not task.done()]:
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.wait(pending, timeout=0.05)
+        except asyncio.CancelledError as exc:
+            caller_cancelled = exc
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
+    if caller_cancelled is not None:
+        raise caller_cancelled
+
+
+async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_mgr: RunManager) -> bool:
+    """Consume the run's bridge until it reaches a terminal state; return True.
 
     Raises:
         RuntimeError: The bridge subscription ended without a terminal event.
         Other bridge failures propagate unchanged.
     """
-    completed = False
-    disconnect_observed = False
-    if await _terminal_record_stream_missing(bridge, record):
-        return True
-
     resume_from_event_id: str | None = None
     expired_heartbeat_seen = False
-    try:
-        while True:
-            gap_seen = False
-            async for entry in bridge.subscribe(record.run_id, last_event_id=resume_from_event_id):
-                # END_SENTINEL means the run reached a terminal state; honour it
-                # even if the client just disconnected so the caller still serializes
-                # the real final checkpoint.
+    while True:
+        gap_seen = False
+        entries = bridge.subscribe(record.run_id, last_event_id=resume_from_event_id)
+        try:
+            async for entry in entries:
                 if entry is END_SENTINEL:
-                    completed = True
                     return True
                 if isinstance(entry, StreamGap):
                     # The wait API only needs terminal completion, not a complete
@@ -3743,7 +3879,6 @@ async def wait_for_run_completion(
                     if entry.latest_available_event_id is None:
                         current = await run_mgr.get(record.run_id, user_id=record.user_id) if record.store_only else record
                         if current is not None and await _terminal_record_stream_missing(bridge, current):
-                            completed = True
                             return True
                     resume_from_event_id = entry.latest_available_event_id
                     gap_seen = True
@@ -3761,23 +3896,103 @@ async def wait_for_run_completion(
                         ):
                             expired_heartbeat_seen = False
                             continue
-                        completed = True
                         return True
                     expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
                 else:
                     expired_heartbeat_seen = False
-                if await request.is_disconnected():
-                    disconnect_observed = True
-                    return False
                 # Heartbeats and regular events: keep waiting for END_SENTINEL.
-            if not gap_seen:
-                raise RuntimeError("stream bridge subscription ended before a terminal event")
+        finally:
+            # Close the subscription now rather than leaving it to the event
+            # loop's async-generator finalizer after this task is gone.
+            aclose = getattr(entries, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        if not gap_seen:
+            raise RuntimeError("stream bridge subscription ended before a terminal event")
+
+
+async def wait_for_run_completion(
+    bridge: StreamBridge,
+    record: RunRecord,
+    request: Request,
+    run_mgr: RunManager,
+    *,
+    apply_on_disconnect: bool,
+) -> bool:
+    """Block until the run publishes ``END_SENTINEL``, honouring on_disconnect.
+
+    *apply_on_disconnect* is the caller's statement that this request created
+    the run (``RunStart.created``). Only then does a disconnect apply the
+    record's ``on_disconnect`` policy. A same-key retry, a request on a
+    managed worker thread, and the cancel-then-wait paths, which have already
+    requested cancellation, pass False. The value must come from the request,
+    not from ``record.idempotency_reused``: a same-worker retry receives the
+    creator's own cached record, and its flag stays set once any retry has
+    matched.
+
+    The non-streaming ``/wait`` endpoints used to ``await record.task``
+    directly with no disconnect handling.  When the client (or an
+    intermediate HTTP proxy) timed out during a long tool call such as
+    ``pip install``, the handler would swallow ``CancelledError`` and
+    serialize whatever checkpoint happened to exist — masking a half-finished
+    run as a normal completion (issue #3265).
+
+    The bridge is consumed in one task while a second task blocks on the
+    request's ASGI ``receive`` channel. Whichever finishes first decides:
+
+    - The run reaches a terminal state first (or both at once): return
+      ``True`` and apply no disconnect policy.
+    - ``http.disconnect`` arrives first, or the request task is cancelled:
+      return ``False`` (or re-raise the cancellation). The run is cancelled
+      once when *apply_on_disconnect* is set, ``record.on_disconnect`` is
+      ``cancel``, the run is still pending or running, and this worker owns
+      it. ``continue`` leaves it running. A ``store_only`` handle is never
+      cancelled here, matching ``sse_consumer``.
+
+    Both helper tasks are stopped before this function returns.
+
+    Returns:
+        ``True`` when ``END_SENTINEL`` was observed (run reached a terminal
+        state), ``False`` when the client disconnected first.  Callers must
+        skip checkpoint serialization on ``False`` so a partial checkpoint
+        is not returned as a normal response.
+
+    Raises:
+        RuntimeError: The bridge subscription ended without a terminal event.
+        Other bridge failures propagate unchanged.
+    """
+    if await _terminal_record_stream_missing(bridge, record):
+        return True
+
+    completed = False
+    disconnect_observed = False
+    stop_watching = asyncio.Event()
+    consumer = asyncio.ensure_future(_consume_until_terminal(bridge, record, run_mgr))
+    watcher = asyncio.ensure_future(_wait_for_client_disconnect(request, stop_watching))
+    waiting: set[asyncio.Future] = {consumer, watcher}
+    try:
+        while True:
+            done, _pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            if consumer in done:
+                completed = consumer.result()
+                return completed
+            if not watcher.cancelled() and watcher.exception() is None:
+                disconnect_observed = True
+                return False
+            # A request that cannot be watched is not a disconnect; keep
+            # waiting for the run instead of failing the response.
+            logger.warning("Run %s: cannot watch the wait request for disconnects: %r", record.run_id, "cancelled" if watcher.cancelled() else watcher.exception())
+            waiting = {consumer}
     except asyncio.CancelledError:
         # Request-task cancellation is the non-streaming equivalent of
         # Starlette closing an SSE response generator.
         disconnect_observed = True
         raise
     finally:
-        if disconnect_observed and not completed and record.status in (RunStatus.pending, RunStatus.running):
-            if record.on_disconnect == DisconnectMode.cancel:
-                await await_drained(run_mgr.cancel(record.run_id))
+        stop_watching.set()
+        try:
+            await _stop_helper_tasks(consumer, watcher)
+        finally:
+            if disconnect_observed and apply_on_disconnect and not completed and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
+                if record.on_disconnect == DisconnectMode.cancel:
+                    await await_drained(run_mgr.cancel(record.run_id))
