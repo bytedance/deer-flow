@@ -422,3 +422,33 @@ async def test_snapshot_keeps_source_line_labels_and_original_hash(tmp_path, mon
         result = await gate.awrap_tool_call(request, execute)
     assert result.content == "Source lines (for exact edits, copy the text after the first ' | '):\n2 | second\n3 | third"
     assert result.additional_kwargs[READ_MARK_KEY]["hash"] == hashlib.sha256(source.encode()).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation", ["sync", "async"])
+@pytest.mark.parametrize("end_line", [1, 2, None], ids=["readable-prefix", "invalid-range-content", "full-file"])
+async def test_mixed_encoding_read_preserves_readable_range_without_mark(tmp_path, monkeypatch, invocation, end_line):
+    path = "/mnt/user-data/workspace/report.log"
+    (tmp_path / "report.log").write_bytes(b"first line\r\nlegacy: \xff\n")
+    sandbox = LocalSandbox("mixed-log", path_mappings=[PathMapping("/mnt/user-data/workspace", str(tmp_path))])
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda runtime: sandbox)
+
+    async def initialize_async(runtime):
+        return sandbox
+
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", initialize_async)
+    request = _request(path, {"end_line": end_line} if end_line else {})
+    request.runtime.tool_call_id = "read"
+    gate = ReadBeforeWriteMiddleware()
+    if invocation == "sync":
+        result = gate.wrap_tool_call(request, lambda req: tools.read_file_tool.func(runtime=req.runtime, **req.tool_call["args"]))
+    else:
+        result = await gate.awrap_tool_call(request, lambda req: tools.read_file_tool.coroutine(runtime=req.runtime, **req.tool_call["args"]))
+
+    assert READ_MARK_KEY not in result.additional_kwargs
+    if end_line == 1:
+        assert result.status == "success"
+        assert result.content.endswith("1 | first line")
+    else:
+        assert result.status == "error"
+        assert "only supports UTF-8 text" in result.content

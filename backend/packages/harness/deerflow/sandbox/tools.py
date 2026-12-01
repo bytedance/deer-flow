@@ -61,8 +61,9 @@ from deerflow.sandbox.read_file_contract import (
     READ_FILE_NUMBERED_MAX_LINES,
     READ_FILE_START_LINE_EXCEEDS,
     READ_FILE_TRUNCATION_PREFIX,
+    count_file_lines,
     is_read_error_text,
-    split_file_lines,
+    slice_file_lines,
 )
 from deerflow.sandbox.read_snapshot import read_snapshot_requested, record_read_snapshot
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
@@ -3358,10 +3359,10 @@ def _format_read_file_snapshot(content: str, *, start_line: int | None = None, e
     effective_start = start_line or 1
     use_line_range = start_line is not None or end_line is not None
     if use_line_range:
-        lines = split_file_lines(content)
-        content = "\n".join(lines[effective_start - 1 : end_line])
-        if not content and effective_start > 1 and effective_start > len(lines):
+        selected = slice_file_lines(content, start_line, end_line)
+        if not selected and effective_start > 1 and effective_start > count_file_lines(content):
             return READ_FILE_START_LINE_EXCEEDS, "error"
+        content = selected
     if not content:
         return READ_FILE_EMPTY, "success"
     max_chars = _read_file_output_max_chars()
@@ -3477,24 +3478,31 @@ def read_file_tool(
         if end_line is not None and effective_start > end_line:
             return _read_file_failure(runtime, READ_FILE_INVALID_RANGE)
 
-        requested_path = path
-        if read_snapshot_requested(path):
-            # The gate already needs a complete version hash. Read once and
-            # derive both that evidence and the ranged/truncated view from it.
-            sandbox = ensure_sandbox_initialized(runtime)
-            source = _read_file_from_sandbox(runtime, path, sandbox=sandbox)
-            if is_read_error_text(source):
-                return _read_file_failure(runtime, _truncate_read_file_output(source, _read_file_output_max_chars()))
-            displayed, status = _format_read_file_snapshot(source, start_line=start_line, end_line=end_line)
-            if status == "error":
-                return _read_file_failure(runtime, displayed)
-            if status == "success":
-                displayed = _label_read_file_range(runtime, requested_path, displayed, displayed, start_line=start_line, end_line=end_line, max_chars=_read_file_output_max_chars())
-            record_read_snapshot(path, source, displayed)
-            return _read_file_result(runtime, displayed, status=status)
         use_line_range = start_line is not None or end_line is not None
+        sandbox = None
+        if read_snapshot_requested(path):
+            sandbox = ensure_sandbox_initialized(runtime)
+            try:
+                source = _read_file_from_sandbox(runtime, path, sandbox=sandbox)
+            except UnicodeDecodeError:
+                if not use_line_range:
+                    raise
+                # A later undecodable line need not prevent reading the requested
+                # range. Fall through without recording a full-file snapshot.
+            else:
+                if is_read_error_text(source):
+                    return _read_file_failure(runtime, _truncate_read_file_output(source, _read_file_output_max_chars()))
+                displayed, status = _format_read_file_snapshot(source, start_line=start_line, end_line=end_line)
+                if status == "error":
+                    return _read_file_failure(runtime, displayed)
+                if status == "success":
+                    displayed = _label_read_file_range(runtime, requested_path, displayed, displayed, start_line=start_line, end_line=end_line, max_chars=_read_file_output_max_chars())
+                record_read_snapshot(path, source, displayed)
+                return _read_file_result(runtime, displayed, status=status)
         if use_line_range:
-            content = _read_file_from_sandbox(runtime, path, start_line=start_line, end_line=end_line)
+            content = _read_file_from_sandbox(runtime, path, start_line=start_line, end_line=end_line, sandbox=sandbox)
+            if sandbox is not None and is_read_error_text(content):
+                return _read_file_failure(runtime, _truncate_read_file_output(content, _read_file_output_max_chars()))
         else:
             content = read_current_file_content(runtime, path)
         if not content:

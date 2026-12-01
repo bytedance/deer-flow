@@ -497,6 +497,10 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             if snapshot.displayed_content == tool_content:
                 message.additional_kwargs[READ_MARK_KEY] = {"path": _normalize_mark_path(path), "hash": snapshot.content_hash}
             return
+        args = request.tool_call.get("args") or {}
+        if args.get("start_line") is not None or args.get("end_line") is not None:
+            # Without a captured snapshot, a range cannot prove the full version.
+            return
         try:
             content = self._content_reader(request.runtime, path)
         except SandboxAuthorizationError:
@@ -510,9 +514,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         # A custom tool without source evidence can prove a complete read by
         # returning the exact complete content. A range/truncated view cannot
         # prove whether an unseen part changed before this inspection.
-        args = request.tool_call.get("args") or {}
         complete_matches = tool_content == content or (content == "" and tool_content == READ_FILE_EMPTY)
-        if args.get("start_line") is not None or args.get("end_line") is not None or not complete_matches:
+        if not complete_matches:
             logger.debug("read-before-write mark skipped for %r: result does not match the inspected version", path)
             return
         message.additional_kwargs[READ_MARK_KEY] = {
