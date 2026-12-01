@@ -1170,6 +1170,10 @@ def test_read_file_raises_on_non_utf8(installed) -> None:
     with pytest.raises(UnicodeDecodeError):
         box.read_file(path)
 
+    reads = [entry for entry in fake.execs if entry["argv"][0] == "head" and "/mnt/user-data/workspace/gbk.csv" in entry["argv"]]
+    assert reads
+    assert all(entry["encoding"] == "buffer" for entry in reads)
+
 
 @pytest.mark.parametrize(
     ("name", "args"),

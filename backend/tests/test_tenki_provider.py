@@ -75,6 +75,8 @@ class _FakeFS:
 
     def __init__(self, owner: _FakeSandbox) -> None:
         self._owner = owner
+        self.read_bytes_calls: list[str] = []
+        self.read_text_calls: list[str] = []
 
     def _guard(self) -> None:
         if self._owner.fs_error is not None:
@@ -86,11 +88,13 @@ class _FakeFS:
 
     def read_bytes(self, path: str) -> bytes:
         self._guard()
+        self.read_bytes_calls.append(path)
         if path not in self._owner.files:
             raise _FakeMissingFileError(f"no such file or directory: {path}")
         return self._owner.files[path]
 
     def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
+        self.read_text_calls.append(path)
         return self.read_bytes(path).decode(encoding, errors="replace")
 
     def read_stream(self, path: str, *, offset: int = 0, length: int = 0, chunk_bytes: int = 0):
@@ -537,15 +541,20 @@ def test_read_missing_file_returns_error() -> None:
 
 
 def test_read_file_raises_on_non_utf8() -> None:
-    # The SDK's read_text decodes with errors="replace"; the adapter must read
-    # bytes and decode strictly so str_replace cannot write U+FFFD back.
+    # The SDK's read_text decodes with errors="replace"; the adapter must ask
+    # the native fs for bytes and decode strictly so str_replace cannot write
+    # U+FFFD back.
     fake = _FakeSandbox()
     path = "/mnt/user-data/workspace/gbk.csv"
-    fake.files["/home/tenki/workspace/gbk.csv"] = "省份,城市\n".encode("gbk")
+    resolved = "/home/tenki/workspace/gbk.csv"
+    fake.files[resolved] = "省份,城市\n".encode("gbk")
     box = TenkiSandbox("sb", fake)
 
     with pytest.raises(UnicodeDecodeError):
         box.read_file(path)
+
+    assert fake.fs.read_bytes_calls == [resolved]
+    assert fake.fs.read_text_calls == []
 
 
 def test_read_file_supports_bounded_ranges() -> None:

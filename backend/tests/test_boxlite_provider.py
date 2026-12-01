@@ -249,15 +249,22 @@ def test_read_file_supports_optional_line_ranges(monkeypatch: pytest.MonkeyPatch
     assert all(call == ("base64", "--", "/mnt/user-data/workspace/range.txt") for call in calls)
 
 
-def test_read_file_raises_on_non_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The box decodes exec stdout with errors="replace", so a plain cat handed
-    # this adapter U+FFFD instead of the file's bytes.
-    box = BoxliteBox("box-id", box=object(), run=_fake_run)
-    monkeypatch.setattr(
-        box,
-        "_exec",
-        lambda *argv: types.SimpleNamespace(exit_code=0, stdout=base64.b64encode("省份,城市\n".encode("gbk")).decode("ascii"), stderr=""),
-    )
+def test_read_file_raises_on_non_utf8_bytes() -> None:
+    # Drive the adapter through the fake SimpleBox.exec boundary: the SDK
+    # decodes exec stdout with errors="replace", so the adapter must request
+    # base64 and decode the recovered bytes strictly.
+    payload = "省份,城市\n".encode("gbk")
+
+    class _Base64Box(_FakeBox):
+        async def exec(self, *argv, env=None, timeout=None):
+            assert argv == ("base64", "--", "/mnt/user-data/workspace/gbk.csv")
+            return types.SimpleNamespace(
+                exit_code=0,
+                stdout=base64.b64encode(payload).decode("ascii"),
+                stderr="",
+            )
+
+    box = BoxliteBox("box-id", box=_Base64Box(name="box-id"), run=_fake_run)
 
     with pytest.raises(UnicodeDecodeError):
         box.read_file("/mnt/user-data/workspace/gbk.csv")
