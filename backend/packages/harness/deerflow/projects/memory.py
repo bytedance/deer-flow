@@ -138,6 +138,10 @@ class ProjectMemoryRepository:
             if removed is not None:
                 removed_text = removed["content"].casefold()
                 remaining = [fact for fact in remaining if fact["id"] in versions or fact["content"].casefold() != removed_text]
+                if not versions:
+                    state.pop(DISMISSED_RULE_PROPOSALS, None)
+                elif DISMISSED_RULE_PROPOSALS in state:
+                    state[DISMISSED_RULE_PROPOSALS] = {key: entry for key, entry in state[DISMISSED_RULE_PROPOSALS].items() if not isinstance(entry, dict) or entry.get("fact_id") != fact_id}
             if len(remaining) == len(state["facts"]) and removed is None:
                 return None
             _drop_rule_proposals(state, fact_id)
@@ -315,8 +319,8 @@ class ProjectMemoryRepository:
             proposal = state.get(RULE_PROPOSALS, {}).pop(proposal_id, None)
             if not proposal:
                 return None
-            dismissed[proposal_id] = rule_proposals.disposition(proposal)
-            state[DISMISSED_RULE_PROPOSALS] = dict(list(dismissed.items())[-MAX_FACTS:])
+            dismissed[proposal_id] = {"fact_id": proposal["fact_id"], "disposition": rule_proposals.disposition(proposal)}
+            state[DISMISSED_RULE_PROPOSALS] = dismissed
             state["revision"] += 1
             row.memory = state
             return state
@@ -346,10 +350,11 @@ class ProjectMemoryRepository:
                     continue
                 span = proposal.get("source_span", [-1, -1])
                 if key in dismissed:
-                    source = dismissed[key]
+                    entry = dismissed[key]
+                    source = rule_proposals.ignored_disposition(entry)
                     combined = [source[0], *rule_proposals.merge_span(source[1:], span)]
-                    if combined != source:
-                        dismissed[key] = combined
+                    if combined != source or not isinstance(entry, dict):
+                        dismissed[key] = {"fact_id": proposal["fact_id"], "disposition": combined}
                         changed_decisions = True
                 elif key not in pending:
                     pending[key] = proposal
@@ -364,7 +369,7 @@ class ProjectMemoryRepository:
             # decision. Manual successor creation below the lifecycle route
             # is the sole way to publish an unverified clause from that source.
             dispositions = [rule_proposals.disposition(p) for p in pending.values()]
-            dispositions.extend(dismissed.values())
+            dispositions.extend(rule_proposals.ignored_disposition(entry) for entry in dismissed.values())
             for version in versions.values():
                 dispositions.extend((version.get("retirement") or {}).get("proposal_sources", []))
             held: dict[str, list] = {}
@@ -433,7 +438,7 @@ class ProjectMemoryRepository:
                             return 0  # Keep the previous consistent snapshot.
             if changed_decisions:
                 if pending:
-                    state[RULE_PROPOSALS] = dict(list(pending.items())[-MAX_FACTS:])
+                    state[RULE_PROPOSALS] = pending
                 if dismissed:
                     state[DISMISSED_RULE_PROPOSALS] = dismissed
             elif bounded == state["facts"]:
@@ -475,7 +480,7 @@ def prepare_project_extraction(messages: list, thread_id: str | None, user_id: s
         if sources and verified and updates.get("factsToRemove"):
             eligible = {i: f["content"].strip() for i, f in enumerate(updates.get("newFacts", [])) if _eligible(f) and f["confidence"] >= min_confidence}
             proposals = rule_proposals.draft_changes(sources, version, thread_id, verified, updates["factsToRemove"], eligible)
-        fact_sources = rule_proposals.fact_sources(all_sources, thread_id, version, updates, matched_turn=any(verified.intersection(ids) for _, ids in sources.values()), limit=MAX_FACTS)
+        fact_sources = rule_proposals.fact_sources(all_sources, thread_id, version, updates, limit=MAX_FACTS)
         return repository.apply(project_id, user_id, thread_id, state["revision"], updates, min_confidence=min_confidence, proposals=proposals, fact_sources=fact_sources)
 
     return {

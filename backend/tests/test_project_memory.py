@@ -248,10 +248,14 @@ def test_owner_reviews_the_visible_proposal_source_before_confirming(repo, memor
         version = tracked["rule_versions"][old]["source_version"]
         monkeypatch.setattr(ProjectRuleSources, "version", AsyncMock(return_value=version))
         proposal = {"fact_id": old, "source_thread_id": "t1", "source_thread_version": version, "source_message_id": "decision", "source_quote": quote, "successor_text": "west depot", "effective_on": "2024-03-01"}
-        repo.apply("p1", "u1", "t1", tracked["revision"], {}, proposals={"draft": proposal})
-        (card,) = client.get(path, headers=headers).json()["pending_rule_changes"]
+        repo.apply("p1", "u1", "t1", tracked["revision"], {}, proposals={"draft": proposal, "other-draft": {**proposal, "source_message_id": "another"}})
+        first = client.get(path, headers=headers, params={"rules_limit": 1}).json()
+        (card,) = first["pending_rule_changes"]
         assert (card["old_content"], card["source_quote"], card["source_message_seq"]) == ("Reports exclude tax", quote, 2)
-        assert not client.get(path, headers=headers, params={"rules_offset": 1}).json()["pending_rule_changes"]
+        assert first["next_rules_offset"] is None and first["next_proposals_offset"] == 1
+        second = client.get(path, headers=headers, params={"rules_limit": 1, "rules_offset": first["next_proposals_offset"]}).json()
+        assert [(item["id"], item["source_message_seq"]) for item in second["pending_rule_changes"]] == [("other-draft", 1)]
+        assert second["next_proposals_offset"] is None and second["retained_rules"] == []
         with monkeypatch.context() as outage:
             outage.setattr(store, "get_message_seqs", AsyncMock(side_effect=OSError("transcript unavailable")))
             page = client.get(path, headers=headers).json()
@@ -677,7 +681,7 @@ def test_debounced_rule_source_and_ignored_replay_stay_bound_to_one_message(repo
     old = repo.get("p1", "u1")["facts"][0]["id"]
     version = repo.track_rule("p1", "u1", old)["rule_versions"][old]["source_version"]
     decision = HumanMessage(content="Replace the badge rule. Return badges to reception.", id="decision")
-    next_turn = HumanMessage(content="What day is it?", id="unrelated")
+    next_turn = HumanMessage(content="We service the printers every seven days.", id="unrelated")
 
     def captured(messages, current_ids, matched):
         memory = {**repo.get("p1", "u1"), MATCHED_RULE_IDS: matched}
@@ -709,6 +713,9 @@ def test_debounced_rule_source_and_ignored_replay_stay_bound_to_one_message(repo
     assert queue.pending_count == 1
     batch = extract(queue._items[0].messages)
     assert old in batch["context"]
+    printer = "Printers receive weekly maintenance."
+    batch["apply"]({"newFacts": [fact(printer)], "factsToRemove": []}, 0.7)
+    assert printer in {f["content"] for f in repo.get("p1", "u1")["facts"]}
     batch["apply"](change("Badge drop-off is reception."), 0.7)
     state = repo.get("p1", "u1")
     ((candidate, _),) = state[RULE_PROPOSALS].items()
@@ -785,6 +792,69 @@ def test_missing_index_and_later_reextractions_respect_the_decision_source(repo,
     independent = HumanMessage(id=source.id, content=model_text)
     later = extract([independent], [model_text], False, thread_id="t2")
     assert model_text in {f["content"] for f in later["facts"]}
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("dismiss", [False, True], ids=["oldest-pending", "oldest-ignored"])
+def test_rule_decisions_outlive_the_ordinary_working_set(repo, dismiss):
+    from datetime import date
+    from hashlib import sha256
+
+    from deerflow.projects.memory import MAX_FACTS, prepare_project_extraction, with_project_memory
+    from deerflow.projects.rules import DISMISSED_RULE_PROPOSALS, MATCHED_RULE_IDS, RULE_PROPOSALS
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    apply(repo, [fact("Use the main badge desk."), fact("Use the main invoice desk.")])
+    old, other = (f["id"] for f in repo.get("p1", "u1")["facts"])
+    repo.track_rule("p1", "u1", other)
+    version = repo.track_rule("p1", "u1", old)["rule_versions"][old]["source_version"]
+
+    def submit(i, *, paired=True, target=old):
+        desk = "badge" if target == old else "invoice"
+        text = f"Use {desk} desk number {i}."
+        quote = f"From 2024-02-01, replace the old {desk} rule. {text}"
+        message = HumanMessage(id=f"decision-{i}", content=quote)
+        state = repo.get("p1", "u1")
+        snapshot = {"project_id": "p1", "source_thread_version": version, "source_message_ids": [message.id], "memory": {**state, MATCHED_RULE_IDS: [target]}}
+        batch = prepare_project_extraction(with_project_memory([message], {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
+        removals = [{"id": target, "scope": "project", "reason": "Changed badge desk", "sourceQuote": quote, "replacementFactIndex": 0}] if paired else []
+        batch["apply"]({"newFacts": [fact(text)], "factsToRemove": removals}, 0.7)
+        return repo.get("p1", "u1")
+
+    for i in range(MAX_FACTS + 1):
+        state = submit(i)
+        key, candidate = next((key, p) for key, p in state[RULE_PROPOSALS].items() if p["source_message_id"] == f"decision-{i}")
+        if i == 0:
+            first, original = key, candidate
+        if dismiss:
+            repo.dismiss_rule_proposal("p1", "u1", key)
+
+    if dismiss:
+        snapshot = submit(0, paired=False)
+        assert original["successor_text"] not in {f["content"] for f in snapshot["facts"]}
+        # The previous PR revision stored bare dispositions. Unpaired replay
+        # must remain held before a paired replay identifies its owning rule.
+        with repo._sf.begin() as session:
+            row = session.get(ProjectRow, "p1")
+            records = dict(row.memory[DISMISSED_RULE_PROPOSALS])
+            records[first] = records[first]["disposition"]
+            row.memory = {**row.memory, DISMISSED_RULE_PROPOSALS: records}
+        snapshot = submit(0, paired=False)
+        assert original["successor_text"] not in {f["content"] for f in snapshot["facts"]}
+        assert repo.dismiss_rule_proposal("p1", "u1", first) == snapshot
+        assert not submit(0)[RULE_PROPOSALS]
+        independent = submit(MAX_FACTS + 1, target=other)
+        (independent_id,) = independent[RULE_PROPOSALS]
+        repo.dismiss_rule_proposal("p1", "u1", independent_id)
+        deleted = repo.delete("p1", "u1", old)
+        assert set(deleted[DISMISSED_RULE_PROPOSALS]) == {independent_id}
+    else:
+        assert len(state[RULE_PROPOSALS]) == MAX_FACTS + 1
+        assert state[RULE_PROPOSALS][first] == original
+        quote = original["source_quote"]
+        evidence = {**_confirmed_rule_evidence(repo), "length": len(quote), "digest": sha256(quote.encode()).hexdigest()}
+        accepted = repo.retire_rule("p1", "u1", old, effective_on=date(2024, 2, 1), evidence=evidence, successor_text=original["successor_text"], proposal_id=first)
+        assert not accepted[RULE_PROPOSALS] and accepted["rule_versions"][old]["retirement"]["proposal_id"] == first
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)

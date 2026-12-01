@@ -48,6 +48,7 @@ export type ProjectMemory = {
   }[];
   retained_rules?: ProjectRule[];
   next_rules_offset?: number | null;
+  next_proposals_offset?: number | null;
   pending_rule_changes?: PendingProjectRuleChange[];
   can_manage_rules?: boolean;
 };
@@ -72,6 +73,10 @@ async function memoryRequest<T>(
 const memoryKey = (projectId: string) =>
   [...PROJECTS_QUERY_KEY, "memory", projectId] as const;
 
+function uniqueById<T extends { id: string }>(rows: T[]) {
+  return Array.from(new Map(rows.map((row) => [row.id, row])).values());
+}
+
 export function useProjectMemory(projectId: string) {
   const query = useInfiniteQuery({
     queryKey: memoryKey(projectId),
@@ -82,7 +87,8 @@ export function useProjectMemory(projectId: string) {
         pageParam === 0 ? "" : `?rules_offset=${pageParam}`,
         { signal },
       ),
-    getNextPageParam: (page) => page.next_rules_offset ?? undefined,
+    getNextPageParam: (page) =>
+      page.next_rules_offset ?? page.next_proposals_offset ?? undefined,
     enabled: !isStaticWebsiteOnly(),
     refetchInterval: 10_000,
     refetchIntervalInBackground: false,
@@ -92,12 +98,11 @@ export function useProjectMemory(projectId: string) {
   const data = first
     ? {
         ...first,
-        retained_rules: Array.from(
-          new Map(
-            pages
-              .flatMap((page) => page.retained_rules ?? [])
-              .map((rule) => [rule.id, rule]),
-          ).values(),
+        retained_rules: uniqueById(
+          pages.flatMap((page) => page.retained_rules ?? []),
+        ),
+        pending_rule_changes: uniqueById(
+          pages.flatMap((page) => page.pending_rule_changes ?? []),
         ),
       }
     : undefined;
@@ -183,19 +188,45 @@ export function useProjectMemoryAction(projectId: string) {
       );
       return { memory };
     },
-    onSuccess: async (result) => {
+    onSuccess: async (result, action) => {
       const queryKey = memoryKey(projectId);
       await client.cancelQueries({ queryKey, exact: true });
-      if (result.memory) {
-        const { enabled, facts, max_facts } = result.memory;
+      const removeProposal =
+        action.kind === "ignore"
+          ? (proposal: PendingProjectRuleChange) =>
+              proposal.id === action.proposalId
+          : action.kind === "confirm" || action.kind === "delete"
+            ? (proposal: PendingProjectRuleChange) =>
+                proposal.fact_id ===
+                (action.kind === "confirm"
+                  ? action.proposal.fact_id
+                  : action.factId)
+            : undefined;
+      if (result.memory || removeProposal) {
         client.setQueryData<{ pages: ProjectMemory[]; pageParams: number[] }>(
           queryKey,
           (data) =>
             data && {
               ...data,
-              pages: data.pages.map((page, index) =>
-                index === 0 ? { ...page, enabled, facts, max_facts } : page,
-              ),
+              pages: data.pages.map((page, index) => ({
+                ...page,
+                ...(index === 0 &&
+                  result.memory && {
+                    enabled: result.memory.enabled,
+                    facts: result.memory.facts,
+                    max_facts: result.memory.max_facts,
+                  }),
+                ...(action.kind === "delete" && {
+                  retained_rules: page.retained_rules?.filter(
+                    (rule) => rule.id !== action.factId,
+                  ),
+                }),
+                ...(removeProposal && {
+                  pending_rule_changes: page.pending_rule_changes?.filter(
+                    (proposal) => !removeProposal(proposal),
+                  ),
+                }),
+              })),
             },
         );
       }

@@ -63,7 +63,7 @@ test("project memory pauses interval polling in background and resumes in foregr
   }
 });
 
-test("retained rules paginate while review shows the first page's current proposals", async () => {
+test("retained rules and pending changes paginate together without duplicate cards", async () => {
   const first = {
     enabled: true,
     facts: [],
@@ -77,7 +77,10 @@ test("retained rules paginate while review shows the first page's current propos
       ...first,
       retained_rules: [{ id: "withdrawn-rule" }],
       next_rules_offset: null,
-      pending_rule_changes: [],
+      pending_rule_changes: [
+        { id: "first-proposal" },
+        { id: "later-proposal" },
+      ],
     }),
   );
   const client = new QueryClient();
@@ -101,6 +104,64 @@ test("retained rules paginate while review shows the first page's current propos
       ]);
       expect(result.current.data?.pending_rule_changes).toEqual([
         { id: "first-proposal" },
+        { id: "later-proposal" },
+      ]);
+    });
+  } finally {
+    cleanup();
+    client.clear();
+  }
+});
+
+test("loads a pending-only page and removes an ignored card even if its refetch fails", async () => {
+  const memory = { enabled: true, facts: [], max_facts: 30 };
+  mocks.fetch
+    .mockResolvedValueOnce(
+      Response.json({ ...memory, next_proposals_offset: 30 }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        ...memory,
+        pending_rule_changes: [{ id: "pending-31" }, { id: "pending-32" }],
+      }),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const { result } = renderHook(
+    () => ({
+      memory: useProjectMemory("p1"),
+      action: useProjectMemoryAction("p1"),
+    }),
+    {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
+  );
+  try {
+    await waitFor(() => expect(result.current.memory.hasNextPage).toBe(true));
+    await act(async () => {
+      await result.current.memory.fetchNextPage();
+    });
+    expect(mocks.fetch.mock.calls[1]?.[0]).toBe(
+      "/api/projects/p1/memory?rules_offset=30",
+    );
+    await waitFor(() =>
+      expect(result.current.memory.data?.pending_rule_changes).toHaveLength(2),
+    );
+    await act(async () => {
+      await result.current.action.mutateAsync({
+        kind: "ignore",
+        proposalId: "pending-31",
+      });
+    });
+    await waitFor(() => {
+      expect(result.current.memory.isRefetchError).toBe(true);
+      expect(result.current.memory.data?.pending_rule_changes).toEqual([
+        { id: "pending-32" },
       ]);
     });
   } finally {

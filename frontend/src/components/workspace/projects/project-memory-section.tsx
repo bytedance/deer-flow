@@ -82,7 +82,8 @@ export function ProjectMemorySection({
         <p className="text-muted-foreground text-sm">{t.common.loading}</p>
       ) : memory.facts.length === 0 ? (
         retainedRules.length === 0 &&
-        pending.length === 0 && (
+        pending.length === 0 &&
+        !query.hasNextPage && (
           <div className="text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm">
             {t.projects.memoryEmpty}
           </div>
@@ -213,22 +214,24 @@ export function ProjectMemorySection({
               />
             ))}
           </ul>
+        </section>
+      )}
+      {query.hasNextPage && (
+        <div className="space-y-2">
           {query.isFetchNextPageError && (
             <p role="alert" className="text-muted-foreground text-sm">
               {t.projects.memoryLoadFailed}
             </p>
           )}
-          {query.hasNextPage && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={query.isFetching || action.isPending}
-              onClick={() => void query.fetchNextPage()}
-            >
-              {query.isFetchNextPageError ? t.trash.retry : rules.more}
-            </Button>
-          )}
-        </section>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={query.isFetching || action.isPending}
+            onClick={() => void query.fetchNextPage()}
+          >
+            {query.isFetchNextPageError ? t.trash.retry : rules.more}
+          </Button>
+        </div>
       )}
       {hasUnsavedInstructions && (
         <p className="text-muted-foreground text-xs">

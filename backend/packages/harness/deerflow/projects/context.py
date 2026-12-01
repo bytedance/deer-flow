@@ -94,9 +94,10 @@ async def resolve_project_context(thread_store: Any, project_repo: Any, thread_i
         from deerflow.projects.memory import memory_state
         from deerflow.projects.rules import DISMISSED_RULE_PROPOSALS, RULE_PROPOSALS, RULE_VERSIONS, thread_version
 
-        memory = memory_state(row.get("memory"))
-        memory.pop(RULE_PROPOSALS, None)
-        memory.pop(DISMISSED_RULE_PROPOSALS, None)
+        stored_memory = row.get("memory")
+        if isinstance(stored_memory, dict):
+            stored_memory = {key: value for key, value in stored_memory.items() if key not in {RULE_PROPOSALS, DISMISSED_RULE_PROPOSALS}}
+        memory = memory_state(stored_memory)
         for fact in memory.get("facts", []):
             if isinstance(fact, dict):
                 fact.pop("_source", None)

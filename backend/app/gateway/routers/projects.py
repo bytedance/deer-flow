@@ -96,6 +96,7 @@ class ProjectMemoryReadResponse(ProjectMemoryResponse):
     retained_rules: list[RetainedProjectRule] = Field(default_factory=list)
     next_rules_offset: int | None = None
     pending_rule_changes: list[PendingProjectRuleChange] = Field(default_factory=list)
+    next_proposals_offset: int | None = None
     can_manage_rules: bool = False
 
 
@@ -155,8 +156,11 @@ async def get_project_memory(
         result.next_rules_offset = end
     sources = ProjectRuleSources(request, project_id, user_id)
     proposals = memory.get(RULE_PROPOSALS, {})
-    if rules_offset == 0 and proposals:
-        for key, seq in (await sources.proposal_sequences(proposals)).items():
+    if end < len(proposals):
+        result.next_proposals_offset = end
+    if rules_offset < len(proposals):
+        page = {key: proposals[key] for key in sorted(proposals)[rules_offset:end]}
+        for key, seq in (await sources.proposal_sequences(page)).items():
             proposal = proposals[key]
             old = versions.get(proposal["fact_id"])
             try:

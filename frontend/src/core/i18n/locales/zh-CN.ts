@@ -962,7 +962,7 @@ export const zhCN: Translations = {
       replace: "替换规则",
       withdraw: "仅撤回",
       ignore: "忽略建议",
-      more: "加载更多规则",
+      more: "加载更多规则和变更",
       unavailable: "源文本已不可用。",
       active: "生效中",
       superseded: "已替换",

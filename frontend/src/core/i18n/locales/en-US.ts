@@ -1029,7 +1029,7 @@ export const enUS: Translations = {
       replace: "Replace rule",
       withdraw: "Withdraw only",
       ignore: "Ignore suggestion",
-      more: "Load more rules",
+      more: "Load more rules and changes",
       unavailable: "Source text is no longer available.",
       active: "Active",
       superseded: "Replaced",

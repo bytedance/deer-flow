@@ -114,8 +114,8 @@ def _span(body: str, literal: str) -> list[int]:
     return [first, body.rfind(literal) + len(literal)] if first >= 0 else [-1, -1]
 
 
-def fact_sources(sources: dict, thread_id: str, version: str | None, updates: dict, *, matched_turn: bool, limit: int) -> dict[int, dict | None]:
-    """Associate facts with one observed message; a mixed, nonliteral draft stays unassigned."""
+def fact_sources(sources: dict, thread_id: str, version: str | None, updates: dict, *, limit: int) -> dict[int, dict | None]:
+    """Associate each fact with its observed message or its bounded set of possible sources."""
     if not sources or not version:
         return {}
     result = {}
@@ -127,7 +127,7 @@ def fact_sources(sources: dict, thread_id: str, version: str | None, updates: di
         if not matches and len(sources) != 1:
             # Admit an ambiguous ordinary fact only with its complete bounded
             # provenance, so a later decision can still reconcile it.
-            result[index] = None if matched_turn or len(sources) > limit else {"possible": [source_key(thread_id, version, mid) for mid in sources]}
+            result[index] = None if len(sources) > limit else {"possible": [source_key(thread_id, version, mid) for mid in sources]}
             continue
         mid = matches[-1] if matches else next(iter(sources))
         result[index] = {"observed": [[source_key(thread_id, version, mid), *_span(sources[mid], literal)]]}
@@ -136,6 +136,11 @@ def fact_sources(sources: dict, thread_id: str, version: str | None, updates: di
 
 def disposition(proposal: dict) -> list:
     return [source_key(proposal["source_thread_id"], proposal["source_thread_version"], proposal["source_message_id"]), *proposal.get("source_span", [-1, -1])]
+
+
+def ignored_disposition(entry: dict | list) -> list:
+    """Earlier records stored only the source and span, without their tracked rule ID."""
+    return entry["disposition"] if isinstance(entry, dict) else entry
 
 
 def merge_span(left: list[int], right: list[int]) -> list[int]:

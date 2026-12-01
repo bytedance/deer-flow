@@ -112,10 +112,15 @@ is null when its sources cannot be verified. Active rules come first. The
 default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
 `next_rules_offset` as `rules_offset` to fetch another page.
 
-The first page also returns source-verified `pending_rule_changes`. To
-confirm one, include its `proposal_id` when submitting the retirement and
-use the quoted message and sequence displayed on the card. To ignore it,
-use `DELETE /api/projects/{project_id}/memory/rule-proposals/{proposal_id}`.
+Each page also returns source-verified `pending_rule_changes`. The same
+`rules_limit` and `rules_offset` apply to this list. When
+`next_proposals_offset` is set, pass it as `rules_offset` to read the next page
+of suggestions, even if the tracked-rule history is already exhausted.
+An unresolved suggestion stays available while its rule is active. To confirm
+one, include its `proposal_id` and the quoted message and sequence displayed
+on the card. To ignore it, use
+`DELETE /api/projects/{project_id}/memory/rule-proposals/{proposal_id}`.
+Later suggestions do not undo that choice when the same source is reprocessed.
 
 The ordinary `facts` list and its promotion action exclude retained versions
 and case-insensitive copies of their text. Deleting a retained ID also removes

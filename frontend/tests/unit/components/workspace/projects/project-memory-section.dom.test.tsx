@@ -16,6 +16,7 @@ const mocks = rs.hoisted(() => ({
   error: false,
   canManageRules: false,
   rulesOnly: false,
+  hasNextPage: false,
   sourceUnavailable: false,
   fetchNextPage: rs.fn(),
 }));
@@ -60,7 +61,7 @@ rs.mock("@/core/projects/memory", () => ({
     },
     isError: mocks.error,
     refetch: rs.fn(),
-    hasNextPage: mocks.rulesOnly,
+    hasNextPage: mocks.rulesOnly || mocks.hasNextPage,
     fetchNextPage: mocks.fetchNextPage,
   }),
   useProjectMemoryAction: () => ({
@@ -99,6 +100,7 @@ beforeEach(() => {
   mocks.error = false;
   mocks.canManageRules = false;
   mocks.rulesOnly = false;
+  mocks.hasNextPage = false;
   mocks.sourceUnavailable = false;
   mocks.fetchNextPage.mockClear();
 });
@@ -174,11 +176,26 @@ describe("Project memory controls", () => {
     const retained = screen.getByRole("region", { name: "Tracked rules" });
     expect(retained.textContent).toContain("Use API v1");
     expect(retained.textContent).toContain("2026-10-01");
-    fireEvent.click(screen.getByRole("button", { name: "Load more rules" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load more rules and changes" }),
+    );
     expect(mocks.fetchNextPage).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Withdraw only" })).toBeNull();
     expect(
       screen.queryByRole("button", { name: /Delete tracked rule/ }),
+    ).toBeNull();
+  });
+
+  it("exposes pagination when all current cards are unavailable", () => {
+    mocks.hasNextPage = true;
+    show();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load more rules and changes" }),
+    );
+    expect(mocks.fetchNextPage).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("region", { name: "Tracked rules" })).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "Changes to review" }),
     ).toBeNull();
   });
 
