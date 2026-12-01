@@ -154,6 +154,24 @@ def test_retention_is_explicit_and_duplicate_capture_is_idempotent(scoped):
     assert archive.lookup(old, scoped, query="Citrine") == {"results": [], "status": "partially_expired"}
 
 
+def test_empty_capture_does_not_evict_existing_history(scoped):
+    config = TaskContinuityConfig(enabled=True, max_batches=1)
+    history = archive.capture({}, scoped, conversation(), config)
+    state = {"task_history": history}
+    empty_messages = [
+        HumanMessage(
+            content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+            id="image-only",
+        ),
+        AIMessage(content="", id="empty-reply"),
+    ]
+
+    updated = archive.capture(state, scoped, empty_messages, config)
+
+    assert updated == history
+    assert archive.lookup({"task_history": updated}, scoped, query="Citrine")["results"]
+
+
 def test_recaptured_batch_remains_readable_after_the_next_capture(scoped):
     config = TaskContinuityConfig(enabled=True, max_batches=2)
     state = {}
