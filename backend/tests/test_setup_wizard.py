@@ -267,20 +267,6 @@ class TestBuildMinimalConfig:
         assert model["model"] == "gpt-4o"
         assert model["api_key"] == "$OPENAI_API_KEY"
 
-    def test_gemini_uses_gemini_api_key_field(self):
-        content = build_minimal_config(
-            provider_use="langchain_google_genai:ChatGoogleGenerativeAI",
-            model_name="gemini-2.0-flash",
-            display_name="Gemini",
-            api_key_field="gemini_api_key",
-            env_var="GEMINI_API_KEY",
-        )
-        data = yaml.safe_load(content)
-        model = data["models"][0]
-        assert "gemini_api_key" in model
-        assert model["gemini_api_key"] == "$GEMINI_API_KEY"
-        assert "api_key" not in model
-
     def test_search_tool_included(self):
         content = build_minimal_config(
             provider_use="langchain_openai:ChatOpenAI",

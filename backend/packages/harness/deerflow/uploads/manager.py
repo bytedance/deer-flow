@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.file_lock import exclusive_file_lock
 from deerflow.utils.host_paths import windows_incompatible_segment
 from deerflow.utils.thread_id import validate_thread_id
 
@@ -92,6 +93,18 @@ def ensure_uploads_dir(thread_id: str, *, user_id: str | None = None) -> Path:
     base = get_uploads_dir(thread_id, user_id=user_id)
     base.mkdir(parents=True, exist_ok=True)
     return base
+
+
+@contextmanager
+def upload_copy_lock(uploads_dir: Path) -> Iterator[None]:
+    """Order remote upload copies with upload deletion for one thread.
+
+    Every writer of a remote upload copy (Gateway publication, channel
+    transfers) and the upload DELETE hold it, so a deletion never removes a
+    same-name replacement. The sidecar stays out of upload listings.
+    """
+    with exclusive_file_lock(uploads_dir.with_name(".upload-copy.lock")):
+        yield
 
 
 def normalize_filename(filename: str) -> str:

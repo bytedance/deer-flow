@@ -1,9 +1,11 @@
 import type { BaseStream } from "@langchain/langgraph-sdk/react";
 
 import { fetch } from "@/core/api/fetcher";
+import { getFileExtension } from "@/core/utils/files";
 
 import type { AgentThreadState } from "../threads";
 
+import { previewDataUrl } from "./binary-preview";
 import { buildWriteFileDraftContent, parseWriteFileArtifact } from "./preview";
 import { urlOfArtifact } from "./utils";
 
@@ -94,9 +96,15 @@ export async function loadArtifactContent({
     response.status === 206 &&
     (contentRange?.end === undefined ||
       contentRange.total > contentRange.end + 1);
-  // Streaming decode intentionally holds an incomplete trailing UTF-8 code
-  // point instead of fabricating U+FFFD at the range boundary.
-  const content = new TextDecoder().decode(bytes, { stream: truncated });
+  // A bounded text excerpt may end partway through an encoded character.
+  const isSvg = getFileExtension(filepath) === "svg";
+  const bom =
+    isSvg && bytes.byteLength >= 2 ? new DataView(bytes).getUint16(0) : 0;
+  const encoding =
+    bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+  const content = new TextDecoder(encoding).decode(bytes, {
+    stream: truncated,
+  });
   const etag = response.headers.get("etag");
   const sha256 =
     etag?.match(/^(?:W\/)?"([0-9a-fA-F]{64})"$/)?.[1]?.toLowerCase() ??
@@ -107,6 +115,9 @@ export async function loadArtifactContent({
   return {
     content,
     url,
+    // The image decoder needs the original XML declaration and encoded bytes.
+    ...(isSvg &&
+      !truncated && { svgImageUrl: previewDataUrl(bytes, "image/svg+xml") }),
     sha256,
     truncated,
     previewBytes: bytes.byteLength,
