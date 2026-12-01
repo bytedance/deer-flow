@@ -202,7 +202,12 @@ class _FakeClient:
             # The fake enforces its own subprocess timeout on the host.
             if argv[:2] == ["timeout", "-k"]:
                 argv = argv[4:]
-            completed = subprocess.run(argv, env={**os.environ, **env}, capture_output=True, timeout=60)
+            host_env = {**os.environ, **env}
+            if argv[:2] == ["bash", "-lc"]:
+                # Guest login profiles have no counterpart in the host fixture.
+                argv = ["bash", "-c", *argv[2:]]
+                host_env.pop("BASH_ENV", None)
+            completed = subprocess.run(argv, env=host_env, capture_output=True, timeout=60)
             if encoding == "buffer":
                 return _Result(completed.returncode, completed.stdout, completed.stderr)
             return _Result(completed.returncode, completed.stdout.decode("utf-8", "replace"), completed.stderr.decode("utf-8", "replace"))
@@ -844,7 +849,11 @@ def test_timed_out_command_keeps_partial_output_and_exit_124(installed) -> None:
 
 
 @posix_only
-def test_exit_code_and_streams_are_reported(installed) -> None:
+def test_exit_code_and_streams_are_reported(installed, tmp_path, monkeypatch) -> None:
+    profile = tmp_path / ".bash_profile"
+    profile.write_text("echo unexpected-startup-output >&2\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BASH_ENV", str(profile))
     _, fake = installed
     fake.local_shell = True
     box = _box(fake)
