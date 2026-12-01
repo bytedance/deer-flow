@@ -557,6 +557,39 @@ def test_read_file_raises_on_non_utf8() -> None:
     assert fake.fs.read_text_calls == []
 
 
+def test_read_file_non_utf8_through_real_sdk() -> None:
+    # Optional-SDK contract: keep the real Tenki client and sandbox, and fake
+    # only the RPC transport. This runs when the tenki extra is installed and
+    # skips in the default offline CI.
+    pytest.importorskip("tenki_sandbox")
+    from tenki_sandbox._pb import pb
+    from tenki_sandbox.client import Client
+    from tenki_sandbox.models import SandboxInfo
+    from tenki_sandbox.sandbox import Sandbox
+
+    class FakeRPC:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def create_session_credential(self, request):
+            return pb.CreateSessionCredentialResponse()
+
+        def read_file(self, request):
+            self.reads.append(request.path)
+            return pb.ReadFileResponse(content="省份,城市\n".encode("gbk"))
+
+        def close(self) -> None:
+            pass
+
+    rpc = FakeRPC()
+    box = TenkiSandbox("sb", Sandbox(Client(rpc=rpc), SandboxInfo(id="sb")))
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+    assert rpc.reads == ["/home/tenki/workspace/gbk.csv"]
+
+
 def test_read_file_supports_bounded_ranges() -> None:
     """The tools layer passes ``start_line``/``end_line`` on every ranged read."""
     box = TenkiSandbox("sb", _FakeSandbox())

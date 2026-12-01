@@ -1175,6 +1175,46 @@ def test_read_file_raises_on_non_utf8(installed) -> None:
     assert all(entry["encoding"] == "buffer" for entry in reads)
 
 
+def test_read_file_non_utf8_through_real_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Optional-SDK contract: keep the real Boxd client and Machines resource;
+    # replace only the router/transport seam. This runs when the boxd extra is
+    # installed and skips in the default offline CI.
+    pytest.importorskip("boxd")
+    import boxd._client as boxd_client
+    from boxd import Boxd
+    from boxd._generated import api_pb2
+
+    payload = "省份,城市\n".encode("gbk")
+
+    class FakeRouter:
+        def __init__(self, *args, **kwargs) -> None:
+            self.execs: list[tuple[str, str, str | None]] = []
+
+        def bidi(self, method, requests, *, timeout=None, region=None, machine=None):
+            requests = list(requests)
+            self.execs.append((method, requests[0].command, machine))
+            return iter([api_pb2.ExecChunk(data=payload, exit_code=0)])
+
+        def call(self, *args, **kwargs):
+            raise AssertionError("unexpected unary call")
+
+        def unary(self, *args, **kwargs):
+            raise AssertionError("unexpected unary call")
+
+    monkeypatch.setattr(boxd_client, "SyncRouter", FakeRouter)
+    client = Boxd(api_key="test")
+    client.machines._os_seen[(None, "machine-id")] = "linux"
+    box = BoxdSandbox("sandbox-id", client, "machine-id")
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file("/mnt/user-data/workspace/gbk.csv")
+
+    method, command, machine = client._transport.execs[0]
+    assert method == "Exec"
+    assert machine == "machine-id"
+    assert "head -c" in command
+
+
 @pytest.mark.parametrize(
     ("name", "args"),
     [
