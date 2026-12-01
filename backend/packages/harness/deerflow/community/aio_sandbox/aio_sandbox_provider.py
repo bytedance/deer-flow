@@ -42,7 +42,7 @@ from deerflow.community.warm_pool_lifecycle import (
     IDLE_CHECK_INTERVAL as _SHARED_IDLE_CHECK_INTERVAL,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths, join_host_path
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, get_paths, join_host_path, sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import INTEGRATION_ID as LARK_CLI_INTEGRATION_ID
 from deerflow.integrations.lark_cli import (
@@ -56,7 +56,7 @@ from deerflow.integrations.lark_cli import (
 )
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
-from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRuntimeError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager, run_sync_lifecycle_operation
 from deerflow.sandbox.sandbox import Sandbox
@@ -957,7 +957,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     @staticmethod
     def _thread_skill_projection_active(thread_id: str, user_id: str) -> bool:
-        return get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists()
+        active = get_paths().thread_skills_view_dir(thread_id, user_id=user_id).exists()
+        if isinstance(thread_id, SkillSandboxScope) and not active:
+            raise SandboxRuntimeError("The isolated sandbox skill projection is missing")
+        return active
 
     @staticmethod
     def _policy_scoped_sandbox_id(
@@ -1212,6 +1215,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 )
             )
         except Exception as e:
+            if isinstance(thread_id, SkillSandboxScope):
+                raise
             logger.warning("Could not setup skills mounts: %s", e)
 
         return mounts
@@ -2406,7 +2411,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         paths = get_paths()
         effective_user_id = self._effective_acquire_user_id(user_id)
         paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)
-        lock_path = paths.thread_dir(thread_id, user_id=effective_user_id) / f"{sandbox_id}.lock"
+        lock_path = paths.thread_dir(sandbox_data_thread_id(thread_id), user_id=effective_user_id) / f"{sandbox_id}.lock"
 
         with open(lock_path, "a", encoding="utf-8") as lock_file:
             locked = False
@@ -2444,7 +2449,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # Worker thread: thread_dir() resolves through Paths.base_dir, which is
             # a syscall — the same reason ensure_thread_dirs directly above it, and
             # every later step of this coroutine, is offloaded.
-            return paths.thread_dir(thread_id, user_id=effective_user_id) / f"{sandbox_id}.lock"
+            return paths.thread_dir(sandbox_data_thread_id(thread_id), user_id=effective_user_id) / f"{sandbox_id}.lock"
 
         lock_path = await asyncio.to_thread(_lock_path)
 

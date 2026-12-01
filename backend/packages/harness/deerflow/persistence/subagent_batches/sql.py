@@ -6,16 +6,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
 
+from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
-from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BatchItemInput, batch_continuation_key
+from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 from deerflow.utils.time import coerce_iso
 
@@ -172,6 +174,31 @@ class SubagentBatchRepository:
                 data[key] = coerce_iso(data[key])
         return data
 
+    async def find_submission(self, *, user_id: str, thread_id: str, submission_key: str, digest: str) -> dict[str, Any] | None:
+        """Return the receipt for an exact replay before applying new-batch limits."""
+        async with self._sf() as session:
+            existing = await session.scalar(select(SubagentBatchRow).filter_by(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
+            if existing is None:
+                return None
+            return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
+
+    async def _submission_receipt(self, session: AsyncSession, existing: SubagentBatchRow, *, thread_id: str, digest: str | None) -> dict[str, Any]:
+        if existing.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX) and (existing.thread_id != thread_id or digest is None or existing.execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY) != digest):
+            raise ValueError("Batch submission conflict: this model call already submitted different work.")
+        return await self._with_counts(session, existing)
+
+    async def _check_legacy_submission(self, *, user_id: str, thread_id: str, tool_call_id: str, incarnation: str | None) -> None:
+        # The old key has no AI message ID. It can collide across runs when a
+        # checkpoint replays a call, so the current run ID cannot rule it out.
+        row_incarnation = SubagentBatchRow.execution_spec[THREAD_INCARNATION_CONTEXT_KEY].as_string()
+        query = select(SubagentBatchRow.id).filter_by(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id)
+        query = query.where(SubagentBatchRow.submission_key == func.coalesce(SubagentBatchRow.run_id, SubagentBatchRow.thread_id) + f":{tool_call_id}")
+        if incarnation is not None:
+            query = query.where(or_(row_incarnation.is_(None), row_incarnation == incarnation))
+        async with self._sf() as session:
+            if await session.scalar(query.limit(1)) is not None:
+                raise ValueError("Batch submission conflict: an older batch may already contain this work. Check the existing batches on this thread before submitting again.")
+
     async def create_batch(
         self,
         *,
@@ -190,9 +217,14 @@ class SubagentBatchRepository:
         execution_spec: dict[str, Any],
         continuation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        digest = execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY)
+        if submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
+            if not tool_call_id or not isinstance(digest, str) or not digest:
+                raise ValueError("A dispatch-scoped batch requires a tool call ID and a submission digest.")
+            await self._check_legacy_submission(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id, incarnation=execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY))
         dependencies = batch_dependencies(items)
         now = datetime.now(UTC)
-        batch = SubagentBatchRow(
+        values = dict(
             id=batch_id,
             user_id=user_id,
             thread_id=thread_id,
@@ -228,34 +260,24 @@ class SubagentBatchRepository:
             )
             for position, item in enumerate(items)
         ]
-        async with self._sf() as session:
-            try:
-                session.add(batch)
-                # The models intentionally do not declare an ORM relationship;
-                # flush the parent explicitly so SQLite's immediate FK check
-                # never observes item inserts before their batch row. Keep the
-                # flush inside the idempotency handler: a duplicate submission
-                # key can fail here before commit.
+        async with self._sf() as session, session.begin():
+            insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+            statement = insert(SubagentBatchRow).values(**values).on_conflict_do_nothing(index_elements=["user_id", "submission_key"]).returning(SubagentBatchRow)
+            batch = await session.scalar(statement)
+            if batch is None:
+                # The unique constraint waits for the concurrent winner to commit.
+                existing = await session.scalar(select(SubagentBatchRow).filter_by(user_id=user_id, submission_key=submission_key))
+                if existing is None:
+                    raise RuntimeError("Conflicting batch submission disappeared before it could be read")
+                return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
+
+            session.add_all(rows)
+            # Both dependency edges and receipt counts need the item rows in the database.
+            await session.flush()
+            if dependencies:
+                identities = {row.item_key: row.id for row in rows}
+                session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
                 await session.flush()
-                session.add_all(rows)
-                if dependencies:
-                    await session.flush()
-                    identities = {row.item_key: row.id for row in rows}
-                    session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
-                await session.commit()
-            except IntegrityError:
-                await session.rollback()
-                existing = (
-                    await session.execute(
-                        select(SubagentBatchRow).where(
-                            SubagentBatchRow.user_id == user_id,
-                            SubagentBatchRow.submission_key == submission_key,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if existing is not None:
-                    return await self._with_counts(session, existing)
-                raise
             return await self._with_counts(session, batch)
 
     async def _counts(self, session: AsyncSession, batch_id: str) -> Counter[str]:
