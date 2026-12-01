@@ -604,14 +604,24 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         return result
 
     def _redact_tool_message(self, message: ToolMessage, redactor: _Redactor) -> ToolMessage:
+        from deerflow.knowledge.sources import transform_source_artifact
+
         content, changed = _redact_content(message.content, redactor)
-        if not changed:
+        content, artifact, artifact_changed = transform_source_artifact(
+            content,
+            message.artifact,
+            redactor.redact,
+        )
+        if not changed and not artifact_changed:
             return message
         additional_kwargs = dict(message.additional_kwargs or {})
         append_tool_transform(additional_kwargs, "pii_redaction", by="PiiRedactionMiddleware")
         # model_copy preserves artifact / response_metadata that a hand-built
         # constructor call would silently drop.
-        return message.model_copy(update={"content": content, "additional_kwargs": additional_kwargs})
+        updates: dict[str, object] = {"content": content, "additional_kwargs": additional_kwargs}
+        if artifact_changed:
+            updates["artifact"] = artifact
+        return message.model_copy(update=updates)
 
     @override
     def wrap_tool_call(

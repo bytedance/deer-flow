@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from pydantic import ValidationError
@@ -56,6 +56,106 @@ def truncate(value: str, max_chars: int, *, marker: str = "…") -> str:
 
 def source_artifact(sources: Iterable[KnowledgeSource]) -> dict[str, Any]:
     return {"knowledge_sources_version": ARTIFACT_VERSION, "knowledge_sources": [source.model_dump(mode="json", exclude_none=True) for source in sources]}
+
+
+def _rewrite_transformed_text(
+    content: object,
+    replacements: list[tuple[str, str]],
+) -> object:
+    if not replacements:
+        return content
+
+    def apply_replacements(text: str) -> str:
+        for old, new in replacements:
+            if old != new:
+                text = text.replace(old, new)
+        return text
+
+    if isinstance(content, str):
+        return apply_replacements(content)
+    if isinstance(content, list):
+        rebuilt: list[object] = []
+        for block in content:
+            if isinstance(block, str):
+                rebuilt.append(apply_replacements(block))
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                rebuilt.append({**block, "text": apply_replacements(block["text"])})
+            else:
+                rebuilt.append(block)
+        return rebuilt
+    return content
+
+
+def transform_source_artifact(
+    content: object,
+    artifact: Any,
+    transform: Callable[[str], str],
+) -> tuple[object, Any, bool]:
+    """Apply *transform* to structured knowledge source payloads, keeping citations consistent."""
+    if not isinstance(artifact, Mapping):
+        return content, artifact, False
+
+    if type(artifact.get("knowledge_sources_version")) is int and artifact.get("knowledge_sources_version") == ARTIFACT_VERSION:
+        key = "knowledge_sources" if isinstance(artifact.get("knowledge_sources"), list) else "retrieval_sources" if isinstance(artifact.get("retrieval_sources"), list) else None
+        if key is None:
+            return content, artifact, False
+        raw_sources = artifact[key]
+        new_sources: list[Any] = []
+        replacements: list[tuple[str, str]] = []
+        changed = False
+        for raw in raw_sources:
+            try:
+                old_source = KnowledgeSource.model_validate(raw)
+            except (ValidationError, TypeError):
+                new_sources.append(raw)
+                continue
+            if not isinstance(raw, Mapping) or raw.get("id") != old_source.id:
+                new_sources.append(raw)
+                continue
+            new_title = truncate(transform(old_source.title), 500) or old_source.title
+            new_excerpt = truncate(transform(old_source.excerpt), 100_000) or old_source.excerpt
+            new_dataset = (truncate(transform(old_source.dataset_name), 500) or old_source.dataset_name) if old_source.dataset_name is not None else None
+            if (new_title, new_excerpt, new_dataset) != (old_source.title, old_source.excerpt, old_source.dataset_name):
+                new_source = KnowledgeSource.model_validate(
+                    {
+                        **old_source.model_dump(exclude={"id"}),
+                        "title": new_title,
+                        "excerpt": new_excerpt,
+                        "dataset_name": new_dataset,
+                    }
+                )
+                new_sources.append(new_source.model_dump(mode="json", exclude_none=True))
+                replacements.append((transform(citation(old_source)), citation(new_source)))
+                replacements.append((f"#knowledge-source-{old_source.id}", f"#knowledge-source-{new_source.id}"))
+                changed = True
+            else:
+                new_sources.append(raw)
+        if not changed:
+            return content, artifact, False
+        return _rewrite_transformed_text(content, replacements), {**artifact, key: new_sources}, True
+
+    legacy = artifact.get("knowledge_sources")
+    if isinstance(legacy, Mapping) and legacy.get("version") == 1 and isinstance(legacy.get("sources"), list):
+        new_legacy_sources: list[Any] = []
+        changed = False
+        for item in legacy["sources"]:
+            if not isinstance(item, Mapping):
+                new_legacy_sources.append(item)
+                continue
+            updated_item = dict(item)
+            for field in ("dataset_name", "document_name", "text"):
+                val = item.get(field)
+                if isinstance(val, str):
+                    new_val = transform(val)
+                    if new_val != val:
+                        updated_item[field] = new_val
+                        changed = True
+            new_legacy_sources.append(updated_item)
+        if not changed:
+            return content, artifact, False
+        return content, {**artifact, "knowledge_sources": {**legacy, "sources": new_legacy_sources}}, True
+
+    return content, artifact, False
 
 
 def citation(source: KnowledgeSource) -> str:
