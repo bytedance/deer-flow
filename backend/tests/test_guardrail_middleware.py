@@ -809,3 +809,107 @@ class TestGuardrailWritesAuthorizationOutcome:
         assert len(store) == _MAX_TRACKED_OUTCOMES
         assert "call-0" not in store
         assert f"call-{_MAX_TRACKED_OUTCOMES + 9}" in store
+
+
+class TestTaskDelegationStatusStamping:
+    """Guardrail/authorization denials of ``task`` must settle the delegation ledger."""
+
+    def test_policy_denial_of_task_settles_delegation_ledger_as_cancelled(self):
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+        from deerflow.agents.thread_state import ThreadState
+
+        seen_prompts: list[list] = []
+
+        class _ScriptedModel(GenericFakeChatModel):
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                seen_prompts.append(list(messages))
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        executed: list[str] = []
+
+        @tool("task")
+        def task_tool(description: str, prompt: str, subagent_type: str) -> str:
+            """Delegate a job."""
+            executed.append(description)
+            return "should not run"
+
+        model = _ScriptedModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        id="ai-dispatch",
+                        tool_calls=[
+                            {
+                                "name": "task",
+                                "id": "call_task_denied",
+                                "args": {
+                                    "description": "audit deployment",
+                                    "prompt": "check prod",
+                                    "subagent_type": "general-purpose",
+                                },
+                            }
+                        ],
+                    ),
+                    AIMessage(content="I will handle this directly.", id="ai-final"),
+                ]
+            )
+        )
+        graph = create_agent(
+            model=model,
+            tools=[task_tool],
+            # Production order: GuardrailMiddleware is assembled inside build_lead_runtime_middlewares()
+            # ahead of DurableContextMiddleware.
+            middleware=[GuardrailMiddleware(AllowlistProvider(denied_tools=["task"])), DurableContextMiddleware()],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+
+        result = graph.invoke(
+            {"messages": [HumanMessage(content="audit prod", id="human-1", additional_kwargs={"run_id": "run-1"})]},
+            {"configurable": {"thread_id": "thread-guardrail-task"}},
+            context={"run_id": "run-1", "thread_id": "thread-guardrail-task"},
+        )
+
+        assert executed == []
+        assert len(result["delegations"]) == 1
+        entry = result["delegations"][0]
+        assert entry["id"] == "call_task_denied"
+        assert entry["status"] == "cancelled"
+        assert "oap.tool_not_allowed" in (entry.get("result_brief") or "")
+        second_turn_text = "\n".join(str(msg.content) for msg in seen_prompts[1])
+        assert "[in_progress] audit deployment" not in second_turn_text
+        assert "[cancelled] audit deployment" in second_turn_text
+
+    def test_async_fail_closed_provider_error_on_task_settles_as_cancelled(self):
+        from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+        mw = GuardrailMiddleware(_ExplodingProvider(), fail_closed=True)
+        req = _make_tool_call_request(name="task", args={"description": "run job"}, call_id="call_task_err")
+
+        async def handler(_req):
+            raise AssertionError("handler must not execute when fail-closed denies task")
+
+        result = asyncio.run(mw.awrap_tool_call(req, handler))
+        metadata = read_subagent_result_metadata(result.additional_kwargs)
+        assert metadata is not None
+        assert metadata["status"] == "cancelled"
+        assert "oap.evaluator_error" in metadata.get("error", "")
+
+    def test_non_task_denial_does_not_stamp_subagent_status(self):
+        from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+        mw = GuardrailMiddleware(AllowlistProvider(denied_tools=["bash"]))
+        req = _make_tool_call_request(name="bash", args={"command": "ls"}, call_id="call_bash_denied")
+
+        result = mw.wrap_tool_call(req, MagicMock())
+        assert read_subagent_result_metadata(result.additional_kwargs) is None
