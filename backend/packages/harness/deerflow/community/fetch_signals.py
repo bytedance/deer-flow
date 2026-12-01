@@ -244,8 +244,7 @@ class _HTMLSignalParser(HTMLParser):
         self._noscript_depth = 0
         self._noscript_chunks: list[str] = []
         self._noscript_len = 0
-        self._spa_root_stack: list[str] = []
-        self._active_spa_root_idx: int | None = None
+        self._spa_root_stack: list[tuple[str, int | None]] = []
         self.script_bytes = 0
         self.external_script_count = 0
         self.canvas_count = 0
@@ -257,8 +256,8 @@ class _HTMLSignalParser(HTMLParser):
 
     @property
     def has_empty_spa_root(self) -> bool:
-        """True when an SPA root container was seen and holds little or no rendered text."""
-        return bool(self.spa_root_text_chars) and max(self.spa_root_text_chars) < _SPA_EMPTY_ROOT_MAX_TEXT_CHARS
+        """True when any recognized SPA root container holds little or no rendered text."""
+        return any(chars < _SPA_EMPTY_ROOT_MAX_TEXT_CHARS for chars in self.spa_root_text_chars)
 
     def close(self) -> None:
         super().close()
@@ -308,10 +307,9 @@ class _HTMLSignalParser(HTMLParser):
         if tag_l in _RAW_TEXT_ELEMENTS:
             self._in_raw_tag = tag_l
 
-        if self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
-            self._spa_root_stack.append(tag_l)
-
         if tag_l == "script":
+            if self._spa_root_stack:
+                self._spa_root_stack.append((tag_l, None))
             script_type = attr_map.get("type", "").split(";", 1)[0].strip().lower()
             self._in_executable_script = script_type in _EXECUTABLE_SCRIPT_TYPES
             src = attr_map.get("src", "").strip()
@@ -322,21 +320,29 @@ class _HTMLSignalParser(HTMLParser):
             return
 
         if tag_l == "canvas":
+            if self._spa_root_stack:
+                self._spa_root_stack.append((tag_l, None))
             self.canvas_count += 1
             return
 
         if tag_l == "iframe":
+            if self._spa_root_stack:
+                self._spa_root_stack.append((tag_l, None))
             self._classify_iframe(attr_map)
             return
 
         if tag_l in _RAW_TEXT_ELEMENTS:
+            if self._spa_root_stack:
+                self._spa_root_stack.append((tag_l, None))
             return
 
         elem_id = attr_map.get("id", "").strip().lower()
-        if elem_id in _SPA_ROOT_IDS and not self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
-            self._active_spa_root_idx = len(self.spa_root_text_chars)
+        if elem_id in _SPA_ROOT_IDS and tag_l not in _VOID_ELEMENTS:
+            root_idx = len(self.spa_root_text_chars)
             self.spa_root_text_chars.append(0)
-            self._spa_root_stack.append(tag_l)
+            self._spa_root_stack.append((tag_l, root_idx))
+        elif self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
+            self._spa_root_stack.append((tag_l, None))
 
         for key, value in attr_map.items():
             if key in {"id", "class"} or key.startswith("data-"):
@@ -373,14 +379,12 @@ class _HTMLSignalParser(HTMLParser):
             self._in_executable_script = False
 
         if self._spa_root_stack and tag_l not in _VOID_ELEMENTS:
-            if tag_l in self._spa_root_stack:
-                idx = len(self._spa_root_stack) - 1 - self._spa_root_stack[::-1].index(tag_l)
-                del self._spa_root_stack[idx:]
-                if not self._spa_root_stack:
-                    self._active_spa_root_idx = None
-            elif tag_l in {"body", "html"} and self._spa_root_stack[0] not in {"body", "html"}:
+            for idx in range(len(self._spa_root_stack) - 1, -1, -1):
+                if self._spa_root_stack[idx][0] == tag_l:
+                    del self._spa_root_stack[idx:]
+                    return
+            if tag_l in {"body", "html"} and self._spa_root_stack[0][0] not in {"body", "html"}:
                 self._spa_root_stack.clear()
-                self._active_spa_root_idx = None
 
     def handle_data(self, data: str) -> None:
         if self._template_depth > 0:
@@ -393,10 +397,13 @@ class _HTMLSignalParser(HTMLParser):
         if self._noscript_depth > 0:
             self._append_noscript(data)
             return
-        if self._active_spa_root_idx is not None:
+        if self._spa_root_stack:
             collapsed = " ".join(data.split())
             if collapsed:
-                self.spa_root_text_chars[self._active_spa_root_idx] += len(collapsed)
+                delta = len(collapsed)
+                for _, root_idx in self._spa_root_stack:
+                    if root_idx is not None:
+                        self.spa_root_text_chars[root_idx] += delta
 
     def _classify_iframe(self, attr_map: dict[str, str]) -> None:
         if "hidden" in attr_map or attr_map.get("aria-hidden", "").strip().lower() == "true":
@@ -414,11 +421,13 @@ class _HTMLSignalParser(HTMLParser):
             self.noise_iframe_count += 1
             return
 
-        # Per HTML Standard, nonblank srcdoc overrides fallback src attributes
-        # such as src="about:blank", so evaluate inline srcdoc before src URL filters.
-        srcdoc = attr_map.get("srcdoc", "").strip()
-        if srcdoc:
-            self.substantive_iframe_count += 1
+        # Per HTML Standard, when the srcdoc attribute is present it always
+        # overrides fallback src — even when blank (rendering an empty frame).
+        if "srcdoc" in attr_map:
+            if attr_map["srcdoc"].strip():
+                self.substantive_iframe_count += 1
+            else:
+                self.noise_iframe_count += 1
             return
 
         src = attr_map.get("src", "").strip()

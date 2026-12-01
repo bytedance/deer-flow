@@ -254,12 +254,14 @@ class TestFetchSignalsDetector:
           <iframe style="display: none" src="about:blank" srcdoc="<p>Hidden</p>"></iframe>
           <iframe width="1" height="1" src="about:blank" srcdoc="<p>Pixel</p>"></iframe>
           <iframe src="about:blank" srcdoc="   " width="600" height="400"></iframe>
+          <iframe src="https://bi.example.org/embed/chart" srcdoc="" width="600" height="400"></iframe>
+          <iframe src="https://bi.example.org/embed/table" srcdoc="   " width="600" height="400"></iframe>
         </body></html>
         """
         sig_hidden = analyze_html_for_escalation(html_hidden_or_blank, "Clean page", max_chars=4096)
         assert not sig_hidden.should_escalate
         assert sig_hidden.substantive_iframe_count == 0
-        assert sig_hidden.noise_iframe_count == 3
+        assert sig_hidden.noise_iframe_count == 5
 
     def test_populated_short_ssr_root_does_not_trigger_spa_empty_root(self):
         short_museum_text = (
@@ -289,6 +291,33 @@ class TestFetchSignalsDetector:
         </body></html>
         """
         assert analyze_html_for_escalation(empty_root_html, "", max_chars=4096).reasons == ("spa_empty_root",)
+
+        # A separate (or nested) empty client-rendered island must not be masked by a populated SSR root.
+        sibling_island_html = f"""
+        <html><body>
+          <div id="__next"><article><h1>Museum Guide</h1><p>{short_museum_text}</p></article></div>
+          <div id="root"></div>
+          <script type="module" src="/assets/timetable.js"></script>
+        </body></html>
+        """
+        assert analyze_html_for_escalation(sibling_island_html, short_museum_text, max_chars=4096).reasons == ("spa_empty_root",)
+
+        nested_island_html = f"""
+        <html><body>
+          <div id="__next"><article><h1>Museum Guide</h1><p>{short_museum_text}</p></article><div id="app"></div></div>
+          <script type="module" src="/assets/timetable.js"></script>
+        </body></html>
+        """
+        assert analyze_html_for_escalation(nested_island_html, short_museum_text, max_chars=4096).reasons == ("spa_empty_root",)
+
+        # Nested populated wrappers around real SSR prose must not false-positive.
+        nested_populated_html = f"""
+        <html><body>
+          <div id="app"><div id="__next"><article><h1>Museum Guide</h1><p>{short_museum_text}</p></article></div></div>
+          <script type="module" src="/assets/app.js"></script>
+        </body></html>
+        """
+        assert not analyze_html_for_escalation(nested_populated_html, short_museum_text, max_chars=4096).should_escalate
 
     def test_escalation_note_never_echoes_untrusted_urls_or_page_text(self):
         html = '<html><body><iframe src="https://untrusted.example/secret-prompt-injection" width="800" height="600"></iframe></body></html>'
@@ -428,3 +457,28 @@ async def test_jina_web_fetch_treats_short_populated_ssr_root_same_as_plain_arti
     assert msg_wrapped.content == msg_plain.content
     assert "dynamic page signals detected" not in msg_wrapped.content
     assert msg_wrapped.artifact is None
+
+    # A separate empty client-rendered island beside a populated __next root must still escalate.
+    island_html = f"""
+    <html><body>
+      <div id="__next"><article><h1>Harbor Maritime Museum</h1><p>{museum_prose}</p></article></div>
+      <div id="root"></div>
+      <script type="module" src="/assets/timetable.js"></script>
+    </body></html>
+    """
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=island_html, request=request))
+    msg_island = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-8", "args": {"url": "https://example.com/museum-island"}})
+    assert "spa_empty_root" in msg_island.content
+    assert msg_island.artifact["deerflow_fetch_signals"]["reasons"] == ["spa_empty_root"]
+
+    # Present blank srcdoc renders an empty frame and must not fall through to fallback src.
+    blank_srcdoc_html = f"""
+    <html><body>
+      <article><h1>Harbor Maritime Museum</h1><p>{museum_prose}</p></article>
+      <iframe src="https://bi.example.org/fallback-embed" srcdoc="   " width="600" height="400"></iframe>
+    </body></html>
+    """
+    _install_jina_transport(monkeypatch, lambda request: httpx.Response(200, text=blank_srcdoc_html, request=request))
+    msg_blank_srcdoc = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "tc-9", "args": {"url": "https://example.com/museum-blank-srcdoc"}})
+    assert "embedded_iframes" not in msg_blank_srcdoc.content
+    assert msg_blank_srcdoc.artifact is None
