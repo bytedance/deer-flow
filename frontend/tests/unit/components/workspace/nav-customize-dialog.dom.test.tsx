@@ -400,13 +400,16 @@ test("inserts above the first row when the pointer is in the top padding", () =>
   expect(ids).toEqual(["usage"]);
 });
 
-test("appends past the last row through the group", () => {
-  // Below the last row's midpoint but still inside the More group.
-  const ids = groupBoundedCollision(
+test("appends a cross-group bottom-padding drop through the group", () => {
+  // Below the last row's midpoint but still inside the More group. The
+  // dragged row lives in the menu, so there is no native preview to align;
+  // the group target appends and carries no slot.
+  const collisions = groupBoundedCollision(
     twoRowCollisionArgs({ x: 150, y: 195 }),
-  ).map((collision) => collision.id);
+  );
 
-  expect(ids).toEqual(["more"]);
+  expect(collisions.map((collision) => collision.id)).toEqual(["more"]);
+  expect(collisionGapIndex(collisions)).toBeUndefined();
 });
 
 test("targets an empty group", () => {
@@ -499,6 +502,44 @@ test("keeps an upward same-group gap drop before the following row", () => {
   );
   expect(collisions.map((collision) => collision.id)).toEqual(["chats"]);
   expect(collisionGapIndex(collisions)).toBe(1);
+});
+
+test("previews a same-group bottom-padding drop on the last row", () => {
+  // Search dragged past the last row's midpoint but still inside the menu
+  // group. Naming the group would leave dnd-kit without a sortable index, so
+  // the rows would not shift; the last row is the target and the saved slot
+  // stays the end.
+  const collisions = groupBoundedCollision(
+    menuCollisionArgs("search", { x: 150, y: 275 }),
+  );
+  expect(collisions.map((collision) => collision.id)).toEqual(["capabilities"]);
+  expect(collisionGapIndex(collisions)).toBe(5);
+
+  const next = moveNavItem(
+    {
+      version: 1,
+      primary: [
+        "search",
+        "chats",
+        "agents",
+        "scheduled-tasks",
+        "usage",
+        "capabilities",
+      ],
+      more: [],
+    },
+    "search",
+    "primary",
+    collisionGapIndex(collisions),
+  );
+  expect(next.primary).toEqual([
+    "chats",
+    "agents",
+    "scheduled-tasks",
+    "usage",
+    "capabilities",
+    "search",
+  ]);
 });
 
 test("carries no gap slot for a drop directly on a row", () => {

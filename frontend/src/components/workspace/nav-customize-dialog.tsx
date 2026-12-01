@@ -84,9 +84,11 @@ function pointInRect(
 // can be nearer than a row's center near the row's far edge. Space between
 // rows maps to the insertion position the pointer's height implies, so a drop
 // in the padding (or on the locked New chat row) lands next to the pointer
-// instead of at the end; past the last row the group itself appends. Keyboard
-// drags carry no pointer coordinates; they keep the full closestCenter so the
-// arrow keys can still cross groups.
+// instead of at the end. Past the last row a same-group drop names the last
+// row so the native preview shifts the siblings, and a cross-group drop keeps
+// the group target, which appends; an empty group has no row to name and also
+// keeps the group. Keyboard drags carry no pointer coordinates; they keep the
+// full closestCenter so the arrow keys can still cross groups.
 //
 // A gap hit carries `gapIndex` in the collision data: the slot the pointer's
 // height implies, already excluding the dragged row. The row id alone cannot
@@ -122,9 +124,17 @@ export const groupBoundedCollision: CollisionDetection = (args) => {
   const index = rows.filter(
     (row) => (row.rect.top + row.rect.bottom) / 2 < pointer.y,
   ).length;
-  const next = rows[index];
-  if (!next) return [{ id: group }];
   const activeIndex = rows.findIndex((row) => row.id === args.active.id);
+  const next = rows[index];
+  if (!next) {
+    // Bottom padding. Naming the last row gives dnd-kit a sortable index to
+    // preview, which appends visually too; the saved slot stays at the end.
+    // A cross-group drop has no native preview to align, and an empty group
+    // has no row to name, so both keep the group target.
+    const last = rows[rows.length - 1];
+    if (activeIndex === -1 || !last) return [{ id: group }];
+    return [{ id: last.id, data: { gapIndex: rows.length - 1 } }];
+  }
   const downward = activeIndex !== -1 && activeIndex < index;
   const gapIndex = downward ? index - 1 : index;
   // `downward` implies index >= 1, so the preceding row exists.
