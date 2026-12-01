@@ -2,6 +2,7 @@
 
 import builtins
 import json
+import math
 import runpy
 import subprocess
 import sys
@@ -171,6 +172,7 @@ def test_non_object_timing_keeps_fallback_and_other_runs(
         float("nan"),
         float("inf"),
         -float("inf"),
+        10**400,
     ],
     ids=[
         "string",
@@ -183,6 +185,7 @@ def test_non_object_timing_keeps_fallback_and_other_runs(
         "nan",
         "infinity",
         "negative-infinity",
+        "int-beyond-float-range",
     ],
 )
 def test_invalid_timing_field_warns_and_preserves_other_measurements(
@@ -438,6 +441,7 @@ def test_recorded_tokens_propagate_to_summary_delta_and_markdown(
         {"total_duration_seconds": -1},
         {"total_duration_seconds": float("nan")},
         {"total_duration_seconds": float("inf")},
+        {"total_duration_seconds": 10**400},
     ],
 )
 @pytest.mark.parametrize("fallback", [12.5, None])
@@ -519,3 +523,95 @@ def test_cli_writes_reports_after_null_grading_duration(tmp_path, benchmark_scri
     benchmark = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
     assert benchmark["runs"][0]["result"]["time_seconds"] == 12.5
     assert "12.5s" in (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+
+
+def run_benchmark_cli(benchmark_script, benchmark_dir):
+    return subprocess.run(
+        [sys.executable, "-B", benchmark_script["__file__"], str(benchmark_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+
+
+def reject_non_finite_json(constant):
+    raise AssertionError(f"benchmark.json contains {constant}")
+
+
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+@pytest.mark.parametrize(
+    "duration", [10**400, 2**1024], ids=["10-pow-400", "2-pow-1024"]
+)
+def test_cli_unrepresentable_grading_duration_uses_sibling_fallback(
+    tmp_path, benchmark_script, layout, duration
+):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    directory = write_run(
+        root,
+        run_number=1,
+        grading_timing={"total_duration_seconds": duration},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+    write_run(
+        root,
+        run_number=2,
+        grading_timing={"total_duration_seconds": 20.0},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+
+    result = run_benchmark_cli(benchmark_script, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Warning:" in result.stdout
+    assert str(directory / "grading.json") in result.stdout
+    benchmark = json.loads(
+        (tmp_path / "benchmark.json").read_text(encoding="utf-8"),
+        parse_constant=reject_non_finite_json,
+    )
+    runs = {run["run_number"]: run["result"] for run in benchmark["runs"]}
+    assert runs[1]["time_seconds"] == 12.5
+    assert runs[2]["time_seconds"] == 20.0
+    assert benchmark["run_summary"]["with_skill"]["time_seconds"]["mean"] == 16.25
+    markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert markdown == benchmark_script["generate_markdown"](benchmark)
+    assert "| Time | 16.2s ± 5.3s |" in markdown
+
+
+@pytest.mark.parametrize(
+    "durations,expected_mean,expected_stddev",
+    [
+        ((1e308, 20.0), 5e307, 1e308 / 2**0.5),
+        ((sys.float_info.max, sys.float_info.max), sys.float_info.max, 0.0),
+        ((10**308, 20), 5e307, 1e308 / 2**0.5),
+    ],
+    ids=["float-1e308-with-neighbor", "two-float-max", "int-1e308-with-neighbor"],
+)
+def test_cli_large_finite_grading_durations_write_finite_reports(
+    tmp_path, benchmark_script, durations, expected_mean, expected_stddev
+):
+    for run_number, duration in enumerate(durations, start=1):
+        write_run(
+            tmp_path,
+            run_number=run_number,
+            grading_timing={"total_duration_seconds": duration},
+            timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+        )
+
+    result = run_benchmark_cli(benchmark_script, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Warning:" not in result.stdout
+    benchmark = json.loads(
+        (tmp_path / "benchmark.json").read_text(encoding="utf-8"),
+        parse_constant=reject_non_finite_json,
+    )
+    runs = {run["run_number"]: run["result"] for run in benchmark["runs"]}
+    assert [runs[n]["time_seconds"] for n in sorted(runs)] == list(durations)
+    stats = benchmark["run_summary"]["with_skill"]["time_seconds"]
+    assert math.isclose(stats["mean"], expected_mean, rel_tol=1e-12)
+    assert math.isclose(stats["stddev"], expected_stddev, rel_tol=1e-12)
+    assert (tmp_path / "benchmark.md").read_text(encoding="utf-8") == benchmark_script[
+        "generate_markdown"
+    ](benchmark)
