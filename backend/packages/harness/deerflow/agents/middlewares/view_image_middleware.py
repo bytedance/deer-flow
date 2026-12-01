@@ -403,8 +403,31 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
                 blob_ref if isinstance(blob_ref, Mapping) else None,
                 allow_host_copy=host_path_allowed(image_path, actual_path) if host_path_allowed is not None else False,
             )
+            dimensions = image_data.get("dimensions")
+            if isinstance(dimensions, list) and len(dimensions) == 2 and all(type(n) is int and n > 0 for n in dimensions):
+                blocks.append({"type": "text", "text": f"  Original image: {dimensions[0]}x{dimensions[1]} EXIF-oriented pixels"})
+            crop = image_data.get("crop")
+            if data_url and crop is not None:
+                from deerflow.utils.image_region import crop_image
+
+                try:
+                    region = crop_image(base64.b64decode(data_url.split(",", 1)[1], validate=True), crop)
+                    data_url = "data:image/png;base64," + base64.b64encode(region).decode("ascii")
+                    blocks.append({"type": "text", "text": f"  Crop (left, top, right, bottom; EXIF-oriented pixels): {crop}"})
+                except Exception:
+                    data_url = None
             if data_url:
-                encoded_bytes += estimated_bytes
+                # PNG regions may be larger than their JPEG source. Apply budgets
+                # to the actual projection as well as the bounded source read.
+                actual_bytes = len(data_url.split(",", 1)[1])
+                actual_chars = admitted_chars - estimated_chars + len(data_url)
+                if encoded_bytes + actual_bytes > _MAX_CONTEXT_BASE64_BYTES or actual_chars > self._max_injected_total_chars:
+                    omitted += 1
+                    blocks.append({"type": "text", "text": "  (omitted: projected image exceeds the injection budget)"})
+                    selected.append(blocks)
+                    continue
+                admitted_chars = actual_chars
+                encoded_bytes += actual_bytes
                 blocks.append(
                     {
                         "type": "image_url",

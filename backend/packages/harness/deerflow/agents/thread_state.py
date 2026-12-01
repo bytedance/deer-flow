@@ -74,6 +74,8 @@ class ViewedImageData(TypedDict):
     sha256: str
     source_sandbox_id: NotRequired[str]
     blob_ref: NotRequired[BlobRefData]
+    crop: NotRequired[list[int]]
+    dimensions: NotRequired[list[int]]
 
 
 def merge_sandbox(existing: SandboxState | None, new: SandboxState | None) -> SandboxState | None:

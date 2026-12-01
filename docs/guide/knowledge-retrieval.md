@@ -412,3 +412,9 @@ Literal `<think>` tags in fenced, indented, or inline code remain part of the an
 In the Web UI, the latest completed user turn can also be edited and rerun from the message toolbar. DeerFlow restores the conversation checkpoint before that user message, submits the edited text as a new user message, and hides the superseded turn once the replay is in progress or succeeds. This is a conversation-state replay only: files, memory updates, and external tool side effects are not undone.
 
 Web UI chat links percent-encode custom thread identifiers before placing them in route segments, so reserved URL characters such as `#` and `?` do not change which conversation is opened.
+
+### Inspect a region of an image
+
+For a detailed diagram or screenshot, call `view_image` with `crop: [left, top, right, bottom]`. Image context includes the original EXIF-oriented dimensions when available. Coordinates are pixels after EXIF orientation; right and bottom are exclusive. The region must be inside a still image of at most 40 megapixels. The model receives a PNG of that region labelled with its source coordinates. The source file, source digest and normal downloads stay unchanged. Original-file authorization and digest checks still apply before each projection, including replay from blob storage. A malformed or unavailable region is not silently replaced by the full image.
+
+The latest view for each source path is retained. Inspect separate regions of the same image in successive turns, and omit `crop` to return to the full image. This does not provide OCR or guarantee that a model can read every detail.

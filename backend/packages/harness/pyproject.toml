@@ -4,6 +4,7 @@ version = "2.3.0-dev"
 description = "DeerFlow agent harness framework"
 requires-python = ">=3.12"
 dependencies = [
+    "pillow>=13.0.0",
     "agent-client-protocol>=0.4.0",
     "agent-sandbox>=0.0.30",
     "beautifulsoup4>=4.12",

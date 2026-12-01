@@ -10,6 +10,7 @@ from langchain.tools import InjectedToolCallId
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.types import Command
+from pydantic import StrictInt
 
 from deerflow.agents.thread_state import ThreadDataState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
@@ -125,6 +126,7 @@ def _view_image(
     runtime: Runtime,
     image_path: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
+    crop: list[StrictInt] | None = None,
 ) -> Command:
     """Read an image file.
 
@@ -139,11 +141,12 @@ def _view_image(
 
     Args:
         image_path: Absolute /mnt/user-data virtual path to the image file. Common formats supported: jpg, jpeg, png, webp, gif.
+        crop: Optional [left, top, right, bottom] pixel rectangle after EXIF orientation, with exclusive right/bottom edges. Use for detailed inspection of a still image. The original is unchanged. Omit to view the whole image again.
     """
     from deerflow.sandbox.tools import sandbox_authorization_scope
 
     with sandbox_authorization_scope(runtime):
-        return _view_image_authorized(runtime, image_path, tool_call_id)
+        return _view_image_authorized(runtime, image_path, tool_call_id, crop)
 
 
 def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
@@ -152,7 +155,7 @@ def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
     )
 
 
-def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
+def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str, crop: list[StrictInt] | None = None) -> Command:
     """Read image bytes only after the sandbox execution gate has passed."""
     from deerflow.sandbox.exceptions import SandboxRuntimeError
     from deerflow.sandbox.overwrite import unwrap_sandbox
@@ -300,6 +303,29 @@ def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str)
         "actual_path": str(actual_path),
         "sha256": hashlib.sha256(image_data).hexdigest(),
     }
+    from deerflow.utils.image_region import crop_image, oriented_dimensions
+
+    try:
+        image_metadata["dimensions"] = oriented_dimensions(image_data)
+    except Exception:
+        # Dimension hints must not reject an otherwise supported legacy image.
+        pass
+    if crop is not None:
+        try:
+            crop_image(image_data, crop)
+        except Exception as error:
+            return Command(
+                update={
+                    "messages": [
+                        ToolMessage(
+                            f"Error: Cannot view image region: {_sanitize_image_error(error, thread_data)}",
+                            tool_call_id=tool_call_id,
+                            status="error",
+                        )
+                    ]
+                }
+            )
+        image_metadata["crop"] = list(crop)
     from deerflow.storage import get_blob_store_if_enabled
 
     try:
@@ -337,6 +363,7 @@ async def _aview_image(
     runtime: Runtime,
     image_path: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
+    crop: list[StrictInt] | None = None,
 ) -> Command:
     """Run the blocking image read without letting cancellation outlive it."""
     from deerflow.sandbox.lease import run_sync_lifecycle_operation
@@ -348,6 +375,7 @@ async def _aview_image(
             runtime,
             image_path,
             tool_call_id,
+            crop,
         )
 
 
