@@ -16,7 +16,7 @@ import pytest
 from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_sids
 from pydantic import ValidationError
 
-from deerflow.config.paths import Paths, join_host_path
+from deerflow.config.paths import Paths, SkillSandboxScope, join_host_path
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
@@ -590,6 +590,30 @@ def test_thread_skill_projection_uses_distinct_sandbox_identity(
         "thread-policy:agent-skills-v1",
         "alice",
     )
+
+
+def test_subagent_skill_scope_keeps_aio_data_mounts_on_the_parent_thread(tmp_path, monkeypatch):
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    paths = Paths(base_dir=tmp_path / "home")
+    monkeypatch.setattr(aio_mod, "get_paths", lambda: paths)
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: SimpleNamespace(skills=SimpleNamespace(container_path="/mnt/skills")))
+    provider = _make_provider(tmp_path)
+    thread_id = "thread-policy"
+    user_id = "alice"
+    scope = SkillSandboxScope(thread_id, {"specialist"})
+
+    with pytest.raises(aio_mod.SandboxRuntimeError, match="skill projection is missing"):
+        provider._get_skills_mounts(scope, user_id=user_id)
+
+    root = paths.thread_skills_view_dir(scope, user_id=user_id)
+    categories = ("public", "custom", "legacy", "integrations")
+    for category in categories:
+        (root / category).mkdir(parents=True)
+    paths.thread_skills_view_dir(thread_id, user_id=user_id).mkdir()
+
+    assert provider._sandbox_id_for_thread(scope, user_id) != provider._sandbox_id_for_thread(thread_id, user_id)
+    assert provider._get_thread_mounts(scope, user_id=user_id) == provider._get_thread_mounts(thread_id, user_id=user_id)
+    assert set(provider._get_skills_mounts(scope, user_id=user_id)) == {(str(root / category), f"/mnt/skills/{category}", True) for category in categories}
 
 
 def test_policy_scoped_sandbox_identity_changes_with_skills_container_root(

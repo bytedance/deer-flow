@@ -64,14 +64,15 @@ Windows. The portable string assertions do not replace it.
 - **Downloads are bounded while reading.** Use `sandbox/download.py`; the smaller
   of the caller limit and the provider limit applies. A size check after the read
   is too late.
-- **Agent skill policy.** A thread with an explicit Agent policy gets its own
-  skills projection. Subagents reuse the lead's filesystem view and never rebuild
-  it.
+- **Skill isolation.** Mount restricted subagents' skills on first use.
+  Keep their mounts separate and map user data to the original thread.
 
 ## Tools
 
 - Agent shell commands require a separate execution provider. The local provider
   serves workspace file operations.
+- Reads open only regular files; a FIFO open would block forever.
+  `write_file(append=True)` is the exception.
 - Tool execution depends on operational arguments only. The `description`
   argument is a progress label and may be empty.
 - Preserve subprocess working directory handling for direct `LocalSandbox`

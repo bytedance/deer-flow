@@ -1996,6 +1996,139 @@ def test_delete_uploaded_file_keeps_the_converted_markdown(tmp_path):
     assert (thread_uploads_dir / "report_1.md").read_text(encoding="utf-8") == "converted from the pdf"
 
 
+def test_delete_uploaded_file_drops_the_sandbox_copy(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    provider.delete_thread_upload.assert_called_once()
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "report.pdf")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Observes POSIX advisory lock acquisition")
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_preserves_a_concurrent_same_name_replacement(tmp_path, monkeypatch):
+    import fcntl
+
+    host = tmp_path / "host" / "uploads"
+    host.mkdir(parents=True)
+    (host / "report.txt").write_bytes(b"previous")
+    remote = tmp_path / "remote"
+    sandbox = _remote_upload_sandbox(remote)
+    remote_file = remote / "uploads" / "report.txt"
+    remote_file.write_bytes(b"previous")
+    delete_started = threading.Event()
+    replacement_sync_reached = threading.Event()
+    allow_remote_delete = threading.Event()
+    provider = MagicMock(uses_thread_data_mounts=False)
+    remote_operations = []
+
+    def drop_remote_copy(thread_id, filename, *, user_id):
+        delete_started.set()
+        assert allow_remote_delete.wait(5), "test did not release remote deletion"
+        (remote_file.parent / filename).unlink()
+        remote_operations.append("delete")
+
+    def sync_remote_copy(path, content):
+        remote_file.write_bytes(content)
+        remote_operations.append("sync")
+        replacement_sync_reached.set()
+
+    # A replacement either reaches the lock, or writes immediately if the
+    # lock is missing. Both outcomes let the test release the paused delete.
+    flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        if operation == fcntl.LOCK_EX and delete_started.is_set():
+            replacement_sync_reached.set()
+        return flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    provider.delete_thread_upload.side_effect = drop_remote_copy
+    sandbox.update_file.side_effect = sync_remote_copy
+    monkeypatch.setattr(uploads, "get_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "ensure_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: provider)
+    lease = SimpleNamespace(sandbox=sandbox, denied=False, release=AsyncMock())
+    monkeypatch.setattr(uploads, "try_acquire_sandbox_for_request", AsyncMock(return_value=lease))
+
+    delete = asyncio.create_task(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+    replacement = None
+    try:
+        assert await asyncio.to_thread(delete_started.wait, 5)
+        file = UploadFile(filename="report.txt", file=BytesIO(b"replacement"))
+        replacement = asyncio.create_task(call_unwrapped(uploads.upload_files, "thread-remote", request=MagicMock(), files=[file], config=SimpleNamespace()))
+        assert await asyncio.to_thread(replacement_sync_reached.wait, 5)
+    finally:
+        allow_remote_delete.set()
+        result = await delete
+        if replacement is not None:
+            uploaded = await replacement
+
+    assert result["success"]
+    assert [file.filename for file in uploaded.files] == ["report.txt"]
+    assert (host / "report.txt").read_bytes() == b"replacement"
+    assert remote_operations == ["delete", "sync"]
+    assert remote_file.read_bytes() == b"replacement"
+
+
+def test_delete_uploaded_file_leaves_mounted_sandboxes_alone(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=True)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-mounted", "report.pdf", request=MagicMock()))
+
+    provider.delete_thread_upload.assert_not_called()
+
+
+def test_delete_uploaded_file_forwards_the_stored_name_on_a_case_insensitive_filesystem(tmp_path, monkeypatch):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "Report.txt").write_bytes(b"report")
+    real_lstat = Path.lstat
+
+    def case_insensitive_lstat(self, *args, **kwargs):
+        # The request spelling resolves to the stored entry, as on macOS or Windows.
+        if self.name == "report.txt":
+            self = self.with_name("Report.txt")
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", case_insensitive_lstat)
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted Report.txt"}
+    assert not (thread_uploads_dir / "Report.txt").exists()
+    # The case-sensitive remote copy is removed under its published name.
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "Report.txt")
+
+
+def test_delete_uploaded_file_succeeds_when_the_sandbox_copy_cannot_be_dropped(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+    provider.delete_thread_upload.side_effect = RuntimeError("remote unreachable")
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    # The Gateway copy is gone; a later sandbox drops its copy on start.
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    assert not (thread_uploads_dir / "report.pdf").exists()
+    assert "Failed to delete the sandbox copy" in caplog.text
+
+
 def test_delete_uploaded_file_rejects_symlink_to_sibling_upload(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)

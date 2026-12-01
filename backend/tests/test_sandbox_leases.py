@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 
@@ -577,6 +578,112 @@ async def test_repeated_async_acquire_for_same_owner_does_not_reacquire_provider
 
     assert first == second == "shared"
     assert provider.acquire_calls == [("thread-1", "user-1")]
+
+
+@pytest.fixture
+def deferred_skill_runtime(monkeypatch):
+    from deerflow.config.paths import SkillSandboxScope
+    from deerflow.sandbox import skill_view as skill_view_mod
+    from deerflow.sandbox import tools
+    from deerflow.sandbox.identity import SKILL_SANDBOX_SCOPE_KEY
+    from deerflow.sandbox.lease import ensure_sandbox_lease_owner
+    from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
+
+    provider = _LeaseProvider()
+    monkeypatch.setattr(provider, "uses_thread_data_mounts", True)
+    monkeypatch.setattr(provider, "supports_agent_skill_isolation", True)
+    monkeypatch.setattr(tools, "get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr(skill_view_mod, "get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr(skill_view_mod, "get_initialized_sandbox_provider", lambda: provider)
+    scope = SkillSandboxScope("thread-1", {"specialist"})
+    context = {"thread_id": "thread-1", SKILL_SANDBOX_SCOPE_KEY: scope}
+    owner_id = ensure_sandbox_lease_owner(context)
+    view = DeferredSkillView(scope, "user-1", owner_id, object)
+    context[DEFERRED_SKILL_VIEW_KEY] = view
+    runtime = SimpleNamespace(context=context, config={}, state={})
+    monkeypatch.setattr(tools, "resolve_runtime_user_id", lambda _: "user-1")
+    token = tools._SANDBOX_AUTHORIZATION_CHECKED.set(True)
+    manager = get_sandbox_lease_manager(provider)
+    try:
+        yield tools, provider, manager, runtime, owner_id
+    finally:
+        tools._SANDBOX_AUTHORIZATION_CHECKED.reset(token)
+        manager.release(owner_id)
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_tools", [False, True])
+async def test_failed_deferred_skill_sync_releases_lease_and_can_retry(deferred_skill_runtime, monkeypatch, async_tools) -> None:
+    tools, provider, manager, runtime, owner_id = deferred_skill_runtime
+
+    def fail_upload(*args, **kwargs):
+        raise OSError("skill upload failed")
+
+    async def initialize():
+        if async_tools:
+            return await tools.ensure_sandbox_initialized_async(runtime)
+        return tools.ensure_sandbox_initialized(runtime)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "sync_agent_skills", fail_upload)
+        with pytest.raises(OSError, match="skill upload failed"):
+            await initialize()
+    assert manager.binding_for(owner_id) is None
+    assert "sandbox_id" not in runtime.context
+    assert "sandbox" not in runtime.state
+    assert provider.release_calls == ["shared"]
+
+    assert await initialize() is provider.sandbox
+    assert manager.binding_for(owner_id) == "shared"
+
+
+@pytest.mark.anyio
+async def test_cancelled_deferred_skill_sync_does_not_release_a_waiting_tools_lease(deferred_skill_runtime, monkeypatch) -> None:
+    tools, provider, manager, runtime, owner_id = deferred_skill_runtime
+    loop = asyncio.get_running_loop()
+    syncing = asyncio.Event()
+    finish_sync = threading.Event()
+    uploads = 0
+
+    def upload(*args, **kwargs):
+        nonlocal uploads
+        uploads += 1
+        if uploads == 1:
+            loop.call_soon_threadsafe(syncing.set)
+            assert finish_sync.wait(5)
+
+    monkeypatch.setattr(provider, "sync_agent_skills", upload)
+    first = asyncio.create_task(tools.ensure_sandbox_initialized_async(runtime))
+    second = None
+    try:
+        await asyncio.wait_for(syncing.wait(), 5)
+        first.cancel()
+        second = asyncio.create_task(tools.ensure_sandbox_initialized_async(runtime))
+        await asyncio.sleep(0)
+        assert manager.binding_for(owner_id) == "shared"
+        finish_sync.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await asyncio.wait_for(second, 5) is provider.sandbox
+        with monkeypatch.context() as patch:
+            from deerflow.sandbox import skill_view as skill_view_mod
+
+            def unexpected_lifecycle_call(*args, **kwargs):
+                pytest.fail("A bound skill sandbox should bypass initialization")
+
+            patch.setattr(skill_view_mod, "run_sync_lifecycle_operation", unexpected_lifecycle_call)
+            patch.setattr(manager, "acquire_async", unexpected_lifecycle_call)
+            assert await tools.ensure_sandbox_initialized_async(runtime) is provider.sandbox
+        assert uploads == 2
+        assert provider.release_calls == ["shared"]
+        assert manager.binding_for(owner_id) == "shared"
+    finally:
+        finish_sync.set()
+        if second is not None:
+            await asyncio.gather(first, second, return_exceptions=True)
+        else:
+            await asyncio.gather(first, return_exceptions=True)
 
 
 @pytest.mark.anyio

@@ -1285,3 +1285,227 @@ def test_host_path_length_counts_windows_utf16_units():
 
     assert _host_path_length(Path("𝄞"), windows=True) == 2
     assert _host_path_length(Path("𝄞"), windows=False) == 4
+
+
+def _has_stdlib_lzma() -> bool:
+    try:
+        import lzma
+    except ImportError:
+        return False
+    return hasattr(lzma, "LZMAError")
+
+
+def _has_stdlib_bz2() -> bool:
+    try:
+        import bz2
+    except ImportError:
+        return False
+    return hasattr(bz2, "BZ2Decompressor")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "deflate",
+        pytest.param(
+            "lzma",
+            marks=pytest.mark.skipif(not _has_stdlib_lzma(), reason="requires stdlib lzma codec"),
+        ),
+        pytest.param(
+            "bzip2",
+            marks=pytest.mark.skipif(not _has_stdlib_bz2(), reason="requires stdlib bz2 codec"),
+        ),
+        "encrypted",
+        "unsupported_method",
+    ],
+)
+def test_safe_extract_rejects_corrupt_or_unsupported_members(tmp_path, case):
+    import struct
+
+    zip_path = tmp_path / f"{case}.zip"
+    compression = {
+        "lzma": zipfile.ZIP_LZMA,
+        "bzip2": zipfile.ZIP_BZIP2,
+    }.get(case, zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(zip_path, "w", compression=compression) as zf:
+        zf.writestr("skill/SKILL.md", "---\nname: demo\ndescription: demo\n---\n")
+        zf.writestr("skill/references/guide.md", b"a" * 8192 + b"hello world " * 200)
+
+    raw = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("skill/references/guide.md")
+    payload_start = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+    cd_pos = raw.rfind(b"PK\x01\x02")
+    if case == "encrypted":
+        raw[6] |= 1
+        raw[cd_pos + 8] |= 1
+    elif case == "unsupported_method":
+        struct.pack_into("<H", raw, 8, 99)
+        struct.pack_into("<H", raw, cd_pos + 10, 99)
+    else:
+        offset = {"deflate": 1, "lzma": 4, "bzip2": 5}[case]
+        raw[payload_start + offset] ^= 0xFF
+    zip_path.write_bytes(bytes(raw))
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with zipfile.ZipFile(zip_path) as zf:
+        with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+            safe_extract_skill_archive(zf, dest)
+
+
+def test_safe_extract_preserves_host_os_errors(tmp_path):
+    import errno
+
+    class _FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _size):
+            raise OSError(errno.EIO, "disk read failed")
+
+    class _FailingZip:
+        def infolist(self):
+            return [zipfile.ZipInfo("skill/a.txt")]
+
+        def open(self, _info):
+            return _FailingReader()
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(OSError) as excinfo:
+        safe_extract_skill_archive(_FailingZip(), dest)
+    assert excinfo.value.errno == errno.EIO
+
+
+def test_archive_extract_errors_tolerates_missing_lzma(tmp_path):
+    import subprocess
+    import sys
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    script = """
+import importlib.abc
+import sys
+
+class _BlockLzma(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname in {"_lzma", "lzma"}:
+            raise ModuleNotFoundError(f"No module named {fullname!r}")
+        return None
+
+sys.modules.pop("_lzma", None)
+sys.modules.pop("lzma", None)
+sys.meta_path.insert(0, _BlockLzma())
+try:
+    import lzma
+except ModuleNotFoundError:
+    pass
+else:
+    raise AssertionError("expected lzma import to be blocked")
+
+import zipfile
+from pathlib import Path
+
+from app.gateway.routers import skills as skills_router  # noqa: F401
+from deerflow.skills import installer
+
+assert zipfile.BadZipFile in installer._ARCHIVE_EXTRACT_ERRORS
+
+archive = Path(sys.argv[1]) / "valid.skill"
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("demo/SKILL.md", "ok")
+
+dest = Path(sys.argv[1]) / "out"
+dest.mkdir()
+with zipfile.ZipFile(archive, "r") as zf:
+    installer.safe_extract_skill_archive(zf, dest)
+
+assert (dest / "demo" / "SKILL.md").read_text(encoding="utf-8") == "ok"
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=backend_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_safe_extract_translates_optional_zstd_error(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from deerflow.skills import installer
+
+    class FakeZstdError(Exception):
+        pass
+
+    fake_compression = types.ModuleType("compression")
+    fake_zstd = types.ModuleType("compression.zstd")
+    fake_zstd.ZstdError = FakeZstdError
+    fake_compression.zstd = fake_zstd
+    monkeypatch.setitem(sys.modules, "compression", fake_compression)
+    monkeypatch.setitem(sys.modules, "compression.zstd", fake_zstd)
+
+    errors = installer._load_archive_extract_errors()
+    assert FakeZstdError in errors
+    monkeypatch.setattr(installer, "_ARCHIVE_EXTRACT_ERRORS", errors)
+
+    class _FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _size):
+            raise FakeZstdError("corrupt zstd frame")
+
+    class _FailingZip:
+        def infolist(self):
+            return [zipfile.ZipInfo("skill/a.txt")]
+
+        def open(self, _info):
+            return _FailingReader()
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+        safe_extract_skill_archive(_FailingZip(), dest)
+
+
+def _has_stdlib_zstd() -> bool:
+    if not hasattr(zipfile, "ZIP_ZSTANDARD"):
+        return False
+    try:
+        from compression import zstd
+    except ImportError:
+        return False
+    return hasattr(zstd, "ZstdError")
+
+
+@pytest.mark.skipif(
+    not _has_stdlib_zstd(),
+    reason="requires Python 3.14+ ZIP_ZSTANDARD and compression.zstd",
+)
+def test_safe_extract_rejects_corrupt_zstd_member(tmp_path):
+    zip_path = tmp_path / "zstd.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+        zf.writestr("skill/SKILL.md", "---\nname: demo\ndescription: demo\n---\n")
+        zf.writestr("skill/references/guide.md", b"a" * 8192 + b"hello world " * 200)
+
+    raw = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("skill/references/guide.md")
+    payload_start = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+    raw[payload_start + 4] ^= 0xFF
+    zip_path.write_bytes(bytes(raw))
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with zipfile.ZipFile(zip_path) as zf:
+        with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+            safe_extract_skill_archive(zf, dest)
