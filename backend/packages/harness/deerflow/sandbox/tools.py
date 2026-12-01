@@ -3853,11 +3853,10 @@ def str_replace_tool(
     READ-BEFORE-WRITE (issue #3857): you must have read the file's CURRENT
     version with read_file first; any write invalidates earlier reads.
 
-    PLACEHOLDER GUARD (issue #8832): ``old_str`` and ``new_str`` are the payload
-    fields the read-before-write gate elides after blocking a call, so either can
-    come back as the gate's placeholder when the model copies its own history.
-    Both are refused: a placeholder ``new_str`` would insert framework text into
-    the file, and a placeholder ``old_str`` can never match real content.
+    PLACEHOLDER GUARD (issue #8832): A framework elision placeholder is rejected
+    as ``new_str``. It can be used as ``old_str`` to replace a copy already in the
+    file. If it does not match, call read_file before retrying with the actual
+    text.
 
     Args:
         path: The **absolute** path to the file to replace the substring in.
@@ -3866,10 +3865,9 @@ def str_replace_tool(
         description: Optional short explanation of this replacement shown in the UI.
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
-    for argument, value in (("old_str", old_str), ("new_str", new_str)):
-        placeholder_error = _reject_elision_placeholder_content(value, argument=f"str_replace {argument}")
-        if placeholder_error is not None:
-            return placeholder_error
+    placeholder_error = _reject_elision_placeholder_content(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
     try:
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -3888,6 +3886,9 @@ def str_replace_tool(
                 return "OK"
             replaced = _replace_keeping_line_endings(content, old_str, new_str, replace_all)
             if replaced is None:
+                placeholder_error = _reject_elision_placeholder_content(old_str, argument="str_replace old_str")
+                if placeholder_error is not None:
+                    return placeholder_error
                 return f"Error: String to replace not found in file: {requested_path}"
             sandbox.write_file(path, replaced)
         return "OK"
@@ -3911,6 +3912,9 @@ async def _str_replace_tool_async(
     description: str = "",
     replace_all: bool = False,
 ) -> str | ToolMessage:
+    placeholder_error = _reject_elision_placeholder_content(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
     return await _run_sync_tool_after_async_sandbox_init(
         str_replace_tool.func,
         runtime,

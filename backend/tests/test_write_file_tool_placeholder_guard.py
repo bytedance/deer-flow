@@ -22,11 +22,12 @@ rejection path never touches a filesystem.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from deerflow.sandbox import tools as tools_module
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.tools import str_replace_tool, write_file_tool
 from deerflow.tools.types import Runtime
 
@@ -335,13 +336,42 @@ def test_str_replace_rejects_gate_placeholder_new_str() -> None:
     sandbox.write_file.assert_not_called()
 
 
-def test_str_replace_rejects_gate_placeholder_old_str() -> None:
-    """A placeholder ``old_str`` cannot match real content; say so instead of "not found"."""
+def test_str_replace_explains_unmatched_gate_placeholder_old_str() -> None:
     result, sandbox = _call_str_replace(old_str=GATE_PLACEHOLDER.format(chars=512, tool_name="str_replace"), new_str="alpha")
 
     assert result.startswith("Error:")
     assert "placeholder" in result
+    assert "read_file" in result
+    sandbox.read_file.assert_called_once_with("/tmp/report.md")
     sandbox.write_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "new_str",
+    [GATE_PLACEHOLDER.format(chars=512, tool_name="str_replace"), PLACEHOLDER.format(chars=512)],
+    ids=["read-before-write", "tool-output-budget"],
+)
+async def test_async_str_replace_rejects_placeholder_before_acquisition(monkeypatch, new_str: str) -> None:
+    provider = MagicMock()
+    provider.acquire_async = AsyncMock(side_effect=SandboxCapacityExceededError())
+    monkeypatch.setattr(tools_module, "get_sandbox_provider", lambda: provider)
+    runtime = Runtime(
+        state={},
+        context={"thread_id": "str-replace-placeholder"},
+        config={"configurable": {}},
+        stream_writer=lambda _: None,
+        tools=[str_replace_tool],
+        tool_call_id="str-replace-placeholder",
+        store=None,
+    )
+
+    result = await str_replace_tool.coroutine(runtime=runtime, path="/mnt/user-data/workspace/report.md", old_str="alpha", new_str=new_str)
+
+    provider.acquire_async.assert_not_called()
+    assert isinstance(result, str)
+    assert "str_replace new_str" in result
+    assert "placeholder" in result
 
 
 def test_str_replace_still_applies_a_real_edit() -> None:
