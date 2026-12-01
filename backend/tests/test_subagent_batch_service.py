@@ -559,7 +559,12 @@ async def test_failed_finalize_keeps_the_attempts_token_usage(monkeypatch) -> No
     assert len(repository.calls) == 2
     retry = repository.calls[1]
     assert retry["succeeded"] is False
-    assert retry["token_usage"] == {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}
+    assert retry["token_usage"] == {
+        "input_tokens": 30,
+        "output_tokens": 15,
+        "total_tokens": 45,
+        "by_model": {"model-a": {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}},
+    }
     assert retry["model_name"] == "model-a"
 
 
@@ -1326,12 +1331,39 @@ async def test_batch_submission_and_followup_share_the_admitted_trace_parent():
         runtime_config=SubagentRuntimeConfig(),
         dispatch_continuation=dispatch,
     )
+    request = _request(
+        submission_key=f"{service_module.BATCH_SUBMISSION_KEY_PREFIX}traced-batch",
+        execution_spec={"deerflow_traceparent": "forged"},
+    )
     token = otel_context.attach(propagator.extract({"traceparent": parent}))
     try:
-        await service.submit(_request(execution_spec={"deerflow_traceparent": "forged"}))
+        await service.submit(request)
     finally:
         otel_context.detach(token)
 
     spec = repository.create_batch.call_args.kwargs["execution_spec"]
+    assert spec[service_module.BATCH_SUBMISSION_DIGEST_KEY] == service_module._submission_digest(request)
     await service._continue_batch({"id": "batch-1", "execution_spec": spec}, "worker")
     assert observed == {"traceparent": parent}
+
+
+def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
+    usage = service_module._usage(
+        [
+            {"model_name": "provider-a", "input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cache_read_tokens": 70},
+            {"model_name": None, "input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+            {"model_name": "provider-a", "input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
+        ],
+        "model-a",
+    )
+    assert usage == {
+        "input_tokens": 125,
+        "output_tokens": 13,
+        "total_tokens": 138,
+        "cache_read_tokens": 70,
+        "by_model": {
+            "provider-a": {"input_tokens": 120, "output_tokens": 12, "total_tokens": 132, "cache_read_tokens": 70},
+            "model-a": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+        },
+    }
+    assert service_module._usage([], "model-a") is None

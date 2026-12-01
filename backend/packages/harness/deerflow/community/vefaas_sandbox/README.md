@@ -1,6 +1,6 @@
 # BytePlus veFaaS Cloud Sandbox Provider (`deerflow/community/vefaas_sandbox/`)
 
-Runs each DeerFlow thread sandbox on **BytePlus Function Service (veFaaS) Cloud Sandbox** using the All-in-One Sandbox (`all-in-one-sandbox`) image.
+Runs each DeerFlow thread sandbox on **[BytePlus Function Service (veFaaS) Cloud Sandbox](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)** using the All-in-One Sandbox (`all-in-one-sandbox`) image (see the [veFaaS documentation](https://docs.byteplus.com/en/docs/vefaas/what-is-vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)).
 
 - **Control plane**: BytePlus veFaaS OpenAPI (`Version=2024-06-06`, SigV4 HMAC-SHA256) over `httpx` — no extra cloud SDK dependency required.
 - **Data plane**: Reuses DeerFlow's `AioSandbox` HTTP client via the Sandbox App's unified access domain (`X-Faas-Instance-Name: <SandboxId>`) or a `{sandbox_id}` URL template.
@@ -11,6 +11,10 @@ Runs each DeerFlow thread sandbox on **BytePlus Function Service (veFaaS) Cloud 
 
 If shutdown overlaps an output mirror, it reports incomplete cleanup and keeps
 the sandbox available for the copy. Retry shutdown after release finishes.
+
+Uploaded skills are locked with `chmod -R -- a-w`, which is best-effort against
+`bash` under the shared `AioSandbox` container identity (often `root`); hard
+blocking is enforced by the `write_file`/`str_replace` tool guard.
 
 ## Configuration
 

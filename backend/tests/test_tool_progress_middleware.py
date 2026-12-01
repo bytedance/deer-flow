@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _agent_e2e_helpers import FakeToolCallingModel
+from langchain.agents import create_agent
+from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
@@ -17,7 +21,7 @@ from deerflow.agents.middlewares.tool_progress_middleware import (
     is_near_duplicate,
     word_set,
 )
-from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.journal import RunJournal
 
@@ -307,6 +311,76 @@ def test_blocked_tool_is_intercepted_without_calling_handler():
     assert call_count[0] == call_count_before
     assert isinstance(result, ToolMessage)
     assert "[TOOL_BLOCKED]" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+async def test_tool_progress_scopes_embedded_threads_by_runnable_config(async_mode):
+    loop = asyncio.get_running_loop()
+    peer_waiting = asyncio.Event()
+    release_peer = threading.Event()
+
+    @tool
+    def wait_for_peer() -> str:
+        """Pause this run while the other thread blocks its lookup tool."""
+        loop.call_soon_threadsafe(peer_waiting.set)
+        assert release_peer.wait(timeout=10)
+        return "peer finished"
+
+    @tool
+    def lookup(runtime: ToolRuntime, fail: bool = False) -> ToolMessage:
+        """Return a local result or a simulated credential rejection."""
+        if fail:
+            result = _make_non_recoverable_error_message(tool_name="lookup", error_type="auth", recommended_next_action="stop")
+        else:
+            result = _make_tool_message("lookup succeeded", tool_name="lookup")
+        return result.model_copy(update={"tool_call_id": runtime.tool_call_id})
+
+    def call(tool_name, call_id, **args):
+        return AIMessage(content="", tool_calls=[{"name": tool_name, "args": args, "id": call_id}])
+
+    model = FakeToolCallingModel(
+        responses=[
+            call("wait_for_peer", "pause"),
+            call("lookup", "failure", fail=True),
+            call("lookup", "blocked-retry"),
+            AIMessage(content="First thread finished"),
+            call("lookup", "peer-lookup"),
+            AIMessage(content="Peer thread finished"),
+            call("lookup", "next-run-lookup"),
+            AIMessage(content="Next run finished"),
+        ]
+    )
+    graph = create_agent(model=model, tools=[wait_for_peer, lookup], middleware=[_make_mw(exempt_tools={"wait_for_peer"})])
+
+    async def invoke(thread_id):
+        state = {"messages": [HumanMessage(content="Run the lookup.")]}
+        config = {"configurable": {"thread_id": thread_id}}
+        if async_mode:
+            return await graph.ainvoke(state, config=config)
+        return await asyncio.to_thread(graph.invoke, state, config=config)
+
+    # Both graph entries must run before the failure. Otherwise the peer's
+    # entry hook could clear a shared bucket and hide the isolation bug.
+    peer_run = asyncio.create_task(invoke("sdk-b"))
+    try:
+        await asyncio.wait_for(peer_waiting.wait(), timeout=10)
+        first_result = await asyncio.wait_for(invoke("sdk-a"), timeout=10)
+    finally:
+        release_peer.set()
+        peer_result = await asyncio.wait_for(peer_run, timeout=10)
+    next_result = await invoke("sdk-a")
+
+    def lookup_results(result):
+        return [message for message in result["messages"] if isinstance(message, ToolMessage) and message.name == "lookup"]
+
+    failed, blocked = lookup_results(first_result)
+    assert failed.status == "error"
+    assert failed.additional_kwargs[TOOL_META_KEY]["error_type"] == "auth"
+    assert blocked.status == "error"
+    assert blocked.additional_kwargs[TOOL_META_KEY]["error_type"] == PROGRESS_GUARD_ERROR_TYPE
+    assert [message.status for message in lookup_results(peer_result)] == ["success"]
+    assert [message.status for message in lookup_results(next_result)] == ["success"]
 
 
 # ---------------------------------------------------------------------------

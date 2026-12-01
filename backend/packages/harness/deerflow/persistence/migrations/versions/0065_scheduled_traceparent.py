@@ -2,8 +2,8 @@
 
 import sqlalchemy as sa
 
-revision = "0063_scheduled_traceparent"
-down_revision = "0062_mcp_agent_grants"
+revision = "0065_scheduled_traceparent"
+down_revision = "0064_coordination_channel_origin"
 branch_labels = None
 depends_on = None
 

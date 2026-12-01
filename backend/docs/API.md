@@ -398,6 +398,19 @@ that same run still end with `end`. Stateless `/api/langgraph/runs/stream`
 does not accept this header and keeps the existing missing-stream close of
 `end`; the `gap` signal is only on a thread-scoped creating retry.
 
+`on_disconnect` governs the creating request of `/runs/stream` and `/runs/wait`,
+thread-scoped and stateless. With the default `cancel`, the Gateway interrupts
+the run once when the client closes the connection before the run ends, for
+example after a client or proxy read timeout, so a retry on the same thread is
+admitted once the cancellation completes. The run can read `interrupted` while
+it is still finalizing, so a retry may briefly get 409; back off and retry.
+`continue` keeps the run going; read
+its result from the run record and thread state. A run that ends first is never
+cancelled. Observer joins never cancel. Neither does a `/runs/wait` retry with
+the same `Idempotency-Key`, whether the run is on this worker or another, nor a
+wait on a managed coordination worker's thread, whose run the task driver
+started.
+
 **Request Body:**
 ```json
 {
@@ -428,7 +441,7 @@ does not accept this header and keeps the existing missing-stream close of
 **Run Option Compatibility:**
 - Supported concurrency strategies: `reject`, `rollback`, and `interrupt`
 - Compatibility default: `if_not_exists="create"`; this matches DeerFlow's current behavior
-- Artifact delivery is enforced automatically when a run creates or modifies regular files under `/mnt/user-data/outputs`. `present_files` or `present_shared_artifact` must present at least one path produced by the current run (or a directory containing it), and the terminal receipt must be persisted; presenting only an unrelated file does not satisfy delivery. Runs without changed outputs retain ordinary conversational behavior. `artifact_delivery` is not a client-settable run option. A run failed this way is stored as `error`, and its stream carries an `error` event (name `RunError`) with the delivery message before `end`, matching the `/wait` error envelope and the step-limit event described under `recursion_limit`. Any other terminal `error` the worker commits after the graph ends — an unpersisted delivery receipt, or a scheduled-goal cleanup that failed — publishes the same event with that error message.
+- When DeerFlow detects new or modified regular files under `/mnt/user-data/outputs`, it checks whether `present_files` or `present_shared_artifact` presented at least one of those files or a directory containing one. Ordinary runs record the result with `advisory` enforcement and can succeed even if no presentation matches or the terminal receipt cannot be persisted. If the run participates in a goal or the worker cannot read the goal state, enforcement is `required`. The run then needs both a match and a persisted terminal receipt to succeed. Runs without changed outputs retain ordinary conversational behavior. `artifact_delivery` is not a client-settable run option. A run failed this way is stored as `error`, and its stream carries an `error` event (name `RunError`) with the delivery message before `end`, matching the `/wait` error envelope and the step-limit event described under `recursion_limit`. Any other terminal `error` the worker commits after the graph ends — an unpersisted delivery receipt, or a scheduled-goal cleanup that failed — publishes the same event with that error message.
 - Unsupported options return `422`: `webhook`, `stream_resumable=true`, `after_seconds`, `feedback_keys`, any non-null `on_completion` value (including the SDK values `"complete"` and `"continue"`), `if_not_exists="reject"`, and `multitask_strategy="enqueue"`
 - `stream_resumable=false` is accepted: it is the LangGraph SDK's default and requests the non-resumable stream DeerFlow already serves
 - Undeclared SDK options, including `checkpoint_during` and `durability`, also return `422` instead of being silently discarded
@@ -1263,9 +1276,9 @@ Content-Type: application/json
 ```
 
 An archive that is not a valid skill returns `400`, for example one with unsafe
-or conflicting member paths, invalid frontmatter, a member CRC-32 mismatch found
-during extraction, or a `SKILL.md` that is missing or is not a file. A skill name
-that already exists returns `409`.
+or conflicting member paths, invalid frontmatter, a damaged, encrypted, or
+unsupported archive member found during extraction, or a `SKILL.md` that is
+missing or is not a file. A skill name that already exists returns `409`.
 
 #### Upload and Install Skill
 
@@ -1702,6 +1715,26 @@ The `projects` config-block knobs the UI needs for client-side validation. Requi
 
 Values come from `projects.instructions_max_bytes` and `projects.trash_retention_days` in `config.yaml`; the documented defaults apply when the block is absent.
 
+#### Update project instructions
+
+```http
+PATCH /api/projects/{project_id}
+```
+
+```json
+{
+  "instructions": "Use metric units. Include a summary.",
+  "expected_instructions": "Use metric units."
+}
+```
+
+Requires `projects:write`. Send the exact instructions the draft was based on,
+including `""` if they were empty. If the saved text has changed, the gateway
+returns `409` and applies none of the fields in the request. Read the current
+project, merge the changes and retry with the newly reviewed text as
+`expected_instructions`. Omitting this optional field keeps the existing
+unconditional update behavior.
+
 ### Project Documents
 
 Per-project document shelf (Projects Phase 2). All routes fail closed: a missing or foreign project/document is `404` (never `403`); uploads and individual trash require an active project — archived projects answer `404` for those while keeping reads; a memory-backend deployment answers `503` `"Projects not available"`. Trashed rows are invisible to every route.
@@ -1873,6 +1906,7 @@ POST   /api/scheduled-tasks/preview-cron
 
 | Field | Type | Notes |
 |---|---|---|
+| `subagent_enabled` | boolean | Opt in to delegation for automatic and manual runs. Defaults to false on create. PATCH omission or null preserves the setting. Agent allowlists and runtime capacity limits still apply. |
 | `goal_objective` | string \| null | What one run must achieve (at most 4000 characters after whitespace normalization); requires `fresh_thread_per_run`. |
 | `max_runs` | integer \| null | Safety cap: automatic runs over the task's lifetime (trial runs excluded); at least 1. |
 | `end_at` | date-time \| null | Safety cap: no automatic run after this time. Without a UTC offset it is wall-clock time in the task's timezone. |
@@ -2182,6 +2216,24 @@ X-Accel-Buffering: no
 when the frontend runs with `pnpm start` and no nginx) from gzipping and therefore
 buffering the stream; `X-Accel-Buffering: no` does the same for nginx. A reverse
 proxy you put in front of the Gateway should not compress `text/event-stream`.
+
+### SSE run errors
+
+An `error` event from the run worker carries a JSON object with `message` and
+`name`. If the error supplies a string `code`, the event also includes that code
+and any of these fields that have the expected type.
+
+| Field | When included |
+|---|---|
+| `retryable` | The error supplies a boolean indicating whether retrying may help. |
+| `retry_after_seconds` | The error supplies a finite number of seconds to wait before retrying. Missing values, booleans, `NaN`, and infinities are omitted. |
+
+Errors without a string `code` carry only `message` and `name`. Sandbox capacity
+errors use `SANDBOX_CAPACITY_EXCEEDED`.
+
+The JavaScript LangGraph SDK's `StreamError` exposes `message` and `name` from
+the payload. To use the optional fields, read the JSON `data` from the raw SSE
+`error` event.
 
 ### SSE replay retention and gaps
 
