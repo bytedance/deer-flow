@@ -69,7 +69,7 @@ def records(messages, cap: int = 16000) -> list[dict]:
         calls = getattr(message, "tool_calls", None)
         if calls:
             text += "\nTool calls: " + json.dumps([{k: c.get(k) for k in ("name", "args", "id")} for c in calls], ensure_ascii=False, default=str)
-        if not text:
+        if not text.strip():
             continue
         source = {"role": message.type, "message_id": message.id, "name": message.name, "text": text}
         source_id = "r" + digest(source)[:32]
