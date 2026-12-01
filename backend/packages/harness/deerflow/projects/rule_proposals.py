@@ -129,8 +129,9 @@ def fact_sources(sources: dict, thread_id: str, version: str | None, updates: di
             # provenance, so a later decision can still reconcile it.
             result[index] = None if len(sources) > limit else {"possible": [source_key(thread_id, version, mid) for mid in sources]}
             continue
-        mid = matches[-1] if matches else next(iter(sources))
-        result[index] = {"observed": [[source_key(thread_id, version, mid), *_span(sources[mid], literal)]]}
+        # Any independently observed occurrence can still support this fact
+        # when another message becomes the subject of a rule change.
+        result[index] = {"observed": [[source_key(thread_id, version, mid), *_span(sources[mid], literal)] for mid in matches or sources]}
     return result
 
 
@@ -149,23 +150,43 @@ def merge_span(left: list[int], right: list[int]) -> list[int]:
     return [min(left[0], right[0]), max(left[1], right[1])]
 
 
+def has_support(origin: dict, decisions: dict[str, list], *, exact_only: bool = False) -> bool:
+    """An observation outside the decision spans independently supports the ordinary fact."""
+    for key, start, end in origin.get("observed", ()):
+        if exact_only and start < 0:
+            continue
+        if all(start >= 0 and low >= 0 and (start >= high or low >= end) for low, high in decisions.get(key, ())):
+            return True
+    return False
+
+
 def blocked(origin: dict, decisions: dict[str, list]) -> bool:
     if not isinstance(origin, dict):
         return False
     if "possible" in origin:
         return any(key in decisions for key in origin["possible"])
-    for key, start, end in origin.get("observed", ()):
-        if all(start >= 0 and low >= 0 and (start >= high or low >= end) for low, high in decisions.get(key, ())):
-            return False
-    return True
+    return not has_support(origin, decisions)
 
 
-def draft_changes(sources: dict, version: str, thread_id: str, verified: set[str], removals: list, eligible: dict[int, str]) -> dict:
-    """Bind a proposal only to an exact excerpt in one user turn that actually matched the old rule."""
+def merge_sources(previous: dict, incoming: dict, decisions: dict[str, list], *, limit: int) -> dict:
+    if observed := incoming.get("observed"):
+        spans = {tuple(span): span for span in [*previous.get("observed", ()), *observed]}
+        # A paraphrase attributed to a single message has no literal span.
+        # Keep that history bounded without displacing any verbatim witnesses.
+        inferred = [span for span in spans if span[1] < 0]
+        for span in inferred[:-limit]:
+            del spans[span]
+        return {"observed": list(spans.values())}
+    return incoming if blocked(previous, decisions) else previous
+
+
+def draft_changes(sources: dict, version: str, thread_id: str, verified: set[str], removals: list, eligible: dict[int, str]) -> tuple[dict, dict[int, str]]:
+    """Bind proposals to user excerpts and map each verified paired removal's position to its proposal ID."""
     if not isinstance(removals, list) or not removals:
-        return {}
+        return {}, {}
     proposals = {}
-    for removal in removals:
+    paired = {}
+    for position, removal in enumerate(removals):
         if not isinstance(removal, dict):
             continue
         target = removal.get("id")
@@ -212,4 +233,6 @@ def draft_changes(sources: dict, version: str, thread_id: str, verified: set[str
             span = merge_span(span, _span(text, successor))
         record = proposals.setdefault(key, proposal)
         record["source_span"] = merge_span(record.get("source_span", span), span)
-    return proposals
+        if proposal["successor_text"] is not None:
+            paired[position] = key
+    return proposals, paired

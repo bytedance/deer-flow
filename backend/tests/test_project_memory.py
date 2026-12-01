@@ -858,6 +858,103 @@ def test_rule_decisions_outlive_the_ordinary_working_set(repo, dismiss):
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize(
+    ("initial", "recognition", "independent"),
+    [
+        pytest.param(("delivery", "badge"), ("badge",), True, id="delayed"),
+        pytest.param(("badge",), ("badge", "delivery"), True, id="known-first-observation"),
+        pytest.param((), ("delivery", "badge"), True, id="paired-first"),
+        pytest.param((), ("badge",), False, id="only-badge"),
+    ],
+)
+def test_exact_ordinary_fact_retains_independent_sources_when_one_is_under_review(repo, initial, recognition, independent):
+    from deerflow.projects.memory import prepare_project_extraction, render_memory, with_project_memory
+    from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_PROPOSALS
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    text = "Use the north entrance."
+    delivery = HumanMessage(id="delivery", content=f"For deliveries: {text}")
+    badge = HumanMessage(id="badge", content=f"Replace the visitor badge rule. {text}")
+    apply(repo, [fact("Visitor badges use the south door.")])
+    old = repo.get("p1", "u1")["facts"][0]["id"]
+    tracked = repo.track_rule("p1", "u1", old)
+    version = tracked["rule_versions"][old]["source_version"]
+
+    inputs = {message.id: message for message in (delivery, badge)}
+
+    def extract(ids, *, propose=False):
+        messages = [inputs[mid] for mid in ids]
+        state = repo.get("p1", "u1")
+        snapshot = {"project_id": "p1", "source_thread_version": version, "source_message_ids": [badge.id], "memory": {**state, MATCHED_RULE_IDS: [old]}}
+        removals = [{"id": old, "scope": "project", "reason": "Visitor badge change", "replacementFactIndex": 0, "sourceQuote": badge.content}] if propose else []
+        batch = prepare_project_extraction(with_project_memory(messages, {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
+        batch["apply"]({"newFacts": [fact(text)], "factsToRemove": removals}, 0.7)
+        return repo.get("p1", "u1")
+
+    original_id = None
+    if initial:
+        original_id = next(f["id"] for f in extract(initial)["facts"] if f["content"] == text)
+    state = extract(recognition, propose=True)
+    assert len(state[RULE_PROPOSALS]) == 1 and "retirement" not in state["rule_versions"][old]
+    assert (text in render_memory(state)) == independent
+    if independent:
+        (saved,) = [f for f in state["facts"] if f["content"] == text]
+        assert original_id is None or saved["id"] == original_id
+        assert len(saved["_source"]["observed"]) == 2
+        assert extract(recognition, propose=True)["facts"] == state["facts"]
+
+
+def test_distinct_literal_witnesses_survive_large_batches_and_replays():
+    from deerflow.projects import rule_proposals
+    from deerflow.projects.memory import MAX_FACTS
+
+    text = "Use the north entrance."
+    sources = {str(i): f"Source {i}: {text}" for i in range(MAX_FACTS + 1)}
+    updates = {"newFacts": [fact(text)]}
+
+    def observed(messages):
+        return rule_proposals.fact_sources(messages, "thread", "incarnation", updates, limit=MAX_FACTS)[0]
+
+    first = observed({"0": sources["0"]})
+    batch = observed(sources)
+    merged = rule_proposals.merge_sources(first, batch, {}, limit=MAX_FACTS)
+    assert merged == batch and len(merged["observed"]) == MAX_FACTS + 1
+    decisions = {key: [(start, end)] for key, start, end in merged["observed"]}
+    assert rule_proposals.blocked(merged, decisions)
+    del decisions[first["observed"][0][0]]
+    assert not rule_proposals.blocked(merged, decisions)
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_independent_case_variant_keeps_its_own_spelling(repo):
+    from deerflow.projects.memory import prepare_project_extraction, with_project_memory
+    from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_PROPOSALS
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    upper, lower = "Use profile=LIVE.", "Use profile=live."
+    badge = HumanMessage(id="badge", content=f"Withdraw the old badge rule. {upper}")
+    delivery = HumanMessage(id="delivery", content=f"For deliveries: {lower}")
+    apply(repo, [fact("Visitor badges use the south door.")])
+    old = repo.get("p1", "u1")["facts"][0]["id"]
+    version = repo.track_rule("p1", "u1", old)["rule_versions"][old]["source_version"]
+
+    def extract(messages, spelling, removals):
+        state = repo.get("p1", "u1")
+        snapshot = {"project_id": "p1", "source_thread_version": version, "source_message_ids": [badge.id], "memory": {**state, MATCHED_RULE_IDS: [old]}}
+        batch = prepare_project_extraction(with_project_memory(messages, {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
+        batch["apply"]({"newFacts": [fact(spelling)], "factsToRemove": removals}, 0.7)
+        return repo.get("p1", "u1")
+
+    original = next(f for f in extract([badge], upper, [])["facts"] if f["content"] == upper)
+    change = {"id": old, "scope": "project", "reason": "Withdrawn", "sourceQuote": badge.content}
+    state = extract([badge, delivery], lower, [change])
+    assert len(state[RULE_PROPOSALS]) == 1
+    (saved,) = [f for f in state["facts"] if f["id"] != old]
+    assert (saved["id"], saved["content"]) == (original["id"], lower)
+    assert len(saved["_source"]["observed"]) == 1
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
 def test_rule_survives_working_set_eviction_and_later_extraction(repo):
     from datetime import date
 

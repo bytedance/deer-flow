@@ -325,7 +325,19 @@ class ProjectMemoryRepository:
             row.memory = state
             return state
 
-    def apply(self, project_id: str, user_id: str, thread_id: str, revision: int, updates: dict, *, min_confidence: float = 0.7, proposals: dict | None = None, fact_sources: dict[int, dict | None] | None = None) -> int:
+    def apply(
+        self,
+        project_id: str,
+        user_id: str,
+        thread_id: str,
+        revision: int,
+        updates: dict,
+        *,
+        min_confidence: float = 0.7,
+        proposals: dict | None = None,
+        fact_sources: dict[int, dict | None] | None = None,
+        paired_proposals: dict[int, str] | None = None,
+    ) -> int:
         with self._locked(project_id, user_id) as (session, row):
             if row is None or row.status != "active":
                 return 0
@@ -344,10 +356,12 @@ class ProjectMemoryRepository:
             pending = state.get(RULE_PROPOSALS, {})
             dismissed = state.get(DISMISSED_RULE_PROPOSALS, {})
             changed_decisions = False
+            verified_proposals = set()
             for key, proposal in (proposals or {}).items():
                 tracked = versions.get(proposal["fact_id"])
                 if not tracked or tracked.get("retirement") or proposal["source_thread_id"] != thread_id or proposal["source_thread_version"] != thread_version(member.incarnation, member.created_at):
                     continue
+                verified_proposals.add(key)
                 span = proposal.get("source_span", [-1, -1])
                 if key in dismissed:
                     entry = dismissed[key]
@@ -376,37 +390,43 @@ class ProjectMemoryRepository:
             for source, start, end in dispositions:
                 held.setdefault(source, []).append((start, end))
 
-            def still_supported(fact):
-                # Legacy ordinary facts have no unambiguous message-level identity.
-                origins = fact.get("_source")
-                return not origins or fact["id"] in versions or not rule_proposals.blocked(origins, held)
-
-            if held:
-                facts = [fact for fact in facts if still_supported(fact)]
-            # Filter the paired value and duplicate extractions of the same text.
+            # Paired wording can enter ordinary memory only when its decision is
+            # verified and an independent message also supplies it verbatim.
+            paired_text = set()
             if versions and isinstance(removals, list):
-                for removal in removals:
+                for position, removal in enumerate(removals):
                     if not isinstance(removal, dict) or removal.get("scope") != "project":
                         continue
                     target = removal.get("id")
                     if isinstance(target, str) and target in versions and str(removal.get("reason", "")).strip():
                         if replacement := _proposed_successor(removal, proposed, min_confidence):
-                            managed_text.add(" ".join(replacement.split()).casefold())
+                            folded = " ".join(replacement.split()).casefold()
+                            if (paired_proposals or {}).get(position) in verified_proposals:
+                                paired_text.add(folded)
+                            else:
+                                managed_text.add(folded)
             for index, item in enumerate(proposed if isinstance(proposed, list) else []):
                 if not _eligible(item) or item["confidence"] < min_confidence:
                     continue
                 content = " ".join(item["content"].split())
+                folded = content.casefold()
                 origin = (fact_sources or {}).get(index, {})
-                if content.casefold() in managed_text or origin is None or (origin and rule_proposals.blocked(origin, held)):
+                if folded in managed_text or origin is None or (origin and rule_proposals.blocked(origin, held)):
                     continue
-                existing = next((f for f in facts if f["content"].casefold() == content.casefold()), None)
+                if folded in paired_text and not rule_proposals.has_support(origin, held, exact_only=True):
+                    continue
+                existing = next((f for f in facts if f["content"].casefold() == folded), None)
                 if existing:
                     # Independently reaffirmed content survives review of an earlier source.
                     previous = existing.get("_source")
-                    if isinstance(previous, dict) and origin.get("observed"):
-                        observed = previous.get("observed", [])
-                        if origin["observed"][0] not in observed:
-                            facts[facts.index(existing)] = {**existing, "_source": {"observed": [*observed, *origin["observed"]][-MAX_FACTS:]}}
+                    if isinstance(previous, dict) and origin:
+                        if existing["content"] == content:
+                            combined = rule_proposals.merge_sources(previous, origin, held, limit=MAX_FACTS)
+                            if combined != previous:
+                                facts[facts.index(existing)] = {**existing, "_source": combined}
+                        elif held and rule_proposals.blocked(previous, held):
+                            # The incoming source supports this spelling, not the held variant.
+                            facts[facts.index(existing)] = {**existing, "content": content, "source_thread_id": thread_id, "_source": origin}
                     accepted[index] = existing["id"]
                     continue
                 new = _new_project_fact(content, thread_id)
@@ -414,6 +434,10 @@ class ProjectMemoryRepository:
                     new["_source"] = origin
                 accepted[index] = new["id"]
                 facts.append(new)
+            # A decision and an independent observation can arrive together.
+            # Merge their evidence before deciding whether to remove an existing ID.
+            if held:
+                facts = [f for f in facts if f["id"] in versions or not f.get("_source") or not rule_proposals.blocked(f["_source"], held)]
             # Only explicit project retractions, or replacements that survive
             # admission, can retire an old project fact. User IDs never match.
             for removal in removals if isinstance(removals, list) else []:
@@ -477,11 +501,12 @@ def prepare_project_extraction(messages: list, thread_id: str | None, user_id: s
         version = capture.get("source_thread_version")
         verified = {r["id"] for r in references}
         proposals = {}
+        paired_proposals = {}
         if sources and verified and updates.get("factsToRemove"):
             eligible = {i: f["content"].strip() for i, f in enumerate(updates.get("newFacts", [])) if _eligible(f) and f["confidence"] >= min_confidence}
-            proposals = rule_proposals.draft_changes(sources, version, thread_id, verified, updates["factsToRemove"], eligible)
+            proposals, paired_proposals = rule_proposals.draft_changes(sources, version, thread_id, verified, updates["factsToRemove"], eligible)
         fact_sources = rule_proposals.fact_sources(all_sources, thread_id, version, updates, limit=MAX_FACTS)
-        return repository.apply(project_id, user_id, thread_id, state["revision"], updates, min_confidence=min_confidence, proposals=proposals, fact_sources=fact_sources)
+        return repository.apply(project_id, user_id, thread_id, state["revision"], updates, min_confidence=min_confidence, proposals=proposals, fact_sources=fact_sources, paired_proposals=paired_proposals)
 
     return {
         "instruction": (
