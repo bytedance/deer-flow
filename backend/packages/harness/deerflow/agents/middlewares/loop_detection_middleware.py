@@ -715,7 +715,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         """Return the cycle and matched response count for a repeating tail.
 
         Round the response budget up to whole cycles, requiring at least
-        two repetitions and two distinct tool-name batches per cycle.
+        two repetitions, two distinct batches and two distinct tool names per
+        cycle. Batches keep their multiplicity, but a cycle that only varies
+        the batch size of one tool is not a transition between tools.
         """
         for cycle_len in range(min_len, max_len + 1):
             need = max(2, -(-min_responses // cycle_len)) * cycle_len
@@ -723,7 +725,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 continue
             tail = batches[-need:]
             cycle = tail[:cycle_len]
-            if len(set(cycle)) < 2:
+            if len(set(cycle)) < 2 or len({name for batch in cycle for name in batch}) < 2:
                 continue
             if all(tail[i : i + cycle_len] == cycle for i in range(0, need, cycle_len)):
                 return tuple(cycle), need

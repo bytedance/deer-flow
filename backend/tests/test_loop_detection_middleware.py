@@ -217,10 +217,18 @@ class TestCycleDetection:
             else:
                 assert decision is None
 
+    def test_one_tool_batch_size_changes_do_not_trigger_cycle(self):
+        mw = self._mw()
+        runtime = _make_runtime()
+        for i, batch in enumerate((("a", "a"), ("a",)) * 8, start=1):
+            state = _make_state(tool_calls=[_named_call(name, f"{i}_{j}") for j, name in enumerate(batch)])
+            decision = mw._track_and_check(state, runtime)
+            assert decision is None or decision.detection_layer != "tool_cycle"
+
     def test_duplicate_tool_names_in_batch_stay_distinct(self):
         mw = self._mw()
         runtime = _make_runtime()
-        for i, batch in enumerate((("a", "a"), ("a",)) * 4, start=1):
+        for i, batch in enumerate((("a", "a", "b"), ("a", "b")) * 4, start=1):
             state = _make_state(tool_calls=[_named_call(name, f"{i}_{j}") for j, name in enumerate(batch)])
             decision = mw._track_and_check(state, runtime)
             if i == 6:
@@ -228,7 +236,7 @@ class TestCycleDetection:
                 assert decision.detection_layer == "tool_cycle"
                 assert decision.action == "warn"
                 assert decision.count == decision.threshold == 6
-                assert "[a, a]→a" in decision.message
+                assert "[a, a, b]→[a, b]" in decision.message
             elif i == 8:
                 assert decision is not None
                 assert decision.detection_layer == "tool_cycle"
