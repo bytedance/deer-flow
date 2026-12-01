@@ -280,20 +280,25 @@ make test-blocking-io
 
 ## 9. 验收清单
 
-- [ ] DDG 支持两个可选部署级域名列表，语义与文档一致。
-- [ ] `test_search_filters_single_owner.py` 的 AST census 通过：DDG 和 Serper 都委托共享 owner，census 中不存在第二套域名匹配实现。
-- [ ] 本次未修改 `url_safety`；共享 `_decode_ipv4` 副本与 `_decode_result_ipv4` 的同步关系已注明。
-- [ ] 未配置或空列表的 DDG 行为逐字节兼容。
-- [ ] DDG 三态均有行为验证：上游失败返回 `error`；未过滤的上游空结果保持 `No results found`；启用过滤后的上游空结果或全排除返回成功空 envelope。
-- [ ] 过滤稳定、排除优先、无补抓，`total_results` 为过滤后数量；DDG 不做额外 `[:max_results]` 截断。
-- [ ] 无效配置在搜索前失败；日志和 `error` 值均不泄露 query 或域名值，顶层 `query` 字段仍保留原始 query。
-- [ ] DDG envelope、结果字段和模型工具 schema 未改变。
-- [ ] Serper 查询改写、重试、错误和 image search 行为无回归。
-- [ ] image/web 配置隔离位于 `test_ddg_image_search_urls.py`，通过 async `ainvoke` 执行，并已纳入聚焦命令。
-- [ ] 示例配置、根目录 README、使用指南、配置文档和 DDG provider 契约均已更新；README/guide 链接 `#duckduckgo-source-filters`，翻译版 README 的不更新范围明确。
-- [ ] commit 1 包含共享 helper、其 owning suite 和 Serper switch，当前四个 Serper 测试文件全部零改动通过；commit 2 才加入 DDG 行为和双消费者 single-owner gate。
-- [ ] `test_provider_credentials_single_owner.py` 的引用已更新且 gate 通过，共享 userinfo 分支仍返回 `False` 而非抛出异常。
-- [ ] 聚焦测试、`make test` 和 `make test-blocking-io` 均通过，且后两者均有改动前基线。
+- [x] DDG 支持两个可选部署级域名列表，语义与文档一致。
+- [x] `test_search_filters_single_owner.py` 的 AST census 通过：DDG 和 Serper 都委托共享 owner，census 中不存在第二套域名匹配实现。
+- [x] 本次未修改 `url_safety`；共享 `_decode_ipv4` 副本与 `_decode_result_ipv4` 的同步关系已注明。
+- [x] 未配置或空列表的 DDG 行为逐字节兼容。
+- [x] DDG 三态均有行为验证：上游失败返回 `error`；未过滤的上游空结果保持 `No results found`；启用过滤后的上游空结果或全排除返回成功空 envelope。
+- [x] 过滤稳定、排除优先、无补抓，`total_results` 为过滤后数量；DDG 不做额外 `[:max_results]` 截断。
+- [x] 无效配置在搜索前失败；日志和 `error` 值均不泄露 query 或域名值，顶层 `query` 字段仍保留原始 query。
+- [x] DDG envelope、结果字段和模型工具 schema 未改变。
+- [x] Serper 查询改写、重试、错误和 image search 行为无回归。
+- [x] image/web 配置隔离位于 `test_ddg_image_search_urls.py`，通过 async `ainvoke` 执行，并已纳入聚焦命令。
+- [x] 示例配置、根目录 README、使用指南、配置文档和 DDG provider 契约均已更新；README/guide 链接 `#duckduckgo-source-filters`，翻译版 README 的不更新范围明确。
+- [x] commit 1 包含共享 helper、其 owning suite 和 Serper switch，当前四个 Serper 测试文件全部零改动通过；commit 2 才加入 DDG 行为和双消费者 single-owner gate。
+- [x] `test_provider_credentials_single_owner.py` 的引用已更新且 gate 通过，共享 userinfo 分支仍返回 `False` 而非抛出异常。
+- [x] 聚焦测试为 `676 passed`，`make lint` 通过，`make test-blocking-io` 在改动前后均为 `504 passed, 1 skipped`。
+- [ ] 完整 `make test` 全绿。同一父提交的改动前基线与本分支改动后均只复现以下 4 项搜索路径外的环境/SDK 失败；在 CI 或环境修复前，本项保持未完成：
+  - `test_managed_provider_presets.py::test_probe_and_chat_share_real_sdk_protocol_and_auth[anthropic]`：SDK 发送了测试未预期的 authorization header。
+  - `test_bump_version_lockfile_sync.py::test_bump_version_refuses_to_run_without_uv`：测试 setup 找不到 `awk`。
+  - `test_verify_versions_lockfile.py::test_gate_refuses_to_pass_without_uv`：测试 setup 找不到 `awk`。
+  - `test_lark_broker.py::test_shim_fails_loudly_when_broker_unreachable`：本地 broker 返回 HTTP 502，而非预期的 “broker unreachable”。
 
 ## 10. 明确不做
 

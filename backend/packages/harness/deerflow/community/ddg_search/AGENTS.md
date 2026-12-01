@@ -15,5 +15,8 @@ Shared provider rules are in the [community guide](../AGENTS.md).
   to rewrite the query, when the right recovery is a retry or a config fix.
 - **Client construction stays inside the same `try`**, so a proxy or setup
   failure returns the same structured error.
-- **Tests replace `sys.modules["ddgs"]` with a fake SDK** whose constructor or
-  `text()` raises. They do not patch the normalizer or the tool output.
+- **SDK and client error tests replace `sys.modules["ddgs"]` with a fake SDK**
+  whose constructor or `text()` raises.
+- **Filter and post-processing tests may replace `_search_text` and
+  `get_app_config`**, but must still invoke the real `web_search_tool` and its
+  real normalization/output path. Never patch the normalizer or final output.
