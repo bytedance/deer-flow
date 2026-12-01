@@ -262,7 +262,8 @@ same Gateway security review and duplicate-name checks as other skill installs.
 While installation is pending, the same attachment stays disabled even after
 scrolling it out of view and back; other attachments can still be installed.
 The result appears as a notification; a rejected installation can be retried
-explicitly after the problem is corrected. Successful installation refreshes the
+explicitly after the problem is corrected. An offline attempt reports the network
+failure immediately; reconnecting does not automatically submit the installation. Successful installation refreshes the
 chat composer's skills list so the skill can be selected with `@` immediately.
 Compatibility file cards reconstructed from message text remain preview-only;
 installation is offered only for confirmed, completed uploads.

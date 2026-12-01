@@ -1,6 +1,10 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  onlineManager,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -386,6 +390,7 @@ describe("uploaded Skill archive installation", () => {
   afterEach(() => {
     for (const client of queryClients) client.clear();
     queryClients.length = 0;
+    onlineManager.setOnline(true);
     installState.user = null;
     installState.success.mockClear();
     installState.error.mockClear();
@@ -510,6 +515,57 @@ describe("uploaded Skill archive installation", () => {
       }
     },
   );
+
+  it("reports an offline install without replaying it after reconnect and remount", async () => {
+    installState.user = { id: "admin", system_role: "admin" };
+    onlineManager.setOnline(false);
+    const fetch = rs
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("offline"));
+    rs.spyOn(console, "error").mockImplementation(() => undefined);
+    const client = new QueryClient();
+    const view = renderArchive(archive, client);
+    fireEvent.click(
+      screen.getByRole("button", { name: `Install ${archive.filename}` }),
+    );
+
+    await waitFor(() =>
+      expect(installState.error).toHaveBeenCalledWith(
+        enUS.settings.skills.installFailed,
+      ),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("button", { name: `Install ${archive.filename}` })
+          .hasAttribute("disabled"),
+      ).toBe(false),
+    );
+
+    view.unmount();
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    renderArchive(archive, client);
+    await act(async () => {
+      await client.resumePausedMutations();
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(installState.success).not.toHaveBeenCalled();
+    fetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({ success: true, message: "Installed analysis" }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: `Install ${archive.filename}` }),
+    );
+    await waitFor(() =>
+      expect(installState.success).toHaveBeenCalledWith("Installed analysis"),
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
 
   it.each([
     { threadId: "thread-2", file: archive },

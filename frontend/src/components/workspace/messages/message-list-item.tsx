@@ -890,6 +890,7 @@ function UploadedSkillInstallButton({
   const { mutate } = useMutation({
     mutationKey,
     mutationFn: installSkill,
+    networkMode: "always",
     retry: false,
     onSuccess: (result) => {
       if (result.success) {
