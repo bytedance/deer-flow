@@ -662,12 +662,25 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
 # address or URL is not a mention. A selected mention may later be wrapped in
 # Markdown emphasis, strikethrough or code, so those markers may sit between
 # the boundary and the "@".
-_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))[*_~`]*@")
+_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
 
 
 def _continues_label(char: str) -> bool:
     # The composer's right boundary: a letter, mark, number, "_" or "-".
     return char in "_-" or unicodedata.category(char)[0] in "LMN"
+
+
+def _ends_label(text: str, end: int, opening: str) -> bool:
+    """Whether a label that stops at end is the whole mention.
+
+    The markers that close an opening run, as in "_@name_", also end it, but
+    "_@name_extra" is still a longer name.
+    """
+    if end == len(text) or not _continues_label(text[end]):
+        return True
+    closing = opening[::-1]
+    after = end + len(closing)
+    return bool(closing) and text.startswith(closing, end) and (after == len(text) or not _continues_label(text[after]))
 
 
 def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
@@ -683,7 +696,7 @@ def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
             continue
         for label in labels:
             end = match.end() + len(label)
-            if text.startswith(label, match.end()) and (end == len(text) or not _continues_label(text[end])):
+            if text.startswith(label, match.end()) and _ends_label(text, end, match.group(1)):
                 found[label] += 1
                 position = end
                 break

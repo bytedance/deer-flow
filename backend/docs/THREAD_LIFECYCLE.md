@@ -45,7 +45,8 @@ box shows the selection as text and deleting the text drops it. The "@" must
 start a mention under the composer's picker rule, optionally inside Markdown
 emphasis, strikethrough or code markers such as "**@label**", so "@label" inside
 an email address or URL does not keep a selection, and "@label" followed by a letter,
-mark, number, "_" or "-" is a longer word. As when the composer restores labels,
+mark, number, "_" or "-" is a longer word unless that text closes the opening
+markers, as in "_@label_". As when the composer restores labels,
 the longest label is matched first, so "@Alice Chen" does not also keep a
 selection labeled "Alice". Selections that share a label, such as two members
 shown as "Release / Alice", cannot be told apart in plain text: they are kept
