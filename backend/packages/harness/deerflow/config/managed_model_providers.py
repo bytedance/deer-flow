@@ -106,9 +106,9 @@ def _capabilities(provider: str, model: str) -> dict[str, Any]:
             # Pick the default effort from the effective thinking mode.
             result["when_thinking_enabled"] = {"reasoning_effort": "medium"}
             result["when_thinking_disabled"] = {"reasoning_effort": "none"}
-    elif provider == "openai" and model in {"gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano"}:
+    elif provider == "openai" and model in {"gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "o1-preview", "o1-mini"}:
         result["supports_vision"] = True
-    elif provider == "anthropic" and model in {"claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-sonnet-4-5-20250929"}:
+    elif provider == "anthropic" and model in {"claude-sonnet-5-5", "claude-sonnet-5-20251022"}:
         result.update(
             supports_vision=True, reasoning={"thinking": "optional", "dialect": "anthropic"}, when_thinking_enabled={"thinking": {"type": "enabled", "budget_tokens": 1024}}, when_thinking_disabled={"thinking": {"type": "disabled"}}
         )
