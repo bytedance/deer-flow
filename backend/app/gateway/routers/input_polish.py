@@ -7,7 +7,10 @@ from pydantic import BaseModel, Field
 import deerflow.utils.llm_text as llm_text
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config
-from deerflow.agents.middlewares.model_length_termination_detectors import default_detectors
+from deerflow.agents.middlewares.model_length_termination_detectors import (
+    OllamaLengthDetector,
+    default_detectors,
+)
 from deerflow.config.app_config import AppConfig
 from deerflow.utils.oneshot_llm import run_oneshot_llm_detailed
 
@@ -29,7 +32,8 @@ class InputPolishResponse(BaseModel):
 
 def _is_length_capped(message: Any) -> bool:
     """Provider-normalized length-cap detection."""
-    return any(detector.detect(message) is not None for detector in default_detectors())
+    detectors = (*default_detectors(), OllamaLengthDetector())
+    return any(detector.detect(message) is not None for detector in detectors)
 
 
 def _clean_rewritten_text(text: str) -> str:

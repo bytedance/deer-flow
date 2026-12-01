@@ -277,6 +277,7 @@ def test_polish_input_ignores_invalid_block_types(monkeypatch, block_type: objec
         {"finish_reason": "length"},
         {"stop_reason": "max_tokens"},
         {"finish_reason": "MAX_TOKENS"},
+        {"done_reason": "length"},
     ],
 )
 def test_polish_input_returns_503_when_response_is_length_capped(
