@@ -174,6 +174,7 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
+    mcp_user_id: str | None = None,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -289,7 +290,7 @@ def get_available_tools(
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
                 if extensions_config.get_discoverable_mcp_servers():
-                    mcp_tools = get_cached_mcp_tools()
+                    mcp_tools = list(get_cached_mcp_tools())
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 
@@ -317,14 +318,16 @@ def get_available_tools(
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                     personal_tools, personal_config = [], ExtensionsConfig()
                 if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
+                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
                     from deerflow.runtime.user_context import resolve_runtime_user_id
 
+                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     try:
                         user_stdio_tools = make_sync_tool_wrapper(
                             get_user_scoped_stdio_mcp_tools,
                             "user-scoped stdio MCP discovery",
-                        )(extensions_config, resolve_runtime_user_id(None))
+                        )(extensions_config, mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None), selected)
                     except Exception as exc:
                         logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
                         user_stdio_tools = []

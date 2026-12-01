@@ -18,20 +18,62 @@ instead of another user's credential or the discovery credential.
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import json
 import logging
+import secrets
 from typing import Any
 
 from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserScopedAuthConfig
+from deerflow.mcp.client import build_server_params, without_env_var
 from deerflow.mcp.headers import (
     apply_header_overrides,
     header_spellings,
     illegal_header_value_reason,
 )
+from deerflow.mcp.session_pool import normalized_connection_fingerprint
 from deerflow.runtime.user_context import resolve_runtime_user_id
 
 logger = logging.getLogger(__name__)
+_CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
+
+
+async def resolve_stdio_user_connection(
+    server_name: str,
+    user_id: str,
+    base_connection: dict[str, Any],
+    env_var: str,
+    *,
+    current_config: ExtensionsConfig | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Resolve live owner credentials and an opaque session generation.
+
+    Personal callers supply their freshly loaded owner configuration. Deployment
+    callers reload the shared file off the event loop on every invocation.
+    """
+    if current_config is None:
+        try:
+            current_config = await asyncio.to_thread(ExtensionsConfig.from_file)
+        except Exception:
+            raise ToolException("The MCP credential configuration could not be reloaded; retry after the operator fixes it") from None
+    server = current_config.mcp_servers.get(server_name)
+    auth = server.user_auth if server is not None else None
+    if server is None or not server.enabled or server.type != "stdio" or auth is None or not auth.enabled or auth.env_var != env_var:
+        raise ToolException("This MCP server credential configuration changed; start a new run")
+    credential = auth.users.get(user_id, "")
+    if not credential:
+        raise ToolException(f"No credential is configured for your account on MCP server '{server_name}'.")
+    connection = without_env_var(build_server_params(server_name, server), env_var)
+    if normalized_connection_fingerprint(connection) != normalized_connection_fingerprint(base_connection):
+        raise ToolException("This MCP server configuration changed; start a new run")
+    connection["env"][env_var] = credential
+    # A keyed digest avoids retaining secrets or a per-user generation registry.
+    material = json.dumps([server_name, user_id, credential], ensure_ascii=True).encode("utf-8")
+    generation = hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+    return connection, generation
 
 
 def _current_runtime() -> Any | None:

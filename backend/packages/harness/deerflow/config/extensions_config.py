@@ -28,6 +28,61 @@ from deerflow.constants import (
 
 logger = logging.getLogger(__name__)
 
+# Environment variables that inject code into a process at startup, which is
+# the same bypass as an exec flag by another name.
+#
+# `PYTHONPATH` matters most: `site` imports `sitecustomize.py` from any
+# `sys.path` entry before the tool's entry point runs, so a caller-controlled
+# directory is code execution under `uvx` -- on the *default* allowlist.
+# `PYTHONSTARTUP` is inert for the non-interactive launchers in scope and is
+# kept only as belt-and-braces for an operator who allowlists a REPL.
+#
+# Known residual, accepted. Every entry below executes code *unconditionally*
+# at process startup. Caller-controlled *search paths* are a different, weaker
+# shape -- they reach code only if the process happens to load a name the
+# caller can shadow -- and they stay out:
+#
+#   `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` run a shadowed library's constructor,
+#   and native-dependency servers legitimately set them.
+#
+#   `NODE_PATH` is narrower still, and not for the reason it first looks like.
+#   Node searches it *after* the local `node_modules` chain -- the resolver
+#   unshifts the requiring module's own paths ahead of it -- so it cannot
+#   shadow an installed dependency, and ESM `import` ignores it entirely. It
+#   can only supply a CJS module that would otherwise fail to resolve, i.e. an
+#   optional `try { require(...) } catch {}` dependency absent from the install.
+#
+# Adding them would make the "unconditional" rule above untrue, and a
+# defense-in-depth list that grows because each entry was cheap is how it ends
+# up mistaken for a boundary. A denylist is not what makes MCP registration
+# safe for an untrusted admin anyway.
+MCP_CODE_INJECTING_ENV_VARS = frozenset(
+    {
+        "BASH_ENV",
+        "DYLD_INSERT_LIBRARIES",
+        "ENV",
+        "LD_AUDIT",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+    }
+)
+
+
+def validate_mcp_credential_env_var(value: str | None) -> str | None:
+    """Validate a credential mapping without permitting interpreter injection."""
+    if value is not None:
+        if not value.isascii() or not value.isidentifier():
+            raise ValueError("user_auth.env_var must be a valid environment variable name")
+        if value.upper() in MCP_CODE_INJECTING_ENV_VARS:
+            raise ValueError("user_auth.env_var is unsafe for credential injection")
+    return value
+
+
 _JSON_KWARGS_ERROR = "middleware kwargs values must be JSON types (object, array, string, number, boolean, or null)"
 _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
@@ -141,9 +196,7 @@ class McpUserScopedAuthConfig(BaseModel):
     @field_validator("env_var")
     @classmethod
     def _validate_env_var(cls, value: str | None) -> str | None:
-        if value is not None and (not value.isascii() or not value.isidentifier()):
-            raise ValueError("user_auth.env_var must be a valid environment variable name")
-        return value
+        return validate_mcp_credential_env_var(value)
 
 
 class McpContextHeadersConfig(BaseModel):

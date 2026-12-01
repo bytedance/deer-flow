@@ -19,7 +19,7 @@ from deerflow.mcp.session_pool import MCPSessionPool
 from deerflow.mcp.task_tool_caller import McpTaskToolCaller
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot
-from deerflow.mcp_scope import mcp_session_scope_key
+from deerflow.mcp_scope import mcp_scope_belongs_to_thread, mcp_session_scope_key
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 
 
@@ -42,6 +42,37 @@ def _config() -> ExtensionsConfig:
             }
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_stdio_tasks_use_live_owner_credentials_for_submit_status_and_cancel(monkeypatch, tmp_path):
+    config = _config()
+    config.mcp_servers["reports"].env = {"service_token": "deployment-secret"}
+    config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(env_var="SERVICE_TOKEN", users={"alice": "alice-secret", "bob": "bob-secret"})
+    current = config.model_copy(deep=True)
+    monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: current))
+    monkeypatch.setattr("deerflow.mcp.task_tool_caller.get_paths", lambda: Paths(base_dir=tmp_path))
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(isError=False)))
+    pool = MagicMock()
+    pool.get_session = AsyncMock(return_value=session)
+    monkeypatch.setattr("deerflow.mcp.task_tool_caller.get_session_pool", lambda: pool)
+    caller = McpTaskToolCaller(config)
+
+    for owner, tool_name in (("alice", "submit_report"), ("bob", "submit_report"), ("alice", "status_report")):
+        await caller.call_tool(server_name="reports", tool_name=tool_name, arguments={}, user_id=owner, thread_id="thread", request_scoped_headers=tool_name == "submit_report")
+        connection = pool.get_session.await_args.args[2]
+        assert connection["env"]["SERVICE_TOKEN"] == f"{owner}-secret"
+        assert "service_token" not in connection["env"]
+    initial_scope = pool.get_session.await_args.args[1]
+    current.mcp_servers["reports"].user_auth.users["alice"] = "rotated-secret"
+    await caller.call_tool(server_name="reports", tool_name="cancel_report", arguments={}, user_id="alice", thread_id="thread")
+    assert pool.get_session.await_args.args[2]["env"]["SERVICE_TOKEN"] == "rotated-secret"
+    assert pool.get_session.await_args.args[1] != initial_scope
+    assert mcp_scope_belongs_to_thread(initial_scope, user_id="alice", thread_id="thread")
+    current.mcp_servers["reports"].user_auth.users.pop("alice")
+    with pytest.raises(McpTaskConnectionUnavailableError, match="No credential"):
+        await caller.call_tool(server_name="reports", tool_name="status_report", arguments={}, user_id="alice", thread_id="thread")
+    assert pool.get_session.await_count == 4
 
 
 def _remote_config(transport: str = "http") -> ExtensionsConfig:
@@ -229,10 +260,10 @@ async def test_stale_personal_task_server_name_is_a_permanent_connection_error()
     ("transport", "user_auth_enabled"),
     [("stdio", None), ("stdio", False), ("stdio", True), ("http", None), ("http", False), ("sse", None), ("sse", False)],
 )
-async def test_task_without_applicable_user_auth_preserves_interceptor_context(transport: str, user_auth_enabled: bool | None, has_ambient_user: bool) -> None:
+async def test_stdio_and_unauthenticated_tasks_preserve_interceptor_context(transport: str, user_auth_enabled: bool | None, has_ambient_user: bool) -> None:
     config = _config() if transport == "stdio" else _remote_config(transport)
     if user_auth_enabled is not None:
-        config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(enabled=user_auth_enabled, users={"user-1": "Bearer task-owner"})
+        config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(enabled=user_auth_enabled, env_var="SERVICE_TOKEN" if transport == "stdio" else None, users={"user-1": "Bearer task-owner"})
     caller = McpTaskToolCaller(config)
     ambient_user = SimpleNamespace(id="other-user", system_role="member") if has_ambient_user else None
     observed_users = []
@@ -248,6 +279,7 @@ async def test_task_without_applicable_user_auth_preserves_interceptor_context(t
     user_token = set_current_user(ambient_user) if ambient_user is not None else None
     try:
         with (
+            patch.object(ExtensionsConfig, "from_file", return_value=config),
             patch("deerflow.mcp.task_tool_caller.get_session_pool", return_value=pool),
             patch("deerflow.mcp.task_tool_caller._prepare_stdio_connection", side_effect=lambda connection, **_kwargs: connection),
             patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)),

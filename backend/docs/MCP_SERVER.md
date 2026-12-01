@@ -64,6 +64,53 @@ use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
 
+## Per-user stdio credentials
+
+A shared stdio server can authenticate each DeerFlow user through a child-process
+variable configured in `user_auth.env_var`.
+
+```json
+{
+  "mcpServers": {
+    "shared-service": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["service-mcp"],
+      "user_auth": {
+        "env_var": "SERVICE_TOKEN",
+        "users": {
+          "alice": "$ALICE_SERVICE_TOKEN",
+          "bob": "$BOB_SERVICE_TOKEN"
+        },
+        "on_missing": "deny"
+      }
+    }
+  }
+}
+```
+
+Use the authenticated DeerFlow storage user ID as each `users` key. Credential
+values support whole-string `$ENV_VAR` references. The mapping requires an ASCII
+environment-variable identifier and `on_missing: "deny"`. Code-loading variables
+such as `LD_PRELOAD`, `PYTHONPATH`, `PYTHONSTARTUP`, and `NODE_OPTIONS` are rejected.
+
+Selected servers are discovered with the authenticated user's credential during
+Agent assembly. Each run gets its own catalog. An empty MCP selection launches
+zero user-authenticated discovery processes. A server without a mapped credential
+is skipped while other selected servers remain available.
+
+Tool calls reload the credential configuration before acquiring a session. They
+replace every case-insensitive spelling of the mapped variable in the static
+`env`. Sessions are scoped by user, thread, incarnation, and an opaque credential
+generation. Rotation creates a fresh session. Removal or an empty resolved value
+denies subsequent calls. Changes to the underlying launch configuration require
+a new run. Thread deletion closes all credential generations, including sessions
+still initializing.
+
+Stdio `task_toolsets` resolve credentials for the persisted task owner on submit,
+status, and cancel. Each call rechecks the mapping, so rotation and revocation
+also apply to background task control. Task records retain the owner ID.
+
 ## OpenViking MCP Tools
 
 OpenViking's official server exposes a Streamable HTTP MCP endpoint at `/mcp`.
