@@ -7,7 +7,7 @@ import deerflow.utils.llm_text as llm_text
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config
 from deerflow.config.app_config import AppConfig
-from deerflow.utils.oneshot_llm import run_oneshot_llm
+from deerflow.utils.oneshot_llm import run_oneshot_llm_detailed
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ async def polish_input(
 
     model_name = config.input_polish.model_name
     try:
-        raw = await run_oneshot_llm(
+        result = await run_oneshot_llm_detailed(
             system_instruction=_build_system_instruction(),
             user_content=_build_user_content(text, body.locale),
             run_name="input_polish",
@@ -93,7 +93,17 @@ async def polish_input(
             model_name=model_name,
             thread_id=body.thread_id,
         )
-        rewritten = _clean_rewritten_text(raw)
+        # Check if the response was truncated due to max_tokens limit
+        finish_reason = getattr(result.message, "response_metadata", {}).get("finish_reason")
+        if finish_reason == "length":
+            # Response was cut off due to max_tokens limit
+            raise HTTPException(
+                status_code=503,
+                detail="Polished draft was cut off due to model token limit; increase input_polish.max_tokens or shorten the draft",
+            )
+        rewritten = _clean_rewritten_text(result.text)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Failed to polish input: thread_id=%s err=%s", body.thread_id, exc)
         raise HTTPException(status_code=503, detail="Failed to polish input") from exc
