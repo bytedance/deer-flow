@@ -3,7 +3,7 @@
 Phase-2 spec §8.2/§8.3. Restore is a database re-point (``stored_relpath`` is
 projects-root-relative, so no file ever moves, §10.6); the only filesystem
 work on the restore path is the post-commit merge cleanup of the discarded
-namespace, best-effort with the sweep as backstop. Purge unlinks the
+namespace, best-effort. Purge unlinks the
 original and ``derived/converted.md`` inside the repository's continuously
 row-locked transaction — ``FileNotFoundError`` counts as already removed, a
 read-only file has its attribute cleared and is unlinked once more, and any
@@ -11,7 +11,7 @@ other unlink error rolls the row deletion back and keeps the trashed row
 retryable. The retention sweep runs lazily on the trash listing and
 once at gateway startup (no daemon, §15.9): it invokes the same guarded
 purge for expired rows, then reconciles storage (``.staging`` and
-unreferenced files older than 24 hours only) and detects — never deletes —
+stray files outside document namespaces older than 24 hours only) and detects — never deletes —
 rows whose content is missing or size-mismatched (§15.17).
 
 Every filesystem touch is offloaded through ``run_file_io``; the blocking-IO
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import stat
 from collections.abc import Awaitable, Callable
@@ -111,7 +112,7 @@ def make_purge_file_remover(paths: Paths, *, user_id: str | None) -> Callable[[d
 def _remove_namespace_tree(paths: Paths, *, user_id: str, relpath: str) -> None:
     """Worker-thread: remove one document's whole namespace + empty parents."""
     namespace = paths.project_document_path(user_id, relpath)
-    shutil.rmtree(namespace, ignore_errors=True)
+    shutil.rmtree(namespace)
     documents_dir = namespace.parents[2]
     parent = namespace.parent
     while parent != documents_dir:
@@ -132,7 +133,7 @@ async def restore_document(
     Thin orchestration over the repository's locked restore: the post-commit
     merge cleanup (unlinking the discarded source namespace, which no
     surviving row can reference) is the only filesystem work here —
-    best-effort; a failure is logged and left for the sweep (§8.2/§10.6).
+    best-effort; a failure leaves the discarded namespace on disk (§8.2/§10.6).
     Returns the repository's ``(outcome, row)`` pair unchanged.
     """
     # Read-only probe: captures the discarded namespace a merge cleanup must
@@ -149,8 +150,10 @@ async def restore_document(
             await run_file_io(_remove_namespace_tree, paths, user_id=user_id, relpath=source["stored_relpath"])
         except Exception:
             logger.warning(
-                "Merge cleanup of the discarded namespace for document %s failed; the sweep will collect it",
+                "Merge cleanup failed for discarded document %s (user_id=%s, stored_relpath=%s)",
                 document_id,
+                user_id,
+                source["stored_relpath"],
                 exc_info=True,
             )
     return outcome, row
@@ -193,36 +196,39 @@ class SweepReport:
     content_missing: list[str] = field(default_factory=list)
 
 
-def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], cutoff_ts: float, report: SweepReport) -> None:
-    """Worker-thread: storage reconciliation under one ``documents/`` directory.
+def _sweep_staging(staging: Path, *, cutoff_ts: float, report: SweepReport) -> None:
+    """Collect abandoned temporary uploads, including after their project was deleted."""
+    if staging.is_symlink() or not staging.is_dir():
+        return
+    for entry in staging.iterdir():
+        try:
+            if entry.lstat().st_mtime >= cutoff_ts:
+                continue
+            if not entry.is_symlink() and entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("Staging sweep could not remove %s; skipping", entry, exc_info=True)
+            continue
+        report.staging_removed += 1
 
-    Removes ``.staging/*`` entries and unreferenced files older than the
-    24-hour guard; a row's namespace (active or trashed, even after restore
-    re-pointed it to another project) is protected in full (§8.3). Empty
-    parents are rmdir'd best-effort. Nothing younger is ever collected.
-    ``documents_dir`` must be resolved, like the protected namespaces it is
-    compared against.
-    """
-    staging = documents_dir / ".staging"
-    if staging.is_dir():
-        for entry in staging.iterdir():
-            try:
-                if entry.stat().st_mtime >= cutoff_ts:
-                    continue
-                if entry.is_dir():
-                    shutil.rmtree(entry, ignore_errors=True)
-                else:
-                    entry.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                logger.warning("Staging sweep could not remove %s; skipping", entry, exc_info=True)
-                continue
-            report.staging_removed += 1
+
+def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], cutoff_ts: float, report: SweepReport) -> None:
+    """Remove stray files while preserving every namespace that may hold a published document."""
+    visited: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(documents_dir):
         current = Path(dirpath)
-        # Never descend into protected namespaces or .staging.
-        dirnames[:] = [name for name in dirnames if (current / name) not in protected and not (current == documents_dir and name == ".staging")]
+        if current == documents_dir:
+            dirnames[:] = [name for name in dirnames if name != ".staging"]
+        else:
+            visited.append(current)
+        # Uploads allocate a UUID hex directory below the hash bucket and digest.
+        # Another database sharing this shelf may own it even when our query has no row.
+        at_digest = current.parent.parent == documents_dir
+        dirnames[:] = [name for name in dirnames if current / name not in protected and not (at_digest and re.fullmatch(r"[0-9a-fA-F]{32}", name))]
         for filename in filenames:
             file = current / filename
             try:
@@ -235,44 +241,42 @@ def _sweep_project_documents_dir(documents_dir: Path, *, protected: set[Path], c
                 logger.warning("Orphan sweep could not unlink %s; skipping", file, exc_info=True)
                 continue
             report.orphans_removed += 1
-    # Rmdir empty parents best-effort (bottom-up), keeping the documents dir
-    # itself and protected namespaces.
-    for dirpath, _dirnames, _filenames in os.walk(documents_dir, topdown=False):
-        current = Path(dirpath)
-        if current != documents_dir and current not in protected:
-            _rmdir_if_empty(current)
+    for directory in reversed(visited):
+        _rmdir_if_empty(directory)
 
 
-def _reconcile_storage(paths: Paths, *, user_id: str | None, rows: list[dict], guard_cutoff: datetime, report: SweepReport) -> None:
-    """Worker-thread: storage reconciliation across the swept users' trees."""
+def _reconcile_storage(paths: Paths, *, user_id: str | None, project_shelves: set[tuple[str, str]], rows: list[dict], guard_cutoff: datetime, report: SweepReport) -> None:
+    """Clean staging from disk and reconcile stray files only on shelves known to this database."""
     cutoff_ts = guard_cutoff.timestamp()
-    protected_by_user: dict[str, set[Path]] = {}
+    protected: set[Path] = set()
     for row in rows:
         owner = row.get("user_id")
         if not isinstance(owner, str) or not owner:
             continue
         try:
-            namespace = paths.project_document_path(owner, row["stored_relpath"])
+            relpath = row["stored_relpath"]
+            protected.add(paths.project_document_path(owner, relpath))
+            # A restore can leave the bytes in the shelf of a deleted project.
+            project_shelves.add((owner, relpath.split("/", 1)[0]))
         except (KeyError, ValueError):
             continue
-        protected_by_user.setdefault(owner, set()).add(namespace)
-    if user_id is not None:
-        user_ids = [user_id]
-    else:
+    if user_id is None:
         users_root = extended_length_path(paths.base_dir / "users")
-        user_ids = sorted(entry.name for entry in users_root.iterdir() if entry.is_dir()) if users_root.is_dir() else []
-    for uid in user_ids:
-        projects_root = paths.user_projects_dir(uid)
+        if not users_root.is_dir():
+            return
+        projects_roots = [entry / "projects" for entry in users_root.iterdir() if entry.is_dir()]
+    else:
+        projects_roots = [paths.user_projects_dir(user_id)]
+    for projects_root in projects_roots:
         if not projects_root.is_dir():
             continue
-        for project_dir in sorted(projects_root.iterdir()):
-            documents_dir = project_dir / "documents"
-            if documents_dir.is_dir():
-                # Protected namespaces come from ``project_document_path``, which
-                # resolves symlinks. Walking an unresolved root through a
-                # symlinked ``.deer-flow``, ``users/`` or ``projects/`` would match
-                # none of them and collect live originals as orphans.
-                _sweep_project_documents_dir(documents_dir.resolve(), protected=protected_by_user.get(uid, set()), cutoff_ts=cutoff_ts, report=report)
+        for project in projects_root.iterdir():
+            documents = project / "documents"
+            if project.is_symlink() or documents.is_symlink() or not documents.is_dir():
+                continue
+            _sweep_staging(documents / ".staging", cutoff_ts=cutoff_ts, report=report)
+            if (projects_root.parent.name, project.name) in project_shelves:
+                _sweep_project_documents_dir(documents.resolve(), protected=protected, cutoff_ts=cutoff_ts, report=report)
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -358,8 +362,9 @@ async def run_trash_retention_sweep(
         if purged:
             report.purged += 1
     if include_reconciliation:
-        rows = await repo.list_all_for_sweep(user_id=user_id)
+        project_shelves: set[tuple[str, str]] = set()
+        rows = await repo.list_all_for_sweep(user_id=user_id, project_shelves=project_shelves)
         guard_cutoff = now - _ORPHAN_GUARD
-        await await_drained(run_file_io(_reconcile_storage, paths, user_id=user_id, rows=rows, guard_cutoff=guard_cutoff, report=report))
+        await await_drained(run_file_io(_reconcile_storage, paths, user_id=user_id, project_shelves=project_shelves, rows=rows, guard_cutoff=guard_cutoff, report=report))
         await await_drained(run_file_io(_reconcile_rows, paths, rows=rows, guard_cutoff=guard_cutoff, report=report))
     return report

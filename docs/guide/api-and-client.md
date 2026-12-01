@@ -39,6 +39,19 @@ managed-subagent writes and requires `subagents:write` from an admin token owner
 
 ## Embedded Python Client
 
+For a named agent, `DeerFlowClient` uses the saved `model` before the global
+default. An explicit constructor or per-call `model_name` takes precedence.
+An empty or removed saved model falls back to the global default, matching the Gateway.
+The agent's `model_settings` sampling overrides apply to the selected model,
+as they do through the Gateway. Call `client.reset_agent()` after editing the
+saved model configuration.
+The saved `reasoning_effort` is also honored. Pass `reasoning_effort="low"`,
+`"medium"`, or `"high"` to `chat()` or `stream()` to override it for one call;
+an explicit `None` uses the model profile's default effort instead. Concurrent
+calls on different threads keep their own effective reasoning effort.
+The [`write_file` budget hint](sandbox.md#sandbox--file-system) reflects the
+effective model's output token limit after agent and thinking-mode overrides.
+
 User messages are framed as untrusted input. Reserved XML-like tags are escaped
 for model context only when present; tag-free URLs and shell commands retain
 their ampersands unchanged. Encoded payloads include a note to decode exactly

@@ -5,26 +5,36 @@ context -> model references the handle in a later tool call -> resolution
 rewrites it to the real reference at the tool-call boundary.
 """
 
+import errno
+import importlib
 import json
+import os
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from PIL import Image
 
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.artifact_resolution_middleware import ArtifactResolutionMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadState
 from deerflow.tools.artifact_registry import generate_handle
+from deerflow.tools.builtins import view_image_tool
 
 THREAD_ID = "artifact-cycle-thread"
 REAL_REF = "/mnt/user-data/outputs/report.md"
@@ -42,6 +52,11 @@ class RecordingToolCallingModel(FakeToolCallingModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001, ANN003
         self.received.append(list(messages))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+class ArtifactCycleModel(RecordingToolCallingModel):
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001, ANN003
         if self.i == 1:
             data = next(m.content for m in messages if m.additional_kwargs.get("durable_context_data"))
             handle = re.search(r"art_[0-9a-f]{8}", data).group()
@@ -71,7 +86,7 @@ def spy_read_file(path: str) -> str:
 
 
 def _cycle_model() -> RecordingToolCallingModel:
-    return RecordingToolCallingModel(
+    return ArtifactCycleModel(
         responses=[
             AIMessage(
                 content="",
@@ -128,6 +143,89 @@ def test_handle_projected_into_model_context():
     durable_blocks = [message.content for message in round3 if getattr(message, "additional_kwargs", {}).get("durable_context_data")]
     handle = next(e["handle"] for e in result["tool_artifacts"] if e["tool_call_id"] == "call_make")
     assert any(handle in content for content in durable_blocks), "captured handle never reached the model-facing durable context block"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["initially-missing", "removed-before-stat", "removed-before-open", "stat-eio"])
+async def test_image_lookup_failure_creates_no_artifact_before_or_after_compaction(tmp_path, monkeypatch, failure):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    image_path = "/mnt/user-data/uploads/chart.png"
+    local_path = uploads / "chart.png"
+    error_text = f"Error: Image file not found: {image_path}"
+    if failure != "initially-missing":
+        view_image_module = importlib.import_module("deerflow.tools.builtins.view_image_tool")
+        Image.new("RGB", (1, 1)).save(local_path)
+        # Keep the OS diagnostic path maskable on Windows as well as POSIX.
+        if failure in ("removed-before-stat", "stat-eio"):
+            if failure == "stat-eio":
+                error_text = f"Error reading image metadata: OSError: [Errno {errno.EIO}] Input/output error: '{image_path}'"
+
+            def stat_with_failure():
+                if failure == "stat-eio":
+                    raise OSError(errno.EIO, "Input/output error", local_path.as_posix())
+                local_path.unlink()
+                return os.stat(local_path.as_posix())
+
+            tool_path = Mock(wraps=local_path)
+            tool_path.stat.side_effect = stat_with_failure
+            monkeypatch.setattr(view_image_module, "Path", lambda path: tool_path if Path(path) == local_path else Path(path))
+        else:
+
+            def open_after_removal(path, mode):
+                local_path.unlink()
+                return open(Path(path).as_posix(), mode)
+
+            monkeypatch.setattr(view_image_module, "open", open_after_removal, raising=False)
+    summary = "The first request finished."
+    model = RecordingToolCallingModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": image_path}, "id": "call_view"}]),
+            AIMessage(content="The image was unavailable."),
+            AIMessage(content="Ready to continue."),
+        ],
+    )
+    agent = create_agent(
+        model=model,
+        tools=[view_image_tool],
+        middleware=[
+            ToolErrorHandlingMiddleware(),
+            ArtifactCaptureMiddleware(),
+            DurableContextMiddleware(),
+            DeerFlowSummarizationMiddleware(
+                model=FakeMessagesListChatModel(responses=[AIMessage(content=summary)]),
+                trigger=("messages", 5),
+                keep=("messages", 2),
+                token_counter=len,
+            ),
+        ],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    context = {"thread_id": THREAD_ID}
+    await agent.ainvoke(
+        {"messages": [HumanMessage(content="Open the uploaded image.")], "thread_data": {"uploads_path": str(uploads)}},
+        config,
+        context=context,
+    )
+    before = (await agent.aget_state(config)).values
+    assert local_path.exists() == (failure == "stat-eio")
+
+    await agent.ainvoke({"messages": [HumanMessage(content="Continue with the next request.")]}, config, context=context)
+    after = (await agent.aget_state(config)).values
+    compacted_request = model.received[-1]
+    assert after["summary_text"] == summary
+    assert not any(isinstance(message, ToolMessage) for message in [*after["messages"], *compacted_request])
+    assert not any("chart.png [available]" in message.content for message in compacted_request)
+    assert not before.get("tool_artifacts")
+    assert not after.get("tool_artifacts")
+
+    stored_result = next(message for message in before["messages"] if isinstance(message, ToolMessage))
+    model_result = next(message for message in model.received[1] if isinstance(message, ToolMessage))
+    assert stored_result.status == "error"
+    assert stored_result.content == error_text
+    assert json.loads(model_result.content) == {TOOL_META_KEY: {"status": "error", "source": "tool_return"}, "content": error_text}
 
 
 @pytest.mark.parametrize(

@@ -22,17 +22,24 @@ lsof() { return 1; }
 pgrep() { return 1; }
 nginx() { return 0; }
 sleep() { return 0; }
-python3() { "$TEST_PYTHON" "$@"; }
-env() {
-    if [ "$1" = python3 ]; then shift; python3 "$@"; else command env "$@"; fi
-}
+if [ -d 'tool chain' ]; then
+    export PATH="tool chain:$PATH"
+else
+    python3() { "$TEST_PYTHON" "$@"; }
+    env() {
+        if [ "$1" = python3 ]; then shift; python3 "$@"; else command env "$@"; fi
+    }
+fi
 uv() { printf '%s\\n' "$@" > "$TEST_UV_ARGS"; return 73; }
 source "$1" "$2"
 """
 
 
 @pytest.mark.parametrize("mode", ["--dev", "--prod"])
-@pytest.mark.parametrize("config_source", ["project-env", "project-dotenv", "explicit", "checkout", "legacy", "missing", "project-directory"])
+@pytest.mark.parametrize(
+    "config_source",
+    ["project-env", "project-dotenv", "explicit", "relative", "relative-shadowed", "relative-missing", "relative-toolchain", "checkout", "legacy", "missing", "project-directory"],
+)
 def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str, config_source: str) -> None:
     bash = require_script_bash()
     checkout = tmp_path / "checkout"
@@ -68,6 +75,24 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
         if config_source == "project-dotenv":
             env.pop("DEER_FLOW_PROJECT_ROOT")
             (checkout / ".env").write_text(f"DEER_FLOW_PROJECT_ROOT={shlex.quote(project.as_posix())}\n", encoding="utf-8")
+    elif config_source in {"relative", "relative-shadowed", "relative-missing", "relative-toolchain"}:
+        filename = "custom config.yaml"
+        if config_source == "relative-shadowed":
+            (checkout / ".env").write_text(f"DEER_FLOW_CONFIG_PATH={shlex.quote(filename)}\n", encoding="utf-8")
+        else:
+            env["DEER_FLOW_CONFIG_PATH"] = filename
+        if config_source in {"relative-shadowed", "relative-missing"}:
+            (checkout / filename).write_text("database:\n  backend: sqlite\n", encoding="utf-8")
+        if config_source != "relative-missing":
+            (checkout / "backend" / filename).write_text("database:\n  backend: postgres\n", encoding="utf-8")
+            expected_extras = ["--extra", "postgres"]
+        if config_source == "relative-toolchain":
+            # A fresh lookup from backend/ must never pick its same-named shim.
+            for root, command in ((checkout, 'exec "$TEST_PYTHON" "$@"'), (checkout / "backend", "exit 97")):
+                python = root / "tool chain" / "python3"
+                python.parent.mkdir()
+                python.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8", newline="\n")
+                python.chmod(0o755)
     elif config_source == "project-directory":
         (project / "config.yaml").mkdir()
     elif config_source != "missing":
@@ -91,8 +116,9 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
     )
 
     assert result.returncode == 1, result.stdout + result.stderr
-    if config_source in {"missing", "project-directory"}:
+    if config_source in {"missing", "project-directory", "relative-missing"}:
         assert "No DeerFlow config file found" in result.stdout
+        assert "Stopping all services" not in result.stdout
         assert not marker.exists()
         assert not uv_args.exists()
     else:
