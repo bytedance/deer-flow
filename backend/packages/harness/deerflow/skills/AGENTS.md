@@ -59,6 +59,9 @@ their credentials and enabled state stay per user.
 - **Archive install rejects a bad package with `ValueError`.** The route maps it
   to `400`. Any other exception becomes a `500` that echoes its message, which can
   name the extraction temp path, so check the extracted tree before reading it.
+  The review reader uses the same `archive_errors` tuple and records a damaged,
+  encrypted, or unsupported member as `archive_member_read_failed` instead of
+  raising out of the CLI.
 - **History is JSONL split on LF only.** Unicode line separators inside a saved
   field are data. Every history writer appends a whole record and its LF under
   `locked_history_file`: callers do not share a mutation lock, and a split or
