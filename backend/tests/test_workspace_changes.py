@@ -968,12 +968,12 @@ def test_same_file_compares_symlink_status_and_target(tmp_path):
     """
     from deerflow.workspace_changes import FileSnapshot, WorkspaceSnapshot
 
-    def snap(*, symlink: bool, target: str | None) -> FileSnapshot:
+    def snap(*, symlink: bool, target: str | None, mtime_ns: int = 1_000) -> FileSnapshot:
         return FileSnapshot(
             path="/mnt/user-data/workspace/link",
             root="workspace",
             size=4,
-            mtime_ns=1_000,
+            mtime_ns=mtime_ns,
             sha256=None,
             symlink=symlink,
             symlink_target=target,
@@ -982,9 +982,9 @@ def test_same_file_compares_symlink_status_and_target(tmp_path):
     def snapshot(snapshot_file: FileSnapshot) -> WorkspaceSnapshot:
         return WorkspaceSnapshot(files={snapshot_file.path: snapshot_file})
 
-    # Same target is unchanged.
+    # A timestamp-only update leaves a known target unchanged.
     before = snapshot(snap(symlink=True, target="real.txt"))
-    after = snapshot(snap(symlink=True, target="real.txt"))
+    after = snapshot(snap(symlink=True, target="real.txt", mtime_ns=2_000))
     assert get_changed_paths(before, after) == set()
 
     # Retargeted link with the same size and mtime is a change.
@@ -996,8 +996,7 @@ def test_same_file_compares_symlink_status_and_target(tmp_path):
     after = snapshot(snap(symlink=True, target=None))
     assert get_changed_paths(before, after) == {"/mnt/user-data/workspace/link"}
 
-    # Both targets unrecorded (dangling link metadata): the metadata fallback
-    # still detects a recreated link with the same target path.
+    # When neither target was recorded, use metadata to detect changes.
     before = snapshot(snap(symlink=True, target=None))
     after = snapshot(snap(symlink=True, target=None))
     assert get_changed_paths(before, after) == set()

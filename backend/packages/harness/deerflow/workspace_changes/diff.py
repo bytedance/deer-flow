@@ -169,8 +169,8 @@ def _same_file(before_file: FileSnapshot, after_file: FileSnapshot) -> bool:
     # regular-file/symlink swap) can keep the same size and mtime, so link
     # status and target must be compared before the size/mtime fallback
     # (#8550). A symlink's content is its target: same target = unchanged.
-    # When either side lacks a recorded target (dangling link metadata), fall
-    # back to the metadata comparison so a recreated link is still detected.
+    # When neither side has a recorded target, compare metadata so a recreated
+    # link with different size or mtime is still detected.
     if before_file.symlink or after_file.symlink:
         if before_file.symlink != after_file.symlink:
             return False
