@@ -1844,6 +1844,9 @@ class SubagentExecutor:
                     with execution_span("deerflow.subagent", {"deerflow.subagent.id": result.task_id}) as span:
                         try:
                             return await self._aexecute_admitted(task, result)
+                        except Exception as exc:
+                            result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
+                            raise
                         finally:
                             annotate_execution(
                                 span,
