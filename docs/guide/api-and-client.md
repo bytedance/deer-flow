@@ -89,14 +89,15 @@ User-scoped attachment directories distinguish thread ID casing on every filesys
 Lowercase IDs keep their directory name. IDs containing uppercase letters use
 `~` followed by the hex-encoded ID. Clients use the original ID in requests and links.
 
-Stop Gateway workers and sandboxes before upgrading. On startup the Gateway moves
+Stop Gateway workers and sandboxes before upgrading. On startup with a persistent database, the Gateway moves
 directories whose spelling and owner match the thread records. It logs and preserves
 unmatched or shared files under `users/<owner>/threads/.attachment-recovery/` for
 manual recovery. The check uses the source filesystem’s case behavior, so perform
 the upgrade before transferring old data to a volume with different case behavior.
 Restart sandboxes after migration to refresh their mounts.
 
-For standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
+With `database.backend: memory`, the Gateway skips the upgrade because it has no
+persisted ownership records. To migrate these files offline, or for standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
 with writers stopped. Use `upgrade_user_thread_root(data_root, rows)` with all original
 `(thread_id, owner)` pairs for a user data volume. For a provisioner hostPath, including
 `THREADS_HOST_PATH`, use `upgrade_thread_bucket(host_path, thread_ids, user_data_only=True)`

@@ -147,11 +147,13 @@ def upgrade_user_thread_root(root: Path, rows: Iterable[tuple[str, str | None]])
 
 
 async def upgrade_user_thread_directories(sf: async_sessionmaker[AsyncSession] | None) -> None:
+    if sf is None:
+        return
     root = get_paths().base_dir
     if await asyncio.to_thread((root / _MARKER).is_file):
         return
     rows = []
-    if sf is not None and await asyncio.to_thread((root / "users").exists):
+    if await asyncio.to_thread((root / "users").exists):
         async with sf() as session:
             rows = (await session.execute(select(ThreadMetaRow.thread_id, ThreadMetaRow.user_id))).tuples().all()
     await await_drained(asyncio.to_thread(upgrade_user_thread_root, root, rows))
