@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from html import escape
 from typing import Any
 
 from deerflow_extension_api import ContentKind, provenance_kwargs, read_provenance
@@ -155,7 +156,8 @@ def render_project_block(snapshot: Mapping[str, Any] | None, *, include_memory: 
     from deerflow.projects.memory import render_memory
 
     memory = render_memory(snapshot.get("memory") or {}) if include_memory else ""
-    body = "\n\n".join(part for part in (instructions, memory) if part)
+    rules = escape(snapshot["rules"], quote=False) if include_memory and snapshot.get("rules") else ""
+    body = "\n\n".join(part for part in (instructions, rules, memory) if part)
     return f"{open_tag}\n{body}\n</project>" if body else f"{open_tag}\n</project>"
 
 
