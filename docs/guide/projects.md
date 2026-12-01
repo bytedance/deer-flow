@@ -70,6 +70,19 @@ retain their facts for reading and do not collect new ones.
 
 ### Confirmed rule changes
 
+Open **Projects → Instructions → Project memory** and choose **Track as rule**
+beside a fact you want to manage. Tracked rules stay visible in this section
+after they leave the ordinary memory list.
+
+When extraction links a change to a tracked rule and the Gateway can verify
+the original user message, **Changes to review** shows the current rule and
+your words side by side. The old rule applies while you review the suggestion.
+Choose an effective date that has already arrived. Use **Replace rule** with
+an exact excerpt of the quoted decision, **Withdraw only** when the decision
+has no successor, or **Ignore suggestion** to keep the current rule.
+An uncertain date or replacement is left for you to fill in. A hidden or
+deleted source cannot be used to confirm a suggestion.
+
 A project owner can track a project memory fact and approve its retirement
 through `PUT /api/projects/{project_id}/memory/{fact_id}/lifecycle`. A change
 applies to the selected rule's full scope. Use a separate tracked fact for an
@@ -78,8 +91,9 @@ adjacent procedure or an exception with narrower conditions.
 1. Use `operation: track` to keep an admitted project's rule addressable after
    the working set trims it. Supply `effective_on` if the original start date
    is known. When extraction explicitly pairs a replacement with a tracked
-   fact ID, the owner must confirm the change. Unpaired extracted facts
-   follow the ordinary admission rules.
+   fact ID, the owner must confirm the change. A paraphrase of the same
+   decision can also be held for review. Independent facts continue through
+   ordinary extraction.
 2. Use `operation: retire` with `effective_on`, `source_thread_id`,
    `source_message_seq` and an exact `source_quote` from that user message.
    The source must be visible inside the same project. For a full replacement,
@@ -97,6 +111,11 @@ withdrawn and superseded versions, their dates and recorded successor IDs. Text
 is null when its sources cannot be verified. Active rules come first. The
 default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
 `next_rules_offset` as `rules_offset` to fetch another page.
+
+The first page also returns source-verified `pending_rule_changes`. To
+confirm one, include its `proposal_id` when submitting the retirement and
+use the quoted message and sequence displayed on the card. To ignore it,
+use `DELETE /api/projects/{project_id}/memory/rule-proposals/{proposal_id}`.
 
 The ordinary `facts` list and its promotion action exclude retained versions
 and case-insensitive copies of their text. Deleting a retained ID also removes
