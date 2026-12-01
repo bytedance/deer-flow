@@ -41,6 +41,18 @@ make docker-logs    # View logs
 ```
 
 `make docker-start` starts `provisioner` only when `config.yaml` uses provisioner mode (`sandbox.use: deerflow.community.aio_sandbox:AioSandboxProvider` with `provisioner_url`). Direct Compose users can add `--profile provisioner` to the dev command for the same mode; the default stack does not require Kubernetes.
+
+When using the provisioner bundled with Compose or Helm, set
+`sandbox.provisioner_url` to its internal address, `http://provisioner:8002`.
+
+The web ingress routes `/api/sandboxes` to the Gateway. If a provisioner
+management client used the web ingress, change its base URL to the
+provisioner's internal address. To use `http://provisioner:8002`, run the
+client on the same Compose network or in the same Kubernetes namespace as
+the provisioner. Set a nonempty `PROVISIONER_API_KEY` on the provisioner and
+send that key in the `X-API-Key` header on every management request.
+
+Provisioner mode needs `PROVISIONER_API_KEY` in the root `.env` and `sandbox.provisioner_api_key: $PROVISIONER_API_KEY` in `config.yaml`: the provisioner answers `401` to every `/api/*` request without a matching key, and an empty key matches nothing. `make docker-start` hands the `.env` value to Compose interpolation; direct Compose users pass the root `.env` with `--env-file` or export the key, because the services' `environment:` entry would otherwise replace it with an empty value.
 The Gateway and the provisioner compare `PROVISIONER_API_KEY` after stripping surrounding whitespace from the configured value on each side, so a key that arrives with a trailing newline (for example from a Kubernetes Secret created with `kubectl create secret --from-file`) still authenticates; see the [Helm architecture notes](../../deploy/helm/deer-flow/README.md#architecture-notes).
 With `USERDATA_PVC_NAME`, sandbox data, extra mounts and Lark broker credentials share one `user-data` volume with separate `subPath` mounts, avoiding duplicate references to the same claim on NFS CSI drivers.
 
@@ -154,8 +166,17 @@ without reading or generating secrets.
 Production Docker commands can select a root dotenv profile with
 `DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env make up`. The same file
 feeds Compose interpolation, Gateway/provisioner variables, and deployment
-secret checks. YAML and runtime-state locations remain separate selectors;
+secret checks. To follow the production logs, copy the command from the
+startup banner. It includes the selector when you supply one. Relative
+profile paths resolve from the checkout root.
+`make prod-logs` requires an explicitly selected profile to be a readable
+regular file and reports the path on failure.
+The file can also set the config and runtime-state locations
+(`DEER_FLOW_CONFIG_PATH`, `DEER_FLOW_EXTENSIONS_CONFIG_PATH`, `DEER_FLOW_HOME`),
+and a shell export still wins;
 see [production env files](../../backend/docs/CONFIGURATION.md#production-compose-env-files).
+`make down` resolves those paths for Compose and can stop the stack even when
+the runtime home or config files are unavailable.
 
 For persistent deployments, configure `database.backend` as `sqlite` or
 `postgres`. The selected backend is shared by the LangGraph checkpointer,
@@ -258,7 +279,19 @@ DeerFlow still uses `Forwarded` / `X-Forwarded-*` headers to recover the browser
 
 > Cancelling a model recovery probe, including while it is queued or waiting to retry, lets the next call check whether the provider has recovered. Cancellation does not count as a provider failure or release another call's active recovery probe.
 >
-> Model retries honor valid provider `Retry-After` hints up to 24 hours, including waits longer than the local backoff cap. Malformed, non-finite, or over-limit hints use normal backoff instead. This applies to numeric and HTTP-date hints in LLM error handling and Codex's retry path, and integer-second hints in Claude's retry path. Codex prioritizes numeric `retry-after-ms` hints; past HTTP-date hints retry immediately.
+> Model retries honor valid provider hints up to 24 hours, including waits
+> longer than the local backoff cap. Past HTTP dates allow immediate retry.
+>
+> In their own retry loops, the Claude and Codex adapters prefer a valid
+> `retry-after-ms` hint in milliseconds and check `Retry-After` if that hint is
+> missing or unusable. `Retry-After` accepts seconds (including fractional
+> values) or an HTTP date. The adapters use local backoff if neither header
+> supplies a usable delay.
+>
+> With `request_admission` enabled, LLM error handling manages retries and uses
+> the first nonempty header in the same order. If the selected hint is
+> unusable, the middleware uses local backoff even when the lower-priority
+> header contains a valid delay.
 >
 > With lease heartbeat enabled, a transient RunStore renewal error is retried only until the last confirmed lease expires; the stale worker then cancels local execution and suppresses checkpoint, completion-hook, delivery-receipt, and thread-status finalization. A remote tool side effect already in flight may still be outside local cancellation.
 >
@@ -343,8 +376,10 @@ If you prefer running services locally:
 Before starting local development, follow the [configuration guide](configuration.md)
 to run `make setup` from the repository root or prepare `config.yaml` manually.
 
-`make dev` needs a valid configuration file. Set `DEER_FLOW_CONFIG_PATH` to
-point at a specific file. Otherwise, DeerFlow looks for `config.yaml` under
+`make dev` and `make start` need a valid configuration file. Set
+`DEER_FLOW_CONFIG_PATH` to select a specific file. Relative paths start in
+`backend/`, so `DEER_FLOW_CONFIG_PATH=custom.yaml` selects
+`backend/custom.yaml`. With no explicit path, DeerFlow looks for `config.yaml` under
 `DEER_FLOW_PROJECT_ROOT`, which defaults to the checkout root. It then falls back
 to the checkout's `backend/config.yaml` and `config.yaml` in that order.
 
@@ -522,6 +557,34 @@ Gateway runs automatically enforce native delivery for artifacts created or modi
 Thread-scoped `runs.wait()` calls that finish with `status: error` report the current run error instead of an earlier answer. The asynchronous Python LangGraph SDK raises by default; pass `raise_error=False` to inspect the returned status and error.
 
 DeerFlow's built-in custom events are available through both LangGraph streaming interfaces: native clients can continue subscribing to `stream_mode="custom"`, while callback-based integrations can consume the same payloads as `on_custom_event` records from `astream_events(version="v2")`. The callback event name matches the payload's `type` field.
+
+## Helm Service names
+
+Bundled PostgreSQL and Redis share a name between each Service and its StatefulSet.
+The chart shortens names over 52 characters to leave room for the Pod ordinal and
+the controller revision hash. The rendered Service name is the host in the
+chart-generated connection URL. When a bundled Service is renamed, Helm also
+updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
+
+Before upgrading a persistent installation, compare the StatefulSet names in
+`helm get manifest` with those in `helm template` for the same release, namespace
+and values. If the release was uninstalled, its data PVCs are retained by default.
+Before reinstalling with the same release name, list the PVCs in the workload
+namespace and compare them with the claim the first replica will request,
+`data-<new-name>-0`.
+
+If the name changes, restore the data from `data-<old-name>-0` into a PVC with
+the new name in the same namespace. For a running database, quiesce writes
+before taking a backup, or scale the old StatefulSet to zero and wait for its
+Pod to stop before taking a volume snapshot. Keep the old writer stopped during
+cutover and retain the old claim until you verify the data. Update the Service
+hostname in any connection URL you supply yourself. For bundled PostgreSQL,
+reuse the retained database's credentials on reinstall.
+
+Connected installs and upgrades stop if the old claim exists and the new claim is
+missing. This includes `helm upgrade --install` after the release record is gone.
+For client-side or GitOps rendering, check the two claim names in the cluster
+before applying the manifests.
 
 ## Docker Production Deployment
 

@@ -141,7 +141,7 @@ for (const zh of [false, true]) {
       : "The operation may have taken effect before its result was saved. It will not be retried automatically; dependent items remain blocked.";
     await expect(card.getByText(followup, { exact: true })).toBeVisible();
     await expect(
-      card.getByText(zh ? "0/2 已结束" : "0 of 2 terminal"),
+      card.getByText(zh ? "0/2 已结束" : "0 of 2 finished"),
     ).toBeVisible();
     await card
       .getByRole("button", { name: zh ? "查看条目" : "View items" })

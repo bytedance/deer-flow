@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -14,9 +15,12 @@ from sqlalchemy.schema import DropSchema
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
+from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchRow
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
+from deerflow.subagents.batch_service import SubagentBatchService
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -87,6 +91,44 @@ def test_recovery_policy_is_opt_in_and_validated():
     assert SubagentBatchesConfig(recovery_policy="conservative").recovery_policy == "conservative"
     with pytest.raises(ValidationError):
         SubagentBatchesConfig(recovery_policy="invalid")
+
+
+@pytest.mark.asyncio
+async def test_replayed_submission_keeps_conservative_attempt_after_host_changes_to_retry(repo):
+    original = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(recovery_policy="conservative"), runtime_config=SubagentRuntimeConfig())
+    restarted = SubagentBatchService(repository=repo, config=SubagentBatchesConfig(recovery_policy="retry"), runtime_config=SubagentRuntimeConfig())
+    request = BatchSubmitRequest(
+        user_id="owner",
+        thread_id="thread",
+        run_id="original-run",
+        tool_call_id="call_0",
+        submission_key=BATCH_SUBMISSION_KEY_PREFIX + "same-model-dispatch",
+        title="Write once",
+        subagent_type="general-purpose",
+        items=[{"key": "write", "prompt": "Write one record"}],
+        max_live_items=None,
+        max_running_items=None,
+        execution_spec={},
+    )
+    submitted = await original.submit(request)
+    now = datetime.now(UTC)
+    [item] = await claim(repo, now)
+    assert await repo.mark_item_dispatch_started(item["id"], lease_owner="worker", now=now)
+
+    replay = replace(request, run_id="resumed-run")
+    assert (await restarted.submit(replay))["id"] == submitted["id"]
+    assert await claim(repo, now + timedelta(seconds=11), "replacement") == []
+    with pytest.raises(ValueError, match="submission conflict"):
+        await restarted.submit(replace(replay, items=[{"key": "write", "prompt": "Write a different record"}]))
+
+    receipt = await restarted.submit(replay)
+    assert receipt["id"] == submitted["id"]
+    assert receipt["recovery_policy"] == "conservative"
+    assert receipt["counts"]["outcome_unknown"] == 1
+    [stored] = await repo.list_items(receipt["id"], user_id="owner")
+    assert stored["status"] == "outcome_unknown"
+    assert stored["attempt_id"] == item["attempt_id"]
+    assert stored["attempt"] == 1
 
 
 @pytest.mark.asyncio
