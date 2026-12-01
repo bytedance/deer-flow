@@ -71,6 +71,7 @@ from app.gateway.services import (
     serialize_wait_run_status,
     sse_consumer,
     start_run,
+    start_run_reporting_reuse,
     wait_for_run_completion,
 )
 from app.gateway.sse_headers import sse_response_headers
@@ -410,6 +411,10 @@ class ThreadTokenUsageResponse(BaseModel):
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_runs: int = 0
+    total_batch_items: int = Field(
+        default=0,
+        description="Subagent batch items whose stored token usage is included in the totals, by_model and by_caller.subagent (they are not runs).",
+    )
     by_model: dict[str, ThreadTokenUsageModelBreakdown] = Field(default_factory=dict)
     by_caller: ThreadTokenUsageCallerBreakdown = Field(default_factory=ThreadTokenUsageCallerBreakdown)
     context_usage: ThreadContextUsage | None = None
@@ -1193,16 +1198,15 @@ async def wait_run(
     """
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(
+    # created and reused describe this request, not the shared cached record,
+    # whose idempotency_reused flag any overlapping retry sets.
+    started = await start_run_reporting_reuse(
         body,
         thread_id,
         request,
         idempotency_key=_scope_http_run_idempotency_key(request, thread_id, idempotency_key),
     )
-    # Capture before waiting: create_or_reject mutates the shared cached
-    # record's idempotency_reused flag, so an overlapping retry must not
-    # change this request's checkpoint-vs-status decision.
-    reused = bool(getattr(record, "idempotency_reused", False))
+    record, reused = started.record, started.reused
 
     # Reused/hydrated records have no local task. Wait on the bridge when this
     # worker can observe it; otherwise return durable status rather than
@@ -1212,7 +1216,9 @@ async def wait_run(
         return serialize_wait_run_status(record)
 
     if record.task is not None or getattr(record, "store_only", False):
-        completed = await wait_for_run_completion(bridge, record, request, run_mgr)
+        # Only the creating request may cancel on disconnect; a retry that
+        # dropped its connection must not interrupt the run it joined.
+        completed = await wait_for_run_completion(bridge, record, request, run_mgr, apply_on_disconnect=started.created)
     else:
         completed = True
 
@@ -1447,11 +1453,13 @@ async def cancel_run(
         if wait and outcome == CancelOutcome.requested:
             bridge = get_stream_bridge(request)
             if record.store_only and bridge.supports_cross_process:
+                # Cancellation is already requested; a disconnect adds nothing.
                 completed = await wait_for_run_completion(
                     bridge,
                     record,
                     request,
                     run_mgr,
+                    apply_on_disconnect=False,
                 )
                 if completed:
                     return Response(status_code=204)
@@ -1551,11 +1559,13 @@ async def _stream_existing_run(
                 pass
             return Response(status_code=204)
         if wait and outcome == CancelOutcome.requested:
+            # Cancellation is already requested; a disconnect adds nothing.
             completed = await wait_for_run_completion(
                 bridge,
                 record,
                 request,
                 run_mgr,
+                apply_on_disconnect=False,
             )
             return Response(status_code=204 if completed else 202)
 
@@ -2048,6 +2058,30 @@ async def get_run_workspace_changes(
     )
 
 
+async def _add_batch_item_usage(request: Request, agg: dict[str, Any], thread_id: str, user_id: str | None) -> dict[str, Any]:
+    """Add the thread's subagent batch items to a run-based token aggregate.
+
+    Batch items run outside any run, so the run store never sees their tokens.
+    They count as subagent work; ``runs`` per model stays a count of runs.
+    """
+    repo = getattr(request.app.state, "subagent_batch_repo", None)
+    if repo is None:
+        return agg
+    items = await repo.list_item_token_usage(user_id=user_id, thread_id=thread_id)
+    if not items:
+        return agg
+    agg = {**agg, "by_model": {model: dict(entry) for model, entry in agg.get("by_model", {}).items()}, "by_caller": dict(agg.get("by_caller", {}))}
+    for item in items:
+        agg["total_tokens"] = agg.get("total_tokens", 0) + item["total_tokens"]
+        agg["total_input_tokens"] = agg.get("total_input_tokens", 0) + item["input_tokens"]
+        agg["total_output_tokens"] = agg.get("total_output_tokens", 0) + item["output_tokens"]
+        agg["by_caller"]["subagent"] = agg["by_caller"].get("subagent", 0) + item["total_tokens"]
+        entry = agg["by_model"].setdefault(item["model_name"] or "unknown", {"tokens": 0, "runs": 0})
+        entry["tokens"] = entry.get("tokens", 0) + item["total_tokens"]
+    agg["total_batch_items"] = len({item["item_id"] for item in items})
+    return agg
+
+
 @router.get("/{thread_id}/token-usage", response_model=ThreadTokenUsageResponse)
 @require_permission("threads", "read", owner_check=True)
 async def thread_token_usage(
@@ -2062,5 +2096,6 @@ async def thread_token_usage(
         agg = await run_store.aggregate_tokens_by_thread(thread_id, include_active=True, user_id=scope_user_id)
     else:
         agg = await run_store.aggregate_tokens_by_thread(thread_id, user_id=scope_user_id)
+    agg = await _add_batch_item_usage(request, agg, thread_id, scope_user_id)
     context_usage = await build_context_usage(request, thread_id, run_store, user_id=scope_user_id)
     return ThreadTokenUsageResponse(thread_id=thread_id, context_usage=context_usage, **agg)
