@@ -406,7 +406,7 @@ class _SchedulerCapability:
             )
         except HTTPException as exc:
             raise _with_now_local(exc, timezone) from None
-        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True)
+        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True, expected_schedule=task if "next_run_at" in updates else None)
         if updated is None:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         source = "explicit" if explicit is not None else "saved"
@@ -436,7 +436,7 @@ class _SchedulerCapability:
             updates = await asyncio.to_thread(prepare_resume_updates, task, renewal, used=used, now=datetime.now(UTC))
         except HTTPException as exc:
             raise _with_now_local(exc, task.get("timezone")) from None
-        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True)
+        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True, expected_schedule=task)
         if updated is None:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         return self._result("resume", task=await self._view(updated))

@@ -64,7 +64,7 @@ def _setup(monkeypatch, *, source=AUTH_SOURCE_SESSION, permissions=_PERMISSIONS,
         automatic_runs_used_for=AsyncMock(return_value={}),
     )
 
-    async def update(task_id, *, user_id, updates, require_mutable=False):
+    async def update(task_id, *, user_id, updates, require_mutable=False, expected_schedule=None):
         return {**(await repo.get(task_id, user_id=user_id)), **updates}
 
     repo.update = AsyncMock(side_effect=update)
@@ -700,6 +700,35 @@ async def _seed_runs(sf, *rows):
     async with sf() as session:
         session.add_all(list(rows))
         await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "resume"])
+async def test_chat_rejects_a_cursor_computed_before_another_schedule_edit(monkeypatch, tmp_path, action):
+    from deerflow.persistence.engine import close_engine
+
+    prepare, _, repo, *_ = await _real_repos(monkeypatch, tmp_path)
+    try:
+        await _seed_task(repo)
+        if action == "resume":
+            await repo.update("task-1", user_id="alice", updates={"status": "paused"})
+        capability = await prepare()
+        update = repo.update
+        cron = {"cron": "0 9 * * *"}
+        next_cron = (datetime.now(UTC) + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+
+        async def commit_peer_edit_first(*args, **kwargs):
+            await update("task-1", user_id="alice", updates={"schedule_type": "cron", "schedule_spec": cron, "next_run_at": next_cron})
+            return await update(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "update", commit_peer_edit_first)
+        request = {"task_id": "task-1", "timezone": "Asia/Shanghai"} if action == "update" else {"task_id": "task-1"}
+        result = await capability.manage(action=action, request=request)
+        assert (result["status_code"], result["code"]) == (409, "task_changed")
+        task = await repo.get("task-1", user_id="alice")
+        assert (task["schedule_spec"], task["timezone"], task["next_run_at"]) == (cron, "UTC", next_cron.isoformat())
+    finally:
+        await close_engine()
 
 
 @pytest.mark.asyncio

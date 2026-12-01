@@ -350,6 +350,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=existing if "next_run_at" in updates else None,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -420,6 +421,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=existing,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc

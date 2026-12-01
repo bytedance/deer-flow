@@ -110,7 +110,7 @@ class _Repo:
             return None
         return item
 
-    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False):
+    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None):
         item = await self.get(task_id, user_id=user_id)
         if item is None:
             return None
@@ -1827,6 +1827,33 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+async def test_timezone_patch_cannot_restore_an_interval_spec_after_a_cron_edit(http, monkeypatch):
+    await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    cron = {"cron": "0 9 * * *"}
+    update = http.repo.update
+
+    async def commit_cron_before_timezone(*args, **kwargs):
+        # The timezone PATCH has already validated against the interval schedule.
+        if kwargs["updates"].get("timezone") == "Asia/Shanghai":
+            changed = await http.client.patch(url, json={"schedule_type": "cron", "schedule_spec": cron})
+            assert changed.status_code == 200, changed.text
+        return await update(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(http.repo, "update", commit_cron_before_timezone)
+        response = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    coded(response, 409, "task_changed")
+
+    stored = (await http.client.get(url)).json()
+    assert (stored["schedule_type"], stored["schedule_spec"], stored["timezone"], stored["status"]) == ("cron", cron, "UTC", "enabled")
+    retry = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["schedule_spec"] == cron
+    assert _when(retry.json()).hour == 1  # 09:00 Asia/Shanghai
 
 
 @pytest.mark.asyncio
