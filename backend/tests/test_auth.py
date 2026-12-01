@@ -2323,3 +2323,45 @@ def test_validate_next_param_rejects_unsafe_paths():
     assert validate_next_param("/workspace\x7f") is None
     # Percent-encoded forms are not decoded by URL parsers and stay local.
     assert validate_next_param("/%0A//evil.example") == "/%0A//evil.example"
+
+
+def test_create_user_skips_password_hashing_when_email_exists():
+    """Duplicate email is rejected via fast-path lookup before running bcrypt."""
+    import asyncio
+    from unittest.mock import patch
+
+    from app.gateway.auth.local_provider import LocalAuthProvider
+
+    existing = User(id=uuid4(), email="existing@test.com", password_hash="saved-hash")
+    mock_repo = MagicMock()
+    mock_repo.get_user_by_email = AsyncMock(return_value=existing)
+    mock_repo.create_user = AsyncMock(side_effect=ValueError("Email already registered: existing@test.com"))
+    provider = LocalAuthProvider(mock_repo)
+
+    with patch("app.gateway.auth.local_provider.hash_password_async", new_callable=AsyncMock, return_value="hashed") as mock_hash:
+        with pytest.raises(ValueError, match="Email already registered"):
+            asyncio.run(provider.create_user("  EXISTING@test.com ", "Tr0ub4dor3a"))
+
+    mock_repo.get_user_by_email.assert_awaited_once_with("  EXISTING@test.com ")
+    mock_hash.assert_not_awaited()
+    mock_repo.create_user.assert_not_awaited()
+
+
+def test_create_user_preserves_race_value_error_after_missed_precheck():
+    """Concurrent registration race that slips past pre-check still surfaces repository ValueError."""
+    import asyncio
+    from unittest.mock import patch
+
+    from app.gateway.auth.local_provider import LocalAuthProvider
+
+    mock_repo = MagicMock()
+    mock_repo.get_user_by_email = AsyncMock(return_value=None)
+    mock_repo.create_user = AsyncMock(side_effect=ValueError("Email already registered: race@test.com"))
+    provider = LocalAuthProvider(mock_repo)
+
+    with patch("app.gateway.auth.local_provider.hash_password_async", new_callable=AsyncMock, return_value="hashed") as mock_hash:
+        with pytest.raises(ValueError, match="Email already registered"):
+            asyncio.run(provider.create_user("race@test.com", "Tr0ub4dor3a"))
+
+    mock_hash.assert_awaited_once_with("Tr0ub4dor3a")
+    mock_repo.create_user.assert_awaited_once()
