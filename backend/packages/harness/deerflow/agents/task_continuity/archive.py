@@ -147,6 +147,11 @@ def capture(state: dict, runtime, messages, config) -> dict:
         path, owner = scope(runtime)
         old = reachable(state, owner)
         sources = records(messages, config.max_record_chars)
+        # An empty capture is not a new history batch. Publishing it would
+        # consume a retention slot and evict searchable evidence from the
+        # checkpoint's existing archive.
+        if not sources:
+            return history
         omitted = max(0, len(sources) - config.max_records_per_batch)
         sources = sources[-config.max_records_per_batch :]
         batch = digest([owner, sources])
