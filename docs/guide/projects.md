@@ -68,6 +68,65 @@ the fact atomically; save any pending instruction edits first. User edits fence
 already-queued extraction so old results cannot undo them. Archived projects
 retain their facts for reading and do not collect new ones.
 
+### Confirmed rule changes
+
+A project owner can track a project memory fact and approve its retirement
+through `PUT /api/projects/{project_id}/memory/{fact_id}/lifecycle`. A change
+applies to the selected rule's full scope. Use a separate tracked fact for an
+adjacent procedure or an exception with narrower conditions.
+
+1. Use `operation: track` to keep an admitted project's rule addressable after
+   the working set trims it. Supply `effective_on` if the original start date
+   is known. When extraction explicitly pairs a replacement with a tracked
+   fact ID, the owner must confirm the change. Unpaired extracted facts
+   follow the ordinary admission rules.
+2. Use `operation: retire` with `effective_on`, `source_thread_id`,
+   `source_message_seq` and an exact `source_quote` from that user message.
+   The source must be visible inside the same project. For a full replacement,
+   supply `successor_fact_id` for an accepted fact, or `successor_text` for an
+   exact excerpt of the decision quote. The response returns the confirmed
+   `successor_fact_id`. A new excerpt enters the same bounded working set as
+   other facts. While it occupies a slot, extraction can receive an ID-only
+   reference when the originating run verified the rule. Omit both successor
+   fields for a withdrawal.
+
+After a reload, owners with `runs:read` can use
+`GET /api/projects/{project_id}/memory` to find a retained rule by its text
+and ID, even after it leaves the working set. `retained_rules` reports active,
+withdrawn and superseded versions, their dates and recorded successor IDs. Text
+is null when its sources cannot be verified. Active rules come first. The
+default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
+`next_rules_offset` as `rules_offset` to fetch another page.
+
+The ordinary `facts` list and its promotion action exclude retained versions
+and case-insensitive copies of their text. Deleting a retained ID also removes
+its ordinary copies in the same transaction.
+
+The Gateway stores approved versions and their sources alongside the project's
+working set. A later decision can attach a successor to a withdrawal while
+preserving the interval during which the old rule was unavailable. A lookup
+crossing that transition verifies both decisions. When a user
+asks for the rule in effect `as of YYYY-MM-DD`, `截至 YYYY-MM-DD`, or
+`YYYY-MM-DD 当时`, the Gateway looks up that date. Current queries use the
+current UTC day. With an unknown initial effective date, the initial version
+covers the period before its first recorded retirement.
+
+Resumed runs recover the active turn's requested date from the selected
+checkpoint. Clarification replies use the originating task and the user's
+answers, including the latest explicit date. If compaction removed an earlier
+question, the Gateway follows the card or reply in that checkpoint back through
+the owner's visible transcript. Scheduled runs use the owner's current permission
+to read runs.
+
+New runs select at most two distinct rules. Historical wording participates
+in ranking, and versions in the same chain share a place. The highest-ranked
+withdrawn or unavailable rule produces a status and any accessible withdrawal
+evidence. The lookup stops before it can
+supply values from a different rule. Moving or deleting a source thread makes
+the corresponding evidence unavailable to later runs. Deleting the project
+memory fact by its ID also removes its retained version. Project memory
+continues to follow the global and per-agent injection settings.
+
 ## Document shelf
 
 Each project has a document shelf for files the whole project shares, managed
