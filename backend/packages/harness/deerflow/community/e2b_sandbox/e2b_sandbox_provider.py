@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from e2b import SandboxQuery
 from e2b_code_interpreter import Sandbox as E2BClientSandbox
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.config import get_app_config
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
@@ -406,7 +407,7 @@ class E2BSandboxProvider(SandboxProvider):
         def _opt(name: str, default: Any = None) -> Any:
             return getattr(sandbox_config, name, default)
 
-        api_key = _opt("api_key") or os.environ.get("E2B_API_KEY")
+        api_key = resolve_api_key(_opt("api_key")) or resolve_api_key(os.environ.get("E2B_API_KEY"))
         if not api_key:
             logger.warning("E2BSandboxProvider: no api_key configured (set sandbox.api_key in config.yaml or the E2B_API_KEY environment variable). The SDK will fail on the first acquire() until this is provided.")
 
