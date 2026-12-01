@@ -297,7 +297,7 @@ function BatchItems({
       </div>
     );
   }
-  if (query.isError) {
+  if (query.isError && !query.data) {
     return (
       <div className="text-destructive mt-3 border-t pt-3 text-xs">
         {t.subagentBatches.itemsFailed}: {query.error.message}
@@ -318,6 +318,11 @@ function BatchItems({
           onRetry={() => retry.mutate(item.id)}
         />
       ))}
+      {query.isError && (
+        <p role="alert" className="text-destructive text-xs">
+          {t.subagentBatches.itemsFailed}: {query.error.message}
+        </p>
+      )}
       {query.hasNextPage && (
         <Button
           type="button"
