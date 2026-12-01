@@ -121,11 +121,41 @@ export function clampIntervalAmount(
   return Math.min(Math.max(min, Math.trunc(amount)), maxIntervalAmount(unit));
 }
 
-export function hasScheduleSpec(spec: {
-  cron?: unknown;
-  run_at?: unknown;
-  every_seconds?: unknown;
-}): boolean {
+export type ScheduleSpec = {
+  cron?: string;
+  run_at?: string;
+  every_seconds?: number;
+};
+
+/** Extract the field for the stored kind. An empty result needs a replacement. */
+export function storedScheduleSpec(
+  task: Pick<ScheduledTask, "schedule_type" | "schedule_spec">,
+): ScheduleSpec {
+  const spec = task.schedule_spec;
+  if (!spec || typeof spec !== "object") return {};
+  switch (task.schedule_type) {
+    case "cron":
+      return "cron" in spec && typeof spec.cron === "string"
+        ? { cron: spec.cron }
+        : {};
+    case "once":
+      return "run_at" in spec && typeof spec.run_at === "string"
+        ? { run_at: spec.run_at }
+        : {};
+    case "interval": {
+      const seconds = "every_seconds" in spec ? spec.every_seconds : undefined;
+      return typeof seconds === "number" &&
+        Number.isInteger(seconds) &&
+        seconds > 0
+        ? { every_seconds: seconds }
+        : {};
+    }
+    default:
+      return {};
+  }
+}
+
+export function hasScheduleSpec(spec: ScheduleSpec): boolean {
   if (typeof spec.cron === "string" && spec.cron.trim()) {
     return true;
   }
@@ -471,7 +501,10 @@ export function describeTaskSchedule(
     ? "zh"
     : "en";
   const zh = lang === "zh";
-  const spec = task.schedule_spec;
+  const spec = storedScheduleSpec(task);
+  if (!hasScheduleSpec(spec)) {
+    return { text: zh ? "无效的执行计划" : "Invalid schedule", raw: null };
+  }
   const timezone = displayTimeZone(task);
 
   if (task.schedule_type === "interval") {
