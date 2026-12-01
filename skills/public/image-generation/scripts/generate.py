@@ -28,6 +28,9 @@ BYTEPLUS_AGENTPLAN_ASPECT_SIZES = {
 MAX_REDIRECTS = 5
 MINIMAX_DEFAULT_MODEL = "MiniMax-H3-Image"
 MINIMAX_REQUEST_TIMEOUT = 610
+# MiniMax image-01 caps the prompt at 1500 characters and rejects longer requests
+# with a generic "invalid params" error, so validate before calling the API.
+MINIMAX_PROMPT_MAX_CHARS = 1500
 
 
 def validate_image(image_path: str) -> bool:
@@ -390,6 +393,12 @@ def _generate_image_minimax(
         "Content-Type": "application/json",
     }
     if model == "image-01":
+        if len(prompt) > MINIMAX_PROMPT_MAX_CHARS:
+            raise ValueError(
+                f"Prompt is {len(prompt)} characters but MiniMax image-01 accepts at most "
+                f"{MINIMAX_PROMPT_MAX_CHARS}. Shorten the prompt to stay within the limit; "
+                f"reference images plus a tighter description usually recover the detail."
+            )
         body = {
             "model": model,
             "prompt": prompt,

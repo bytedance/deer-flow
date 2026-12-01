@@ -280,6 +280,47 @@ def test_minimax_plaintext_prompt_passes_through(monkeypatch, tmp_path, prompt):
     assert captured["json"]["prompt"] == prompt
 
 
+@pytest.mark.parametrize("with_reference", [False, True], ids=["generate", "edit"])
+@pytest.mark.parametrize(
+    "existing", [False, True], ids=["new-output", "existing-output"]
+)
+def test_cli_minimax_image01_rejects_overlong_prompt(
+    monkeypatch, tmp_path, capsys, existing, with_reference
+):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    monkeypatch.setenv("MINIMAX_IMAGE_MODEL", "image-01")
+
+    def fake_post(*args, **kwargs):
+        pytest.fail("Overlong prompts must be rejected before calling MiniMax")
+
+    monkeypatch.setattr(img.requests, "post", fake_post)
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text('{"prompt": "' + "x" * 1501 + '"}', encoding="utf-8")
+    out = tmp_path / "o.jpg"
+    if existing:
+        out.write_bytes(b"previous image")
+    argv = [img.__file__, "--prompt-file", str(prompt_file), "--output-file", str(out)]
+    if with_reference:
+        ref = tmp_path / "ref.png"
+        ref.write_bytes(b"ref")
+        argv += ["--reference-images", str(ref)]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as error:
+        runpy.run_path(img.__file__, run_name="__main__")
+
+    assert error.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "1501 characters" in captured.err
+    assert "at most 1500" in captured.err
+    assert "Shorten the prompt" in captured.err
+    if existing:
+        assert out.read_bytes() == b"previous image"
+    else:
+        assert not out.exists()
+
+
 def test_minimax_creates_nested_output_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
 
