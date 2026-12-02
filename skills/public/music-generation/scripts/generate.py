@@ -43,7 +43,7 @@ def generate_music(prompt_file: str, output_file: str) -> str:
 
     api_key = os.getenv("MINIMAX_API_KEY")
     if not api_key:
-        return "MINIMAX_API_KEY is not set"
+        raise ValueError("MINIMAX_API_KEY is not set")
 
     body = {
         "model": os.getenv("MINIMAX_MUSIC_MODEL", "music-2.6-free"),

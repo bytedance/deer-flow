@@ -106,13 +106,6 @@ def test_raises_on_base_resp_error(monkeypatch, tmp_path):
     assert "1008" in str(e.value)
 
 
-def test_missing_api_key_returns_message(monkeypatch, tmp_path):
-    spec = tmp_path / "s.json"
-    spec.write_text('{"prompt":"x"}', encoding="utf-8")
-    msg = mus.generate_music(str(spec), str(tmp_path / "o.mp3"))
-    assert "MINIMAX_API_KEY" in msg
-
-
 def test_raises_on_missing_audio_data(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
 
@@ -154,17 +147,37 @@ def test_invalid_spec_raises_before_request(
         mus.generate_music(str(spec), str(tmp_path / "o.mp3"))
 
 
-@pytest.mark.parametrize("api_key", ["test-key", ""], ids=["configured", "missing"])
-def test_cli_rejects_invalid_instrumental_flag(monkeypatch, tmp_path, api_key):
-    monkeypatch.setenv("MINIMAX_API_KEY", api_key)
+@pytest.mark.parametrize(
+    ("fields", "api_key", "diagnostic"),
+    [
+        pytest.param(
+            {"is_instrumental": "false"},
+            "test-key",
+            "`is_instrumental` must be a JSON boolean",
+            id="invalid-flag-with-key",
+        ),
+        pytest.param(
+            {"is_instrumental": "false"},
+            None,
+            "`is_instrumental` must be a JSON boolean",
+            id="invalid-flag-without-key",
+        ),
+        pytest.param({}, None, "MINIMAX_API_KEY is not set", id="missing-key"),
+    ],
+)
+def test_cli_reports_failure_without_overwriting_output(
+    monkeypatch, tmp_path, fields, api_key, diagnostic
+):
+    if api_key is not None:
+        monkeypatch.setenv("MINIMAX_API_KEY", api_key)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     (tmp_path / "requests.py").write_text(
         "def post(*args, **kwargs):\n"
-        "    raise AssertionError('must not call the API for an invalid spec')\n",
+        "    raise AssertionError('must not call the API before validation succeeds')\n",
         encoding="utf-8",
     )
     spec = tmp_path / "spec.json"
-    spec.write_text('{"prompt":"ballad","is_instrumental":"false"}', encoding="utf-8")
+    spec.write_text(json.dumps({"prompt": "ballad", **fields}), encoding="utf-8")
     out = tmp_path / "song.mp3"
     out.write_bytes(_ID3_AUDIO)
 
@@ -185,7 +198,7 @@ def test_cli_rejects_invalid_instrumental_flag(monkeypatch, tmp_path, api_key):
 
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert result.stdout == ""
-    assert "`is_instrumental` must be a JSON boolean" in result.stderr
+    assert diagnostic in result.stderr
     assert out.read_bytes() == _ID3_AUDIO
 
 
