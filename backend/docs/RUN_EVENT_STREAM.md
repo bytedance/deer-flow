@@ -326,6 +326,12 @@ Schema. It is the authoritative field-level reference.
 | Memory audit | Filters run events to `context:memory` and compares `content_sha256`; full memory text is not duplicated into the event store. |
 | Workspace review | `GET /api/threads/{thread_id}/runs/{run_id}/workspace-changes` projects the latest `workspace_changes` payload. |
 
+For positive page sizes, the memory backend finds run-scoped cursor bounds by
+binary search and slices only the requested page for unfiltered events and
+messages. Filtered event reads scan candidates after the cursor and stop when
+the page fills. Sparse matches or an incomplete page can require scanning the
+entire candidate suffix. Returned records are deep-copied.
+
 Token and cost summaries are not reconstructed by reading event rows.
 `RunJournal` accumulates usage while callbacks fire, and the worker writes the
 aggregates to `RunRow`.
