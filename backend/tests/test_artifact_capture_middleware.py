@@ -515,12 +515,29 @@ class TestConfigurableThreadIdFallback:
         assert out is None or "tool_artifacts" not in (out or {})
 
     def test_absent_runnable_context_does_not_raise(self):
-        """``get_config()`` raises outside a runnable context; the hook must still work."""
+        """``get_config()`` raises outside a runnable context; the hook must still work.
+
+        The runtime supplies no thread id, so ``_thread_id`` falls through to
+        ``get_config()`` with no ``var_child_runnable_config`` bound — the path a
+        standalone caller hits. The earlier version passed ``_runtime("thread_1")``,
+        which resolves from runtime context and never reaches ``get_config()``, so
+        the ``except RuntimeError`` branch was untested.
+        """
         msg = _tool_message(
             "wrote file",
             artifact={"structured_content": {"file": "/mnt/user-data/outputs/report.md"}},
         )
-        # Standalone hook callers (and tests) invoke before_model with no Runnable context at all.
+        # no var_child_runnable_config bound: get_config() raises RuntimeError
+        out = ArtifactCaptureMiddleware().before_model({"messages": [msg]}, SimpleNamespace(context=None))
+
+        assert out is None or "tool_artifacts" not in (out or {})
+
+    def test_runtime_context_id_still_captures_without_runnable_config(self):
+        """The runtime-context path must keep working when no Runnable config is bound."""
+        msg = _tool_message(
+            "wrote file",
+            artifact={"structured_content": {"file": "/mnt/user-data/outputs/report.md"}},
+        )
         out = ArtifactCaptureMiddleware().before_model({"messages": [msg]}, _runtime("thread_1"))
 
         assert out is not None
