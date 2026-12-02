@@ -260,8 +260,10 @@ class ComputerTakeoverMiddleware(AgentMiddleware):
 
         selected = next(
             (tc for tc in takeover_calls if self._validated_takeover_reason(tc.get("args")) is not None),
-            takeover_calls[0],
+            None,
         )
+        if selected is None:
+            return None
         if len(tool_calls) == 1 and tool_calls[0] is selected:
             return None
 

@@ -966,3 +966,56 @@ async def test_takeover_middleware_non_interactive_does_not_clear_takeover_reaso
     assert out_user["messages"][-1].content == "resumed"
     assert session.takeover_reason is None
     assert session.controller.epoch == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_args",
+    [
+        {"reason": ""},
+        {"reason": "valid", "extra": "nope"},
+    ],
+)
+async def test_takeover_middleware_invalid_args_with_sibling_preserves_sibling(invalid_args):
+    _, _, session = await _start_session()
+    takeover_tool = _registered_takeover_tool()
+    sibling_runs: list[str] = []
+
+    @tool("other_tool")
+    def other_tool(label: str) -> str:
+        """Other tool."""
+        sibling_runs.append(label)
+        return f"ran:{label}"
+
+    model = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "tc-bad", "name": "computer_request_takeover", "args": invalid_args},
+                        {"id": "tc-sib", "name": "other_tool", "args": {"label": "kept"}},
+                    ],
+                ),
+                AIMessage(content="continued after invalid takeover"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[takeover_tool, other_tool],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=True)],
+        context_schema=dict,
+    )
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    out = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx)
+
+    assert sibling_runs == ["kept"]
+    tool_messages = [m for m in out["messages"] if isinstance(m, ToolMessage)]
+    assert any(m.name == "other_tool" and m.content == "ran:kept" for m in tool_messages)
+    takeover_msgs = [m for m in tool_messages if m.name == "computer_request_takeover"]
+    assert len(takeover_msgs) == 1
+    assert json.loads(takeover_msgs[0].content)["code"] == "INVALID_TARGET"
+    assert session.takeover_reason is None
+    assert session.controller.epoch == 0
+    assert out["messages"][-1].content == "continued after invalid takeover"
