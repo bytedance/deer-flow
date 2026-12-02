@@ -160,9 +160,11 @@ def transform_source_artifact(
             url_changed = False
             if old_source.url is not None:
                 raw_url = str(old_source.url)
-                transformed_url = transform(raw_url)
-                if transformed_url != raw_url:
-                    new_url = transformed_url
+                if transform(raw_url) != raw_url:
+                    # Drop the optional URL whenever transformation alters it
+                    # rather than publishing a synthetic destination the
+                    # provider did not return.
+                    new_url = None
                     url_changed = True
             if url_changed or (new_title, new_excerpt, new_dataset) != (old_source.title, old_source.excerpt, old_source.dataset_name):
                 candidate = {
@@ -172,12 +174,7 @@ def transform_source_artifact(
                     "dataset_name": new_dataset,
                     "url": new_url,
                 }
-                try:
-                    new_source = KnowledgeSource.model_validate(candidate)
-                except (ValidationError, TypeError):
-                    if not url_changed:
-                        raise
-                    new_source = KnowledgeSource.model_validate({**candidate, "url": None})
+                new_source = KnowledgeSource.model_validate(candidate)
                 new_sources.append(new_source.model_dump(mode="json", exclude_none=True))
                 old_cit = transform(citation(old_source))
                 new_cit = citation(new_source)

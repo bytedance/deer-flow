@@ -1073,11 +1073,38 @@ def test_knowledge_source_url_redacted_or_omitted_and_benign_url_preserved():
     assert "alice@example.com" not in str(redacted_msg.artifact)
     stored = redacted_msg.artifact["knowledge_sources"][0]
     assert stored["id"] != src_pii.id
-    assert EMAIL_ALICE in stored["url"]
-    assert len(sources_from_messages([redacted_msg])) == 1
+    assert "url" not in stored
+    extracted = sources_from_messages([redacted_msg])
+    assert len(extracted) == 1
+    assert extracted[0].url is None
     pruned_text, pruned_art = prune_sources(redacted_msg.content, redacted_msg.artifact)
     assert len(pruned_art["knowledge_sources"]) == 1
+    assert "url" not in pruned_art["knowledge_sources"][0]
     assert f"#knowledge-source-{stored['id']}" in pruned_text
+
+    # Even when a substitution leaves an HTTP(S)-parseable URL, omit url rather than
+    # publishing a destination the provider did not return.
+    benign_sub_src = KnowledgeSource(
+        provider="web",
+        title="Record",
+        excerpt="Record body",
+        url="https://example.com/records/secret-user/page",
+    )
+    sub_text, sub_art = format_result(RetrievalResult(hits=[RetrievalHit(content=benign_sub_src.excerpt, source=benign_sub_src)]))
+    sub_content, dropped_sub_art, sub_changed = transform_source_artifact(
+        sub_text,
+        sub_art,
+        lambda value: value.replace("secret-user", "redacted-user"),
+    )
+    assert sub_changed is True
+    assert "url" not in dropped_sub_art["knowledge_sources"][0]
+    sub_msg = ToolMessage(content=sub_content, artifact=dropped_sub_art, tool_call_id="tc-url-sub", name="knowledge_search")
+    sub_extracted = sources_from_messages([sub_msg])
+    assert len(sub_extracted) == 1
+    assert sub_extracted[0].url is None
+    pruned_sub_text, pruned_sub_art = prune_sources(sub_content, dropped_sub_art)
+    assert len(pruned_sub_art["knowledge_sources"]) == 1
+    assert f"#knowledge-source-{sub_extracted[0].id}" in pruned_sub_text
 
     # When redaction makes a URL invalid/unsafe (e.g., bracketed placeholder in host), omit url.
     host_secret_src = KnowledgeSource(
