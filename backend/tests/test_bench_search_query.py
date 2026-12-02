@@ -505,6 +505,56 @@ def test_cli_worktree_fingerprint_excludes_the_run_and_covers_gateway_startup(tm
         assert provenance["uncommitted_diff_sha256"] == original(repo)
 
 
+def test_isolated_config_keeps_ownership_implied_by_an_env_selected_redis_bridge(tmp_path, monkeypatch):
+    from deerflow.config.app_config import AppConfig
+
+    monkeypatch.setenv("BRIDGE_TYPE", "redis")
+    monkeypatch.setenv("BRIDGE_URL", "redis://env:6379/0")
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "models: []\nsandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\nstream_bridge:\n  type: $BRIDGE_TYPE\n  redis_url: $BRIDGE_URL\n",
+        encoding="utf-8",
+    )
+    private = tmp_path / "private"
+    private.mkdir()
+    loaded = AppConfig.from_file(str(gateway.isolated_config(config, tmp_path / "home", private)))
+    assert loaded.stream_bridge.type == "memory"
+    assert (loaded.sandbox.ownership.type, loaded.sandbox.ownership.redis_url) == ("redis", "redis://env:6379/0")
+
+
+def test_cli_rejects_a_git_revision_that_changes_during_a_local_run(tmp_path, monkeypatch):
+    dataset = tmp_path / "synthetic.csv"
+    dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
+    config = tmp_path / "config.yaml"
+    config.write_bytes(b"models: []\n")
+    output = tmp_path / "out"
+    monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--config", str(config), "--output-dir", str(output)])
+    monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
+    monkeypatch.setattr(run, "version", lambda package: "synthetic-version")
+    monkeypatch.setattr(run, "uncommitted_sha256", lambda: "clean")
+    heads = iter(["old-head", "new-head"])
+    real_git = run.git
+    monkeypatch.setattr(run, "git", lambda *args, **kwargs: next(heads) if args == ("rev-parse", "HEAD") else real_git(*args, **kwargs))
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"run_id": "run", "metadata": {"deerflow_assembly_evidence": assembly("thread", "run")}}])
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"thread_id": "thread"})
+        return httpx.Response(200, json={"messages": [{"type": "ai", "content": "An answer"}]})
+
+    @contextmanager
+    def fake_local_gateway(config_path, home):
+        with httpx.Client(base_url="http://gateway.local/api/", transport=httpx.MockTransport(transport)) as client:
+            yield client
+
+    monkeypatch.setattr(run, "local_gateway", fake_local_gateway)
+    with pytest.raises(ValueError, match="Git revision changed"):
+        run.main()
+    assert not (output / "summary.json").exists()
+
+
 def test_runs_are_grouped_by_day_beside_the_dataset(tmp_path):
     now = run.datetime(2026, 11, 29, 9, 5, 7)
     assert run.run_directory(now, runs_dir=tmp_path) == tmp_path / "29-11-26" / "run-09-05-07"
@@ -626,6 +676,8 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
         # Agent-written skills would otherwise carry into later cases through the ignored skills folder.
         assert loaded.skill_evolution.enabled is False
         assert (loaded.scheduler.enabled, loaded.scheduler.tool_enabled) == (False, False)
+        # The Gateway rejects scheduler.multi_instance on SQLite even when the scheduler is off.
+        assert loaded.scheduler.multi_instance is False
         # One in-process instance: no shared Redis state, no multi-instance startup gate.
         assert loaded.deployment.multi_instance is False
         assert (loaded.stream_bridge.type, loaded.stream_bridge.redis_url, loaded.stream_bridge.queue_maxsize) == ("memory", None, 9)

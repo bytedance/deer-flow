@@ -85,7 +85,7 @@ Each run folder (gitignored) contains:
 
 With `--url`, the remote Gateway uses its own memory settings. If memory is enabled there, the benchmark writes backstories into that Gateway's memory and later cases can recall them; point `--url` at a Gateway with memory disabled.
 
-Provenance records the git revision, a hash of uncommitted changes (tracked edits and untracked, non-ignored files; a symlink is hashed by its target path without being followed, and a nested repository, pipe or socket by its name only), dataset and source hashes, encoder revision and package versions. With the in-process Gateway it also hashes the extensions config that Gateway resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. With `--url`, only `--runtime-artifact` files are hashed, because the remote Gateway loads its own config. The run aborts if any hashed file changes during evaluation.
+Provenance records the git revision, a hash of uncommitted changes (tracked edits and untracked, non-ignored files; a symlink is hashed by its target path without being followed, and a nested repository, pipe or socket by its name only), dataset and source hashes, encoder revision and package versions. With the in-process Gateway it also hashes the extensions config that Gateway resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. With `--url`, only `--runtime-artifact` files are hashed, because the remote Gateway loads its own config. The run aborts if any hashed file changes during evaluation, and an in-process run also aborts if the uncommitted changes or the Git revision change.
 
 ## Relevant research
 

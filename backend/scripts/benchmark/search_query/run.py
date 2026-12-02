@@ -381,8 +381,11 @@ def main() -> int:
         if default_artifacts(config, args.runtime_artifact) != artifacts:
             raise ValueError("Deployment snapshots changed during evaluation; discard this run")
         # Only the in-process Gateway runs this checkout; a remote one loads its own code.
-        if config is not None and uncommitted_sha256() != worktree_sha256:
-            raise ValueError("Working tree changed during evaluation; discard this run")
+        if config is not None:
+            if git("rev-parse", "HEAD") != git_revision:
+                raise ValueError("Git revision changed during evaluation; discard this run")
+            if uncommitted_sha256() != worktree_sha256:
+                raise ValueError("Working tree changed during evaluation; discard this run")
     # Written last, so a rejected run leaves no summary that a comparison could pick up.
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     means = summary["scored_means"]

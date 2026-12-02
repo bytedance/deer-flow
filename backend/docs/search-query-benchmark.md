@@ -37,7 +37,9 @@ checkout.
 It hashes a symlink by its target path without following it, and records a
 nested repository, pipe or socket by name only, so none of them aborts the run.
 A run aborts if a hashed file or the uncommitted changes differ at the end of
-the evaluation, and an aborted run writes no `summary.json`, so a comparison
+the evaluation, or if an in-process run's Git revision changed (a commit made
+during the run leaves a clean worktree but mixes code versions), and an
+aborted run writes no `summary.json`, so a comparison
 cannot pick it up. Host evidence supplies effective
 sampling parameters and fingerprints; its keyed fingerprints are comparable within a worker
 lifetime. Retained artifact hashes identify deployments across restarts.
@@ -49,7 +51,8 @@ skill evolution, so no case recalls an earlier backstory or a skill an earlier
 case wrote, and scores do not depend on case order. It
 also disables IM channels, channel connections and the scheduler, so a
 configured bot never runs a second poller beside the normal Gateway. The copy
-runs as one instance: it drops the multi-instance declaration and keeps the
+runs as one instance: it drops the deployment and scheduler multi-instance
+declarations and keeps the
 stream bridge and checkpoint cache in memory instead of shared Redis. Sandbox
 ownership keeps the store the original config resolves to, because a Redis
 store is what stops the benchmark from reclaiming the normal Gateway's

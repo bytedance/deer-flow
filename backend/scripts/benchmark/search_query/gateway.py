@@ -16,6 +16,8 @@ from unittest.mock import patch
 import httpx
 import yaml
 
+from deerflow.config.app_config import AppConfig
+
 # Database keys that pick where data is stored; the run replaces them with its own SQLite file.
 _STORAGE_KEYS = ("backend", "sqlite_dir", "postgres_url", "postgres_schema")
 
@@ -43,7 +45,8 @@ def isolated_config(config: Path, home: Path, directory: Path) -> Path:
     runs load them and the uncommitted-changes hash cannot see them.
 
     The run is a single in-process instance, so the copy drops the
-    multi-instance declaration and keeps the stream bridge and checkpoint cache
+    multi-instance declarations (deployment and scheduler; the Gateway rejects
+    ``scheduler.multi_instance`` on SQLite even with the scheduler off) and keeps the stream bridge and checkpoint cache
     in memory instead of the deployment's Redis. Sandbox ownership is pinned to
     what the original config resolves to: a Redis ownership store is what stops
     this process from reclaiming the live Gateway's sandboxes.
@@ -61,9 +64,10 @@ def isolated_config(config: Path, home: Path, directory: Path) -> Path:
     data["skill_evolution"] = {**(data.get("skill_evolution") or {}), "enabled": False}
     data.pop("channels", None)
     data["channel_connections"] = {**(data.get("channel_connections") or {}), "enabled": False}
-    data["scheduler"] = {**(data.get("scheduler") or {}), "enabled": False, "tool_enabled": False}
+    data["scheduler"] = {**(data.get("scheduler") or {}), "enabled": False, "tool_enabled": False, "multi_instance": False}
     data["deployment"] = {**(data.get("deployment") or {}), "multi_instance": False}
-    bridge = data.get("stream_bridge") or {}
+    # AppConfig expands "$ENV_VAR" values before validating, so the type is read the same way.
+    bridge = AppConfig.resolve_env_variables(data.get("stream_bridge") or {})
     sandbox = data.get("sandbox")
     # An omitted ownership section is inferred as Redis from a Redis stream bridge in
     # config.yaml; keep that inference before the bridge below switches to memory.
