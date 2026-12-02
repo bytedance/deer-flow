@@ -247,3 +247,11 @@ def test_save_serializes_with_a_peer_holding_the_real_lock(tmp_path) -> None:
 
     holder.join(timeout=5)
     assert ChannelRuntimeConfigStore(store_path).get_provider_config("telegram") == TELEGRAM
+
+
+@pytest.mark.parametrize("name_length", [240, 255])
+def test_save_accepts_long_runtime_config_name(tmp_path, name_length):
+    path = tmp_path / ("a" * (name_length - len(".json")) + ".json")
+    path.write_text("{}", encoding="utf-8")
+    ChannelRuntimeConfigStore(path).set_provider_config("telegram", TELEGRAM)
+    assert ChannelRuntimeConfigStore(path).load_all() == {"telegram": TELEGRAM}

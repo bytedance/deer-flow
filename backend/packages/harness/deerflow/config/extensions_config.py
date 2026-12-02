@@ -810,7 +810,7 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
             mode="w",
             encoding="utf-8",
             dir=target_path.parent,
-            prefix=f".{target_path.name}.",
+            prefix=".extensions-config.",
             suffix=".tmp",
             delete=False,
         ) as temporary_file:
@@ -1025,7 +1025,8 @@ extensions_config_write_lock = threading.Lock()
 
 def extensions_config_file_lock(path: Path) -> AbstractContextManager[None]:
     """Serialize configuration mutations across processes sharing the directory."""
-    return advisory_file_lock(path)
+    # Atomic config writes follow the final symlink and replace its destination.
+    return advisory_file_lock(path.resolve(strict=False) if path.is_symlink() else path)
 
 
 def reload_extensions_config(config_path: str | None = None) -> ExtensionsConfig:

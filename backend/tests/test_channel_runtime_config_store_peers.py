@@ -8,10 +8,10 @@ two instances inside one test process.
 
 from __future__ import annotations
 
-import os
 import threading
 
 import pytest
+from support.symlinks import symlink_or_skip
 
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore
 
@@ -129,14 +129,13 @@ def test_peer_mutation_waits_for_the_file_lock_before_reading(tmp_path):
     assert ChannelRuntimeConfigStore(_path(tmp_path)).load_all() == {"telegram": TELEGRAM, "slack": SLACK}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs extra privileges on Windows")
 def test_symlinked_store_path_shares_the_lock_of_its_target(tmp_path):
     """A worker configured with a symlinked spelling of the file must still exclude peers."""
     target = _path(tmp_path)
     target.parent.mkdir(parents=True)
     target.write_text("{}", encoding="utf-8")
     link = target.parent / "runtime-config-link.json"
-    link.symlink_to(target)
+    symlink_or_skip(link, target)
     via_link = ChannelRuntimeConfigStore(link)
     via_target = ChannelRuntimeConfigStore(target)
     link_saving = threading.Event()
@@ -173,3 +172,6 @@ def test_symlinked_store_path_shares_the_lock_of_its_target(tmp_path):
             thread_target.join(timeout=5)
 
     assert target_loaded.is_set()
+    assert link.is_symlink()
+    assert ChannelRuntimeConfigStore(link).load_all() == {"telegram": TELEGRAM, "slack": SLACK}
+    assert ChannelRuntimeConfigStore(target).load_all() == {"telegram": TELEGRAM, "slack": SLACK}

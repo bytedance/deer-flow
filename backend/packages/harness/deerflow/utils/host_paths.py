@@ -6,6 +6,13 @@ import os
 from pathlib import Path
 
 
+def path_component_length(name: str) -> int:
+    """Measure a filename component in Windows UTF-16 units or POSIX bytes."""
+    if os.name == "nt":
+        return len(name.encode("utf-16-le", "surrogatepass")) // 2
+    return len(os.fsencode(name))
+
+
 def extended_length_path(path: Path) -> Path:
     """Use Windows' extended namespace for local filesystem access.
 

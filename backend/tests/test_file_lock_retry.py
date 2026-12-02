@@ -2,10 +2,13 @@
 
 import asyncio
 import errno
+import os
+import subprocess
+import sys
 
 import pytest
 
-from deerflow.utils.file_lock import retry_until_locked
+from deerflow.utils.file_lock import advisory_file_lock, retry_until_locked
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EAGAIN, errno.EDEADLK])
@@ -95,3 +98,39 @@ def test_check_errors_are_not_treated_as_lock_contention():
 
     assert caught.value is error
     assert attempts == sleeps == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CRT sidecar initialization")
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_legacy_windows_writer_can_open_a_sidecar_held_by_a_new_writer(tmp_path, preexisting):
+    target = tmp_path / "config.json"
+    sidecar = tmp_path / ".config.json.lock"
+    if preexisting:
+        sidecar.touch()
+
+    legacy_probe = """
+import errno
+import msvcrt
+import os
+import sys
+
+with open(sys.argv[1], "a+b") as handle:
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(bytes(1))
+        handle.flush()
+    handle.seek(0)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+        print("contended")
+    else:
+        print("acquired")
+"""
+    command = [sys.executable, "-c", legacy_probe, str(sidecar)]
+    with advisory_file_lock(target):
+        locked = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+        assert locked.stdout.strip() == "contended"
+    unlocked = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+    assert unlocked.stdout.strip() == "acquired"

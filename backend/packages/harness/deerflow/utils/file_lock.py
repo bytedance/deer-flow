@@ -8,22 +8,36 @@ import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
+from unicodedata import normalize
+
+from deerflow.utils.host_paths import path_component_length
 
 LOCK_RETRY_INTERVAL_SECONDS = 0.2
 
 
 @contextmanager
-def exclusive_file_lock(path: Path) -> Iterator[None]:
+def exclusive_file_lock(path: Path, *, mode: int = 0o600, initialize_windows_byte: bool = False) -> Iterator[None]:
     """Hold a stable sidecar lock across threads and processes until the worker exits."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(path, flags, mode)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "File lock must be a regular file", path)
         if os.name == "nt":
             import msvcrt
 
+            if initialize_windows_byte and os.fstat(fd).st_size == 0:
+                # Legacy writers seed empty files before locking. Seed while the
+                # byte is still unlocked so they can wait on the same sidecar.
+                try:
+                    os.write(fd, b"\0")
+                except OSError as error:
+                    # A peer may have seeded and locked it since our fstat.
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or os.fstat(fd).st_size == 0:
+                        raise
+                os.lseek(fd, 0, os.SEEK_SET)
             retry_until_locked(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1))
         else:
             import fcntl
@@ -69,34 +83,27 @@ def retry_until_locked(
             sleep(delay)
 
 
+def advisory_lock_path(path: Path) -> Path:
+    """Return the sidecar for a directory entry, keeping legacy names when they fit."""
+    target_path = Path(path).absolute()
+    lock_name = f".{target_path.name}.lock"
+    if path_component_length(lock_name) > 255:
+        # Keep short names compatible with already-running writers. The hashed
+        # namespace cannot collide with a legacy name ending in ".lock".
+        # Make aliases agree on case-insensitive and normalization-insensitive
+        # volumes. On case-sensitive volumes such aliases may share a lock.
+        name = normalize("NFC", target_path.name.casefold())
+        lock_name = f".lock-{sha256(os.fsencode(name)).hexdigest()}"
+
+    return target_path.with_name(lock_name)
+
+
 @contextmanager
 def advisory_file_lock(path: Path) -> Iterator[None]:
-    """Lock a stable sidecar while a process reads and replaces the target."""
-    target_path = Path(path)
-    target_path = target_path.resolve(strict=False) if target_path.is_symlink() else target_path.absolute()
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target_path.parent / f".{target_path.name}.lock"
-
-    with open(lock_path, "a+b") as lock_file:
-        if os.name == "nt":
-            import msvcrt
-
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"\0")
-                lock_file.flush()
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    """Lock the directory entry that the caller will mutate or replace."""
+    lock_path = advisory_lock_path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file across replacement, deletion and recreation. Unlinking
+    # it would let a new writer lock a different inode while peers still wait.
+    with exclusive_file_lock(lock_path, mode=0o666, initialize_windows_byte=True):
+        yield

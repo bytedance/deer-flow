@@ -773,7 +773,9 @@ provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
 bots. With `database.backend: memory` that file (mode `0600`, saves under an
 advisory sidecar lock) remains the store; use it only where the DeerFlow data
-directory is already trusted as secret storage. WeChat QR login auth state
+directory is already trusted as secret storage. For a symlinked runtime config,
+keep its destination directory writable. The store locks and updates the
+destination. WeChat QR login auth state
 follows the local-runtime model and may persist a QR-derived bot token in the
 channel state directory.
 

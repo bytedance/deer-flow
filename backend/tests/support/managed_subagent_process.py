@@ -6,19 +6,32 @@ import os
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
 
 
-def update_file_mcp_plugins(home, first_read, release_lock):
+def update_file_mcp_plugins(home, name, first_read, release_lock, pause_after_replace=False):
     os.environ["DEER_FLOW_HOME"] = home
 
-    def update(current):
+    def pause():
         first_read.set()
         if not release_lock.wait(120):
             raise TimeoutError("First writer was not released")
+
+    if pause_after_replace:
+        replace = os.replace
+
+        def publish_then_pause(src, dst):
+            replace(src, dst)
+            pause()
+
+        os.replace = publish_then_pause
+
+    def update(current):
+        if not pause_after_replace:
+            pause()
         return current.model_copy(update={"mcp_plugins": ["deployment-id"]})
 
-    FileManagedSubagentStore().update_with("researcher", update)
+    FileManagedSubagentStore().update_with(name, update)
 
 
-def update_file_description(home, first_read, progress):
+def update_file_description(home, name, first_read, progress):
     os.environ["DEER_FLOW_HOME"] = home
 
     # Observe a real rejected nonblocking attempt on the descriptor chosen
@@ -28,7 +41,10 @@ def update_file_description(home, first_read, progress):
 
         lock = msvcrt.locking
 
+        reported = False
+
         def observe(fd, mode, count):
+            nonlocal reported
             if mode == msvcrt.LK_LOCK:
                 try:
                     lock(fd, msvcrt.LK_NBLCK, count)
@@ -38,7 +54,14 @@ def update_file_description(home, first_read, progress):
                     progress.send("contended")
                 else:
                     lock(fd, msvcrt.LK_UNLCK, count)
-            lock(fd, mode, count)
+            try:
+                lock(fd, mode, count)
+            except OSError as error:
+                if mode == msvcrt.LK_NBLCK and error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    if not reported:
+                        progress.send("contended")
+                        reported = True
+                raise
 
         msvcrt.locking = observe
     else:
@@ -62,5 +85,5 @@ def update_file_description(home, first_read, progress):
         progress.send("ready")
         if not first_read.wait(180):
             raise TimeoutError("First writer did not reach its transform")
-        FileManagedSubagentStore().update_with("researcher", lambda current: current.model_copy(update={"description": "Updated by second writer"}))
+        FileManagedSubagentStore().update_with(name, lambda current: current.model_copy(update={"description": "Updated by second writer"}))
         progress.send("updated")

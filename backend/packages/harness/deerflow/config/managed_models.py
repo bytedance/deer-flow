@@ -19,13 +19,13 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
-from deerflow.config.extensions_config import extensions_config_file_lock
 from deerflow.config.file_signature import get_config_signature
 from deerflow.config.managed_model_providers import OPENAI_GPT6_MODELS, get_managed_model_provider, resolve_managed_model_provider, resolve_preset_model
 from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
 from deerflow.config.runtime_paths import runtime_home
 from deerflow.config.secret_file import read_or_create_secret_file
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
+from deerflow.utils.file_lock import advisory_file_lock
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -194,7 +194,7 @@ class ManagedModelStore:
             raise ValueError("Cannot read managed models; check the catalog and encryption key") from None
 
     def save(self, config: ManagedModel, *, expected_revision: str | None, reserved_names: set[str] | None = None, deduplicate: bool = False, expected_source: tuple[str, str] | None = None) -> ManagedModel:
-        with _lock, extensions_config_file_lock(self.path):
+        with _lock, advisory_file_lock(self.path):
             records = self.list()
             if expected_source is not None and not any((item.name, item.revision) == expected_source for item in records):
                 raise FileExistsError("Connection changed; reload before importing")

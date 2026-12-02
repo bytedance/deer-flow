@@ -455,6 +455,11 @@ MCP credential authority, user scope, and approval policies still apply.
 Managed updates apply the supplied fields to the current stored definition.
 Concurrent updates to different fields preserve both changes when every
 Gateway writing to the shared catalog runs a version with atomic updates.
+File-backed catalogs keep hidden lock files beside the definitions and reuse
+them after deletion and recreation. Keep those lock files while a Gateway
+can access the catalog. When upgrading from a build that locks the destination
+of a managed definition symlink, stop its writers before allowing updated
+Gateways to write to that catalog.
 
 ### Upgrading gateways with shared managed-subagent storage
 

@@ -12,13 +12,14 @@ import stat
 from pathlib import Path
 
 import pytest
+from support.symlinks import symlink_or_skip
 
 from deerflow.config import extensions_config as extensions_config_module
 from deerflow.config.extensions_config import atomic_write_extensions_config, extensions_config_file_lock
 
 
-def _temporary_files_for(path: Path) -> list[Path]:
-    return list(path.parent.glob(f".{path.name}.*.tmp"))
+def _config_temporary_files(path: Path) -> list[Path]:
+    return list(path.parent.glob(".extensions-config.*.tmp"))
 
 
 def _locked_rmw_worker(
@@ -54,7 +55,48 @@ def test_atomic_write_replaces_config_without_leaving_temp_files(tmp_path: Path)
         "mcpServers": {"github": {"enabled": False}},
         "skills": {"research": {"enabled": True}},
     }
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
+
+
+@pytest.mark.parametrize("name_length", [243, 255])
+def test_locked_atomic_write_supports_long_config_names(tmp_path: Path, name_length: int) -> None:
+    config_path = tmp_path / ("a" * (name_length - len(".json")) + ".json")
+    config_path.write_text("{}", encoding="utf-8")
+    updated = {"skills": {"research": {"enabled": True}}}
+
+    with extensions_config_file_lock(config_path):
+        atomic_write_extensions_config(config_path, updated)
+
+    assert json.loads(config_path.read_text(encoding="utf-8")) == updated
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS component length counts UTF-16 code units")
+def test_non_ascii_config_keeps_its_legacy_windows_sidecar(tmp_path: Path) -> None:
+    config_path = tmp_path / ("配置" * 45 + ".json")
+    config_path.write_text("{}", encoding="utf-8")
+    legacy_sidecar = tmp_path / f".{config_path.name}.lock"
+    legacy_sidecar.write_bytes(b"\0")
+
+    with extensions_config_file_lock(config_path):
+        assert set(tmp_path.iterdir()) == {config_path, legacy_sidecar}
+
+
+def test_locked_atomic_write_uses_the_same_sidecar_for_config_and_symlink(tmp_path: Path) -> None:
+    config_path = tmp_path / "extensions_config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    alias = tmp_path / "alias.json"
+    symlink_or_skip(alias, config_path)
+    updated = {"skills": {"research": {"enabled": True}}}
+
+    with extensions_config_file_lock(alias):
+        atomic_write_extensions_config(alias, updated)
+
+    with extensions_config_file_lock(config_path):
+        assert json.loads(config_path.read_text(encoding="utf-8")) == updated
+
+    assert alias.is_symlink()
+    assert {path.name for path in tmp_path.iterdir()} == {config_path.name, alias.name, ".extensions_config.json.lock"}
 
 
 def test_atomic_write_preserves_original_when_json_dump_fails_mid_write(
@@ -79,7 +121,7 @@ def test_atomic_write_preserves_original_when_json_dump_fails_mid_write(
         )
 
     assert config_path.read_text(encoding="utf-8") == original
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
 
 
 def test_atomic_write_preserves_original_when_replace_fails(
@@ -102,7 +144,7 @@ def test_atomic_write_preserves_original_when_replace_fails(
         )
 
     assert config_path.read_text(encoding="utf-8") == original
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
 
 
 def test_atomic_write_preserves_original_when_file_fsync_fails(
@@ -125,7 +167,7 @@ def test_atomic_write_preserves_original_when_file_fsync_fails(
         )
 
     assert config_path.read_text(encoding="utf-8") == original
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
 
 
 def test_atomic_write_falls_back_in_place_when_destination_is_a_mount_point(
@@ -155,7 +197,7 @@ def test_atomic_write_falls_back_in_place_when_destination_is_a_mount_point(
     # The destination inode must survive: replacing it is exactly what the
     # kernel refused, and a mount point that got unlinked would break the mount.
     assert config_path.stat().st_ino == original_inode
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
 
 
 def test_atomic_write_fallback_warns_once_per_target(
@@ -225,7 +267,7 @@ def test_atomic_write_propagates_non_ebusy_replace_errors(
         )
 
     assert config_path.read_text(encoding="utf-8") == original
-    assert _temporary_files_for(config_path) == []
+    assert _config_temporary_files(config_path) == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits unavailable")

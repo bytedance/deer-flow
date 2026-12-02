@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
+import os
 import threading
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from support.symlinks import symlink_or_skip
 
 from deerflow.config.app_config import AppConfig
 from deerflow.config.managed_models import ManagedModel, ManagedModelStore, merge_managed_models
@@ -36,6 +38,27 @@ def test_persist_encrypt_preserve_secret_and_revision(store):
         store.save(profile(), expected_revision=first.revision)
     with pytest.raises(FileExistsError):
         store.save(profile(), expected_revision=None)
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX directory permission enforcement")
+def test_save_replaces_catalog_symlink_in_a_writable_directory(store, tmp_path):
+    first = store.save(profile(), expected_revision=None)
+    external = tmp_path / "external-models"
+    external.mkdir()
+    target = external / store.path.name
+    store.path.rename(target)
+    symlink_or_skip(store.path, target)
+    original = target.read_bytes()
+
+    external.chmod(0o555)
+    try:
+        updated = store.save(profile(enabled=False), expected_revision=first.revision)
+        assert store.list() == [updated]
+        assert not store.path.is_symlink()
+        assert list(external.iterdir()) == [target]
+        assert target.read_bytes() == original
+    finally:
+        external.chmod(0o755)
 
 
 def test_snapshot_merge_yaml_precedence_and_disable(store):
