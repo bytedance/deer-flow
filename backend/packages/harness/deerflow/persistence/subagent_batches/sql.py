@@ -945,20 +945,21 @@ class SubagentBatchRepository:
             item = await session.get(SubagentBatchItemRow, item_id, with_for_update=True)
             if item is None or item.batch_id != batch_id or item.status != "failed":
                 return None
-            # SQLite ignores FOR UPDATE. Recheck eligibility at the write so a
-            # stale retry cannot reset a newer attempt, even if it failed again.
+            # SQLite ignores FOR UPDATE. Advance the generation with the reset
+            # so a stale read stays stale even if the next attempt fails again.
+            generation = item.retry_generation
             changed = await session.execute(
                 update(SubagentBatchItemRow)
                 .where(
                     SubagentBatchItemRow.id == item_id,
                     SubagentBatchItemRow.batch_id == batch_id,
                     SubagentBatchItemRow.status == "failed",
-                    SubagentBatchItemRow.completed_at == item.completed_at,
-                    SubagentBatchItemRow.updated_at == item.updated_at,
+                    SubagentBatchItemRow.retry_generation == generation,
                 )
                 .values(
                     status="pending",
                     attempt=0,
+                    retry_generation=(generation or 0) + 1,
                     error=None,
                     result=None,
                     result_artifact=None,

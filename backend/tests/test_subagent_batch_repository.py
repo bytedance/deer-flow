@@ -4,7 +4,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select, text
+from alembic import command
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from support.subagent_batches import RetrySession, finalize_item, item_state
 from support.subagent_batches import batch_repository as batch_repository
@@ -13,6 +14,7 @@ from support.subagent_batches import fail_first_item as _fail_first_item
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.persistence import bootstrap
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
@@ -635,7 +637,9 @@ async def test_duplicate_submission_key_returns_original_batch(tmp_path) -> None
 async def test_stale_retry_preserves_new_attempt_and_continuation(batch_repository, winner_status):
     repo = batch_repository
     await _create(repo, count=1, max_attempts=1, continuation={"prompt": "Summarize"})
-    item = await _fail_first_item(repo, datetime.now(UTC))
+    failure_time = datetime.now(UTC)
+    item = await _fail_first_item(repo, failure_time)
+    original = await item_state(repo._sf, item["id"])
     assert len(await repo.claim_continuations(now=datetime.now(UTC), lease_owner="old-followup", lease_seconds=30)) == 1
     sessions = repo._sf
     before = {}
@@ -647,9 +651,14 @@ async def test_stale_retry_preserves_new_attempt_and_continuation(batch_reposito
         assert [row["id"] for row in claimed] == [item["id"]]
         assert await repo.mark_item_running(item["id"], lease_owner="winner", now=datetime.now(UTC))
         if winner_status != "running":
-            assert await finalize_item(repo, item["id"], owner="winner", succeeded=winner_status == "succeeded")
+            assert await finalize_item(repo, item["id"], owner="winner", succeeded=winner_status == "succeeded", at=failure_time, error="new failure")
             assert len(await repo.claim_continuations(now=datetime.now(UTC), lease_owner="new-followup", lease_seconds=30)) == 1
         before["item"] = await item_state(sessions, item["id"])
+        if winner_status == "failed":
+            # The retry has exhausted the same budget at the same wall-clock time.
+            for field in ("attempt", "completed_at", "updated_at"):
+                assert before["item"][field] == original[field]
+            assert before["item"]["error"] == "new failure"
         before["batch"] = await repo.get_batch("batch-1", user_id="user-1")
         async with sessions() as session:
             before["fence"] = dict((await session.execute(select(ExtensionExecutionLeaseRow.__table__))).mappings().one())
@@ -666,6 +675,31 @@ async def test_stale_retry_preserves_new_attempt_and_continuation(batch_reposito
         assert await repo.renew_item_lease(item["id"], lease_owner="winner", lease_seconds=60, now=datetime.now(UTC)) == {"valid": True, "cancel_requested": False}
     elif winner_status == "failed":
         assert await repo.retry_item("batch-1", item["id"], user_id="user-1") is not None
+        assert (await item_state(sessions, item["id"]))["retry_generation"] == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_generation_migration_preserves_legacy_failed_item(batch_repository):
+    repo = batch_repository
+    await _create(repo, count=1, max_attempts=1)
+    item = await _fail_first_item(repo, datetime.now(UTC))
+    engine = get_engine()
+    backend = "postgres" if engine.dialect.name == "postgresql" else "sqlite"
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()")) if backend == "postgres" else ""
+    config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
+    revision = "0065_batch_item_retry_generation"
+    await asyncio.to_thread(command.downgrade, config, "0064_coordination_channel_origin")
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))
+        assert all(column["name"] != "retry_generation" for column in columns)
+    await asyncio.to_thread(command.upgrade, config, revision)
+    legacy = await item_state(repo._sf, item["id"])
+    assert (legacy["status"], legacy["attempt"], legacy["error"], legacy["retry_generation"]) == ("failed", 1, "permanent", None)
+    retried = await repo.retry_item("batch-1", item["id"], user_id="user-1")
+    assert (retried["status"], retried["attempt"]) == ("pending", 0)
+    assert "retry_generation" not in retried
+    assert (await item_state(repo._sf, item["id"]))["retry_generation"] == 1
 
 
 @pytest.mark.asyncio

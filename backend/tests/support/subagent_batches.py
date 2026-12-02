@@ -66,7 +66,7 @@ async def create_batch(repo, *, count=4, max_live=2, max_running=1, max_attempts
     )
 
 
-async def finalize_item(repo, item_id, *, owner, succeeded=False, at=None):
+async def finalize_item(repo, item_id, *, owner, succeeded=False, at=None, error="permanent"):
     return await repo.finalize_item(
         item_id,
         lease_owner=owner,
@@ -74,7 +74,7 @@ async def finalize_item(repo, item_id, *, owner, succeeded=False, at=None):
         result="done" if succeeded else None,
         result_preview="done" if succeeded else None,
         result_truncated=False,
-        error=None if succeeded else "permanent",
+        error=None if succeeded else error,
         stop_reason=None,
         token_usage=None,
         model_name="model-a",
