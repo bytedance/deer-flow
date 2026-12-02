@@ -53,7 +53,7 @@ global.fetch = async (url, options) => {
 pytestmark = pytest.mark.skipif(NODE is None, reason="node is required to run generate.js")
 
 
-def _run(tmp_path, spec, *, http_status=None):
+def _run(tmp_path, spec, *, http_status=None, file_encoding=None):
     preload = tmp_path / "mock_fetch.js"
     preload.write_text(FETCH_PRELOAD, encoding="utf-8")
     capture = tmp_path / "capture.jsonl"
@@ -66,8 +66,13 @@ def _run(tmp_path, spec, *, http_status=None):
     else:
         env["CHART_VIS_HTTP_STATUS"] = str(http_status)
 
+    spec_arg = json.dumps(spec)
+    if file_encoding:
+        spec_path = tmp_path / "chart.json"
+        spec_path.write_text(spec_arg, encoding=file_encoding)
+        spec_arg = str(spec_path)
     result = subprocess.run(
-        [NODE, "--require", str(preload), str(SCRIPT), json.dumps(spec)],
+        [NODE, "--require", str(preload), str(SCRIPT), spec_arg],
         capture_output=True,
         text=True,
         check=False,
@@ -97,7 +102,8 @@ def _chart_type_map():
     return json.loads(probe.stdout)
 
 
-def test_generate_spreadsheet_is_mapped_and_prints_url(tmp_path):
+@pytest.mark.parametrize("file_encoding", [None, "utf-8", "utf-8-sig"], ids=["inline", "file", "bom-file"])
+def test_generate_spreadsheet_is_mapped_and_prints_url(tmp_path, file_encoding):
     chart_types = _chart_type_map()
     skill = SKILL.read_text(encoding="utf-8-sig")
     assert "26 available options" in skill
@@ -108,7 +114,7 @@ def test_generate_spreadsheet_is_mapped_and_prints_url(tmp_path):
         "tool": "generate_spreadsheet",
         "args": {"data": [{"name": "Jane", "age": 25}], "title": "People"},
     }
-    result, calls = _run(tmp_path, spec)
+    result, calls = _run(tmp_path, spec, file_encoding=file_encoding)
 
     assert result.returncode == 0
     assert result.stdout == "https://example.test/sheet.png\n"

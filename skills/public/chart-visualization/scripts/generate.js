@@ -107,7 +107,7 @@ async function main() {
   try {
     if (fs.existsSync(specArg)) {
       const fileContent = fs.readFileSync(specArg, "utf-8");
-      spec = JSON.parse(fileContent);
+      spec = JSON.parse(fileContent.replace(/^\uFEFF/, ""));
     } else {
       spec = JSON.parse(specArg);
     }
