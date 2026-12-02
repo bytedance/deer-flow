@@ -3,26 +3,51 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import struct
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain.agents import create_agent
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from pydantic import Field
 from starlette.websockets import WebSocketDisconnect
 
 from app.gateway import stream_auth
 from app.gateway.authz import Permissions
 from app.gateway.routers import computer as computer_router
+from deerflow.approvals.middleware import ToolApprovalMiddleware
+from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS
+from deerflow.community.cua.remote_backend import CuaRemoteBackend
+from deerflow.community.cua.tools import build_computer_tools
 from deerflow.computer import ComputerSessionKey, get_computer_session_manager, reset_computer_session_manager
 from deerflow.computer.backend import Frame
 from deerflow.computer.fake import FakeComputerBackend
+from deerflow.computer.middleware import (
+    COMPUTER_OBSERVATION_MARKER_KEY,
+    ComputerObservationMiddleware,
+    ComputerTakeoverMiddleware,
+)
 from deerflow.computer.session import ComputerScope, ComputerSessionManager, ControllerState
+from deerflow.config.app_config import AppConfig
 from deerflow.config.authorization_config import AuthorizationConfig
-from deerflow.config.computer_use_config import ComputerStreamConfig, ComputerUseConfig
+from deerflow.config.computer_use_config import ComputerRemoteConfig, ComputerStreamConfig, ComputerUseConfig
+from deerflow.config.hitl_approval_config import HitlApprovalConfig
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 
 
 @pytest.fixture(autouse=True)
@@ -825,3 +850,638 @@ async def test_stream_drains_exceptions_from_all_completed_tasks():
         assert session.viewer_id is None
     finally:
         loop.set_exception_handler(previous_handler)
+
+
+def _make_png_bytes(width: int, height: int, marker: bytes) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00" + marker
+
+
+class _MockCuaSpacesd:
+    """In-process JSON-RPC /mcp server double for CuaRemoteBackend end-to-end tests."""
+
+    def __init__(self, *, expected_token: str) -> None:
+        self.expected_token = expected_token
+        self.health_checks = 0
+        self.rpc_calls: list[dict[str, Any]] = []
+        self.delete_calls: list[dict[str, Any]] = []
+        self.closed_labels: set[str] = set()
+        self.window_snapshot_counter = 0
+        self.frame_png = _make_png_bytes(200, 100, b"DESKTOP_STREAM_FRAME")
+        self.window_png = _make_png_bytes(320, 180, b"PRIVATE_WINDOW_PIXELS")
+        self.window_tree_marker = "private-field-value-42"
+        self.window_title_secret = "Sensitive Portal Title"
+        self.human_text_dispatched = threading.Event()
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != f"Bearer {self.expected_token}":
+            return httpx.Response(401)
+
+        if request.method == "GET" and request.url.path == "/health":
+            self.health_checks += 1
+            return httpx.Response(200, json={"status": "ok"})
+
+        if request.method == "DELETE" and request.url.path == "/mcp":
+            label = request.headers.get("x-cua-agent-session")
+            had_mcp_session_id = "mcp-session-id" in request.headers
+            self.delete_calls.append(
+                {
+                    "label": label,
+                    "had_mcp_session_id": had_mcp_session_id,
+                }
+            )
+            if label:
+                self.closed_labels.add(label)
+            return httpx.Response(200)
+
+        if request.method != "POST" or request.url.path != "/mcp":
+            return httpx.Response(404)
+
+        label = request.headers.get("x-cua-agent-session", "")
+        mcp_session_id = request.headers.get("mcp-session-id")
+        body = json.loads(request.content)
+        method = body.get("method")
+        req_id = body.get("id")
+        params = body.get("params") or {}
+
+        tool_name = params.get("name") if method == "tools/call" else None
+        tool_args = params.get("arguments") if method == "tools/call" else None
+        self.rpc_calls.append(
+            {
+                "method": method,
+                "label": label,
+                "mcp_session_id": mcp_session_id,
+                "tool": tool_name,
+                "arguments": tool_args,
+            }
+        )
+
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                headers={"mcp-session-id": f"mcp-{label}"},
+                json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            tools = [{"name": name} for name in sorted(REQUIRED_DRIVER_TOOLS | {"get_desktop_state"})]
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
+        if method != "tools/call":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unsupported"}})
+
+        if label in self.closed_labels:
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"isError": True, "structuredContent": {"code": "session_ended"}},
+                },
+            )
+
+        if tool_name == "list_windows":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [],
+                        "structuredContent": {
+                            "windows": [
+                                {
+                                    "window_id": 101,
+                                    "pid": 4242,
+                                    "app_name": "Browser",
+                                    "title": self.window_title_secret,
+                                    "is_on_screen": True,
+                                }
+                            ]
+                        },
+                    },
+                },
+            )
+
+        if tool_name == "get_window_state":
+            self.window_snapshot_counter += 1
+            upstream_snap = f"upstream-snap-{self.window_snapshot_counter}"
+            content_blocks: list[dict[str, Any]] = []
+            if isinstance(tool_args, dict) and tool_args.get("include_screenshot"):
+                content_blocks.append(
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": base64.b64encode(self.window_png).decode("ascii"),
+                    }
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": content_blocks,
+                        "structuredContent": {
+                            "snapshot_id": upstream_snap,
+                            "tree_markdown": f'[0] button "Submit"\n[1] textbox "Email" value="{self.window_tree_marker}"',
+                            "returned_element_count": 2,
+                            "truncated": False,
+                            "screenshot_width": 320,
+                            "screenshot_height": 180,
+                        },
+                    },
+                },
+            )
+
+        if tool_name == "get_desktop_state":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "image",
+                                "mimeType": "image/png",
+                                "data": base64.b64encode(self.frame_png).decode("ascii"),
+                            }
+                        ],
+                        "structuredContent": {
+                            "screenshot_width": 200,
+                            "screenshot_height": 100,
+                        },
+                    },
+                },
+            )
+
+        if tool_name in {"click", "type_text", "press_key", "scroll", "drag"}:
+            if label.endswith("-v") and tool_name == "type_text" and isinstance(tool_args, dict) and tool_args.get("text") == "246810":
+                self.human_text_dispatched.set()
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "ok"}],
+                        "structuredContent": {"effect": "confirmed"},
+                    },
+                },
+            )
+
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown tool"}})
+
+
+class _ScriptedVisionModel(BaseChatModel):
+    """Minimal vision-capable chat model double recording every augmented model request."""
+
+    step_fn: Callable[[list[BaseMessage]], AIMessage]
+    seen_requests: list[list[BaseMessage]] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        return "openai-chat"
+
+    def bind_tools(self, tools, **kwargs):
+        _ = (tools, kwargs)
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        _ = (stop, run_manager, kwargs)
+        snapshot = list(messages)
+        self.seen_requests.append(snapshot)
+        return ChatResult(generations=[ChatGeneration(message=self.step_fn(snapshot))])
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def test_remote_cua_e2e_approval_observe_takeover_and_close_blocks_inputs(monkeypatch):
+    monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
+    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    monkeypatch.delenv("DEER_FLOW_MULTI_INSTANCE", raising=False)
+
+    owner = _user("owner-e2e")
+    thread_id = "thread-e2e"
+    incarnation = "inc-e2e"
+    remote_token = "tok"
+    spacesd = _MockCuaSpacesd(expected_token=remote_token)
+    transport = httpx.MockTransport(spacesd.handle)
+
+    original_remote_init = CuaRemoteBackend.__init__
+
+    def _init_with_mock_transport(self, *args, **kwargs):
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = transport
+        original_remote_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(CuaRemoteBackend, "__init__", _init_with_mock_transport)
+
+    app_cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        hitl_approval=HitlApprovalConfig(
+            enabled=True,
+            default_mode="ask",
+            always_ask_tools=["computer_session_start"],
+            allow_tools=[
+                "computer_setup_status",
+                "computer_observe",
+                "computer_click",
+                "computer_type",
+                "computer_key",
+                "computer_scroll",
+                "computer_drag",
+                "computer_request_takeover",
+                "computer_session_close",
+            ],
+        ),
+        computer_use=ComputerUseConfig(
+            enabled=True,
+            backend="remote_cua",
+            remote=ComputerRemoteConfig(
+                base_url="https://cua-spacesd.internal:3211",
+                token=remote_token,
+                timeout_seconds=5.0,
+            ),
+            stream=ComputerStreamConfig(enabled=True, frame_interval_ms=200),
+        ),
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_cfg)
+
+    tools = build_computer_tools(app_cfg, accepts_images=True, groups=["computer"])
+    tools_by_name = {tool_obj.name: tool_obj for tool_obj in tools}
+    assert {"computer_session_start", "computer_observe", "computer_click", "computer_type", "computer_request_takeover"}.issubset(tools_by_name)
+
+    store = MagicMock()
+    store.check_access = AsyncMock(return_value=True)
+    store.get = AsyncMock(return_value={"thread_id": thread_id, "user_id": owner.id, "incarnation": incarnation})
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.thread_store = store
+    app.include_router(computer_router.router)
+
+    captured_snapshots: dict[str, str] = {}
+    observed_model_payloads: list[list[BaseMessage]] = []
+    script_steps: list[Callable[[list[BaseMessage]], AIMessage]] = []
+
+    def _latest_tool_json(messages: list[BaseMessage], tool_name: str) -> dict[str, Any]:
+        for msg in reversed(messages):
+            if isinstance(msg, ToolMessage) and msg.name == tool_name:
+                return json.loads(str(msg.content))
+        raise AssertionError(f"Missing ToolMessage for {tool_name}")
+
+    def _step_router(messages: list[BaseMessage]) -> AIMessage:
+        assert script_steps, "Model called more times than scripted"
+        handler = script_steps.pop(0)
+        return handler(messages)
+
+    model = _ScriptedVisionModel(step_fn=_step_router)
+    checkpointer = InMemorySaver()
+    agent = create_agent(
+        model=model,
+        tools=tools,
+        middleware=[
+            ToolApprovalMiddleware(app_cfg.hitl_approval, app_config=app_cfg),
+            ComputerObservationMiddleware(supports_vision=True, max_frames=2),
+            ComputerTakeoverMiddleware(takeover_tool_registered=True),
+        ],
+        checkpointer=checkpointer,
+        context_schema=dict,
+    )
+
+    context = {"user_id": owner.id, "thread_id": thread_id, THREAD_INCARNATION_CONTEXT_KEY: incarnation}
+    run_config = {"configurable": {"thread_id": thread_id}}
+
+    async def _ainvoke(payload: Any) -> dict[str, Any]:
+        return await agent.ainvoke(payload, config=run_config, context=context)
+
+    async def _aget_state():
+        return await agent.aget_state(run_config)
+
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=owner)),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        TestClient(app) as client,
+    ):
+        assert client.portal is not None
+
+        # Phase 1: computer_session_start(scope="full") requires HITL approval before opening remote lease.
+        script_steps.extend(
+            [
+                lambda _msgs: AIMessage(
+                    id="ai-start",
+                    content="",
+                    tool_calls=[{"id": "tc-start", "name": "computer_session_start", "args": {"scope": "full"}}],
+                ),
+                lambda _msgs: AIMessage(id="ai-start-done", content="Desktop session ready."),
+            ]
+        )
+        paused = client.portal.call(_ainvoke, {"messages": [HumanMessage(content="Start desktop control")]})
+        interrupts = paused.get("__interrupt__")
+        assert interrupts
+        approval_action = interrupts[0].value["actions"][0]
+        assert approval_action["tool_name"] == "computer_session_start"
+        assert approval_action["args"] == {"scope": "full"}
+        assert spacesd.health_checks == 0
+        assert client.get(f"/api/threads/{thread_id}/computer/session").json()["active"] is False
+
+        started = client.portal.call(
+            _ainvoke,
+            Command(
+                resume={
+                    "responses": [
+                        {
+                            "tool_call_id": approval_action["tool_call_id"],
+                            "request_id": approval_action["request_id"],
+                            "option_id": "approve",
+                        }
+                    ]
+                }
+            ),
+        )
+        assert not started.get("__interrupt__")
+        start_result = _latest_tool_json(started["messages"], "computer_session_start")
+        assert start_result["status"] == "started"
+        assert start_result["backend"] == "remote_cua"
+        assert start_result["scope"] == "full"
+        assert start_result["human_takeover"] is True
+        assert spacesd.health_checks == 1
+
+        status_resp = client.get(f"/api/threads/{thread_id}/computer/session")
+        assert status_resp.status_code == 200
+        status_body = status_resp.json()
+        assert status_body["active"] is True
+        assert status_body["backend"] == "remote_cua"
+        assert status_body["scope"] == "full"
+        assert status_body["controller"] == "idle"
+        assert status_body["stream_available"] is True
+        assert status_body["takeover_requested"] is False
+
+        key = ComputerSessionKey(user_id=owner.id, thread_id=thread_id, thread_incarnation=incarnation)
+        session = get_computer_session_manager().peek(key)
+        assert session is not None
+        assert session.controller.epoch == 0
+
+        # Phase 2: Observe + act with transient vision injection (zero checkpoint leakage) + live WS PNG stream.
+        def _after_window_observe(msgs: list[BaseMessage]) -> AIMessage:
+            observed_model_payloads.append(msgs)
+            snap_id = _latest_tool_json(msgs, "computer_observe")["snapshot_id"]
+            captured_snapshots["first"] = snap_id
+            return AIMessage(
+                id="ai-click-1",
+                content="",
+                tool_calls=[{"id": "tc-click-1", "name": "computer_click", "args": {"snapshot_id": snap_id, "element_index": 0}}],
+            )
+
+        def _after_first_click(msgs: list[BaseMessage]) -> AIMessage:
+            observed_model_payloads.append(msgs)
+            return AIMessage(
+                id="ai-type-1",
+                content="",
+                tool_calls=[
+                    {
+                        "id": "tc-type-1",
+                        "name": "computer_type",
+                        "args": {"snapshot_id": captured_snapshots["first"], "element_index": 1, "text": "alice@example.com"},
+                    }
+                ],
+            )
+
+        script_steps.extend(
+            [
+                lambda _msgs: AIMessage(
+                    id="ai-list-windows",
+                    content="",
+                    tool_calls=[{"id": "tc-obs-win", "name": "computer_observe", "args": {}}],
+                ),
+                lambda _msgs: AIMessage(
+                    id="ai-obs-101",
+                    content="",
+                    tool_calls=[{"id": "tc-obs-101", "name": "computer_observe", "args": {"window_id": 101, "include_screenshot": True}}],
+                ),
+                _after_window_observe,
+                _after_first_click,
+                lambda _msgs: AIMessage(id="ai-phase2-done", content="Initial edits applied."),
+            ]
+        )
+
+        phase2_out = client.portal.call(_ainvoke, {"messages": [HumanMessage(content="Inspect window 101 and fill email")]})
+        assert phase2_out["messages"][-1].content == "Initial edits applied."
+        assert _latest_tool_json(phase2_out["messages"], "computer_click") == {
+            "status": "ok",
+            "effect": "confirmed",
+            "snapshot_id": captured_snapshots["first"],
+        }
+        assert _latest_tool_json(phase2_out["messages"], "computer_type") == {
+            "status": "ok",
+            "effect": "confirmed",
+            "snapshot_id": captured_snapshots["first"],
+        }
+
+        window_obs_request = observed_model_payloads[0]
+        injected = window_obs_request[-1]
+        assert isinstance(injected, HumanMessage)
+        assert injected.additional_kwargs.get("hide_from_ui") is True
+        assert injected.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True
+        expected_window_b64 = base64.b64encode(spacesd.window_png).decode("ascii")
+        assert any(isinstance(block, dict) and block.get("type") == "text" and spacesd.window_tree_marker in str(block.get("text")) for block in injected.content)
+        assert any(isinstance(block, dict) and block.get("type") == "image_url" and block.get("image_url", {}).get("url") == f"data:image/png;base64,{expected_window_b64}" for block in injected.content)
+        assert not any(isinstance(msg, HumanMessage) and msg.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True for msg in observed_model_payloads[1])
+
+        persisted_state = client.portal.call(_aget_state)
+        persisted_dump = json.dumps([msg.model_dump(mode="json") for msg in persisted_state.values["messages"]])
+        assert spacesd.window_tree_marker not in persisted_dump
+        assert spacesd.window_title_secret not in persisted_dump
+        assert expected_window_b64 not in persisted_dump
+        assert "upstream-snap-1" not in persisted_dump
+        assert COMPUTER_OBSERVATION_MARKER_KEY not in persisted_dump
+
+        with client.websocket_connect(f"/api/threads/{thread_id}/computer/stream") as ws:
+            hello = json.loads(ws.receive_text())
+            assert hello["type"] == "hello"
+            assert hello["backend"] == "remote_cua"
+            assert hello["controller"] == "idle"
+            assert hello["human_input"] is True
+            assert hello["takeover_requested"] is False
+
+            frame_fmt = json.loads(ws.receive_text())
+            assert frame_fmt == {"type": "frame_format", "mime": "image/png"}
+            assert ws.receive_bytes() == spacesd.frame_png
+            assert any(call["tool"] == "get_desktop_state" and call["label"].endswith("-v") for call in spacesd.rpc_calls)
+
+            # Phase 3: Takeover pause -> WS takeover + human input + concurrent agent block -> release -> resume & re-observe.
+            script_steps.extend(
+                [
+                    lambda _msgs: AIMessage(
+                        id="ai-takeover",
+                        content="",
+                        tool_calls=[{"id": "tc-takeover", "name": "computer_request_takeover", "args": {"reason": "Complete MFA login"}}],
+                    ),
+                ]
+            )
+            takeover_out = client.portal.call(_ainvoke, {"messages": [HumanMessage(content="Continue to MFA")]})
+            assert not takeover_out.get("__interrupt__")
+            takeover_msg = takeover_out["messages"][-1]
+            assert isinstance(takeover_msg, ToolMessage)
+            human_input_req = takeover_msg.artifact["human_input"]
+            assert human_input_req["kind"] == "human_input_request"
+            assert human_input_req["source"] == "computer_takeover"
+            assert human_input_req["question"] == "Complete MFA login"
+            assert session.controller.epoch == 1
+
+            takeover_status = client.get(f"/api/threads/{thread_id}/computer/session").json()
+            assert takeover_status["takeover_requested"] is True
+            assert takeover_status["takeover_reason"] == "Complete MFA login"
+
+            assert _recv_json_type(ws, "takeover_requested") == {
+                "type": "takeover_requested",
+                "reason": "Complete MFA login",
+            }
+
+            ws.send_text(json.dumps({"type": "takeover"}))
+            assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
+            assert session.controller.state is ControllerState.HUMAN
+
+            ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5, "button": "left", "count": 1}))
+            ws.send_text(json.dumps({"type": "text", "text": "246810"}))
+            assert spacesd.human_text_dispatched.wait(timeout=5.0)
+
+            viewer_clicks = [call for call in spacesd.rpc_calls if call["label"].endswith("-v") and call["tool"] == "click"]
+            viewer_types = [call for call in spacesd.rpc_calls if call["label"].endswith("-v") and call["tool"] == "type_text"]
+            assert viewer_clicks and viewer_clicks[-1]["arguments"] == {
+                "scope": "desktop",
+                "x": 100.0,
+                "y": 50.0,
+                "button": "left",
+                "count": 1,
+            }
+            assert viewer_types and viewer_types[-1]["arguments"] == {"scope": "desktop", "text": "246810"}
+
+            # Concurrent agent action while human holds control is blocked.
+            tool_runtime = SimpleNamespace(context=context)
+            click_tool = tools_by_name["computer_click"]
+            busy_raw = client.portal.call(
+                click_tool.coroutine,
+                tool_runtime,
+                captured_snapshots["first"],
+                0,
+            )
+            busy_payload = json.loads(busy_raw)
+            assert busy_payload["code"] == "CONTROLLER_BUSY"
+            assert busy_payload["controller"] == "human"
+
+            ws.send_text(json.dumps({"type": "release"}))
+            assert _recv_json_type(ws, "control") == {"type": "control", "controller": "idle", "you": False}
+            assert session.controller.state is ControllerState.IDLE
+            assert session.controller.epoch == 2
+
+            # Pre-takeover snapshot is now stale until the agent re-observes.
+            stale_raw = client.portal.call(
+                click_tool.coroutine,
+                tool_runtime,
+                captured_snapshots["first"],
+                0,
+            )
+            assert json.loads(stale_raw)["code"] == "STALE_SNAPSHOT"
+
+            def _after_post_takeover_observe(msgs: list[BaseMessage]) -> AIMessage:
+                snap_id = _latest_tool_json(msgs, "computer_observe")["snapshot_id"]
+                captured_snapshots["second"] = snap_id
+                return AIMessage(
+                    id="ai-click-2",
+                    content="",
+                    tool_calls=[{"id": "tc-click-2", "name": "computer_click", "args": {"snapshot_id": snap_id, "element_index": 0}}],
+                )
+
+            script_steps.extend(
+                [
+                    lambda _msgs: AIMessage(
+                        id="ai-obs-post-takeover",
+                        content="",
+                        tool_calls=[{"id": "tc-obs-2", "name": "computer_observe", "args": {"window_id": 101, "include_screenshot": True}}],
+                    ),
+                    _after_post_takeover_observe,
+                    lambda _msgs: AIMessage(id="ai-phase3-done", content="Post-takeover action succeeded."),
+                ]
+            )
+            resumed_after_takeover = client.portal.call(
+                _ainvoke,
+                {
+                    "messages": [
+                        HumanMessage(
+                            content="I finished the manual step; continue.",
+                            additional_kwargs={
+                                "human_input_response": {
+                                    "request_id": human_input_req["request_id"],
+                                    "option_id": "done",
+                                }
+                            },
+                        )
+                    ]
+                },
+            )
+            assert resumed_after_takeover["messages"][-1].content == "Post-takeover action succeeded."
+            assert captured_snapshots["second"] != captured_snapshots["first"]
+            assert _latest_tool_json(resumed_after_takeover["messages"], "computer_click") == {
+                "status": "ok",
+                "effect": "confirmed",
+                "snapshot_id": captured_snapshots["second"],
+            }
+            agent_clicks = [call for call in spacesd.rpc_calls if not call["label"].endswith("-v") and call["tool"] == "click"]
+            assert [call["arguments"]["element_token"] for call in agent_clicks] == ["upstream-snap-1:0", "upstream-snap-2:0"]
+
+            # Phase 4: DELETE /computer/session closes WS with 4410, cleans up remote labels, and rejects further inputs.
+            close_resp = client.delete(f"/api/threads/{thread_id}/computer/session")
+            assert close_resp.status_code == 200
+            assert close_resp.json() == {"closed": True}
+
+            assert _recv_json_type(ws, "closed") == {"type": "closed", "reason": "SESSION_ENDED"}
+            with pytest.raises(WebSocketDisconnect) as close_exc:
+                ws.receive_text()
+            assert close_exc.value.code == 4410
+            ws.send_text(json.dumps({"type": "text", "text": "late-human-input"}))
+
+        deleted_labels = {entry["label"] for entry in spacesd.delete_calls}
+        assert len(deleted_labels) == 2
+        assert any(label and not label.endswith("-v") for label in deleted_labels)
+        assert any(label and label.endswith("-v") for label in deleted_labels)
+        assert all(entry["had_mcp_session_id"] is False for entry in spacesd.delete_calls)
+        assert not any(call["tool"] == "type_text" and isinstance(call["arguments"], dict) and call["arguments"].get("text") == "late-human-input" for call in spacesd.rpc_calls)
+
+        rpc_count_after_close = len(spacesd.rpc_calls)
+        assert client.get(f"/api/threads/{thread_id}/computer/session").json()["active"] is False
+
+        with pytest.raises(WebSocketDisconnect) as reconnect_exc:
+            with client.websocket_connect(f"/api/threads/{thread_id}/computer/stream"):
+                pass
+        assert reconnect_exc.value.code == 4404
+
+        script_steps.extend(
+            [
+                lambda _msgs: AIMessage(
+                    id="ai-click-after-close",
+                    content="",
+                    tool_calls=[
+                        {"id": "tc-click-closed", "name": "computer_click", "args": {"snapshot_id": captured_snapshots["second"], "element_index": 0}},
+                    ],
+                ),
+                lambda _msgs: AIMessage(
+                    id="ai-type-after-close",
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "tc-type-closed",
+                            "name": "computer_type",
+                            "args": {"snapshot_id": captured_snapshots["second"], "element_index": 1, "text": "after-close"},
+                        }
+                    ],
+                ),
+                lambda _msgs: AIMessage(id="ai-closed-ack", content="Session already closed."),
+            ]
+        )
+        after_close_out = client.portal.call(_ainvoke, {"messages": [HumanMessage(content="Click and type again")]})
+        assert after_close_out["messages"][-1].content == "Session already closed."
+        assert _latest_tool_json(after_close_out["messages"], "computer_click")["code"] == "NO_SESSION"
+        assert _latest_tool_json(after_close_out["messages"], "computer_type")["code"] == "NO_SESSION"
+        assert len(spacesd.rpc_calls) == rpc_count_after_close
