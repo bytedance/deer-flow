@@ -66,11 +66,10 @@ class TestPrTriageScript(TestCase):
                 "from pathlib import Path\n"
                 "assert 'GH_TOKEN' not in os.environ\n"
                 "assert '--ignore-user-config' in sys.argv\n"
-            "assert sys.argv[sys.argv.index('--disable') + 1] == 'shell_tool'\n"
+                "assert sys.argv[sys.argv.index('--disable') + 1] == 'shell_tool'\n"
                 "assert sys.argv[sys.argv.index('--sandbox') + 1] == 'read-only'\n"
                 "assert 'Clarify CLI help' in sys.stdin.read()\n"
-                "p = Path(sys.argv[sys.argv.index('-o') + 1])\n"
-                + cases.get(source, "pass") + "\n",
+                "p = Path(sys.argv[sys.argv.index('-o') + 1])\n" + cases.get(source, "pass") + "\n",
                 encoding="utf-8",
             )
             fake.chmod(0o700)
