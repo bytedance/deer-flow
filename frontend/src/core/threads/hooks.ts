@@ -1,6 +1,4 @@
 import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
-import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
-import { useStream } from "@langchain/langgraph-sdk/react";
 import {
   type QueryClient,
   type InfiniteData,
@@ -21,6 +19,8 @@ import {
 import { toast } from "sonner";
 
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
+import { useStream } from "@langchain/langgraph-sdk/react";
 
 import { getAPIClient } from "../api";
 import { GatewayApiError } from "../api/errors";
@@ -210,6 +210,12 @@ type PendingSend = {
    * known identity and another chat's acceptance can no longer retire it.
    */
   serverThreadId?: string;
+  /**
+   * The id of the human message this send submitted. A stream that finishes
+   * without run metadata names no thread, so its own message is the only
+   * identity that keeps a late finish from retiring another send's draft.
+   */
+  humanMessageId?: string;
   options?: SendMessageOptions;
   settled: boolean;
   promise: Promise<void>;
@@ -256,6 +262,24 @@ export function shouldAcceptPendingSend(input: {
     return false;
   }
   return !input.retiredReleased && !input.otherUnnamedReleased;
+}
+
+/**
+ * The message ids a finished stream reported. A stream that finishes without
+ * run metadata is identified only by the state it carries, so its own send's
+ * message is what proves which submission the finish belongs to.
+ */
+function messageIdsOfThreadState(state: unknown): Set<string> {
+  const values = (state as { values?: { messages?: unknown } } | null)?.values;
+  const messages = Array.isArray(values?.messages) ? values.messages : [];
+  const ids = new Set<string>();
+  for (const message of messages) {
+    const id = (message as { id?: unknown } | null)?.id;
+    if (typeof id === "string" && id) {
+      ids.add(id);
+    }
+  }
+  return ids;
 }
 
 /**
@@ -3001,13 +3025,25 @@ export function useThreadStream({
     },
     onFinish(state, run) {
       // A stream that finished without an explicit run metadata frame still
-      // created its run; the send must not stay pending forever. An unnamed
-      // frame settles nothing, so fall back to the send's own identity: the
-      // stream that just finished is the one this hook submitted.
-      const settling = pendingSendRef.current;
-      acceptPendingSend(
-        run?.thread_id ?? settling?.serverThreadId ?? settling?.threadId,
-      );
+      // created its run, so its send must not stay pending forever. But that
+      // frame names nothing: when an older stream finishes after another send
+      // took the ref, settling "the pending send" would retire the newer
+      // draft. Only the send whose own message is in the finished state can
+      // be settled by it (#8092 review).
+      if (run?.thread_id) {
+        acceptPendingSend(run.thread_id);
+      } else {
+        const settling = pendingSendRef.current;
+        const finishedIds = messageIdsOfThreadState(state);
+        if (
+          settling &&
+          (finishedIds.size === 0 ||
+            (settling.humanMessageId !== undefined &&
+              finishedIds.has(settling.humanMessageId)))
+        ) {
+          acceptPendingSend(settling.serverThreadId ?? settling.threadId);
+        }
+      }
       settlePendingApproval(false);
       if (run) {
         completedRunIdsRef.current.add(run.run_id);
@@ -3752,6 +3788,7 @@ export function useThreadStream({
         const pending: PendingSend = {
           threadId,
           newThread: startedNewThread,
+          humanMessageId,
           options,
           settled: false,
           promise: accepted,

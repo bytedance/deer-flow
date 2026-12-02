@@ -893,6 +893,52 @@ test("settles a send whose stream finishes without run metadata", async () => {
   expect(mocks.events.filter((event) => event === "submit")).toHaveLength(2);
 });
 
+test("a metadata-free finish from an older stream keeps a newer send pending", async () => {
+  stubUploadFetch(async () => {
+    throw new Error("no upload expected");
+  });
+  const { result } = await renderThreadStream("thread-1");
+  const onSent = rs.fn();
+  let send: Promise<unknown> | undefined;
+  act(() => {
+    send = result.current.sendMessage(
+      "thread-1",
+      { text: "Hello", files: [] },
+      undefined,
+      { onSent },
+    );
+  });
+  await flushFrames();
+  const lastCall = mocks.submit.mock.calls.at(-1) as unknown[] | undefined;
+  const submitted = lastCall?.[0] as
+    | { messages?: Array<{ id?: string }> }
+    | undefined;
+  const ownMessageId = submitted?.messages?.[0]?.id;
+  expect(ownMessageId).toBeTruthy();
+
+  // A delayed history finish from an older submission carries that
+  // submission's messages, not this send's: it must not retire this draft.
+  await act(async () => {
+    mocks.callbacks.onFinish?.(
+      { values: { messages: [{ id: "older-send", type: "human" }] } },
+      undefined,
+    );
+  });
+  expect(onSent).not.toHaveBeenCalled();
+
+  // Its own unnamed finish still settles it.
+  await act(async () => {
+    mocks.callbacks.onFinish?.(
+      { values: { messages: [{ id: ownMessageId, type: "human" }] } },
+      undefined,
+    );
+  });
+  await act(async () => {
+    await send;
+  });
+  expect(onSent).toHaveBeenCalledTimes(1);
+});
+
 test("drops a released new-chat send when its server thread is used again", async () => {
   stubUploadFetch(async () => {
     throw new Error("no upload expected");
