@@ -20,14 +20,14 @@ from deerflow.persistence.base import Base
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.webhook_delivery.model import WebhookDeliveryRow  # noqa: F401 -- registers the ORM table
 
-REVISION = "0058_webhook_claim_tokens"
-PREVIOUS = "0057_coordination_workers"
+REVISION = "0065_webhook_claim_tokens"
+PREVIOUS = "0064_coordination_channel_origin"
 TABLE = "webhook_deliveries"
 LEGACY_COLUMNS = {"channel", "workspace_id", "chat_id", "message_id", "first_seen"}
 pytestmark = pytest.mark.asyncio
 
 
-async def test_0058_extends_the_single_migration_chain():
+async def test_0065_extends_the_single_migration_chain():
     script = ScriptDirectory(str(bootstrap._MIGRATIONS_DIR))
     assert len(script.get_heads()) == 1
     assert script.get_revision(REVISION).down_revision == PREVIOUS

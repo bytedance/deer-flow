@@ -3,8 +3,8 @@
 **Getters** (used by routers): raise 503 when a required dependency is
 missing, except ``get_store`` which returns ``None``.
 
-``AppConfig`` is intentionally *not* cached on ``app.state``. Routers and the
-run path resolve it through :func:`deerflow.config.app_config.get_app_config`,
+Routers and the run path resolve request configuration through
+:func:`deerflow.config.app_config.get_app_config`,
 which performs mtime-based hot reload, so edits to ``config.yaml`` take
 effect on the next request without a process restart. The engines created in
 :func:`langgraph_runtime` (stream bridge, persistence, checkpointer, store,
@@ -337,6 +337,8 @@ def credentials_key_consumers(config: AppConfig) -> list[str]:
     if extensions is not None:
         # deerflow.mcp.oauth_store keeps rotating refresh tokens in the database.
         for name, server in extensions.get_enabled_mcp_servers().items():
+            if server.uses_browser_oauth:
+                consumers.append(f"mcpServers.{name}.user_oauth.enabled=true")
             oauth = server.oauth
             if oauth is not None and oauth.enabled and oauth.grant_type == "refresh_token":
                 consumers.append(f"mcpServers.{name}.oauth.enabled=true")
@@ -407,6 +409,33 @@ def _validate_agent_storage(config: AppConfig) -> None:
             "across workers/nodes. Set agent_storage.backend='db' to share them.",
             signal[0],
         )
+
+
+def _validate_provisioner_environment(config: AppConfig) -> None:
+    """Refuse a ``sandbox.environment`` map the provisioner would reject.
+
+    The sandbox provider is built lazily, so the map used to pass startup and
+    fail on the first sandbox create instead: no Pod appeared, the upload path
+    turned the resulting ``ValueError`` into a 400 against a request that was
+    fine, and ``/health/ready`` still reported ready. The limits checked here
+    are the provisioner's own, applied to the same filtered map the backend
+    forwards, and sandbox allocation itself stays lazy.
+    """
+    from app.gateway.health import resolve_provisioner_url
+
+    sandbox = getattr(config, "sandbox", None)
+    if resolve_provisioner_url(config) is None or not str(getattr(sandbox, "use", "")).endswith(":AioSandboxProvider"):
+        return
+    environment = dict(getattr(sandbox, "environment", None) or {})
+    if not environment:
+        return
+
+    from deerflow.community.aio_sandbox.remote_backend import check_provisioner_environment, operator_provisioner_environment
+
+    try:
+        check_provisioner_environment(operator_provisioner_environment(environment))
+    except ValueError as exc:
+        raise SystemExit(f"{exc}. Correct sandbox.environment in config.yaml, or remove it to use the image defaults.") from None
 
 
 def _probe_managed_subagent_file_storage() -> None:
@@ -793,11 +822,9 @@ def get_config() -> AppConfig:
 
     Routes through :func:`deerflow.config.app_config.get_app_config`, which
     honours runtime ``ContextVar`` overrides and reloads ``config.yaml`` from
-    disk when its mtime changes. ``AppConfig`` is not cached on ``app.state``
-    at all — the only startup-time snapshot lives as a local
-    ``startup_config`` variable inside ``lifespan()`` and is passed
-    explicitly into :func:`langgraph_runtime` for the engines that are
-    restart-required by design. Routing every request through
+    disk when its mtime changes. The lifespan passes its startup
+    snapshot to :func:`langgraph_runtime` for restart-required infrastructure.
+    Routing requests through
     :func:`get_app_config` closes the bytedance/deer-flow issue #3107 BUG-001
     split-brain where the worker / lead-agent thread saw a stale startup
     snapshot.
@@ -866,6 +893,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     # Reject agent_storage.backend='db' on a non-durable database, and warn on
     # node-divergent file storage under multi-worker Postgres.
     _validate_agent_storage(startup_config)
+    # Reject a sandbox.environment map the provisioner cannot accept while the
+    # provider is still unbuilt, so the failure lands on the setting upstream of
+    # the first sandbox create instead of on a request that did nothing wrong.
+    _validate_provisioner_environment(startup_config)
     if getattr(getattr(startup_config, "agent_storage", None), "backend", None) == "file":
         await asyncio.to_thread(_probe_managed_subagent_file_storage)
     # Warn when login lockouts stay per-process under several Gateway processes.
@@ -916,6 +947,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             stack.push_async_callback(reset_notify_loop_safely)
 
         config = startup_config
+        # Retained files may need cleanup before the first sandbox acquire.
+        # Bind that cold path to the same configuration as the Gateway startup.
+        app.state.thread_workspace_config = config if getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None else None
         app.state.checkpoint_channel_mode = freeze_checkpoint_channel_mode(config.database.checkpoint_channel_mode)
         app.state.checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(config.database.checkpoint_delta.snapshot_frequency)
 
@@ -963,14 +997,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         stack.callback(reset_login_throttle_store)
 
         if sf is not None:
-            from app.gateway.coordination_workers import CoordinationWorkers
-            from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
             from deerflow.persistence.feedback import FeedbackRepository
             from deerflow.persistence.personal_access_tokens import PersonalAccessTokenRepository
             from deerflow.persistence.run import RunRepository
 
-            app.state.coordination_workers = CoordinationWorkers(CoordinationWorkerRepository(sf))
-            stack.push_async_callback(app.state.coordination_workers.close)
             app.state.run_store = RunRepository(sf)
             app.state.feedback_repo = FeedbackRepository(sf)
             from app.gateway.auth.pat import PAT_LAST_USED_WRITE_INTERVAL_SECONDS
@@ -1162,6 +1192,13 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
         app.state.agent_runs_host = GatewayAgentRunsHost(app, load_user=SQLiteUserRepository(sf).get_user_by_id if sf is not None else None)
         stack.callback(app.state.agent_runs_host.close)
+        if sf is not None:
+            from app.gateway.coordination_workers import CoordinationWorkers
+            from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
+            from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
+
+            app.state.coordination_workers = CoordinationWorkers(CoordinationWorkerRepository(sf), app.state.agent_runs_host, ChannelConnectionRepository(sf))
+            stack.push_async_callback(app.state.coordination_workers.close)
         # Extension unattended recovery waits on this before restoring grants;
         # past it, the whole run-admission stack above is ready.
         agent_runs_host_installed.set()
@@ -1570,13 +1607,24 @@ async def is_admin_user(request: Request) -> bool:
     return getattr(user, "system_role", None) == "admin"
 
 
-async def require_admin_user(request: Request, *, detail: str) -> None:
+async def require_admin_user(request: Request, *, detail: str, pat_scope: str | None = None) -> None:
     """Require the authenticated caller to be an admin user.
 
     ``detail`` is the route-specific 403 message. The shared predicate keeps
     read-side redaction and write authorization on the same admin definition.
-    """
 
+    ``pat_scope`` names the one opt-in exception to "PATs never carry admin
+    capability": a route that passes it also admits a PAT whose owner is an
+    admin *and* which holds that scope. Only routes that pass it are affected;
+    ``is_admin_user`` stays False for every PAT.
+    """
+    from app.gateway.auth_disabled import AUTH_SOURCE_PAT
+
+    if pat_scope is not None and getattr(request.state, "auth_source", None) == AUTH_SOURCE_PAT:
+        user = getattr(request.state, "user", None)
+        if pat_scope in getattr(request.state, "pat_scopes", frozenset()) and getattr(user, "system_role", None) == "admin":
+            return
+        raise HTTPException(status_code=403, detail=detail)
     if not await is_admin_user(request):
         raise HTTPException(status_code=403, detail=detail)
 

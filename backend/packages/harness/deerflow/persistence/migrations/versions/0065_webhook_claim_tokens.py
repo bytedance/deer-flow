@@ -1,7 +1,7 @@
 """Fence inbound dedupe cleanup to its admission generation.
 
-Revision ID: 0058_webhook_claim_tokens
-Revises: 0057_coordination_workers
+Revision ID: 0065_webhook_claim_tokens
+Revises: 0064_coordination_channel_origin
 Create Date: 2026-10-10
 """
 
@@ -11,8 +11,8 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 
-revision: str = "0058_webhook_claim_tokens"
-down_revision: str | Sequence[str] | None = "0057_coordination_workers"
+revision: str = "0065_webhook_claim_tokens"
+down_revision: str | Sequence[str] | None = "0064_coordination_channel_origin"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
