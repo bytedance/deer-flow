@@ -902,7 +902,14 @@ function ToolCall({
         : undefined;
     const sources = Array.isArray(results)
       ? results.filter(
-          (item: unknown): item is { title: string; url: string } =>
+          (
+            item: unknown,
+          ): item is {
+            title: string;
+            url: string;
+            snippet?: unknown;
+            content?: unknown;
+          } =>
             typeof item === "object" &&
             item !== null &&
             "title" in item &&
@@ -918,22 +925,60 @@ function ToolCall({
         icon={SearchIcon}
       >
         {sources.length > 0 && (
-          <ChainOfThoughtSearchResults>
+          <ul
+            role="list"
+            className="flex w-full min-w-0 list-none flex-col items-stretch gap-2"
+          >
             {/* Tool args and results are model- or provider-controlled, so
                 every tool link passes the same scheme allowlist as markdown
                 links and degrades to the same UnsafeLink marker. */}
-            {sources.map((item) => (
-              <ChainOfThoughtSearchResult key={item.url}>
-                {isSafeHref(item.url) ? (
-                  <a href={item.url} target="_blank" rel="noopener noreferrer">
-                    {item.title}
-                  </a>
-                ) : (
-                  <UnsafeLink href={item.url}>{item.title}</UnsafeLink>
-                )}
-              </ChainOfThoughtSearchResult>
-            ))}
-          </ChainOfThoughtSearchResults>
+            {sources.map((item, index) => {
+              const displaySnippet =
+                typeof item.snippet === "string" && item.snippet.trim()
+                  ? item.snippet
+                  : typeof item.content === "string" && item.content.trim()
+                    ? item.content
+                    : null;
+              return (
+                <li
+                  key={`${index}:${item.url}`}
+                  className="block min-w-0 space-y-1 text-xs"
+                >
+                  {isSafeHref(item.url) ? (
+                    <a
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      {item.title}
+                    </a>
+                  ) : (
+                    <UnsafeLink
+                      href={item.url}
+                      className="block min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      {item.title}
+                    </UnsafeLink>
+                  )}
+                  <bdi
+                    dir="ltr"
+                    className="text-muted-foreground block min-w-0 [overflow-wrap:anywhere]"
+                  >
+                    {item.url.replace(
+                      /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
+                      "",
+                    )}
+                  </bdi>
+                  {displaySnippet !== null && (
+                    <div className="text-muted-foreground line-clamp-3 min-w-0 leading-5 [overflow-wrap:anywhere]">
+                      {displaySnippet}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         )}
       </ChainOfThoughtStep>
     );

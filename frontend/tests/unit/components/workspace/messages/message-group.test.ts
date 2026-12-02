@@ -119,13 +119,13 @@ describe("MessageGroup", () => {
   );
 
   it.each(["array", "webz"])(
-    "renders source links from a %s search response",
+    "renders source details from a %s search response",
     (shape) => {
       const results = [
         {
           title: "Renewable energy news",
           url: "https://example.com/news",
-          content: "Matching passage",
+          content: "CONTENT_ONLY",
           published_at: "2026-09-20T12:00:00Z",
           source: { domain: "example.com", language: "english", country: "US" },
         },
@@ -141,9 +141,126 @@ describe("MessageGroup", () => {
       );
       expect(html).toContain('href="https://example.com/news"');
       expect(html).toContain(">Renewable energy news</a>");
+      expect(html).toContain('<bdi dir="ltr"');
+      expect(html).toContain(">https://example.com/news</bdi>");
+      expect(html).toContain("CONTENT_ONLY");
       expect(anchorCount(html)).toBe(1);
     },
   );
+
+  it.each([
+    {
+      name: "prefers snippet when both fields are present",
+      fields: { snippet: "SNIPPET_ONLY", content: "CONTENT_ONLY" },
+      expected: "SNIPPET_ONLY",
+      rejected: "CONTENT_ONLY",
+    },
+    {
+      name: "falls back from blank snippet to content",
+      fields: { snippet: " \n ", content: "CONTENT_ONLY" },
+      expected: "CONTENT_ONLY",
+    },
+    {
+      name: "falls back from non-string snippet to content",
+      fields: { snippet: { text: "invalid" }, content: "CONTENT_ONLY" },
+      expected: "CONTENT_ONLY",
+    },
+  ])("selects the display summary: $name", ({ fields, expected, rejected }) => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        { title: "Source", url: "https://example.com/source", ...fields },
+      ]),
+    );
+
+    expect(html).toContain(expected);
+    if (rejected) {
+      expect(html).not.toContain(rejected);
+    }
+  });
+
+  it("keeps source details when both summary fields are invalid", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "Source without summary",
+          url: "https://example.com/source",
+          snippet: { text: "invalid" },
+          content: ["invalid"],
+        },
+      ]),
+    );
+
+    expect(html).toContain("Source without summary");
+    expect(html).toContain(">https://example.com/source</bdi>");
+    expect(html).not.toContain("[object Object]");
+    expect(anchorCount(html)).toBe(1);
+  });
+
+  it("keeps duplicate URLs as separate ordered source rows", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "First source",
+          url: "https://example.com/shared",
+          snippet: "FIRST_SNIPPET",
+        },
+        {
+          title: "Second source",
+          url: "https://example.com/shared",
+          snippet: "SECOND_SNIPPET",
+        },
+      ]),
+    );
+
+    const rows = html.match(/<li\b[^>]*>[\s\S]*?<\/li>/g) ?? [];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("First source");
+    expect(rows[0]).toContain("FIRST_SNIPPET");
+    expect(rows[0]).not.toContain("SECOND_SNIPPET");
+    expect(rows[1]).toContain("Second source");
+    expect(rows[1]).toContain("SECOND_SNIPPET");
+    expect(rows[1]).not.toContain("FIRST_SNIPPET");
+  });
+
+  it("renders summary markup as plain text", () => {
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        {
+          title: "Plain text source",
+          url: "https://example.com/source",
+          snippet: "<b>SNIPPET_ONLY</b>",
+        },
+      ]),
+    );
+
+    expect(html).toContain("&lt;b&gt;SNIPPET_ONLY&lt;/b&gt;");
+    expect(html).not.toContain("<b>SNIPPET_ONLY</b>");
+  });
+
+  it("isolates URL text and strips bidi controls without changing the href", () => {
+    const rawUrl =
+      "https://example.com/\u061Ca\u200Eb\u200Fc\u202Ad\u202Be\u202Cf\u202Dg\u202Eh\u2066i\u2067j\u2068k\u2069l";
+    const html = renderToolCall(
+      "web_search",
+      { query: "news" },
+      JSON.stringify([
+        { title: "Bidi source", url: rawUrl, snippet: "SNIPPET_ONLY" },
+      ]),
+    );
+
+    expect(html).toContain(`href="${rawUrl}"`);
+    expect(html).toContain('<bdi dir="ltr"');
+    expect(html).toContain(">https://example.com/abcdefghijkl</bdi>");
+    expect(anchorCount(html)).toBe(1);
+  });
 
   it("keeps unsafe links blocked inside a Webz response envelope", () => {
     const html = renderToolCall(
