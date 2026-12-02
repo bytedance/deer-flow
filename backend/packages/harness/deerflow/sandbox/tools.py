@@ -26,7 +26,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -41,6 +41,7 @@ from deerflow.sandbox.exceptions import (
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
@@ -63,8 +64,9 @@ from deerflow.sandbox.read_file_contract import (
 )
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
-from deerflow.sandbox.search import GrepMatch
+from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
@@ -239,11 +241,12 @@ def _extract_skill_name_from_skills_path(path: str) -> str | None:
     /mnt/skills/public/bootstrap/ → "bootstrap"
     Returns None if the path doesn't contain a recognizable skill name pattern.
     """
-    skills_prefix = _get_skills_container_path()
-    if not _is_skills_path(path):
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    normalized = normalize_sandbox_path(path)
+    if not (normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")):
         return None
     # Strip the skills prefix, e.g. "/mnt/skills/"
-    relative = path[len(skills_prefix) :].lstrip("/")
+    relative = normalized[len(skills_prefix) :].lstrip("/")
     if not relative:
         return None
     # Expected patterns: "public/<name>/...", "custom/<name>/...",
@@ -286,8 +289,8 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         # Determine the category from the path
-        skills_prefix = _get_skills_container_path()
-        relative = path[len(skills_prefix) :].lstrip("/")
+        skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+        relative = normalize_sandbox_path(path)[len(skills_prefix) :].lstrip("/")
         if relative.startswith("public/"):
             category = "public"
         elif relative.startswith("custom/"):
@@ -325,7 +328,7 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         return True
 
 
-def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) -> list[str]:
+def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None, sandbox: Sandbox | None = None) -> list[str]:
     """Filter out paths that belong to a disabled skill.
 
     ``_is_disabled_skill_path`` gates the *requested* path, which is enough for
@@ -334,25 +337,43 @@ def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) 
     above a disabled skill still surfaces its files.  This applies the same check
     to the results.
 
+    Providers that back ``VIRTUAL_PATH_PREFIX`` with another directory report
+    those results virtually, while the enabled-state check compares against
+    ``skills.container_path`` in the provider-internal spelling. Passing the
+    sandbox lets each path be mapped back before extraction, so a result
+    cannot dodge the check by using the virtual alias.
+
     The enabled-state lookup re-reads ``extensions_config.json`` (or the per-user
     skill state) on every call, so the verdict is memoized per skill — a 100-match
     grep must not become 100 config reads.
     """
-    skills_prefix = _get_skills_container_path()
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
     verdicts: dict[tuple[str, str], bool] = {}
     kept: list[str] = []
     for path in paths:
-        skill_name = _extract_skill_name_from_skills_path(path)
+        skill_path = path
+        skill_name = _extract_skill_name_from_skills_path(skill_path)
+        if skill_name is None and sandbox is not None:
+            try:
+                skill_path = sandbox.resolve_access_control_path(path)
+            except (OSError, ValueError):
+                skill_path = path
+            skill_name = _extract_skill_name_from_skills_path(skill_path)
         if skill_name is None:
             kept.append(path)
             continue
         # Leading segment (the category, or the skill itself in the direct
         # layout) plus the name identifies the skill the same way
         # _is_disabled_skill_path does, so paths sharing a key share a verdict.
-        category = path[len(skills_prefix) :].lstrip("/").split("/")[0]
+        # Both sides of the slice must be normalized, as the enabled-state check
+        # normalizes: an un-normalized spelling (``/mnt//skills/...``) would
+        # otherwise yield a bogus category and share a cached verdict between a
+        # public and a custom skill with the same name.
+        relative = normalize_sandbox_path(skill_path)[len(skills_prefix) :].lstrip("/")
+        category = relative.split("/")[0]
         key = (category, skill_name)
         if key not in verdicts:
-            verdicts[key] = _is_disabled_skill_path(path, user_id=user_id)
+            verdicts[key] = _is_disabled_skill_path(skill_path, user_id=user_id)
         if not verdicts[key]:
             kept.append(path)
     return kept
@@ -1023,6 +1044,23 @@ def _reject_path_traversal(path: str) -> None:
     for segment in normalised.split("/"):
         if segment == "..":
             raise PermissionError("Access denied: path traversal detected")
+
+
+def _normalize_virtual_posix_path(path: str) -> str:
+    """Normalize a virtual POSIX path and collapse leading double slashes."""
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def _reject_readonly_virtual_write_path(path: str) -> None:
+    """Block writes to read-only virtual roots across all sandbox providers."""
+    normalized = _normalize_virtual_posix_path(path)
+    if _is_skills_path(normalized):
+        raise PermissionError(f"Write access to skills path is not allowed: {path}")
+    if _is_acp_workspace_path(normalized):
+        raise PermissionError(f"Write access to ACP workspace is not allowed: {path}")
 
 
 def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, read_only: bool = False) -> None:
@@ -2096,6 +2134,8 @@ def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
         raise SandboxRuntimeError("Tool runtime not available")
     if runtime.state is None:
         raise SandboxRuntimeError("Tool runtime state not available")
+    if isinstance(_resolve_runtime_thread_id(runtime), SkillSandboxScope):
+        return ensure_sandbox_initialized(runtime)
     # Read-only lookup: this only resolves the provider entry, and ownership
     # (release) stays with after_agent's short-circuit on the wrapped state.
     sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -2192,7 +2232,16 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     thread_id = runtime.context.get("thread_id") if runtime.context else None
     if thread_id is None:
         thread_id = runtime.config.get("configurable", {}).get("thread_id") if runtime.config else None
-    return thread_id
+    return sandbox_thread_id(thread_id, runtime.context or {})
+
+
+def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
+    view = (runtime.context or {}).get(DEFERRED_SKILL_VIEW_KEY)
+    if not isinstance(view, DeferredSkillView):
+        return None
+    if view.scope != _resolve_runtime_thread_id(runtime) or view.user_id != resolve_runtime_user_id(runtime) or view.owner_id != sandbox_lease_owner(runtime.context):
+        raise SandboxRuntimeError("The isolated sandbox scope does not match the execution")
+    return view
 
 
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
@@ -2228,6 +2277,10 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             app_config=safe_app_config(),
         )
 
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return view.initialize(runtime)
+
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
     # binds a non-releasing holder: parent cleanup cannot close the client under
@@ -2239,6 +2292,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:
@@ -2330,6 +2384,10 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             app_config=await safe_app_config_async(),
         )
 
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return await view.initialize_async(runtime)
+
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.
     sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -2339,6 +2397,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:
@@ -3045,7 +3104,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str | ToolMes
             output = mask_local_paths_in_output(output, thread_data)
         # The gate above only covers `path` itself; the listing descends into
         # children, so a root above a disabled skill still exposes its files.
-        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id)
+        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id, sandbox=sandbox)
         if not entries:
             return "(empty)"
         output = "\n".join(entries)
@@ -3121,7 +3180,7 @@ def glob_tool(
             matches = [mask_local_paths_in_output(match, thread_data) for match in matches]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its files.
-        matches = _drop_disabled_skill_paths(matches, user_id=user_id)
+        matches = _drop_disabled_skill_paths(matches, user_id=user_id, sandbox=sandbox)
         return _format_glob_results(requested_path, matches, truncated)
     except SandboxCapacityExceededError as e:
         return _sandbox_capacity_result(runtime, e, "glob")
@@ -3223,7 +3282,7 @@ def grep_tool(
             ]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its file contents.
-        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id))
+        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id, sandbox=sandbox))
         matches = [match for match in matches if match.path in allowed]
         return _format_grep_results(requested_path, matches, truncated)
     except SandboxCapacityExceededError as e:
@@ -3552,6 +3611,7 @@ def write_file_tool(
                 )
     try:
         requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
         if is_local_sandbox(runtime):
@@ -3593,6 +3653,13 @@ async def _write_file_tool_async(
     placeholder_error = _reject_elision_placeholder_content(content)
     if placeholder_error is not None:
         return placeholder_error
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return _truncate_write_file_error_detail(
+            f"Error: Permission denied writing to file: {path}",
+            _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS,
+        )
     return await _run_sync_tool_after_async_sandbox_init(write_file_tool.func, runtime, path, content, description, append)
 
 
@@ -3790,9 +3857,10 @@ def str_replace_tool(
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
     try:
+        requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        requested_path = path
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
@@ -3830,6 +3898,10 @@ async def _str_replace_tool_async(
     description: str = "",
     replace_all: bool = False,
 ) -> str | ToolMessage:
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return f"Error: Permission denied accessing file: {path}"
     return await _run_sync_tool_after_async_sandbox_init(
         str_replace_tool.func,
         runtime,

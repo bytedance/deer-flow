@@ -272,6 +272,16 @@ models:
     temperature: 1.0  # MiniMax requires temperature in (0.0, 1.0]
     supports_vision: true
 
+  - name: minimax-m3.1-flash
+    display_name: MiniMax M3.1 Flash
+    use: langchain_openai:ChatOpenAI
+    model: MiniMax-M3.1-Flash
+    api_key: $MINIMAX_API_KEY
+    base_url: https://api.minimax.io/v1
+    max_tokens: 4096
+    temperature: 1.0  # MiniMax requires temperature in (0.0, 1.0]
+    supports_vision: true  # Thinking is always on (like M2.7); thinking.type=disabled is rejected
+
   - name: minimax-m2.7
     display_name: MiniMax M2.7
     use: langchain_openai:ChatOpenAI
@@ -297,6 +307,14 @@ models:
     model: google/gemini-2.5-flash-preview
     api_key: $OPENAI_API_KEY
     base_url: https://openrouter.ai/api/v1
+
+  - name: nvidia-nemotron-3.5-super-vl
+    display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+    use: langchain_openai:ChatOpenAI
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    api_key: $NVIDIA_API_KEY
+    base_url: https://integrate.api.nvidia.com/v1
+    supports_vision: true
 ```
 
 If your OpenRouter key lives in a different environment variable name, point `api_key` at that variable explicitly (for example `api_key: $OPENROUTER_API_KEY`).
@@ -1044,9 +1062,17 @@ tools:
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
     timeout: 10
+    max_chars: 4096             # Output cap in characters; default 4096 (positive integer)
     max_retries: 2              # Additional attempts; default 0 (disabled)
     retry_budget_seconds: 30   # Total request + backoff budget; default 30
 ```
+
+`max_chars` sets the character cap for extracted Markdown (default `4096`); cut
+pages append a truncation note. Invalid values fall back to `4096`. When raw
+HTML exhibits dynamic-page signals (JS-only shells, interactive canvases/charts,
+or substantive embedded iframes), `web_fetch` also appends a concise escalation
+note and attaches structured `deerflow_fetch_signals` metadata without spawning
+a browser implicitly.
 
 `max_retries` must be a non-negative integer and `retry_budget_seconds` a finite,
 positive number (YAML numbers, not strings or booleans). Invalid values return an
@@ -1671,9 +1697,16 @@ This mode runs each sandbox in an isolated Kubernetes Pod on your **host machine
 sandbox:
    use: deerflow.community.aio_sandbox:AioSandboxProvider
    provisioner_url: http://provisioner:8002
+   provisioner_api_key: $PROVISIONER_API_KEY
 ```
 
 When using Docker development (`make docker-start`), DeerFlow starts the `provisioner` service only if this provisioner mode is configured. In local or plain Docker sandbox modes, `provisioner` is skipped.
+
+The provisioner answers `401` to every `/api/*` request without a matching
+`X-API-Key`, and to every request while its `PROVISIONER_API_KEY` is empty. Set
+`PROVISIONER_API_KEY` in the root `.env` (`openssl rand -hex 32`).
+`make docker-start` passes it to the provisioner and the Gateway, and
+`provisioner_api_key` sends it with every provisioner request.
 
 Remote/provisioner backends default to explicit file synchronization because
 DeerFlow cannot infer whether their `/mnt/user-data` mount points reference the
@@ -1684,6 +1717,7 @@ the same thread user-data directories, opt out of that extra transfer:
 sandbox:
   use: deerflow.community.aio_sandbox:AioSandboxProvider
   provisioner_url: http://provisioner:8002
+  provisioner_api_key: $PROVISIONER_API_KEY
   thread_data_mounts: true
 ```
 
@@ -1777,6 +1811,7 @@ sandbox:
    secure_access: false               # per-sandbox endpoint token; Kubernetes + gateway mode only
    resource: {cpu: "2", memory: 4Gi}  # sandbox limits; omitted = SDK default 1 CPU / 2Gi
    resource_requests: {cpu: "1", memory: 2Gi}  # sandbox requests; omitted = server default
+   thread_workspace: {size: 2Gi}      # optional: /mnt/user-data on a per-thread PVC (Kubernetes)
    sandbox_timeout: 14400             # remote lifetime; 0 = explicit cleanup
    bash_command_timeout: 600          # default remote command timeout seconds
    replicas: 3                        # active + warm cap per gateway process
@@ -1802,6 +1837,34 @@ must fit within its limit. That includes the SDK default limits: setting only
 the sandbox creation fails. Set `resource` whenever requests exceed those
 defaults. Blank names or quantities and zero, negative or non-finite numbers
 cause a provider startup error.
+
+`thread_workspace` keeps a thread's `/mnt/user-data` (workspace, uploads,
+outputs) on a PersistentVolumeClaim instead of inside the sandbox pod, so the
+files survive a pod replacement (node drain, eviction) and a Gateway restart.
+It is off when unset. With `size` set, every sandbox that belongs to a thread
+mounts the claim `<claim_prefix><sandbox id>` (default prefix `deerflow-ws-`;
+the sandbox id is the 16-hex token of the user and thread), so the next sandbox
+of the same user and thread finds the files again and no other user shares
+them. OpenSandbox creates the claim when it is missing (`ReadWriteOnce`,
+`storage_class` or the cluster default).
+
+- **One holder per claim.** Before it creates a sandbox, the provider
+  terminates any earlier sandbox that still mounts the claim (left by a Gateway
+  restart) and waits up to `ready_timeout` until it is gone. Like the warm pool,
+  this assumes one Gateway process serves a thread at a time.
+- **Deletion.** Deleting an upload removes the live sandbox's copy at once; a
+  later sandbox drops uploads the Gateway no longer has when it starts.
+  A replacement that reuses the filename is synced after remote cleanup runs.
+  Deleting a thread empties its claim first, in the live sandbox or in a
+  short-lived one (which deletes a claim it had to create), and fails (the
+  thread stays) when that is not possible.
+- **Retention.** OpenSandbox never deletes the claims, not even emptied ones:
+  plan a job that removes claims no pod has mounted for a while.
+- **Direct sandboxes only.** The claim is a per-sandbox volume. OpenSandbox
+  rejects per-sandbox volumes for Pool-backed creates (`extensions.poolRef`),
+  and pre-warmed Pool pods keep the storage they were created with. Use a
+  non-pooled Kubernetes sandbox; a `BatchSandbox` template volume named
+  `user-data` is replaced by the claim. Kubernetes runtimes only.
 
 Install the optional SDK before selecting this provider:
 
@@ -2188,9 +2251,9 @@ If you rebuild the runtime from scratch instead of extending the published image
 - `file.read_file(...)`
 - `file.write_file(...)`, including base64 writes for binary content
 - streamed `file.download_file(...)`
-- `file.find_files(...)`
+- `file.glob_files(...)`
+- `file.grep_files(...)`
 - `file.list_path(...)`
-- `file.search_in_file(...)`
 
 Custom images must also keep these compatibility constraints:
 
@@ -2353,6 +2416,7 @@ models:
 - `MIMO_API_KEY` - Xiaomi MiMo API key
 - `NOVITA_API_KEY` - Novita API key (OpenAI-compatible endpoint)
 - `OPPER_API_KEY` - Opper API key (OpenAI-compatible endpoint)
+- `NVIDIA_API_KEY` - NVIDIA API key for hosted or self-hosted NIM endpoints
 - `TAVILY_API_KEY` - Tavily search API key
 - `BRAVE_SEARCH_API_KEY` - Brave Search API key for `web_search` and `image_search`
 - `SERPER_API_KEY` - Serper (Google Search/Images API) key for `web_search` and `image_search`
@@ -2437,10 +2501,16 @@ DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env \
   -f docker/docker-compose.yaml config
 ```
 
-Existing shell variables retain Compose's precedence. Export
+Existing shell variables retain Compose's precedence. Set
 `DEER_FLOW_CONFIG_PATH`, `DEER_FLOW_EXTENSIONS_CONFIG_PATH`, and
-`DEER_FLOW_HOME` independently when choosing different configuration and state
-locations. This is a production Docker file-selection option. `make start` uses
+`DEER_FLOW_HOME` in the shell or in the selected file when choosing different
+configuration and state locations; unset, they default to the checkout's
+`config.yaml`, `extensions_config.json` and `backend/.deer-flow`. The launcher
+creates the runtime home, persists generated secrets there and seeds missing config
+files before Compose runs, so it reads these keys the way Compose does and
+exports the absolute paths. It resolves a relative path from the checkout root;
+direct Compose calls would resolve it from `docker/`. This is a production
+Docker file-selection option. `make start` uses
 the local
 `serve.sh --prod` launcher, and `make docker-*` uses Docker development; those
 commands keep their repo-root `.env` handling.

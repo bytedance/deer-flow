@@ -128,12 +128,14 @@ For Docker deployments, `localhost` refers to the DeerFlow container. Use a host
 </Callout>
   </Tabs.Tab>
   <Tabs.Tab>
+Run `make setup` and choose **Google Gemini** to use the native SDK. Press Enter at the model prompt for `gemini-3.8-flash`, or enter a different Gemini model ID.
+
 ```yaml
 models:
-  - name: gemini-2.5-pro
+  - name: gemini-3.8-flash
     use: langchain_google_genai:ChatGoogleGenerativeAI
-    model: gemini-2.5-pro
-    gemini_api_key: $GEMINI_API_KEY
+    model: gemini-3.8-flash
+    api_key: $GEMINI_API_KEY
     timeout: 600.0
     max_retries: 2
     max_tokens: 8192
