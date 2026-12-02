@@ -982,6 +982,8 @@ tools:
     group: web
     use: deerflow.community.ddg_search.tools:web_search_tool
     max_results: 5
+    # include_domains: [docs.python.org, developer.mozilla.org] # Optional: keep returned results from these domains/subdomains.
+    # exclude_domains: [ads.example.com] # Optional: drop returned results from these domains/subdomains; wins over include.
     # backend: auto          # DDGS backend(s): auto, duckduckgo, brave, wikipedia, etc.
     # region: wt-wt          # wt-wt is normalized for Wikipedia when backend includes auto/all/wikipedia.
     # safesearch: moderate   # on, moderate, off
@@ -1318,6 +1320,7 @@ tools:
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
     timeout: 10
+    # max_chars: 4096                  # Output cap in characters (default 4096); cut pages end with a truncation note.
     # Opt-in retries may increase upstream requests and cost.
     # max_retries: 0
     # retry_budget_seconds: 30
