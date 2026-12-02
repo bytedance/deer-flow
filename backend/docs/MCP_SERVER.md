@@ -112,12 +112,7 @@ bindings and sessions. ACP delegation forwards ordinary MCP servers and omits
 user-authenticated stdio servers because delegated processes receive static
 connection settings.
 
-Stdio `task_toolsets` resolve credentials for the persisted task owner on submit,
-status, and cancel. Each call rechecks the mapping, so rotation and revocation
-also apply to background task control. Gateway configuration updates can rotate
-or remove entries in `user_auth.users` while durable tasks are running. Changes
-to the launch settings or credential mapping variable require a Gateway restart
-for task-enabled servers. Task records retain the owner ID.
+User-scoped stdio credentials cannot currently be combined with `task_toolsets`.
 
 ## OpenViking MCP Tools
 

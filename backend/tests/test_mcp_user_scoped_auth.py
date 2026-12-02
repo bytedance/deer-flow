@@ -564,6 +564,14 @@ def test_stdio_user_auth_requires_an_environment_mapping_and_fail_closed_policy(
             user_auth=McpUserScopedAuthConfig(env_var="API_TOKEN", on_missing="passthrough"),
         )
 
+    with pytest.raises(ValidationError, match="cannot be combined with durable task toolsets"):
+        McpServerConfig(
+            type="stdio",
+            command="python",
+            user_auth=McpUserScopedAuthConfig(env_var="API_TOKEN"),
+            task_toolsets=[{"name": "jobs", "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}],
+        )
+
 
 def test_stdio_user_discovery_uses_caller_credential_with_shared_binding():
     pool = MCPSessionPool()
@@ -667,10 +675,7 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
     import sys
 
     from deerflow.config.paths import Paths
-    from deerflow.mcp import task_tool_caller
     from deerflow.mcp import tools as mcp_tools
-    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
-    from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
     from deerflow.mcp_scope import mcp_scope_belongs_to_thread
 
     script = tmp_path / "stdio_server.py"
@@ -692,9 +697,6 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
     monkeypatch.setattr(mcp_tools, "get_paths", lambda: Paths(base_dir=tmp_path / "data"))
     pool = MCPSessionPool()
-    monkeypatch.setattr(task_tool_caller, "get_session_pool", lambda: pool)
-    monkeypatch.setattr(task_tool_caller, "get_paths", lambda: Paths(base_dir=tmp_path / "data"))
-    caller = McpTaskToolCaller(config.model_copy(deep=True))
     try:
         alice, bob = await asyncio.gather(*(mcp_tools.get_mcp_tools_by_server(config, server_names={"shared"}, stdio_user_id=owner, session_pool=pool) for owner in ("alice", "bob")))
         alice_tool = alice["shared"].tools[0]
@@ -711,46 +713,13 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         with pytest.raises(ToolException, match="another user"):
             await alice_tool.coroutine(deerflow_runtime=runtime("bob"))
 
-        for owner in ("alice", "bob"):
-            for request_scoped in (True, False):
-                result = await caller.call_tool(
-                    server_name="shared",
-                    tool_name="read_" + owner,
-                    arguments={},
-                    user_id=owner,
-                    thread_id="thread",
-                    thread_incarnation="inc-1",
-                    request_scoped_headers=request_scoped,
-                )
-                assert result.content[0].text == owner
-
         first_keys = set(pool._entries)
         config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
         await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
         assert len(set(pool._entries) - first_keys) == 1
-        result = await caller.call_tool(
-            server_name="shared",
-            tool_name="read_alice",
-            arguments={},
-            user_id="alice",
-            thread_id="thread",
-            thread_incarnation="inc-1",
-        )
-        assert result.content[0].text == "alice"
-        assert len(set(pool._entries) - first_keys) == 1
         config.mcp_servers["shared"].user_auth.users.pop("alice")
         with pytest.raises(ToolException, match="No credential"):
             await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
-
-        with pytest.raises(McpTaskConnectionUnavailableError, match="No credential"):
-            await caller.call_tool(
-                server_name="shared",
-                tool_name="read_alice",
-                arguments={},
-                user_id="alice",
-                thread_id="thread",
-                thread_incarnation="inc-1",
-            )
 
         await pool.close_thread_scope(user_id="alice", thread_id="thread")
         assert len(pool._entries) == 1

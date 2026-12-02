@@ -376,6 +376,8 @@ class McpServerConfig(BaseModel):
             raise ValueError("stdio user_auth requires an env_var")
         if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and self.user_auth.on_missing != "deny":
             raise ValueError("stdio user_auth requires on_missing='deny'")
+        if self.uses_user_scoped_stdio_auth and self.task_toolsets:
+            raise ValueError("stdio user_auth cannot be combined with durable task toolsets")
         if self.uses_browser_oauth:
             if self.type != "http" or not self.url or self.task_toolsets:
                 raise ValueError("user_oauth requires Streamable HTTP without durable task toolsets")

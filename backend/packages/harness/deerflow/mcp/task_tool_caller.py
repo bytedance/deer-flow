@@ -11,13 +11,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
-from langchain_core.tools import ToolException
-
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.constants import MCP_TMP_SUBDIR
 from deerflow.mcp.agent_auth import McpAgentAuthorizationError, bind_task_agent_authority, validate_task_agent_reference
-from deerflow.mcp.client import build_server_params, stdio_binding_fingerprint, without_env_var
+from deerflow.mcp.client import build_server_params
 from deerflow.mcp.context_headers import build_context_headers_interceptor
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
@@ -28,11 +26,11 @@ from deerflow.mcp.session_pool import (
     MCPSessionPool,
     call_pooled_session_tool,
     get_session_pool,
+    normalized_connection_fingerprint,
 )
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
-from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 
@@ -201,26 +199,6 @@ class McpTaskToolCaller:
         )
 
         if transport == "stdio":
-            binding_connection = connection
-            user_auth = server_config.user_auth
-            if user_auth is not None and user_auth.enabled:
-                binding_connection = without_env_var(connection, user_auth.env_var)
-                try:
-                    connection, credential_generation = await resolve_stdio_user_connection(
-                        server_name,
-                        user_id,
-                        binding_connection,
-                        user_auth.env_var,
-                        current_config=self._extensions_config if connection_scope == "personal" else None,
-                    )
-                except ToolException as exc:
-                    raise McpTaskConnectionUnavailableError(str(exc)) from None
-                scope_key = mcp_session_scope_key(
-                    user_id=user_id,
-                    thread_id=thread_id,
-                    thread_incarnation=thread_incarnation,
-                    credential_generation=credential_generation,
-                )
             pool = get_session_pool()
             binding = None
             if isinstance(pool, MCPSessionPool):
@@ -230,7 +208,7 @@ class McpTaskToolCaller:
                 # singleton always takes the binding-aware path.
                 binding = pool.ensure_binding(
                     server_name,
-                    stdio_binding_fingerprint(binding_connection, user_auth.env_var if server_config.uses_user_scoped_stdio_auth else None),
+                    normalized_connection_fingerprint(connection),
                     domain=connection_scope,
                 )
             connection = await asyncio.to_thread(
