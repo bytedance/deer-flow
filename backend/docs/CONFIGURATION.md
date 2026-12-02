@@ -1331,6 +1331,39 @@ screens a configured base URL like the other delegated fetch backends: a host
 that resolves to a loopback, private or unverifiable address is refused unless
 the tool entry sets `network_isolation_confirmed: true`.
 
+#### Brave Search source filters
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.brave.tools:web_search_tool
+    max_results: 5
+    include_domains: [docs.python.org, developer.mozilla.org]
+    exclude_domains: [ads.example.com]
+```
+
+The Brave `web_search` entry accepts optional deployment-level `include_domains`
+and `exclude_domains` using the same shared rules as DuckDuckGo and Serper. Each
+list accepts at most 10 entries before deduplication. Omitted or empty lists
+impose no restriction; explicit `null`, non-lists, or invalid entries return a
+configuration error before checking the API key or making an HTTP request.
+Validation logs and the `error` value name the field and generic reason without
+echoing the query or configured domain values; the top-level `query` field
+remains present.
+
+Brave applies these lists only as a stable post-filter over the returned
+`web.results` items. It does not rewrite `q` with `site:` operators, refill
+results, or issue a second request. `max_results` remains the upstream `count`
+parameter (capped at 20); no additional local `[:max_results]` slice is applied.
+Matching accepts the exact host or a dot-delimited subdomain, and exclusion wins
+over inclusion. With either filter enabled, an empty upstream result or a fully
+filtered result set returns a successful empty envelope (`total_results: 0`,
+`results: []`), while malformed responses and HTTP/API errors remain errors.
+Without filters, an empty upstream result keeps the existing `No results found`
+error. These settings do not affect `image_search` or the model-facing tool
+schema. Source selection is not a factuality guarantee or a fetch allowlist.
+
 #### DuckDuckGo source filters
 
 ```yaml

@@ -1041,6 +1041,8 @@ tools:
   #   group: web
   #   use: deerflow.community.brave.tools:web_search_tool
   #   max_results: 5                  # Capped at 20 by the Brave Search API
+  #   # include_domains: [docs.python.org, developer.mozilla.org] # Optional: keep returned results from these domains/subdomains.
+  #   # exclude_domains: [ads.example.com] # Optional: drop returned results from these domains/subdomains; wins over include.
   #   # api_key: $BRAVE_SEARCH_API_KEY  # Optional if the env var is set
 
   # Web search tool (requires Tavily API key)

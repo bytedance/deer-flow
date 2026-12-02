@@ -522,6 +522,16 @@ existing behavior. Model arguments and DDG image search are unchanged. See
 [DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
 for validation and the source-selection security boundary.
 
+Brave `web_search` supports the same deployment-level `include_domains` and
+`exclude_domains` post-filtering rules without rewriting the Brave query or
+issuing refill requests. Exclusion wins over inclusion, `max_results` stays the
+upstream request `count`, and with filtering enabled empty or fully filtered
+results return a successful empty envelope while HTTP errors and malformed
+payloads remain errors. Omitted or empty lists preserve existing behavior, and
+model arguments and Brave `image_search` are unchanged. See
+[Brave Search source filters](../../backend/docs/CONFIGURATION.md#brave-search-source-filters)
+for validation and the source-selection security boundary.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
