@@ -11,14 +11,16 @@ days without an update, it adds `stale` and posts a reminder. After another 60
 days without activity, it closes the issue or pull request with a comment. The
 daily schedule means either step can occur a little after the threshold.
 
-Comments and other updates reset the inactivity clock. The workflow removes
-`stale` when an item receives new activity. Maintainers can add `keep-open` to
-exclude an issue or PR from this policy; `P0` and `P1` are also excluded.
-PRs labeled `reviewing` and draft PRs are excluded while they remain in those
-states. The older `priority-close` label is separate from this policy.
+Comments reset the inactivity clock. For pull requests, the
+[triage workflow](../../.github/workflows/triage.yml) removes `stale` when
+contributors push new commits, including on fork PRs. Maintainers can add
+`keep-open` to exclude an issue or PR from this policy. Items labeled `P0` or
+`P1` are also excluded. PRs labeled `reviewing` and draft PRs are excluded
+while they remain in those states. The older `priority-close` label is separate
+from this policy.
 
 To preview the action, run the workflow manually with `dry_run` enabled (the
 default for manual runs). To apply it manually, disable `dry_run`. Scheduled
-runs apply the policy automatically. The workflow uses the repository's
-`GITHUB_TOKEN` with issue and PR write permissions; it does not check out or
-execute contributor code.
+runs apply the policy automatically. The stale job uses the repository's
+`GITHUB_TOKEN` to label and close items and uses Actions write permission to
+save scan progress between runs. Both workflows operate on GitHub metadata.
