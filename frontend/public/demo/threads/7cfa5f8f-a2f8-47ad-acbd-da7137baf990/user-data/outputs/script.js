@@ -5,8 +5,12 @@ document.addEventListener("DOMContentLoaded", function () {
   const themeToggle = document.getElementById("themeToggle");
   const themeIcon = themeToggle.querySelector("i");
 
-  // Check for saved theme or prefer-color-scheme
-  const savedTheme = localStorage.getItem("theme");
+  let savedTheme;
+  try {
+    savedTheme = localStorage.getItem("theme");
+  } catch {
+    // The sandboxed preview uses the system theme when storage is unavailable.
+  }
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
 
   if (savedTheme === "dark" || (!savedTheme && prefersDark)) {
@@ -20,11 +24,15 @@ document.addEventListener("DOMContentLoaded", function () {
     if (currentTheme === "dark") {
       document.documentElement.removeAttribute("data-theme");
       themeIcon.className = "fas fa-moon";
-      localStorage.setItem("theme", "light");
     } else {
       document.documentElement.setAttribute("data-theme", "dark");
       themeIcon.className = "fas fa-sun";
-      localStorage.setItem("theme", "dark");
+    }
+
+    try {
+      localStorage.setItem("theme", currentTheme === "dark" ? "light" : "dark");
+    } catch {
+      // The selected theme still applies for this visit.
     }
   });
 

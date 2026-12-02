@@ -120,9 +120,14 @@ async def prepare_published_uploads(paths: list[Path], *, sandbox: object | None
     uploads = _uploads()
     # The Gateway and the sandbox can run under different UIDs.
     await run_file_io(uploads._make_uploaded_paths_sandbox_readable, paths)
-    if sandbox is not None:
-        for path in paths:
-            await run_file_io(uploads._sync_upload_to_sandbox, sandbox, path, uploads.upload_virtual_path(path.name))
+    if sandbox is not None and paths:
+
+        def sync() -> None:
+            with uploads._upload_copy_lock(paths[0].parent):
+                for path in paths:
+                    uploads._sync_upload_to_sandbox(sandbox, path, uploads.upload_virtual_path(path.name))
+
+        await run_file_io(sync)
 
 
 class UnsafeFilenameError(ValueError):

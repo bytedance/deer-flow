@@ -3334,7 +3334,7 @@ def test_inject_authenticated_user_context_strips_internal_spoofed_attribution()
     assert "oauth_id" not in config["context"]
 
 
-async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
+async def _seed_generic_resume_checkpoint(checkpointer, thread_id, *, prompt="start"):
     from langchain_core.messages import HumanMessage
     from langgraph.graph import MessagesState, StateGraph
     from langgraph.types import interrupt
@@ -3349,7 +3349,7 @@ async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
     builder.set_finish_point("answer")
     graph = builder.compile(checkpointer=checkpointer)
     await graph.ainvoke(
-        {"messages": [HumanMessage(content="start")]},
+        {"messages": [HumanMessage(content=prompt)]},
         {"configurable": {"thread_id": thread_id}},
     )
 
@@ -4411,6 +4411,126 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
         "instructions": "Prefer boring solutions.",
         "memory": {"enabled": True, "revision": 0, "facts": []},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_point", "expect_rules"),
+    [
+        pytest.param("resume", True, id="approval-resume"),
+        pytest.param("selected-checkpoint", True, id="null-input-history"),
+        pytest.param("clarification", True, id="clarification-chain"),
+        pytest.param("compacted", True, id="compacted-clarification"),
+        pytest.param("compacted-hidden-source", False, id="compacted-hidden-source"),
+        pytest.param("compacted-hidden-answer", False, id="compacted-hidden-answer"),
+        pytest.param("compacted-stale", False, id="compacted-stale-card"),
+        pytest.param("stale-card", False, id="unknown-clarification"),
+        pytest.param("scheduled", True, id="scheduled-owner-allowed"),
+        pytest.param("scheduled", False, id="scheduled-owner-denied"),
+    ],
+)
+async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, expect_rules, monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from app.gateway.authz import AuthContext
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import launch_scheduled_thread_run, start_run
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    request, _, _ = _make_start_run_persistence_context()
+    owner = SimpleNamespace(id="u1", system_role="user")
+    request.state = SimpleNamespace(auth_source="session", user=owner, auth=AuthContext(owner, ["runs:read"]))
+    thread_id = "project-rule-admission"
+    prompt = "Apply the BadgeDesk rule as of 2024-01-15"
+    checkpoint = request.app.state.checkpointer
+    body = None
+    if entry_point == "resume":
+        await _seed_generic_resume_checkpoint(checkpoint, thread_id, prompt=prompt)
+        body = RunCreateRequest(command={"resume": "continue"})
+    elif entry_point != "scheduled":
+        accessor = CheckpointStateAccessor.bind(build_state_mutation_graph("seed", "full"), checkpoint, mode="full")
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        if entry_point == "selected-checkpoint":
+            selected = await accessor.aupdate(config, {"messages": [HumanMessage(content=prompt)]}, as_node="seed")
+            await accessor.aupdate(config, {"messages": [HumanMessage(content="Check unrelated material today")]}, as_node="seed")
+            body = RunCreateRequest(input=None, checkpoint_id=selected["configurable"]["checkpoint_id"])
+        else:
+
+            def card(key):
+                return ToolMessage(content=key, tool_call_id=key, artifact={"human_input": {"kind": "human_input_request", "request_id": key, "source": "ask_clarification"}})
+
+            def answer(key, value):
+                response = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": key, "response_kind": "text", "value": value}
+                return HumanMessage(content=f'For your clarification "BadgeDesk?", my answer is: {value}', additional_kwargs={"hide_from_ui": True, "human_input_response": response})
+
+            history = [HumanMessage(content="Apply BadgeDesk as of 2023-01-15", id="task"), card("date"), answer("date", "as of 2024-01-15")]
+            await accessor.aupdate(config, {"messages": history}, as_node="seed")
+            if entry_point.startswith("compacted"):
+                from langchain_core.language_models.fake_chat_models import FakeListChatModel
+                from langchain_core.messages import AIMessage
+
+                from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+                from deerflow.runtime.journal import build_checkpoint_history_seed_events
+
+                saved = (await accessor.aget(config)).values["messages"]
+                # The task is on an older transcript page, and a newer turn must not supply its date.
+                intervening = [AIMessage(content="working") for _ in range(40)]
+                events = build_checkpoint_history_seed_events([saved[0], *intervening, *saved[1:], HumanMessage(content="BadgeDesk as of 2025-01-15", id="later")], thread_id=thread_id, run_id_prefix="source")
+                if entry_point.startswith("compacted-hidden"):
+                    hidden_run = events[0 if entry_point.endswith("source") else -2]["run_id"]
+                    monkeypatch.setattr(request.app.state.run_manager, "list_successful_regenerate_sources", AsyncMock(return_value=[hidden_run]))
+                if entry_point == "compacted-hidden-source":
+                    # A card emitted by a resume has no fresh input. A different visible run cannot stand in for its hidden task.
+                    next(event for event in events if event["event_type"] == "llm.tool.result")["run_id"] = "resume"
+                    events.insert(0, {**events[0], "run_id": "sibling", "content": HumanMessage(content="Another BadgeDesk task", id="sibling").model_dump()})
+                await request.app.state.run_event_store.put_batch(events)
+                middleware = DeerFlowSummarizationMiddleware(model=FakeListChatModel(responses=["The user is preparing a report."]), trigger=("messages", 4), keep=("messages", 1), token_counter=len)
+                compacted = await middleware.abefore_model({"messages": [*saved, AIMessage(content="working"), AIMessage(content="done")]}, SimpleNamespace(context={}))
+                await accessor.aupdate(config, compacted, as_node="seed")
+                remaining = (await accessor.aget(config)).values["messages"]
+                assert [message.id for message in remaining if isinstance(message, HumanMessage)] == [saved[-1].id]
+                assert not any(isinstance(message, ToolMessage) for message in remaining)
+            await accessor.aupdate(config, {"messages": [card("format")]}, as_node="seed")
+            reply = answer({"stale-card": "unknown", "compacted-stale": "date"}.get(entry_point, "format"), "CSV")
+            body = RunCreateRequest(input={"messages": [reply.model_dump(exclude_none=True)]})
+
+    rule = {"id": "badge", "content": "BadgeDesk renewal is at the east desk.", "source_thread_id": thread_id, "source_version": "visible", "starts_on": None}
+    project = {"project_id": "p1", "memory": {"enabled": True, "facts": [rule], "rule_versions": {rule["id"]: rule}}}
+    permissions = AsyncMock(return_value=["runs:read"] if expect_rules else [])
+    captured = {}
+
+    async def fake_run_agent(*_args, **kwargs):
+        captured.update(kwargs["config"]["context"][PROJECT_CONTEXT_KEY])
+
+    with (
+        patch("app.gateway.services.resolve_project_context", new=AsyncMock(return_value=project)),
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+        patch("app.gateway.services.resolve_trusted_internal_owner_for_attribution", new=AsyncMock(return_value=owner)),
+        patch("app.gateway.authz.resolve_route_permissions", new=permissions),
+        patch("app.gateway.project_rules.ProjectRuleSources.version", new=AsyncMock(return_value="visible")),
+    ):
+        if entry_point == "scheduled":
+            run = await launch_scheduled_thread_run(thread_id=thread_id, assistant_id="lead_agent", prompt=prompt, app=request.app, owner_user_id=owner.id)
+            record = await request.app.state.run_manager.get(run["run_id"], user_id=owner.id)
+            assert record is not None and record.task is not None
+            await record.task
+            permissions.assert_awaited_once_with(owner, is_internal=False)
+        else:
+            record = await start_run(body, thread_id, request)
+            await record.task
+            permissions.assert_not_awaited()
+
+    assert "rule_versions" not in captured["memory"]
+    if expect_rules:
+        assert "Project rule lookup for 2024-01-15." in captured["rules"]
+        assert f"Effective rule badge: {rule['content']}" in captured["rules"]
+    else:
+        assert "rules" not in captured
+        assert captured["memory"]["facts"] == []
 
 
 def test_start_run_project_resolution_failure_degrades_to_unassigned(_stub_app_config, caplog):

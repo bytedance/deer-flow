@@ -112,6 +112,12 @@ labels:
   - name: reviewing
     color: 5319e7
     description: A maintainer is reviewing this PR
+  - name: stale
+    color: cccccc
+    description: No activity for 30 days; closes after 60 more inactive days
+  - name: keep-open
+    color: 0e8a16
+    description: Exempt from automatic inactivity closure
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor
