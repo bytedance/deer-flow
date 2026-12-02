@@ -82,9 +82,12 @@ def test_parse_json_string_list_ignores_trailing_prose_with_brackets():
     assert suggestions._parse_json_string_list('["Q1", "Q2"]\nSources [1].') == ["Q1", "Q2"]
 
 
-def test_parse_json_string_list_uses_fenced_answer_after_citation():
-    text = 'Source [1].\n```json\n["Q1", "Q2"]\n```\nSee [2, 3].'
-    assert suggestions._parse_json_string_list(text) == ["Q1", "Q2"]
+@pytest.mark.parametrize("fenced", [False, True], ids=["unfenced", "fenced"])
+def test_parse_json_string_list_uses_answer_after_citation(fenced):
+    payload = '["Q1", "Q2"]'
+    if fenced:
+        payload = f"```json\n{payload}\n```"
+    assert suggestions._parse_json_string_list(f"Source [1].\n{payload}\nSee [2, 3].") == ["Q1", "Q2"]
 
 
 def test_parse_json_string_list_rejects_array_nested_in_object():

@@ -28,10 +28,16 @@ def decode_json_payload(text: str) -> object:
         candidate = fence["body"]
         surrounding = (text[: fence.start()], text[fence.end() :])
     else:
-        container = _JSON_CONTAINER_RE.search(text)
-        if container is None:
+        for container in _JSON_CONTAINER_RE.finditer(text):
+            start = container.start()
+            # A numeric bracket after prose can be a citation. A container
+            # at the start of the reply still goes through caller validation.
+            if start > 0 and _NUMERIC_CITATION_RE.match(text, start):
+                continue
+            candidate = text[start:]
+            break
+        else:
             raise ValueError("JSON payload was not found.")
-        candidate = text[container.start() :]
         surrounding = ()
 
     decoder = json.JSONDecoder()

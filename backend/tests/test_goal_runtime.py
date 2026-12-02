@@ -38,10 +38,13 @@ def test_parse_goal_evaluation_ignores_trailing_prose_with_braces():
     assert parsed["reason"] == "Done."
 
 
-def test_parse_goal_evaluation_accepts_fenced_answer_after_citation():
-    text = 'Source [1] confirms the result.\n```json\n{"satisfied": true, "reason": "Documented <think> literally."}\n```\nSee [2].'
+@pytest.mark.parametrize("fenced", [False, True], ids=["unfenced", "fenced"])
+def test_parse_goal_evaluation_accepts_answer_after_citation(fenced):
+    payload = '{"satisfied": true, "reason": "Documented <think> literally."}'
+    if fenced:
+        payload = f"```json\n{payload}\n```"
 
-    parsed = goal.parse_goal_evaluation_response(text)
+    parsed = goal.parse_goal_evaluation_response(f"Source [1] confirms the result.\n{payload}\nSee [2].")
 
     assert parsed["satisfied"] is True
     assert parsed["reason"] == "Documented <think> literally."
