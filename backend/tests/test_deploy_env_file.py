@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import test_deploy_dotenv_secrets as deploy_secret_tests
@@ -276,7 +277,7 @@ def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", sh
     calls = tmp_path / "docker-calls.txt"
 
     env = os.environ.copy()
-    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "DEER_FLOW_COMPOSE_POSTGRES", "DEER_FLOW_POSTGRES_PASSWORD", "UV_EXTRAS"):
+    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "DEER_FLOW_COMPOSE_POSTGRES", "DEER_FLOW_POSTGRES_PASSWORD", "DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE", "UV_EXTRAS"):
         env.pop(key, None)
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
@@ -457,9 +458,11 @@ def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_
     worktree = _worktree(tmp_path)
     (worktree / ".env").write_text("DEER_FLOW_COMPOSE_POSTGRES=0\n", encoding="utf-8")
     password = "local-test-password"
+    bootstrap = tmp_path / "postgres bootstrap.local"
+    bootstrap.write_text("db-only-test-secret\n", encoding="utf-8")
     dsn = f"postgresql://deerflow:{password}@postgres:5432/deerflow"
     (worktree / "pg.env").write_text(
-        f"DEER_FLOW_COMPOSE_POSTGRES: '1'\nDEER_FLOW_POSTGRES_PASSWORD={password}\nDATABASE_URL={dsn}\nUV_EXTRAS=discord\n",
+        f"DEER_FLOW_COMPOSE_POSTGRES: '1'\nDEER_FLOW_POSTGRES_PASSWORD={password}\nDEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE={bootstrap.as_posix()}\nDATABASE_URL={dsn}\nUV_EXTRAS=discord\n",
         encoding="utf-8",
     )
     shell = {"DEER_FLOW_COMPOSE_ENV_FILE": "pg.env"}
@@ -475,7 +478,13 @@ def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_
         postgres = services["postgres"]
         assert gateway["depends_on"]["postgres"]["condition"] == "service_healthy"
         assert set(gateway["build"]["args"]["UV_EXTRAS"].split()) == {"discord", "postgres"}
-        assert postgres["environment"]["POSTGRES_PASSWORD"] == password
+        assert postgres["environment"]["POSTGRES_USER"] == "postgres"
+        assert postgres["environment"]["DEER_FLOW_POSTGRES_PASSWORD"] == password
+        assert postgres["environment"]["POSTGRES_PASSWORD_FILE"] == "/run/secrets/postgres_bootstrap_password"
+        assert _same_path(project["secrets"]["postgres_bootstrap_password"]["file"], bootstrap)
+        granted = {name for name, service in services.items() if any(s["source"] == "postgres_bootstrap_password" for s in service.get("secrets", []))}
+        assert granted == {"postgres"}
+        assert "db-only-test-secret" not in json.dumps(services)
         assert not postgres.get("ports")
         assert "deer-flow" in postgres["networks"]
         assert any(mount["source"] == "postgres-data" and mount["target"] == "/var/lib/postgresql/data" for mount in postgres["volumes"])
@@ -498,3 +507,30 @@ def test_deploy_can_stop_postgres_after_env_file_is_removed(tmp_path):
 
     assert "postgres" in project["services"]
     assert args[-1] == "down"  # A normal stop preserves the named database volume.
+
+
+def test_bundled_postgres_initializes_a_database_scoped_login(tmp_path):
+    docker = _real_docker()
+    worktree = _worktree(tmp_path)
+    directory = worktree / "docker"
+    bootstrap = tmp_path / "postgres-bootstrap-password"
+    bootstrap.write_text("separate-bootstrap-secret\n", encoding="utf-8")
+    # Only the database is started. A unique project owns its network and volume.
+    base = directory / "test-base.yaml"
+    base.write_text("services:\n  gateway:\n    image: scratch\nnetworks:\n  deer-flow: {}\n", encoding="utf-8")
+    password = "app's $pecial password"
+    env = {**os.environ, "DEER_FLOW_POSTGRES_PASSWORD": password, "DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE": bootstrap.as_posix(), "PGPASSWORD": password}
+    command = [docker, "compose", "-p", f"deerflow-test-{uuid4().hex}", "-f", str(base), "-f", str(directory / "docker-compose.postgres.yaml")]
+
+    def compose(*args):
+        return subprocess.run([*command, *args], env=env, cwd=directory, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
+
+    image = compose("config", "--images", "postgres")
+    if subprocess.run([docker, "image", "inspect", image], capture_output=True, timeout=15).returncode:
+        pytest.skip(f"offline Docker test requires a running daemon with {image} already available")
+    try:
+        compose("up", "--pull", "never", "--no-build", "-d", "--wait", "--wait-timeout", "60", "postgres")
+        query = "SELECT current_user = pg_get_userbyid(datdba), rolsuper, rolcreatedb, rolcreaterole FROM pg_database, pg_roles WHERE datname = current_database() AND rolname = current_user"
+        assert compose("exec", "-T", "-e", "PGPASSWORD", "postgres", "psql", "-XAt", "-h", "127.0.0.1", "-U", "deerflow", "-d", "deerflow", "-c", query) == "t|f|f|f"
+    finally:
+        compose("down", "--volumes")
