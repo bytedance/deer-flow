@@ -213,7 +213,8 @@ def test_first_search_and_per_backstory_report(tmp_path):
     assert summary["scored_means"] == {"semantic_mean": 0.5, "lexical_jaccard_mean": 0.5}
     assert summary["coverage"] == 2 / 7
     assert summary["outcomes"] == {"scored": 2, "direct_answer": 2, "decision_limit": 1, "error": 2}
-    assert json.loads((output / "summary.json").read_text()) == summary
+    # main() writes the summary only after its drift checks accept the run.
+    assert not (output / "summary.json").exists()
     configuration = json.loads((output / "configuration.json").read_text())
     assert configuration["max_decisions"] == 3
     assert configuration["model_selection"] == "fixture-model"
@@ -327,8 +328,8 @@ def test_uncommitted_hash_records_nested_repositories_and_pipes_without_reading_
         assert run.uncommitted_sha256(tmp_path) is not None
 
 
-@pytest.mark.parametrize("change_snapshot", [False, True])
-def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_path, monkeypatch, change_snapshot):
+@pytest.mark.parametrize("change", [None, "snapshot", "worktree"])
+def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_path, monkeypatch, change):
     dataset = tmp_path / "synthetic.csv"
     dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
     artifact = tmp_path / "deployment.yaml"
@@ -359,7 +360,14 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
     monkeypatch.setenv("DEERFLOW_BENCHMARK_TOKEN", "private-token")
     monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
     monkeypatch.setattr(run, "version", lambda package: "synthetic-version")
-    monkeypatch.setattr(run.subprocess, "run", lambda command, **kwargs: SimpleNamespace(stdout="" if "ls-files" in command else "runner-revision\n"))
+    worktree = {"diff": ""}
+
+    def fake_git(command, **kwargs):
+        if "ls-files" in command:
+            return SimpleNamespace(stdout="")
+        return SimpleNamespace(stdout=worktree["diff"] if "diff" in command else "runner-revision\n")
+
+    monkeypatch.setattr(run.subprocess, "run", fake_git)
 
     def transport(request):
         assert request.headers["Authorization"] == "Bearer private-token"
@@ -367,17 +375,22 @@ def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_pat
             return httpx.Response(200, json=[{"run_id": "run", "metadata": {"deerflow_assembly_evidence": assembly("thread", "run")}}])
         if request.url.path.endswith("/threads"):
             return httpx.Response(200, json={"thread_id": "thread"})
-        if change_snapshot:
+        if change == "snapshot":
             artifact.write_bytes(b"changed snapshot\n")
+        elif change == "worktree":
+            # A local edit mid-run does not change the code a remote Gateway already runs.
+            worktree["diff"] = "edited prompt\n"
         return httpx.Response(200, json={"messages": [{"type": "human", "content": "Synthetic need"}, {"type": "ai", "content": "An answer"}]})
 
     client_type = httpx.Client
     monkeypatch.setattr(run.httpx, "Client", lambda **kwargs: client_type(**kwargs, transport=httpx.MockTransport(transport)))
-    if change_snapshot:
+    if change == "snapshot":
         with pytest.raises(ValueError, match="snapshots changed"):
             run.main()
     else:
         assert run.main() == 0
+    # A rejected run leaves no summary for a later comparison to pick up.
+    assert (output / "summary.json").exists() == (change != "snapshot")
     config = json.loads((output / "configuration.json").read_text())
     assert config["case_ids"] == ["s1"]
     assert config["max_decisions"] == 2
@@ -441,6 +454,57 @@ def test_cli_hosts_gateway_in_process_by_default(tmp_path, monkeypatch):
         assert [row["reference_count"] for row in csv.DictReader(file)] == ["1"]
 
 
+@pytest.mark.parametrize("edit_during_startup", [False, True])
+def test_cli_worktree_fingerprint_excludes_the_run_and_covers_gateway_startup(tmp_path, monkeypatch, edit_during_startup):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run.subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    prompt = repo / "prompt.md"
+    prompt.write_text("v1\n", encoding="utf-8")
+    original = run.uncommitted_sha256
+    monkeypatch.setattr(run, "uncommitted_sha256", lambda: original(repo))
+    dataset = tmp_path / "synthetic.csv"
+    dataset.write_bytes(b"UQV100Id,Backstory,Top 5 SpelledNormQueries\ns1,Synthetic need,query\n")
+    config = tmp_path / "config.yaml"
+    config.write_bytes(b"models: []\n")
+    # An output folder inside the checkout but outside the ignored runs/ folder.
+    output = repo / "bench-out"
+    monkeypatch.delenv("DEERFLOW_BENCHMARK_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--dataset", str(dataset), "--config", str(config), "--output-dir", str(output)])
+    monkeypatch.setattr(run.semantic, "load_encoder", lambda: None)
+    monkeypatch.setattr(run, "version", lambda package: "synthetic-version")
+    database = output / "home" / "data" / "deerflow.db"
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"run_id": "run", "metadata": {"deerflow_assembly_evidence": assembly("thread", "run")}}])
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"thread_id": "thread"})
+        database.write_bytes(b"checkpoint written during the run")
+        return httpx.Response(200, json={"messages": [{"type": "ai", "content": "An answer"}]})
+
+    @contextmanager
+    def fake_local_gateway(config_path, home):
+        # The real Gateway creates its database under the run's home before the first case.
+        database.parent.mkdir(parents=True)
+        database.write_bytes(b"empty database")
+        if edit_during_startup:
+            # Saved after the Gateway imported the old code, so the run used neither version consistently.
+            prompt.write_text("v2\n", encoding="utf-8")
+        with httpx.Client(base_url="http://gateway.local/api/", transport=httpx.MockTransport(transport)) as client:
+            yield client
+
+    monkeypatch.setattr(run, "local_gateway", fake_local_gateway)
+    if edit_during_startup:
+        with pytest.raises(ValueError, match="Working tree changed"):
+            run.main()
+    else:
+        assert run.main() == 0
+        provenance = json.loads((output / "summary.json").read_text())["provenance"]
+        prompt.write_text("v1\n", encoding="utf-8")
+        assert provenance["uncommitted_diff_sha256"] == original(repo)
+
+
 def test_runs_are_grouped_by_day_beside_the_dataset(tmp_path):
     now = run.datetime(2026, 11, 29, 9, 5, 7)
     assert run.run_directory(now, runs_dir=tmp_path) == tmp_path / "29-11-26" / "run-09-05-07"
@@ -465,6 +529,7 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
         def __init__(self, app, base_url):
             assert app is gateway_app.app
             seen.update(base_url=base_url, env={key: gateway.os.environ.get(key) for key in ("DEER_FLOW_AUTH_DISABLED", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_HOME")})
+            seen.update(topology={key: gateway.os.environ.get(key) for key in ("DEER_FLOW_MULTI_INSTANCE", "GATEWAY_WORKERS", "WEB_CONCURRENCY")})
             path = Path(seen["env"]["DEER_FLOW_CONFIG_PATH"])
             seen.update(config_text=path.read_text(encoding="utf-8"), mode=path.stat().st_mode & 0o777, dir_mode=path.parent.stat().st_mode & 0o777)
 
@@ -476,6 +541,8 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
 
     monkeypatch.setattr("fastapi.testclient.TestClient", FakeTestClient)
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    monkeypatch.setenv("DEER_FLOW_MULTI_INSTANCE", "1")
+    monkeypatch.setenv("GATEWAY_WORKERS", "4")
     config = tmp_path / "config.yaml"
     config.write_text("models: []\napi_key: literal-secret\n")
     home = tmp_path / "home"
@@ -484,6 +551,9 @@ def test_local_gateway_disables_auth_and_isolates_home_only_while_open(tmp_path,
     assert seen["base_url"] == "http://gateway.local/api/"
     run_config = Path(seen["env"]["DEER_FLOW_CONFIG_PATH"])
     assert seen["env"] == {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(run_config), "DEER_FLOW_HOME": str(home.resolve())}
+    # The shell's multi-instance declaration does not apply to the in-process Gateway, and is restored afterwards.
+    assert seen["topology"] == {"DEER_FLOW_MULTI_INSTANCE": "", "GATEWAY_WORKERS": "", "WEB_CONCURRENCY": ""}
+    assert (gateway.os.environ["DEER_FLOW_MULTI_INSTANCE"], gateway.os.environ["GATEWAY_WORKERS"]) == ("1", "4")
     assert "literal-secret" in seen["config_text"]
     # The credential-bearing copy stays out of the results directory and is gone after shutdown.
     assert home.resolve() not in run_config.resolve().parents
@@ -517,6 +587,7 @@ def test_local_gateway_removes_the_runtime_config_when_the_run_fails(tmp_path, m
 
 
 def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(tmp_path, monkeypatch):
+    from app.channels.service import enabled_transport_providers
     from deerflow.config.app_config import AppConfig
 
     monkeypatch.chdir(tmp_path)
@@ -525,8 +596,15 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
         "models: []\n"
         "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
         "database:\n  backend: postgres\n  postgres_url: postgresql://u:p@db/deerflow\n  sqlite_dir: .deer-flow/data\n  echo_sql: true\n"
+        "  checkpoint_cache:\n    type: redis\n    redis_url: redis://shared:6379/0\n    max_entries: 7\n"
+        "stream_bridge:\n  type: redis\n  redis_url: redis://shared:6379/0\n  queue_maxsize: 9\n"
+        "deployment:\n  multi_instance: true\n"
+        "scheduler:\n  enabled: true\n  tool_enabled: true\n  multi_instance: true\n"
+        "skill_evolution:\n  enabled: true\n"
         "checkpointer:\n  type: sqlite\n  connection_string: .deer-flow/checkpoints.db\n"
-        "memory:\n  enabled: true\n  injection_enabled: true\n",
+        "memory:\n  enabled: true\n  injection_enabled: true\n"
+        "channels:\n  telegram:\n    enabled: true\n    bot_token: synthetic-token\n"
+        "channel_connections:\n  enabled: true\n  telegram:\n    enabled: true\n",
         encoding="utf-8",
     )
     paths = []
@@ -543,6 +621,17 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
         # Cases must not recall earlier backstories through memory.
         assert loaded.memory.enabled is False
         assert loaded.memory.injection_enabled is True
+        # The lifespan would otherwise start a second poller for a configured bot.
+        assert enabled_transport_providers(loaded) == []
+        # Agent-written skills would otherwise carry into later cases through the ignored skills folder.
+        assert loaded.skill_evolution.enabled is False
+        assert (loaded.scheduler.enabled, loaded.scheduler.tool_enabled) == (False, False)
+        # One in-process instance: no shared Redis state, no multi-instance startup gate.
+        assert loaded.deployment.multi_instance is False
+        assert (loaded.stream_bridge.type, loaded.stream_bridge.redis_url, loaded.stream_bridge.queue_maxsize) == ("memory", None, 9)
+        assert (loaded.database.checkpoint_cache.type, loaded.database.checkpoint_cache.redis_url, loaded.database.checkpoint_cache.max_entries) == ("memory", None, 7)
+        # Ownership the Redis bridge implied stays Redis, so the live Gateway's sandboxes stay protected.
+        assert (loaded.sandbox.ownership.type, loaded.sandbox.ownership.redis_url) == ("redis", "redis://shared:6379/0")
         paths.append(loaded.database.sqlite_path)
     assert paths == [str((tmp_path / name / "home" / "data" / "deerflow.db").resolve()) for name in ("baseline", "candidate")]
     assert str(tmp_path / ".deer-flow") not in " ".join(paths)

@@ -30,16 +30,32 @@ remote Gateway does not load them. The local Git revision identifies the runner
 only. The in-process Gateway hashes `config.yaml` and the extensions config it
 resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. The
 uncommitted-changes hash covers tracked edits and untracked, non-ignored files.
+It is taken before the in-process Gateway starts and excludes the run's own
+output folder, so the Gateway's database never enters it. Only an in-process
+run is rejected when it changes, because a remote Gateway does not load this
+checkout.
 It hashes a symlink by its target path without following it, and records a
 nested repository, pipe or socket by name only, so none of them aborts the run.
-A run aborts if a hashed file changes. Host evidence supplies effective
+A run aborts if a hashed file or the uncommitted changes differ at the end of
+the evaluation, and an aborted run writes no `summary.json`, so a comparison
+cannot pick it up. Host evidence supplies effective
 sampling parameters and fingerprints; its keyed fingerprints are comparable within a worker
 lifetime. Retained artifact hashes identify deployments across restarts.
 The in-process Gateway stores its database and checkpoints under the run's
 `home/`, so runs never share the normal Gateway database or each other's state.
 It reads its config from an owner-only temporary copy that is deleted when the
-run ends; only the source config's hash is kept. That copy disables memory, so
-no case recalls an earlier backstory and scores do not depend on case order. A
+run ends; only the source config's hash is kept. That copy disables memory and
+skill evolution, so no case recalls an earlier backstory or a skill an earlier
+case wrote, and scores do not depend on case order. It
+also disables IM channels, channel connections and the scheduler, so a
+configured bot never runs a second poller beside the normal Gateway. The copy
+runs as one instance: it drops the multi-instance declaration and keeps the
+stream bridge and checkpoint cache in memory instead of shared Redis. Sandbox
+ownership keeps the store the original config resolves to, because a Redis
+store is what stops the benchmark from reclaiming the normal Gateway's
+sandboxes. Configured MCP servers and plugins load as usual, because they
+decide which tools the agent sees before its first search; a stdio MCP server
+therefore runs a second copy for the benchmark's lifetime. A
 remote Gateway keeps its own memory settings; with memory enabled there, the
 benchmark writes backstories into its memory, so use one with memory disabled.
 Runtime files contain human/system context, including dates and any memory a

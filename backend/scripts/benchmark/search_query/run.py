@@ -249,7 +249,7 @@ def run(cases, client, model, encoder, output: Path, provenance: dict, *, max_de
         "scored_means": {metric: fmean(getattr(row, metric) for row in scored) if scored else None for metric in ("semantic_mean", "lexical_jaccard_mean")},
         "provenance": provenance,
     }
-    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    # The caller writes summary.json only after its drift checks accept the run.
     return summary
 
 
@@ -350,6 +350,10 @@ def main() -> int:
     output = args.output_dir or run_directory(datetime.now(), args.name)
     if output.exists():
         parser.error(f"Output directory already exists: {output}. Wait a second or pass another --name")
+    # Fingerprint before the Gateway imports app code, so an edit during startup or the
+    # encoder load counts as drift. The output folder does not exist yet; run() ignores it
+    # with its own .gitignore, so the Gateway's database there never enters either hash.
+    worktree_sha256 = uncommitted_sha256()
 
     gateway = remote_gateway(args.url) if args.url else local_gateway(config, output / "home")
     with gateway as client:
@@ -357,7 +361,7 @@ def main() -> int:
         provenance = {
             "git_revision": git_revision,
             # Uncommitted changes affect the result; hash them so runs from different working trees are distinguishable.
-            "uncommitted_diff_sha256": uncommitted_sha256(),
+            "uncommitted_diff_sha256": worktree_sha256,
             "gateway": "remote" if args.url else "in_process",
             "dataset_path": str(dataset),
             "dataset_sha256": dataset_sha256,
@@ -376,6 +380,11 @@ def main() -> int:
         summary = run(cases, client, args.model, encoder, output, provenance, max_decisions=args.max_decisions)
         if default_artifacts(config, args.runtime_artifact) != artifacts:
             raise ValueError("Deployment snapshots changed during evaluation; discard this run")
+        # Only the in-process Gateway runs this checkout; a remote one loads its own code.
+        if config is not None and uncommitted_sha256() != worktree_sha256:
+            raise ValueError("Working tree changed during evaluation; discard this run")
+    # Written last, so a rejected run leaves no summary that a comparison could pick up.
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     means = summary["scored_means"]
 
     def show(value):

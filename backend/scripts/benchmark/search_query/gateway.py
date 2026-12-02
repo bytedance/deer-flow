@@ -33,14 +33,43 @@ def isolated_config(config: Path, home: Path, directory: Path) -> Path:
     memory extraction and later cases recall it, so scores would depend on case
     order and ``--limit``.
 
+    IM transports are disabled as well. The Gateway lifespan starts every
+    enabled channel, so a configured bot would otherwise run a second poller
+    beside the real Gateway; the benchmark only needs the run API. The
+    scheduler is off for the same reason, and its tools are not offered.
+
+    Skill evolution is disabled for the same reason as memory: skills an agent
+    writes land in the shared, gitignored skills folder, where later cases and
+    runs load them and the uncommitted-changes hash cannot see them.
+
+    The run is a single in-process instance, so the copy drops the
+    multi-instance declaration and keeps the stream bridge and checkpoint cache
+    in memory instead of the deployment's Redis. Sandbox ownership is pinned to
+    what the original config resolves to: a Redis ownership store is what stops
+    this process from reclaiming the live Gateway's sandboxes.
+
     The copy can hold literal credentials, so it is created owner-only (mode
     0600 on POSIX) and must not be written into the results directory.
     """
     data = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
     database = {key: value for key, value in (data.get("database") or {}).items() if key not in _STORAGE_KEYS}
+    cache = database.get("checkpoint_cache") or {}
+    database["checkpoint_cache"] = {"type": "memory", **({"max_entries": cache["max_entries"]} if "max_entries" in cache else {})}
     data["database"] = {**database, "backend": "sqlite", "sqlite_dir": str((home / "data").resolve())}
     data.pop("checkpointer", None)
     data["memory"] = {**(data.get("memory") or {}), "enabled": False}
+    data["skill_evolution"] = {**(data.get("skill_evolution") or {}), "enabled": False}
+    data.pop("channels", None)
+    data["channel_connections"] = {**(data.get("channel_connections") or {}), "enabled": False}
+    data["scheduler"] = {**(data.get("scheduler") or {}), "enabled": False, "tool_enabled": False}
+    data["deployment"] = {**(data.get("deployment") or {}), "multi_instance": False}
+    bridge = data.get("stream_bridge") or {}
+    sandbox = data.get("sandbox")
+    # An omitted ownership section is inferred as Redis from a Redis stream bridge in
+    # config.yaml; keep that inference before the bridge below switches to memory.
+    if isinstance(sandbox, dict) and sandbox.get("ownership") is None and bridge.get("type") == "redis":
+        sandbox["ownership"] = {"type": "redis", **({"redis_url": bridge["redis_url"]} if bridge.get("redis_url") else {})}
+    data["stream_bridge"] = {"type": "memory", **{key: bridge[key] for key in ("queue_maxsize", "heartbeat_interval_seconds") if key in bridge}}
     target = directory / "config.yaml"
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -64,6 +93,8 @@ def local_gateway(config: Path, home: Path) -> Iterator[httpx.Client]:
     with tempfile.TemporaryDirectory(prefix="deerflow-search-query-") as private:
         run_config = isolated_config(config, home, Path(private))
         env = {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_CONFIG_PATH": str(run_config), "DEER_FLOW_HOME": str(home.resolve())}
+        # Blank means unset to the Gateway: one in-process instance, whatever the shell declares.
+        env.update(dict.fromkeys(("DEER_FLOW_MULTI_INSTANCE", "GATEWAY_WORKERS", "WEB_CONCURRENCY"), ""))
         with patch.dict(os.environ, env):
             # Import after the environment is set: the app reads it at import and startup.
             from fastapi.testclient import TestClient
