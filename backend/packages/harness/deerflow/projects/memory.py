@@ -523,7 +523,7 @@ def prepare_project_extraction(messages: list, thread_id: str | None, user_id: s
     # versions stay addressable after ordinary memory evicts their facts.
     matched, sources, all_sources = rule_proposals.queued_sources(messages, capture, bool(versions))
     verified = {key for key in matched if key in versions and not versions[key].get("retirement")}
-    references = [{"id": key, "matched_this_turn": True} for key in sorted(verified)]
+    references = [{"id": key, "content": versions[key]["content"], "matched_this_turn": True} for key in sorted(verified)]
 
     def apply(updates, min_confidence):
         version = capture.get("source_thread_version")

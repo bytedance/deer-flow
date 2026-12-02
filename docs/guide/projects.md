@@ -96,17 +96,16 @@ adjacent procedure or an exception with narrower conditions.
    project memory even between two copies of a decision in the same message.
    Repeating the proposed replacement in that message leaves it pending. A
    separate extraction can independently support the fact, including a spelling
-   that differs in case. A matched active rule stays eligible for review after
-   the ordinary memory list trims it.
+   that differs in case. The extractor receives the ID and text of each active
+   rule verified for the originating turn, even after the ordinary memory
+   list trims it.
 2. Use `operation: retire` with `effective_on`, `source_thread_id`,
    `source_message_seq` and an exact `source_quote` from that user message.
    The source must be visible inside the same project. For a full replacement,
    supply `successor_fact_id` for an accepted fact, or `successor_text` for an
    exact excerpt of the decision quote. The response returns the confirmed
    `successor_fact_id`. A new excerpt enters the same bounded working set as
-   other facts. While it occupies a slot, extraction can receive an ID-only
-   reference when the originating run verified the rule. Omit both successor
-   fields for a withdrawal.
+   other facts. Omit both successor fields for a withdrawal.
 
 After a reload, owners with `runs:read` can use
 `GET /api/projects/{project_id}/memory` to find a retained rule by its text

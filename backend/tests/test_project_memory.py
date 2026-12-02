@@ -987,6 +987,31 @@ def test_ordinary_fact_keeps_its_independently_supported_spelling(repo, ordering
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+def test_extraction_identifies_two_matched_rules_by_content(repo):
+    from deerflow.projects.memory import prepare_project_extraction, with_project_memory
+    from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_PROPOSALS, rule_candidates
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    badge, printer = "Return visitor badges at reception.", "Schedule printer maintenance on Fridays."
+    apply(repo, [fact(badge), fact(printer)])
+    badge_id, printer_id = (f["id"] for f in repo.get("p1", "u1")["facts"])
+    repo.track_rule("p1", "u1", badge_id)
+    state = repo.track_rule("p1", "u1", printer_id)
+    message = HumanMessage(id="decision", content="Withdraw the visitor badge rule. Keep the printer maintenance rule.")
+    matches, _ = rule_candidates(state, message.content)
+    assert set(matches) == {badge_id, printer_id}
+    snapshot = {"project_id": "p1", "source_thread_version": state["rule_versions"][badge_id]["source_version"], "source_message_ids": [message.id], "memory": {**state, MATCHED_RULE_IDS: matches}}
+    batch = prepare_project_extraction(with_project_memory([message], {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
+    references = json.loads(batch["context"].split("\n", 1)[1])
+    by_text = {ref["content"]: ref["id"] for ref in references if ref["matched_this_turn"]}
+    assert by_text == {badge: badge_id, printer: printer_id}
+    removal = {"id": by_text[badge], "scope": "project", "reason": "Owner withdrew the badge rule", "sourceQuote": "Withdraw the visitor badge rule."}
+    batch["apply"]({"factsToRemove": [removal]}, 0.7)
+    (proposal,) = repo.get("p1", "u1")[RULE_PROPOSALS].values()
+    assert proposal["fact_id"] == badge_id
+
+
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
 def test_rule_survives_working_set_eviction_and_later_extraction(repo):
     from datetime import date
 
@@ -1225,7 +1250,7 @@ async def test_confirmed_excerpt_uses_its_source_with_an_older_copy(repo, monkey
     available = {"project_id": "p1", "memory": repo.get("p1", "u1")}
     await project_rules.pin_project_rules(available, messages, request, "u1")
     assert f"Effective rule {successor_id}: {successor_text}" in available["rules"]
-    assert extraction_pool(available) == [ordinary, {"id": successor_id, "matched_this_turn": True}]
+    assert extraction_pool(available) == [ordinary, {"id": successor_id, "content": successor_text, "matched_this_turn": True}]
 
     sources.pop("t2")
     unavailable = {"project_id": "p1", "memory": repo.get("p1", "u1")}
