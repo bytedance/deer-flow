@@ -2227,6 +2227,7 @@ class TestEnsureAgent:
             10,
             get_effective_user_id(),
             None,
+            None,
         )
 
         client._agent_cache = _CachedAgent(key, mock_agent, None)
