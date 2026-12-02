@@ -2278,12 +2278,16 @@ def test_rejected_upload_file_cleanup_warning_escapes_client_filename(tmp_path, 
     assert service._written_paths == []
 
 
-def test_delete_failure_log_cannot_be_forged_by_client_filename(caplog):
+def test_delete_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
     forged = "notes\n2026-11-19 INFO forged delete.txt"
-    with patch.object(uploads, "run_file_io", new=AsyncMock(side_effect=RuntimeError("device busy"))):
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=tmp_path),
+        patch.object(uploads, "delete_file_safe", side_effect=OSError("device busy")) as delete_file,
+    ):
         with pytest.raises(HTTPException) as exc:
             asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-delete-forgery", filename=forged, request=MagicMock()))
 
+    delete_file.assert_called_once_with(tmp_path, forged)
     assert exc.value.status_code == 500
     assert any("forged delete.txt" in record.getMessage() for record in caplog.records), "the refused deletion must still name the file"
     assert all("\n" not in record.getMessage() for record in caplog.records)
