@@ -366,7 +366,7 @@ class ProjectMemoryRepository:
                 if key in dismissed:
                     entry = dismissed[key]
                     source = rule_proposals.ignored_disposition(entry)
-                    combined = [source[0], *rule_proposals.merge_span(source[1:], span)]
+                    combined = [source[0], *rule_proposals.merge_spans(source[1:], span)]
                     if combined != source or not isinstance(entry, dict):
                         dismissed[key] = {"fact_id": proposal["fact_id"], "disposition": combined}
                         changed_decisions = True
@@ -374,7 +374,7 @@ class ProjectMemoryRepository:
                     pending[key] = proposal
                     changed_decisions = True
                 else:
-                    combined = rule_proposals.merge_span(pending[key].get("source_span", [-1, -1]), span)
+                    combined = rule_proposals.merge_spans(pending[key].get("source_span", [-1, -1]), span)
                     if combined != pending[key].get("source_span"):
                         pending[key]["source_span"] = combined
                         changed_decisions = True
@@ -386,12 +386,10 @@ class ProjectMemoryRepository:
             dispositions.extend(rule_proposals.ignored_disposition(entry) for entry in dismissed.values())
             for version in versions.values():
                 dispositions.extend((version.get("retirement") or {}).get("proposal_sources", []))
-            held: dict[str, list] = {}
-            for source, start, end in dispositions:
-                held.setdefault(source, []).append((start, end))
+            held = rule_proposals.decision_ranges(dispositions)
 
             # Paired wording can enter ordinary memory only when its decision is
-            # verified and an independent message also supplies it verbatim.
+            # verified and an independent occurrence also supplies it verbatim.
             paired_text = set()
             if versions and isinstance(removals, list):
                 for position, removal in enumerate(removals):

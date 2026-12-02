@@ -92,9 +92,10 @@ adjacent procedure or an exception with narrower conditions.
    the working set trims it. Supply `effective_on` if the original start date
    is known. When extraction explicitly pairs a replacement with a tracked
    fact ID, the owner must confirm the change. A paraphrase of the same
-   decision can also be held for review. If a separate user message states
-   the same fact verbatim, that source can keep it available as ordinary
-   project memory while the rule change awaits confirmation.
+   decision can also be held for review. An unrelated fact can stay in ordinary
+   project memory even between two copies of a decision in the same message.
+   Repeating the proposed replacement in that message leaves it pending. A
+   separate user message can independently support the same wording.
 2. Use `operation: retire` with `effective_on`, `source_thread_id`,
    `source_message_seq` and an exact `source_quote` from that user message.
    The source must be visible inside the same project. For a full replacement,

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_right
 from datetime import date
+from itertools import batched
+from operator import itemgetter
 
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.projects.rules import MATCHED_RULE_IDS
@@ -108,30 +111,33 @@ def source_key(thread_id: str, version: str, mid: str) -> str:
     return hashlib.sha256(json.dumps([thread_id, version, mid]).encode()).hexdigest()
 
 
-def _span(body: str, literal: str) -> list[int]:
-    """Envelope all exact occurrences. A paraphrase has no independently verifiable span."""
-    first = body.find(literal)
-    return [first, body.rfind(literal) + len(literal)] if first >= 0 else [-1, -1]
+def _occurrence_bounds(body: str, literal: str) -> list[int]:
+    """Start/end offsets of each verbatim occurrence, including overlapping matches."""
+    bounds = []
+    start = body.find(literal)
+    while start >= 0:
+        bounds.extend((start, start + len(literal)))
+        start = body.find(literal, start + 1)
+    return bounds
 
 
 def fact_sources(sources: dict, thread_id: str, version: str | None, updates: dict, *, limit: int) -> dict[int, dict | None]:
-    """Associate each fact with its observed message or its bounded set of possible sources."""
+    """Associate each fact with its exact occurrences or its bounded set of possible sources."""
     if not sources or not version:
         return {}
+    bodies = {source_key(thread_id, version, mid): body for mid, body in sources.items()}
     result = {}
     for index, item in enumerate(updates.get("newFacts", [])):
         content = item.get("content") if isinstance(item, dict) else None
         if not isinstance(content, str) or not (literal := content.strip()):
             continue
-        matches = [mid for mid, body in sources.items() if literal in body]
-        if not matches and len(sources) != 1:
-            # Admit an ambiguous ordinary fact only with its complete bounded
-            # provenance, so a later decision can still reconcile it.
-            result[index] = None if len(sources) > limit else {"possible": [source_key(thread_id, version, mid) for mid in sources]}
-            continue
-        # Any independently observed occurrence can still support this fact
-        # when another message becomes the subject of a rule change.
-        result[index] = {"observed": [[source_key(thread_id, version, mid), *_span(sources[mid], literal)] for mid in matches or sources]}
+        observed = [[key, start, end] for key, body in bodies.items() for start, end in batched(_occurrence_bounds(body, literal), 2)]
+        if observed:
+            result[index] = {"observed": observed}
+        elif len(bodies) == 1:
+            result[index] = {"observed": [[next(iter(bodies)), -1, -1]]}
+        else:
+            result[index] = {"possible": list(bodies)} if len(bodies) <= limit else None
     return result
 
 
@@ -144,10 +150,24 @@ def ignored_disposition(entry: dict | list) -> list:
     return entry["disposition"] if isinstance(entry, dict) else entry
 
 
-def merge_span(left: list[int], right: list[int]) -> list[int]:
-    if -1 in left or -1 in right:
-        return [-1, -1]
-    return [min(left[0], right[0]), max(left[1], right[1])]
+def merge_spans(*groups: list[int]) -> list[int]:
+    """Union of half-open ranges, stored as start/end pairs like the original single range."""
+    merged = []
+    for start, end in sorted(pair for bounds in groups for pair in batched(bounds, 2)):
+        if start < 0:
+            return [-1, -1]  # The old record covers an unspecified part of the message.
+        if merged and start <= merged[-1]:
+            merged[-1] = max(merged[-1], end)
+        else:
+            merged.extend((start, end))
+    return merged
+
+
+def decision_ranges(dispositions: list[list]) -> dict[str, list[tuple[int, int]]]:
+    by_source = {}
+    for key, *bounds in dispositions:
+        by_source.setdefault(key, []).extend(bounds)
+    return {key: list(batched(merge_spans(bounds), 2)) for key, bounds in by_source.items()}
 
 
 def has_support(origin: dict, decisions: dict[str, list], *, exact_only: bool = False) -> bool:
@@ -155,7 +175,14 @@ def has_support(origin: dict, decisions: dict[str, list], *, exact_only: bool = 
     for key, start, end in origin.get("observed", ()):
         if exact_only and start < 0:
             continue
-        if all(start >= 0 and low >= 0 and (start >= high or low >= end) for low, high in decisions.get(key, ())):
+        held = decisions.get(key, ())
+        if not held:
+            return True
+        if start < 0 or held[0][0] < 0:
+            continue
+        # Earlier ranges end at or before start. Only the next one can overlap.
+        following = bisect_right(held, start, key=itemgetter(1))
+        if following == len(held) or end <= held[following][0]:
             return True
     return False
 
@@ -228,11 +255,12 @@ def draft_changes(sources: dict, version: str, thread_id: str, verified: set[str
         # A verified decision quarantines its wording and ambiguous paraphrases,
         # including updates that supplied no replacement index. A separate,
         # verbatim clause in the same input remains independently attributable.
-        span = _span(text, quote)
-        if successor and successor in text:
-            span = merge_span(span, _span(text, successor))
+        bounds = _occurrence_bounds(text, quote)
+        if successor and successor != quote:
+            # Repeating the paired successor in its decision message does not confirm it.
+            bounds.extend(_occurrence_bounds(text, successor))
         record = proposals.setdefault(key, proposal)
-        record["source_span"] = merge_span(record.get("source_span", span), span)
+        record["source_span"] = merge_spans(record.get("source_span", []), bounds)
         if proposal["successor_text"] is not None:
             paired[position] = key
     return proposals, paired

@@ -734,8 +734,19 @@ def test_debounced_rule_source_and_ignored_replay_stay_bound_to_one_message(repo
     assert any(f["content"] == "Badge drop-off is reception." for f in repo.get("p1", "u1")["facts"])
 
 
-@pytest.mark.parametrize("decision", ["ignore", "withdraw", "shorter-replacement"])
-def test_missing_index_and_later_reextractions_respect_the_decision_source(repo, decision):
+@pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize(
+    ("decision", "repeated"),
+    [
+        pytest.param("ignore", None, id="ignore"),
+        pytest.param("withdraw", None, id="withdraw"),
+        pytest.param("shorter-replacement", None, id="shorter-replacement"),
+        pytest.param("ignore", "decision", id="fact-between-repeated-decisions"),
+        pytest.param("shorter-replacement", "decision", id="confirm-repeated-decision"),
+        pytest.param("ignore", "fact", id="fact-inside-and-outside-decision"),
+    ],
+)
+def test_missing_index_and_later_reextractions_respect_the_decision_source(repo, decision, repeated):
     from datetime import date
     from hashlib import sha256
 
@@ -748,7 +759,13 @@ def test_missing_index_and_later_reextractions_respect_the_decision_source(repo,
     model_text = "BadgeDesk renewal uses lane=quartz, tag=NT4 (Effective 2025-03-01)."
     adjacent = "Calibrate printers weekly."
     quote = f"Effective 2025-03-01, replace the old BadgeDesk renewal rule with {new_text}"
-    source = HumanMessage(id="decision", content=f"{quote} Separately, {adjacent}")
+    if repeated == "fact":
+        adjacent = "Use the north entrance."
+        quote += f" For badge collection: {adjacent}"
+    content = f"{quote} Separately, {adjacent}"
+    if repeated == "decision":
+        content += f" To repeat: {quote}"
+    source = HumanMessage(id="decision", content=content)
     other = HumanMessage(id="other", content="Please check the printer inventory.")
     apply(repo, [fact(old_text)])
     old = repo.get("p1", "u1")["facts"][0]["id"]
@@ -775,6 +792,7 @@ def test_missing_index_and_later_reextractions_respect_the_decision_source(repo,
     assert adjacent in {f["content"] for f in over_limit["facts"]}
     initial = extract(crowd, [model_text, adjacent], False, matched=False)
     assert model_text in {fact["content"] for fact in initial["facts"]}
+    adjacent_id = next(f["id"] for f in initial["facts"] if f["content"] == adjacent)
     state = extract([source], [model_text, adjacent], True)
     ((proposal_id, proposal),) = state[RULE_PROPOSALS].items()
     assert proposal["successor_text"] is None
@@ -786,7 +804,7 @@ def test_missing_index_and_later_reextractions_respect_the_decision_source(repo,
         repo.retire_rule("p1", "u1", old, effective_on=date(2025, 3, 1), evidence=evidence, proposal_id=proposal_id, successor_text="lane=quartz, tag=NT4." if decision == "shorter-replacement" else None)
     again = extract([source], [model_text, new_text, "Badge renewals now go through quartz.", adjacent], False)
     assert not {model_text, new_text, "Badge renewals now go through quartz."} & {f["content"] for f in again["facts"]}
-    assert adjacent in {f["content"] for f in again["facts"]}
+    assert (adjacent_id, adjacent) in {(f["id"], f["content"]) for f in again["facts"]}
     with repo._sf.begin() as session:
         session.add(ThreadMetaRow(thread_id="t2", project_id="p1", user_id="u1"))
     independent = HumanMessage(id=source.id, content=model_text)
@@ -864,6 +882,7 @@ def test_rule_decisions_outlive_the_ordinary_working_set(repo, dismiss):
         pytest.param(("delivery", "badge"), ("badge",), True, id="delayed"),
         pytest.param(("badge",), ("badge", "delivery"), True, id="known-first-observation"),
         pytest.param((), ("delivery", "badge"), True, id="paired-first"),
+        pytest.param((), ("repeated-badge",), False, id="repeating-paired-successor"),
         pytest.param((), ("badge",), False, id="only-badge"),
     ],
 )
@@ -881,6 +900,7 @@ def test_exact_ordinary_fact_retains_independent_sources_when_one_is_under_revie
     version = tracked["rule_versions"][old]["source_version"]
 
     inputs = {message.id: message for message in (delivery, badge)}
+    inputs["repeated-badge"] = HumanMessage(id=badge.id, content=f"{badge.content} To emphasize that same replacement: {text}")
 
     def extract(ids, *, propose=False):
         messages = [inputs[mid] for mid in ids]
