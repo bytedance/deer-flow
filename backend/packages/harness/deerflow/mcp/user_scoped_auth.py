@@ -58,6 +58,33 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
+def user_scoped_stdio_catalog_revision(user_id: str, mcp_plugins: list[str] | None = None) -> str | None:
+    """Return a secret-safe revision for the selected user's stdio catalog."""
+    if mcp_plugins == []:
+        return None
+    try:
+        config = ExtensionsConfig.from_file()
+        servers = config.get_discoverable_mcp_servers()
+        if mcp_plugins is not None:
+            from deerflow.capabilities.runtime import selected_mcp_server_names
+
+            selected = selected_mcp_server_names(mcp_plugins, config)
+            servers = {name: server for name, server in servers.items() if name in selected}
+        entries = []
+        for name, server in servers.items():
+            if not server.uses_user_scoped_stdio_auth:
+                continue
+            snapshot = server.model_dump(mode="json")
+            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")}
+            entries.append((name, snapshot))
+    except Exception:
+        return None
+    if not entries:
+        return None
+    material = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+
+
 async def resolve_stdio_user_connection(
     server_name: str,
     user_id: str,

@@ -4262,6 +4262,38 @@ class TestScenarioAgentRecreation:
 
         assert len(agents_created) == 1
 
+    def test_user_stdio_catalog_change_rebuilds_agent(self, client):
+        """A user's changed stdio credential must refresh the cached tool catalog."""
+        agents_created = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch(
+                "deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision",
+                side_effect=["catalog-a", "catalog-b"],
+            ),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            first_agent = client._agent_cache.graph
+            client._ensure_agent(config, context={"user_id": "alice"})
+            second_agent = client._agent_cache.graph
+
+        assert len(agents_created) == 2
+        assert first_agent is not second_agent
+
     def test_reset_agent_forces_rebuild(self, client):
         """reset_agent() clears cache, next call rebuilds."""
         agents_created = []

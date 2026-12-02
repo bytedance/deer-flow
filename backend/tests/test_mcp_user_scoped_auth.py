@@ -643,6 +643,24 @@ def test_stdio_user_discovery_uses_caller_credential_with_shared_binding():
     assert "deployment-token" not in str(alice.connections["shared"])
 
 
+def test_stdio_catalog_revision_tracks_only_the_selected_user_credential(monkeypatch):
+    from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
+
+    config = _stdio_config({"alice": "alice-a", "bob": "bob-a"})
+    monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
+
+    alice_revision = user_scoped_stdio_catalog_revision("alice")
+    bob_revision = user_scoped_stdio_catalog_revision("bob")
+    assert alice_revision != bob_revision
+
+    config.mcp_servers["shared"].user_auth.users["bob"] = "bob-b"
+    assert user_scoped_stdio_catalog_revision("alice") == alice_revision
+    assert user_scoped_stdio_catalog_revision("bob") != bob_revision
+
+    config.mcp_servers["shared"].user_auth.users["alice"] = "alice-b"
+    assert user_scoped_stdio_catalog_revision("alice") != alice_revision
+
+
 @pytest.mark.asyncio
 async def test_stdio_tool_applies_rotated_credentials_and_denies_removed_credentials(monkeypatch, tmp_path):
     from deerflow.mcp import tools as mcp_tools

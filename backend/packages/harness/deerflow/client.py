@@ -372,6 +372,9 @@ class DeerFlowClient:
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
+        from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
+
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(effective_user_id, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
         config["metadata"]["tool_groups"] = tool_groups
@@ -407,6 +410,7 @@ class DeerFlowClient:
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
             effective_user_id,
+            mcp_catalog_revision,
             authorization_identity,
         )
 
