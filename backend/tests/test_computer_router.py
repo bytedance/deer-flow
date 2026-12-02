@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app.gateway import stream_auth
 from app.gateway.authz import Permissions
 from app.gateway.routers import computer as computer_router
 from deerflow.computer import ComputerSessionKey, get_computer_session_manager, reset_computer_session_manager
@@ -96,32 +97,32 @@ def _owned_store(user_id: str = "computer-user", incarnation: str | None = "inc-
 
 def test_stream_closes_4401_when_unauthenticated():
     app = _ws_app()
-    with patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=None)):
+    with patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=None)):
         _expect_ws_close(app, 4401)
 
 
 def test_stream_closes_4403_for_cross_origin_upgrade():
     app = _ws_app()
-    with patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())):
+    with patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())):
         _expect_ws_close(app, 4403, headers={"origin": "https://evil.example.com"})
 
 
 def test_stream_closes_4501_when_permission_resolution_fails(caplog):
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(side_effect=RuntimeError("boom"))),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(side_effect=RuntimeError("boom"))),
     ):
         with caplog.at_level("WARNING"):
             _expect_ws_close(app, 4501)
-    assert "Failed to resolve computer stream permissions" in caplog.text
+    assert "Failed to resolve WebSocket stream permissions" in caplog.text
 
 
 def test_stream_closes_4403_when_missing_write_permission():
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_READ})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_READ})),
     ):
         _expect_ws_close(app, 4403)
 
@@ -129,8 +130,8 @@ def test_stream_closes_4403_when_missing_write_permission():
 def test_stream_closes_4404_when_thread_store_missing():
     app = _ws_app()
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
     ):
         _expect_ws_close(app, 4404)
 
@@ -141,8 +142,8 @@ def test_stream_closes_4404_for_missing_or_unowned_thread(record):
     store.get = AsyncMock(return_value=record)
     app = _ws_app(store)
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
     ):
         _expect_ws_close(app, 4404)
     store.get.assert_awaited_once_with("thread-1", user_id="computer-user")
@@ -151,8 +152,8 @@ def test_stream_closes_4404_for_missing_or_unowned_thread(record):
 def test_stream_closes_4404_when_stream_config_disabled():
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=None),
     ):
         _expect_ws_close(app, 4404)
@@ -162,8 +163,8 @@ def test_stream_closes_4404_when_stream_config_disabled():
 def test_stream_closes_4404_when_incarnation_missing(incarnation):
     app = _ws_app(_owned_store(incarnation=incarnation))
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
     ):
         _expect_ws_close(app, 4404)
@@ -172,8 +173,8 @@ def test_stream_closes_4404_when_incarnation_missing(incarnation):
 def test_stream_closes_4404_when_no_active_session():
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
     ):
         _expect_ws_close(app, 4404)
@@ -184,8 +185,8 @@ def test_stream_closes_4404_for_local_driver_without_stream_capability():
     _start_session(backend=local_backend)
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
     ):
         _expect_ws_close(app, 4404)
@@ -196,8 +197,8 @@ def test_stream_closes_4409_for_second_viewer():
     session.attach_viewer("existing-viewer")
     app = _ws_app(_owned_store())
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
     ):
         _expect_ws_close(app, 4409)
@@ -210,8 +211,8 @@ def test_stream_hello_frames_takeover_input_and_disconnect_release():
     app = _ws_app(_owned_store())
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -269,8 +270,8 @@ def test_stream_deduplicates_takeover_requested_and_cleared_and_closes_4410_on_s
     seen_events: list[dict] = []
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -404,8 +405,8 @@ def test_stream_closes_4410_without_late_frame_or_human_input_when_lease_expires
     app = _ws_app(_owned_store())
     with (
         patch.object(computer_router, "get_computer_session_manager", return_value=manager),
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -465,8 +466,8 @@ def test_stream_closes_4410_without_late_frame_or_human_input_when_lease_expires
 
     with (
         patch.object(computer_router, "get_computer_session_manager", return_value=manager),
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -505,8 +506,8 @@ def test_stream_ignores_binary_and_non_string_type_client_messages():
     app = _ws_app(_owned_store())
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -552,8 +553,8 @@ def test_stream_does_not_send_binary_frame_when_lease_expires_during_frame_forma
 
     with (
         patch.object(computer_router, "get_computer_session_manager", return_value=manager),
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(_expire_on_frame_format_app) as client:
@@ -598,8 +599,8 @@ def test_stream_human_input_touches_session_to_prevent_idle_expiry():
     app = _ws_app(_owned_store())
     with (
         patch.object(computer_router, "get_computer_session_manager", return_value=manager),
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=500)),
     ):
         with TestClient(app) as client:
@@ -652,8 +653,8 @@ def test_stream_slow_human_input_does_not_block_disconnect_cleanup():
     app = _ws_app(_owned_store())
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -709,8 +710,8 @@ def test_stream_rejects_takeover_and_input_when_human_input_disabled():
     app = _ws_app(_owned_store())
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
     ):
         with TestClient(app) as client:
@@ -751,8 +752,8 @@ def test_stream_capability_false_is_consistent_across_http_session_and_ws():
     _start_session(user_id="owner-1", thread_id="thread-1", incarnation="inc-1", backend=local_backend)
 
     with (
-        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=owner)),
-        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=owner)),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
         patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
     ):
         with TestClient(app) as client:
@@ -811,9 +812,9 @@ async def test_stream_drains_exceptions_from_all_completed_tasks():
 
     try:
         with (
-            patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-            patch.object(computer_router, "_ws_origin_allowed", return_value=True),
-            patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+            patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+            patch.object(stream_auth, "_ws_origin_allowed", return_value=True),
+            patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
             patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
             patch.object(computer_router.asyncio, "wait", side_effect=_failing_wait),
         ):

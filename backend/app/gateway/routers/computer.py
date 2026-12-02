@@ -13,16 +13,8 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from app.gateway.authz import Permissions, require_permission, resolve_route_permissions
-from app.gateway.stream_auth import (
-    authenticate_ws as _authenticate_ws,
-)
-from app.gateway.stream_auth import (
-    owned_thread_record as _owned_thread_record,
-)
-from app.gateway.stream_auth import (
-    ws_origin_allowed as _ws_origin_allowed,
-)
+from app.gateway import stream_auth
+from app.gateway.authz import Permissions, require_permission
 from deerflow.computer import ComputerError, ComputerSessionKey, get_computer_session_manager
 from deerflow.computer.backend import HumanInputEvent
 from deerflow.computer.policy import registration_blockers
@@ -55,6 +47,13 @@ class ComputerSessionStatusResponse(BaseModel):
 
 class ComputerSessionCloseResponse(BaseModel):
     closed: bool
+
+
+async def _owned_thread_record(thread_store: Any, thread_id: str, user_id: str) -> dict[str, Any] | None:
+    record = await thread_store.get(thread_id, user_id=user_id)
+    if record is None or record.get("user_id") != user_id:
+        return None
+    return record
 
 
 def _computer_stream_config() -> ComputerUseConfig | None:
@@ -211,9 +210,7 @@ async def get_computer_session(thread_id: ThreadId, request: Request) -> Compute
 async def close_computer_session(thread_id: ThreadId, request: Request) -> ComputerSessionCloseResponse:
     user_id = str(request.state.auth.user.id)
     thread_store = getattr(request.app.state, "thread_store", None)
-    if thread_store is None:
-        raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
-    if await _owned_thread_record(thread_store, thread_id, user_id) is None:
+    if thread_store is None or not await stream_auth.thread_owned_by(thread_store, thread_id, user_id):
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     closed = await get_computer_session_manager().close_thread(user_id=user_id, thread_id=thread_id) > 0
@@ -223,34 +220,8 @@ async def close_computer_session(thread_id: ThreadId, request: Request) -> Compu
 @router.websocket("/threads/{thread_id}/computer/stream")
 async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     """Live desktop stream and single-controller human takeover WebSocket."""
-    user = await _authenticate_ws(websocket)
+    user = await stream_auth.authorize_owned_thread_stream(websocket, thread_id, required_permission=Permissions.THREADS_WRITE)
     if user is None:
-        await websocket.close(code=4401)
-        return
-
-    if not _ws_origin_allowed(websocket):
-        await websocket.close(code=4403)
-        return
-
-    try:
-        permissions = await resolve_route_permissions(user, is_internal=False)
-    except Exception:
-        logger.warning("Failed to resolve computer stream permissions", exc_info=True)
-        await websocket.close(code=4501)
-        return
-    if Permissions.THREADS_WRITE not in permissions:
-        await websocket.close(code=4403)
-        return
-
-    thread_store = getattr(websocket.app.state, "thread_store", None)
-    if thread_store is None:
-        await websocket.close(code=4404)
-        return
-
-    user_id = str(user.id)
-    record = await _owned_thread_record(thread_store, thread_id, user_id)
-    if record is None:
-        await websocket.close(code=4404)
         return
 
     stream_cfg = await asyncio.to_thread(_computer_stream_config)
@@ -258,7 +229,10 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
         await websocket.close(code=4404)
         return
 
-    incarnation = record.get("incarnation")
+    user_id = str(user.id)
+    thread_store = getattr(websocket.app.state, "thread_store", None)
+    record = await _owned_thread_record(thread_store, thread_id, user_id) if thread_store is not None else None
+    incarnation = record.get("incarnation") if record is not None else None
     if not isinstance(incarnation, str) or not incarnation:
         await websocket.close(code=4404)
         return

@@ -7,17 +7,9 @@ import logging
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
-from app.gateway.authz import Permissions, require_permission, resolve_route_permissions
+from app.gateway import stream_auth
+from app.gateway.authz import Permissions, require_permission
 from app.gateway.browser_capability import browser_capability
-from app.gateway.stream_auth import (
-    authenticate_ws as _authenticate_ws,
-)
-from app.gateway.stream_auth import (
-    thread_owned_by as _browser_thread_owned_by,
-)
-from app.gateway.stream_auth import (
-    ws_origin_allowed as _ws_origin_allowed,
-)
 from deerflow.config.paths import get_paths
 from deerflow.runtime.user_context import get_effective_user_id, reset_current_user, set_current_user
 from deerflow.utils.file_io import await_drained
@@ -79,7 +71,7 @@ def _browser_tools_enabled() -> bool:
 async def navigate_browser(thread_id: ThreadId, body: BrowserNavigateRequest, request: Request) -> BrowserNavigateResponse:
     user_id = str(request.state.auth.user.id)
     thread_store = getattr(request.app.state, "thread_store", None)
-    if thread_store is None or not await _browser_thread_owned_by(thread_store, thread_id, user_id):
+    if thread_store is None or not await stream_auth.thread_owned_by(thread_store, thread_id, user_id):
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     if not await asyncio.to_thread(_browser_tools_enabled):
@@ -147,44 +139,8 @@ async def browser_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     metadata remain JSON. Client → server: input events (click, move, down, up,
     wheel, key, text, navigate) that drive the live page.
     """
-    user = await _authenticate_ws(websocket)
+    user = await stream_auth.authorize_owned_thread_stream(websocket, thread_id, required_permission=Permissions.THREADS_WRITE)
     if user is None:
-        await websocket.close(code=4401)
-        return
-
-    if not _ws_origin_allowed(websocket):
-        # Cross-origin upgrade — reject before touching any session (WS-CSRF).
-        await websocket.close(code=4403)
-        return
-
-    # HTTP auth middleware does not run for WebSockets. Live is bidirectional,
-    # so even a viewer must have the same write permission as REST navigation.
-    # _authenticate_ws accepts session cookies or the auth-disabled user, not
-    # internal-auth tokens. Both sources are non-internal, including the
-    # synthetic admin used when authentication is disabled.
-    try:
-        permissions = await resolve_route_permissions(user, is_internal=False)
-    except Exception:
-        logger.warning("Failed to resolve browser stream permissions", exc_info=True)
-        await websocket.close(code=4501)
-        return
-    if Permissions.THREADS_WRITE not in permissions:
-        await websocket.close(code=4403)
-        return
-
-    thread_store = getattr(websocket.app.state, "thread_store", None)
-    if thread_store is None:
-        # Fail closed: the live stream drives a real browser (cookies,
-        # logged-in pages), so if the ownership store can't be resolved we must
-        # deny rather than let any authenticated caller attach to any thread's
-        # retained session.
-        await websocket.close(code=4404)
-        return
-    # Browser control is stricter than ordinary legacy-thread access: NULL-owner
-    # rows are not shared because a retained page may expose cookies or account
-    # data from a previous authenticated browser session.
-    if not await _browser_thread_owned_by(thread_store, thread_id, str(user.id)):
-        await websocket.close(code=4404)
         return
 
     if not await asyncio.to_thread(_browser_tools_enabled):

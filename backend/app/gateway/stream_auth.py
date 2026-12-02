@@ -1,85 +1,51 @@
-"""Shared WebSocket authentication, origin checks, and strict thread ownership helpers."""
+"""Gateway admission checks for WebSocket streams bound to an owned thread."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+import logging
+from typing import TYPE_CHECKING
 
 from fastapi import WebSocket
 
+from app.gateway.authz import resolve_route_permissions
+from app.gateway.csrf_middleware import _first_header_value, _normalize_origin, get_configured_cors_origins
 
-async def owned_thread_record(thread_store: Any, thread_id: str, user_id: str) -> Mapping[str, Any] | None:
-    """Require an explicit owner for high-trust thread control surfaces.
+if TYPE_CHECKING:
+    from types import SimpleNamespace
 
-    General thread reads retain compatibility with legacy ``user_id=NULL``
-    rows. Retained browser and desktop sessions may contain authenticated
-    cookies or active host state, so control endpoints and live streams use a
-    stricter policy: only an existing row whose owner exactly matches may drive
-    them.
-    """
+    from app.gateway.auth.models import User
+    from deerflow.persistence.thread_meta.base import ThreadMetaStore
+
+logger = logging.getLogger(__name__)
+
+
+async def thread_owned_by(thread_store: ThreadMetaStore, thread_id: str, user_id: str) -> bool:
+    """Control of a retained session requires an explicit owner, including for legacy threads."""
     record = await thread_store.get(thread_id, user_id=user_id)
-    if record is not None and record.get("user_id") == user_id:
-        return record
-    return None
+    return record is not None and record.get("user_id") == user_id
 
 
-async def thread_owned_by(thread_store: Any, thread_id: str, user_id: str) -> bool:
-    """Return True when ``thread_id`` exists and is explicitly owned by ``user_id``."""
-    return await owned_thread_record(thread_store, thread_id, user_id) is not None
-
-
-async def authenticate_ws(websocket: WebSocket):
-    """Resolve the user for a WebSocket, honoring auth-disabled mode.
-
-    WebSocket upgrades bypass ``AuthMiddleware`` (a BaseHTTPMiddleware), so we
-    replicate the minimal cookie → user resolution here. Returns the user or
-    ``None`` when unauthenticated.
-    """
+async def _authenticate_ws(websocket: WebSocket) -> User | SimpleNamespace | None:
+    """Resolve a session cookie using the Gateway's usual account and token checks."""
     from app.gateway.auth import decode_token
     from app.gateway.auth.errors import TokenError
     from app.gateway.auth_disabled import get_auth_disabled_user, is_auth_disabled
-    from app.gateway.deps import get_local_provider
+    from app.gateway.deps import get_local_provider, validate_resolved_session_user
 
     access_token = websocket.cookies.get("access_token")
     if access_token:
         payload = decode_token(access_token)
         if not isinstance(payload, TokenError):
-            provider = get_local_provider()
-            user = await provider.get_user(payload.sub)
-            if user is not None:
-                # Same post-lookup verdicts as every other JWT surface —
-                # including account suspension: WebSockets bypass
-                # AuthMiddleware, so a disabled user's still-valid cookie
-                # must not open a streaming/browser session.
-                from app.gateway.deps import validate_resolved_session_user
-
-                if validate_resolved_session_user(user, payload) is None:
-                    return user
+            user = await get_local_provider().get_user(payload.sub)
+            if user is not None and validate_resolved_session_user(user, payload) is None:
+                return user
     if is_auth_disabled():
         return get_auth_disabled_user()
     return None
 
 
-def ws_origin_allowed(websocket: WebSocket) -> bool:
-    """Reject cross-origin WebSocket upgrades (WS-CSRF defense).
-
-    WS upgrades bypass ``CSRFMiddleware`` (also a BaseHTTPMiddleware), so a
-    cross-origin page could otherwise open this socket riding the victim's
-    cookie and both observe frames and drive their authenticated browser. The
-    ``Origin`` header is browser-controlled but always sent on cross-origin
-    upgrades, so validating it is a standard, cheap mitigation.
-
-    Allow when: no ``Origin`` (non-browser clients such as native ws/tests do
-    not send it), the origin is an explicitly configured CORS origin, or it is
-    same-origin with the upgrade target's host. The WS scheme (ws/wss) differs
-    from the page scheme (http/https), so same-origin compares host[:port].
-    """
-    from app.gateway.csrf_middleware import (
-        _first_header_value,
-        _normalize_origin,
-        get_configured_cors_origins,
-    )
-
+def _ws_origin_allowed(websocket: WebSocket) -> bool:
+    """Check browser origins at upgrade time. Native clients may omit Origin."""
     origin = websocket.headers.get("origin")
     if not origin:
         return True
@@ -91,8 +57,33 @@ def ws_origin_allowed(websocket: WebSocket) -> bool:
         return True
 
     target_host = _first_header_value(websocket.headers.get("x-forwarded-host")) or websocket.headers.get("host")
-    if target_host:
-        normalized_host = normalized.split("://", 1)[-1]
-        if normalized_host == target_host.strip().lower():
-            return True
-    return False
+    return target_host is not None and normalized.split("://", 1)[-1] == target_host.strip().lower()
+
+
+async def authorize_owned_thread_stream(websocket: WebSocket, thread_id: str, *, required_permission: str) -> User | SimpleNamespace | None:
+    """Return the session or auth-disabled user before accept(), or close a denied handshake and return None."""
+    # Upgrades bypass the HTTP authentication and CSRF middleware.
+    user = await _authenticate_ws(websocket)
+    if user is None:
+        await websocket.close(code=4401)
+        return None
+    if not _ws_origin_allowed(websocket):
+        await websocket.close(code=4403)
+        return None
+
+    # Both the session user and the local auth-disabled user are non-internal.
+    try:
+        permissions = await resolve_route_permissions(user, is_internal=False)
+    except Exception:
+        logger.warning("Failed to resolve WebSocket stream permissions", exc_info=True)
+        await websocket.close(code=4501)
+        return None
+    if required_permission not in permissions:
+        await websocket.close(code=4403)
+        return None
+
+    thread_store = getattr(websocket.app.state, "thread_store", None)
+    if thread_store is None or not await thread_owned_by(thread_store, thread_id, str(user.id)):
+        await websocket.close(code=4404)
+        return None
+    return user
