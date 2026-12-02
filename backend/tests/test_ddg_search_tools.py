@@ -386,16 +386,17 @@ def test_domain_filters_are_stable_and_exclude_takes_precedence(monkeypatch) -> 
         {"title": "Excluded", "href": "https://bad.example.com/a", "body": "excluded"},
         {"title": "Suffix", "href": "https://notexample.com", "body": "suffix"},
         {"title": "IDNA", "href": "https://xn--bcher-kva.de/a", "body": "idna"},
+        {"title": "IDNA2008", "href": "https://xn--strae-oqa.example/a", "body": "idna2008"},
     ]
     extra = {
-        "include_domains": ["docs.python.org", "developer.mozilla.org", "example.com", "bücher.de"],
+        "include_domains": ["docs.python.org", "developer.mozilla.org", "example.com", "bücher.de", "straße.example"],
         "exclude_domains": ["bad.example.com"],
     }
     result, search = _run_web_search_with_filters(monkeypatch, extra, rows)
 
-    assert [row["title"] for row in result["results"]] == ["Python", "MDN", "Allowed", "IDNA"]
+    assert [row["title"] for row in result["results"]] == ["Python", "MDN", "Allowed", "IDNA", "IDNA2008"]
     assert result["results"][0] == {"title": "Python", "url": "https://docs.python.org/3/", "content": "docs"}
-    assert result["total_results"] == 4
+    assert result["total_results"] == 5
     search.assert_called_once()
 
 

@@ -109,6 +109,7 @@ matches_domain_scope(value: object, include: list[str], exclude: list[str]) -> b
 
 - `_decode_ipv4` 及其混淆 IPv4 识别逻辑作为模块私有实现一并移动，不能在提取时丢失。
 - 模块 docstring 必须说明：这是**来源选择**，不是 DNS 解析、重定向检查或 fetch 权限策略。
+- `normalize_domain` 必须使用 `idna.encode(..., uts46=True)` 做 IDNA2008/UTS #46 归一化，与 HTTP URL 解析器一致；Unicode `straße.example` 与其 A-label `xn--strae-oqa.example` 都必须接受并匹配，不能使用标准库的 IDNA2003 codec。
 - Serper 改为调用共享助手，删除原有重复实现。实际移除 `from ipaddress import IPv4Address, ip_address`；`re` 仍用于 HTTP date 重试解析，`urlparse` 仍用于 endpoint 校验，不得一并删除。
 - Serper 的 `_domain_query`、500 字符预算、Google `site:` 操作符、重试、错误和 image search 行为全部留在 Serper；本变更不把它们泛化。
 - 共享助手不做网络或文件 I/O，不读取全局配置。
@@ -190,6 +191,7 @@ ddgs 的精确 `No results found.` 哨兵不属于第一态：`_search_text` 已
 | 文件                                                              | 变更                                          |
 | ----------------------------------------------------------------- | --------------------------------------------- |
 | `backend/packages/harness/deerflow/community/search_filters.py`   | 新增共享域名规范化、列表解析和 URL scope 匹配 |
+| `backend/packages/harness/pyproject.toml`                       | 声明共享助手直接使用的 `idna` 依赖                  |
 | `backend/packages/harness/deerflow/community/serper/tools.py`     | 切换到共享助手；保留 provider 专有查询逻辑    |
 | `backend/packages/harness/deerflow/community/ddg_search/tools.py` | 读取、校验并应用两个可选过滤列表              |
 | `backend/packages/harness/deerflow/community/ddg_search/AGENTS.md` | 更新上游失败与两类空结果的三态契约            |

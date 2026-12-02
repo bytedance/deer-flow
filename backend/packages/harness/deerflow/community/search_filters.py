@@ -9,16 +9,16 @@ from collections.abc import Mapping
 from ipaddress import IPv4Address, ip_address
 from urllib.parse import urlparse
 
+import idna
+
 
 def normalize_domain(value: object) -> str:
-    """Accept DNS domains only, using Python's IDNA codec consistently."""
+    """Accept DNS domains only, using IDNA2008 with UTS #46 mapping."""
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("expected a domain string")
     domain = value.removesuffix(".").lower()
     try:
-        domain = domain.encode("idna").decode("ascii")
-        # Validate existing A-labels too (the encoder otherwise passes them through).
-        domain.encode("ascii").decode("idna")
+        domain = idna.encode(domain, uts46=True).decode("ascii")
     except UnicodeError as exc:
         raise ValueError("invalid IDNA domain") from exc
     labels = domain.split(".")

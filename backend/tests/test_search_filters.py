@@ -12,6 +12,8 @@ from deerflow.community.search_filters import domain_list, matches_domain_scope,
         ("example.com.", "example.com"),
         ("bücher.de", "xn--bcher-kva.de"),
         ("xn--bcher-kva.de", "xn--bcher-kva.de"),
+        ("straße.example", "xn--strae-oqa.example"),
+        ("xn--strae-oqa.example", "xn--strae-oqa.example"),
     ],
 )
 def test_normalize_domain_canonicalizes_dns_names(value: str, expected: str) -> None:
@@ -90,6 +92,10 @@ def test_scope_matches_idna_hosts() -> None:
     include = domain_list({"include_domains": ["bücher.de"]}, "include_domains")
     assert matches_domain_scope("https://bücher.de/a", include, [])
     assert matches_domain_scope("https://xn--bcher-kva.de/a", include, [])
+
+    include = domain_list({"include_domains": ["straße.example"]}, "include_domains")
+    assert matches_domain_scope("https://straße.example/a", include, [])
+    assert matches_domain_scope("https://xn--strae-oqa.example/a", include, [])
     assert matches_domain_scope("https://cafe.com", ["cafe.com"], [])
 
 
