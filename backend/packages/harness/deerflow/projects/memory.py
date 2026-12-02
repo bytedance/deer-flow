@@ -83,6 +83,38 @@ def _new_project_fact(content: str, thread_id: str) -> dict:
     }
 
 
+def _record_fact_source(fact: dict, content: str, thread_id: str, origin: dict) -> dict:
+    previous = fact["_source"]
+    spellings = list(previous.get("spellings", ()))
+    if fact["content"] == content:
+        merged = rule_proposals.merge_sources(previous, origin, limit=MAX_FACTS)
+        if spellings:
+            merged["spellings"] = spellings
+        return {**fact, "_source": merged}
+    # Case-folded deduplication must preserve each spelling's own evidence.
+    for index, spelling in enumerate(spellings):
+        if spelling["content"] == content and spelling["source_thread_id"] == thread_id:
+            spellings[index] = {**spelling, "_source": rule_proposals.merge_sources(spelling["_source"], origin, limit=MAX_FACTS)}
+            break
+    else:
+        spellings.append({"content": content, "source_thread_id": thread_id, "_source": origin})
+    return {**fact, "_source": {**previous, "spellings": spellings[-MAX_FACTS:]}}
+
+
+def _supported_spelling(fact: dict, held: dict) -> dict | None:
+    origin = fact.get("_source")
+    if not origin or not rule_proposals.blocked(origin, held):
+        return fact
+    available = [item for item in origin.get("spellings", ()) if not rule_proposals.blocked(item["_source"], held)]
+    if not available:
+        return None
+    preferred, *others = available
+    result = {**fact, **preferred}
+    if others:
+        result["_source"] = {**preferred["_source"], "spellings": others}
+    return result
+
+
 def _drop_rule_proposals(state: dict, fact_id: str) -> None:
     if RULE_PROPOSALS in state:
         state[RULE_PROPOSALS] = {key: proposal for key, proposal in state[RULE_PROPOSALS].items() if proposal["fact_id"] != fact_id}
@@ -415,16 +447,8 @@ class ProjectMemoryRepository:
                     continue
                 existing = next((f for f in facts if f["content"].casefold() == folded), None)
                 if existing:
-                    # Independently reaffirmed content survives review of an earlier source.
-                    previous = existing.get("_source")
-                    if isinstance(previous, dict) and origin:
-                        if existing["content"] == content:
-                            combined = rule_proposals.merge_sources(previous, origin, held, limit=MAX_FACTS)
-                            if combined != previous:
-                                facts[facts.index(existing)] = {**existing, "_source": combined}
-                        elif held and rule_proposals.blocked(previous, held):
-                            # The incoming source supports this spelling, not the held variant.
-                            facts[facts.index(existing)] = {**existing, "content": content, "source_thread_id": thread_id, "_source": origin}
+                    if isinstance(existing.get("_source"), dict) and origin:
+                        facts[facts.index(existing)] = _record_fact_source(existing, content, thread_id, origin)
                     accepted[index] = existing["id"]
                     continue
                 new = _new_project_fact(content, thread_id)
@@ -435,7 +459,12 @@ class ProjectMemoryRepository:
             # A decision and an independent observation can arrive together.
             # Merge their evidence before deciding whether to remove an existing ID.
             if held:
-                facts = [f for f in facts if f["id"] in versions or not f.get("_source") or not rule_proposals.blocked(f["_source"], held)]
+                supported_facts = []
+                for fact in facts:
+                    supported = fact if fact["id"] in versions else _supported_spelling(fact, held)
+                    if supported is not None:
+                        supported_facts.append(supported)
+                facts = supported_facts
             # Only explicit project retractions, or replacements that survive
             # admission, can retire an old project fact. User IDs never match.
             for removal in removals if isinstance(removals, list) else []:
@@ -490,14 +519,14 @@ def prepare_project_extraction(messages: list, thread_id: str | None, user_id: s
         return None
     versions = state.get(RULE_VERSIONS, {})
     ordinary = [{k: v for k, v in fact.items() if k != "_source"} for fact in ordinary_project_facts(state["facts"], versions)]
-    # The queue carries only IDs checked for its originating run. Expose an
-    # opaque reference only while that version still occupies a bounded slot.
+    # Admission checked these IDs for the originating turn. The active
+    # versions stay addressable after ordinary memory evicts their facts.
     matched, sources, all_sources = rule_proposals.queued_sources(messages, capture, bool(versions))
-    references = [{"id": fact["id"], "matched_this_turn": True} for fact in state["facts"] if fact["id"] in versions and fact["id"] in matched]
+    verified = {key for key in matched if key in versions and not versions[key].get("retirement")}
+    references = [{"id": key, "matched_this_turn": True} for key in sorted(verified)]
 
     def apply(updates, min_confidence):
         version = capture.get("source_thread_version")
-        verified = {r["id"] for r in references}
         proposals = {}
         paired_proposals = {}
         if sources and verified and updates.get("factsToRemove"):

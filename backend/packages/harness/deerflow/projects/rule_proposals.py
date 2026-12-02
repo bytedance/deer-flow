@@ -170,8 +170,14 @@ def decision_ranges(dispositions: list[list]) -> dict[str, list[tuple[int, int]]
     return {key: list(batched(merge_spans(bounds), 2)) for key, bounds in by_source.items()}
 
 
+def _possible_batches(origin: dict):
+    if "possible" in origin:
+        yield origin["possible"]
+    yield from origin.get("possible_batches", ())
+
+
 def has_support(origin: dict, decisions: dict[str, list], *, exact_only: bool = False) -> bool:
-    """An observation outside the decision spans independently supports the ordinary fact."""
+    """Accept a free observation or an inferred batch wholly outside the decisions."""
     for key, start, end in origin.get("observed", ()):
         if exact_only and start < 0:
             continue
@@ -184,27 +190,29 @@ def has_support(origin: dict, decisions: dict[str, list], *, exact_only: bool = 
         following = bisect_right(held, start, key=itemgetter(1))
         if following == len(held) or end <= held[following][0]:
             return True
-    return False
+    return not exact_only and any(all(key not in decisions for key in batch) for batch in _possible_batches(origin))
 
 
 def blocked(origin: dict, decisions: dict[str, list]) -> bool:
-    if not isinstance(origin, dict):
-        return False
-    if "possible" in origin:
-        return any(key in decisions for key in origin["possible"])
-    return not has_support(origin, decisions)
+    return isinstance(origin, dict) and not has_support(origin, decisions)
 
 
-def merge_sources(previous: dict, incoming: dict, decisions: dict[str, list], *, limit: int) -> dict:
-    if observed := incoming.get("observed"):
-        spans = {tuple(span): span for span in [*previous.get("observed", ()), *observed]}
-        # A paraphrase attributed to a single message has no literal span.
-        # Keep that history bounded without displacing any verbatim witnesses.
-        inferred = [span for span in spans if span[1] < 0]
-        for span in inferred[:-limit]:
-            del spans[span]
-        return {"observed": list(spans.values())}
-    return incoming if blocked(previous, decisions) else previous
+def merge_sources(previous: dict, incoming: dict, *, limit: int) -> dict:
+    origins = (previous, incoming)
+    spans = {tuple(span): span for origin in origins for span in origin.get("observed", ())}
+    # Bound inferred witnesses without displacing any verbatim occurrences.
+    inferred = [span for span in spans if span[1] < 0]
+    for span in inferred[:-limit]:
+        del spans[span]
+    batches = dict.fromkeys(tuple(sorted(batch)) for origin in origins for batch in _possible_batches(origin))
+    result = {}
+    if spans:
+        result["observed"] = list(spans.values())
+    if batches:
+        # Each original batch is an independent alternative, with uncertain
+        # attribution among its members. A held member invalidates that batch.
+        result["possible_batches"] = [list(batch) for batch in list(batches)[-limit:]]
+    return result
 
 
 def draft_changes(sources: dict, version: str, thread_id: str, verified: set[str], removals: list, eligible: dict[int, str]) -> tuple[dict, dict[int, str]]:

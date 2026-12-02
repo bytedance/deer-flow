@@ -95,7 +95,9 @@ adjacent procedure or an exception with narrower conditions.
    decision can also be held for review. An unrelated fact can stay in ordinary
    project memory even between two copies of a decision in the same message.
    Repeating the proposed replacement in that message leaves it pending. A
-   separate user message can independently support the same wording.
+   separate extraction can independently support the fact, including a spelling
+   that differs in case. A matched active rule stays eligible for review after
+   the ordinary memory list trims it.
 2. Use `operation: retire` with `effective_on`, `source_thread_id`,
    `source_message_seq` and an exact `source_quote` from that user message.
    The source must be visible inside the same project. For a full replacement,

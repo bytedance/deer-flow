@@ -937,7 +937,7 @@ def test_distinct_literal_witnesses_survive_large_batches_and_replays():
 
     first = observed({"0": sources["0"]})
     batch = observed(sources)
-    merged = rule_proposals.merge_sources(first, batch, {}, limit=MAX_FACTS)
+    merged = rule_proposals.merge_sources(first, batch, limit=MAX_FACTS)
     assert merged == batch and len(merged["observed"]) == MAX_FACTS + 1
     decisions = {key: [(start, end)] for key, start, end in merged["observed"]}
     assert rule_proposals.blocked(merged, decisions)
@@ -946,7 +946,8 @@ def test_distinct_literal_witnesses_survive_large_batches_and_replays():
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
-def test_independent_case_variant_keeps_its_own_spelling(repo):
+@pytest.mark.parametrize("ordering", ["same-pass", "earlier-case-variant", "earlier-paraphrase"])
+def test_ordinary_fact_keeps_its_independently_supported_spelling(repo, ordering):
     from deerflow.projects.memory import prepare_project_extraction, with_project_memory
     from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_PROPOSALS
     from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
@@ -958,27 +959,40 @@ def test_independent_case_variant_keeps_its_own_spelling(repo):
     old = repo.get("p1", "u1")["facts"][0]["id"]
     version = repo.track_rule("p1", "u1", old)["rule_versions"][old]["source_version"]
 
-    def extract(messages, spelling, removals):
+    def extract(messages, spelling, removals, *, source_id=badge.id):
         state = repo.get("p1", "u1")
-        snapshot = {"project_id": "p1", "source_thread_version": version, "source_message_ids": [badge.id], "memory": {**state, MATCHED_RULE_IDS: [old]}}
+        snapshot = {"project_id": "p1", "source_thread_version": version, "source_message_ids": [source_id], "memory": {**state, MATCHED_RULE_IDS: [old] if source_id == badge.id else []}}
         batch = prepare_project_extraction(with_project_memory(messages, {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
         batch["apply"]({"newFacts": [fact(spelling)], "factsToRemove": removals}, 0.7)
         return repo.get("p1", "u1")
 
-    original = next(f for f in extract([badge], upper, [])["facts"] if f["content"] == upper)
+    if ordering == "earlier-paraphrase":
+        deliveries = [HumanMessage(id="route", content="The delivery route uses the live profile."), HumanMessage(id="drivers", content="Drivers use that setting for all deliveries.")]
+        initial = extract(deliveries, upper, [], source_id="drivers")
+        extract([badge], upper, [])
+        expected = upper
+    else:
+        initial = extract([badge], upper, [])
+        if ordering == "earlier-case-variant":
+            extract([delivery], lower, [], source_id=delivery.id)
+        expected = lower
+    original = next(f for f in initial["facts"] if f["content"] == upper)
     change = {"id": old, "scope": "project", "reason": "Withdrawn", "sourceQuote": badge.content}
-    state = extract([badge, delivery], lower, [change])
+    state = extract([badge, delivery], lower, [change]) if ordering == "same-pass" else extract([badge], upper, [change])
     assert len(state[RULE_PROPOSALS]) == 1
-    (saved,) = [f for f in state["facts"] if f["id"] != old]
-    assert (saved["id"], saved["content"]) == (original["id"], lower)
-    assert len(saved["_source"]["observed"]) == 1
+    saved = [f for f in state["facts"] if f["id"] != old]
+    assert [(f["id"], f["content"]) for f in saved] == [(original["id"], expected)]
+    if ordering == "same-pass":
+        assert len(saved[0]["_source"]["observed"]) == 1
 
 
 @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
 def test_rule_survives_working_set_eviction_and_later_extraction(repo):
     from datetime import date
 
-    from deerflow.projects.rules import resolve_version, rule_candidates
+    from deerflow.projects.memory import prepare_project_extraction, with_project_memory
+    from deerflow.projects.rules import MATCHED_RULE_IDS, RULE_PROPOSALS, resolve_version, rule_candidates
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
 
     state = repo.apply("p1", "u1", "t1", 0, {"newFacts": [fact("Legacy badge renewal"), fact("Access card renewal, lane=two")]})
     assert state == 2
@@ -1003,6 +1017,19 @@ def test_rule_survives_working_set_eviction_and_later_extraction(repo):
     assert rule_candidates(current, "Legacy badge renewal for order dated 2024-01-10")[1] != date(2024, 1, 10)
     assert resolve_version(current["rule_versions"], old, date(2024, 3, 1)).version_id == new
     assert resolve_version(current["rule_versions"], new, date(2024, 1, 10)).version_id == old
+
+    replacement = "Access card renewal, lane=three"
+    message = HumanMessage(id="change-lane", content=f"Replace Access card renewal, lane=two with: {replacement}")
+    matches, as_of = rule_candidates(current, message.content)
+    matched = [resolve_version(current["rule_versions"], key, as_of).version_id for key in matches if key in current["rule_versions"]]
+    assert matched == [new]
+    snapshot = {"project_id": "p1", "source_thread_version": evidence["thread_version"], "source_message_ids": [message.id], "memory": {**current, MATCHED_RULE_IDS: matched}}
+    extraction = prepare_project_extraction(with_project_memory([message], {PROJECT_CONTEXT_KEY: snapshot}), "t1", "u1", repo=repo)
+    removal = {"id": new, "scope": "project", "reason": "Owner changed the lane", "sourceQuote": message.content, "replacementFactIndex": 0}
+    extraction["apply"]({"newFacts": [fact(replacement)], "factsToRemove": [removal]}, 0.7)
+    reviewed = repo.get("p1", "u1")
+    assert [(p["fact_id"], p["source_quote"], p["successor_text"]) for p in reviewed.get(RULE_PROPOSALS, {}).values()] == [(new, message.content, replacement)]
+    assert "retirement" not in reviewed["rule_versions"][new]
 
     after_delete = repo.delete("p1", "u1", new)
     assert after_delete["revision"] == 3 and new not in after_delete["rule_versions"]
