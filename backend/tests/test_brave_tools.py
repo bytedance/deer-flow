@@ -873,6 +873,7 @@ class TestBraveDomainFilters:
         [
             ("ΤΕΛΟΣ-2026.example", "https://xn---2026-09d6b6azbg.example/a"),
             ("xn---2026-09d6b6azbg.example", "https://ΤΕΛΟΣ-2026.example/a"),
+            ("bücher.de。", "https://xn--bcher-kva.de/a"),
             ("ab--docs.example.com", "https://ab--docs.example.com/a"),
         ],
     )
