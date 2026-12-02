@@ -11,6 +11,7 @@ import shutil
 import tempfile
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from deerflow.config.runtime_paths import resolve_path
@@ -137,36 +138,33 @@ class LocalSkillStorage(SkillStorage):
             return super().remove_custom_skill_file(name, relative_path)
 
     async def ainstall_skill_from_archive(self, archive_path: str | Path) -> dict:
-        from deerflow.skills.installer import _scan_skill_archive_contents_or_raise
-
         logger.info("Installing skill from %s", archive_path)
-        path = Path(archive_path)
-        custom_dir = self._host_root / "custom"
-
-        # The per-file security scan is an async LLM call and must stay on the
-        # event loop; every filesystem phase around it runs in a worker thread.
-        tmp = await asyncio.to_thread(tempfile.mkdtemp)
-        try:
-            skill_dir, skill_name, target = await asyncio.to_thread(self._prepare_skill_archive, path, Path(tmp), custom_dir, archive_path)
-
-            await _scan_skill_archive_contents_or_raise(skill_dir, skill_name, app_config=self._app_config)
-
-            await asyncio.to_thread(self._commit_skill_install, skill_dir, skill_name, custom_dir, target)
-            logger.info("Skill %r installed to %s", skill_name, target)
-        finally:
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._cleanup_install_tmp, tmp),
-                    timeout=_INSTALL_TMP_CLEANUP_TIMEOUT_SECONDS,
-                )
-            except TimeoutError:
-                logger.warning("Timed out cleaning up skill install temp dir %s", tmp)
-
+        skill_name = await self._install_archive(archive_path, self._host_root / "custom")
         return {
             "success": True,
             "skill_name": skill_name,
             "message": f"Skill '{skill_name}' installed successfully",
         }
+
+    async def _install_archive(self, archive_path: str | Path, custom_dir: Path) -> str:
+        from deerflow.skills.installer import _ArchiveReviewRead, _scan_skill_archive_contents_or_raise
+
+        # Keep filesystem work off the event loop while the model review runs there.
+        deferred_read = _ArchiveReviewRead()
+        tmp = await asyncio.to_thread(tempfile.mkdtemp)
+        try:
+            skill_dir, skill_name, target = await asyncio.to_thread(self._prepare_skill_archive, Path(archive_path), Path(tmp), custom_dir, archive_path)
+            await _scan_skill_archive_contents_or_raise(skill_dir, skill_name, deferred_read=deferred_read, app_config=self._app_config)
+            await asyncio.to_thread(self._commit_skill_install, skill_dir, skill_name, custom_dir, target)
+            logger.info("Skill %r installed to %s", skill_name, target)
+            return skill_name
+        finally:
+            cleanup = partial(self._cleanup_install_tmp, tmp)
+            if not deferred_read.defer_cleanup(cleanup):
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(cleanup), timeout=_INSTALL_TMP_CLEANUP_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    logger.warning("Timed out cleaning up skill install temp dir %s", tmp)
 
     @staticmethod
     def _cleanup_install_tmp(tmp: str) -> None:

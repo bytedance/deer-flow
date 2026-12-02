@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -103,6 +104,7 @@ async def scan_skill_content(
     static_findings: list[dict[str, Any]] | None = None,
     attach_tracing: bool = True,
     redact_diagnostics: bool = False,
+    model_review_deadline: float | None = None,
 ) -> ScanResult:
     """Screen skill content before it is written to disk.
 
@@ -114,6 +116,8 @@ async def scan_skill_content(
     caller's to set — the in-graph choke point is ``_scan_or_raise`` in
     ``tools/skill_manage_tool.py``. Standalone callers (Gateway skill routes,
     ``skills/installer.py``) have no root to inherit from and keep the default.
+
+    Archive callers pass an absolute event-loop deadline to limit provider timeouts.
     """
     rubric = (
         "You are a security reviewer for AI agent skills. "
@@ -135,7 +139,20 @@ async def scan_skill_content(
             config = await run_assembly(get_app_config)
         model_name = config.skill_evolution.moderation_model_name
         model_kwargs = {"thinking_enabled": False, "app_config": config, "attach_tracing": attach_tracing}
-        model = await run_assembly(create_chat_model, name=model_name, **model_kwargs) if model_name else await run_assembly(create_chat_model, **model_kwargs)
+        if model_name:
+            model_kwargs["name"] = model_name
+        if model_review_deadline is not None:
+            clock = asyncio.get_running_loop().time
+
+            def create_archive_review_model():
+                remaining = model_review_deadline - clock()
+                if remaining <= 0:
+                    raise TimeoutError
+                return create_chat_model(request_timeout_limit=remaining, **model_kwargs)
+
+            model = await run_assembly(create_archive_review_model)
+        else:
+            model = await run_assembly(create_chat_model, **model_kwargs)
         invoke_config: dict[str, Any] = {"run_name": "security_agent"}
         if attach_tracing:
             # Standalone callers own the trace root, so they must inject their own
@@ -155,6 +172,8 @@ async def scan_skill_content(
                 model_name=model_name,
                 environment=os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
             )
+        if model_review_deadline is not None and clock() >= model_review_deadline:
+            raise TimeoutError
         response = await model.ainvoke(
             [
                 {"role": "system", "content": rubric},
@@ -174,6 +193,8 @@ async def scan_skill_content(
         else:
             logger.warning("Security scan produced unparseable output: %s", raw[:200])
     except Exception:
+        if model_review_deadline is not None and asyncio.get_running_loop().time() >= model_review_deadline:
+            raise TimeoutError from None
         logger.warning("Skill security scan model call failed; applying configured fail-closed/fail-open policy", exc_info=not redact_diagnostics)
 
     if model_responded:

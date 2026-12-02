@@ -1270,7 +1270,11 @@ that already exists returns `409`.
 Both archive install routes share a 120-second model review deadline across
 all files, starting after static review and review preparation. This deadline
 includes file reads deferred during preparation. On expiry, the installer
-cancels any in-flight model request and rejects the archive with `400`.
+stops waiting for the model and rejects the archive with `400`. Supported
+providers receive a timeout capped by the remaining review time. A synchronous
+adapter can keep a request active after the installer stops waiting. If a file
+read is still active, the installer removes the staging directory after the
+read finishes.
 
 #### Upload and Install Skill
 
