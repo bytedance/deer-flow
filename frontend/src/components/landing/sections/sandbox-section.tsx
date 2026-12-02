@@ -3,6 +3,7 @@
 import {
   ArrowUpRight,
   Box,
+  Cloud,
   FolderGit2,
   HardDrive,
   Laptop,
@@ -82,7 +83,7 @@ const TERMINAL_SCENES: TerminalScene[] = [
 ];
 
 type RuntimeBackend = {
-  id: "local" | "docker" | "k8s";
+  id: "local" | "docker" | "k8s" | "vefaas";
   label: string;
 };
 
@@ -104,10 +105,16 @@ type SandboxCopy = {
   runtimePrefix: string;
   runtimeLinkText: string;
   runtimeSuffix: string;
+  cloudPrefix: string;
+  cloudLinkText: string;
+  cloudSuffix: string;
   docsLink: string;
   terminalAriaLabel: string;
   statusIsolated: string;
 };
+
+const VEFAAS_SANDBOX_URL =
+  "https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow";
 
 const SANDBOX_COPY: Record<Locale, SandboxCopy> = {
   "en-US": {
@@ -139,11 +146,16 @@ const SANDBOX_COPY: Record<Locale, SandboxCopy> = {
       { id: "local", label: "Local" },
       { id: "docker", label: "Docker" },
       { id: "k8s", label: "Kubernetes" },
+      { id: "vefaas", label: "BytePlus veFaaS" },
     ],
     runtimePrefix: "Recommended container: ",
     runtimeLinkText: "All-in-One Sandbox",
     runtimeSuffix:
       " — Browser, Shell, File, MCP, and VSCode Server in one image.",
+    cloudPrefix:
+      "For serverless cloud deployments without managing Docker or Kubernetes, run the same AIO Sandbox on ",
+    cloudLinkText: "BytePlus veFaaS Cloud Sandbox",
+    cloudSuffix: " with prewarm, pause/resume, and thread snapshots.",
     docsLink: "Read Sandbox Docs",
     terminalAriaLabel: "Sandbox terminal examples",
     statusIsolated: "exit 0 · isolated fs",
@@ -177,10 +189,14 @@ const SANDBOX_COPY: Record<Locale, SandboxCopy> = {
       { id: "local", label: "Local" },
       { id: "docker", label: "Docker" },
       { id: "k8s", label: "Kubernetes" },
+      { id: "vefaas", label: "BytePlus veFaaS" },
     ],
     runtimePrefix: "推荐使用 ",
     runtimeLinkText: "All-in-One Sandbox",
     runtimeSuffix: " — 单镜像集成浏览器、Shell、文件系统、MCP 与 VSCode。",
+    cloudPrefix: "如需免运维 Docker/Kubernetes 的 Serverless 云端部署，可在 ",
+    cloudLinkText: "BytePlus veFaaS 云端沙箱",
+    cloudSuffix: " 上运行同一 AIO Sandbox，支持预热、空闲暂停/唤醒与会话快照。",
     docsLink: "查看沙箱文档",
     terminalAriaLabel: "沙箱终端示例",
     statusIsolated: "exit 0 · 隔离文件系统",
@@ -193,6 +209,9 @@ function BackendIcon({ id }: { id: RuntimeBackend["id"] }) {
   }
   if (id === "docker") {
     return <Box className="size-3.5 shrink-0" aria-hidden="true" />;
+  }
+  if (id === "vefaas") {
+    return <Cloud className="size-3.5 shrink-0" aria-hidden="true" />;
   }
   return <Server className="size-3.5 shrink-0" aria-hidden="true" />;
 }
@@ -326,6 +345,19 @@ export function SandboxSection({
                 {copy.runtimeLinkText}
               </a>
               {copy.runtimeSuffix}
+            </p>
+
+            <p className="mt-2.5 text-xs leading-6 text-[var(--df-muted-fg)] sm:text-sm">
+              {copy.cloudPrefix}
+              <a
+                href={VEFAAS_SANDBOX_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-[var(--df-ink)] underline decoration-[var(--df-border-strong)] underline-offset-4 transition-colors duration-150 hover:text-[var(--df-accent)] hover:decoration-[var(--df-accent)]"
+              >
+                {copy.cloudLinkText}
+              </a>
+              {copy.cloudSuffix}
             </p>
 
             <div className="mt-4 border-t border-[var(--df-border-soft)] pt-3.5">

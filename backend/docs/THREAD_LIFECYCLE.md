@@ -3,6 +3,17 @@
 Read this guide before changing thread branching, regeneration, edit replay, or
 archive/search metadata behavior. It supplements the Gateway module guide.
 
+A successful `POST /api/threads` makes the thread state readable. If the
+metadata row was saved but its first checkpoint write failed, retrying with
+the same thread ID seeds the missing checkpoint from the stored metadata.
+An existing head is preserved. If another writer owns the thread while a
+seed is still needed, the endpoint returns 409 and the caller can retry.
+SQLite and PostgreSQL stage the seed in a transaction and recheck the writer
+lease and thread incarnation before commit. A stale creator rolls back and
+returns 409. Checkpoint deletion and seed publication are serialized, so a
+successful delete also removes any seed that committed first. Recreating the
+same thread ID starts with the new thread's metadata.
+
 **Branch/regenerate checkpoint invariant**: `app/gateway/checkpoint_lineage.py`
 walks `parent_config` rather than globally ordered checkpoint history so replay
 anchors stay on the selected lineage after regenerations create sibling branches.
@@ -37,6 +48,15 @@ An edit replay that pauses for tool approval stays the current attempt: the edit
 remains in thread state and replaces the source turn in history. Only a failed,
 timed-out or cancelled attempt restores the pre-edit checkpoint; once the pause is
 answered, the resume run is an ordinary run and its failure keeps the edit.
+
+A branch reserves the child thread and creates its ownership record before
+writing its replay base and head. The gateway checks the child reservation
+before each write, including each step of rollback. If a peer takes over,
+the old request drains the write already in progress and returns HTTP 409
+when it detects the loss. If a checkpoint write fails while the gateway still
+holds the reservation, it removes the child checkpoints before removing the
+ownership row. If cleanup stops early, the owner can delete the incomplete
+branch through the regular thread deletion endpoint.
 
 ### Chat archive
 
