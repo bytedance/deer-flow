@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 
 import { Section } from "@/components/landing/section";
 import { CommunitySection } from "@/components/landing/sections/community-section";
@@ -139,6 +145,69 @@ describe("Landing Section shell & content sections", () => {
     ).toBeDefined();
   });
 
+  it("SkillsSection disables autoplay immediately if reduced-motion turns on while playing and renders zh-CN reduced-motion copy", () => {
+    let reducedMotion = false;
+    const changeListeners = new Set<EventListener>();
+
+    rs.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          get matches() {
+            return (
+              query === "(prefers-reduced-motion: reduce)" && reducedMotion
+            );
+          },
+          media: query,
+          onchange: null,
+          addListener: rs.fn(),
+          removeListener: rs.fn(),
+          addEventListener: (
+            _event: string,
+            listener: EventListenerOrEventListenerObject | null,
+          ) => {
+            if (
+              query === "(prefers-reduced-motion: reduce)" &&
+              typeof listener === "function"
+            ) {
+              changeListeners.add(listener);
+            }
+          },
+          removeEventListener: (
+            _event: string,
+            listener: EventListenerOrEventListenerObject | null,
+          ) => {
+            if (typeof listener === "function") {
+              changeListeners.delete(listener);
+            }
+          },
+          dispatchEvent: rs.fn(),
+        }) as unknown as MediaQueryList,
+    );
+
+    const { rerender } = render(<SkillsSection locale="en-US" />);
+
+    const playButton = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Play",
+    });
+    fireEvent.click(playButton);
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDefined();
+
+    act(() => {
+      reducedMotion = true;
+      const changeEvent = new Event("change");
+      for (const listener of changeListeners) {
+        listener(changeEvent);
+      }
+    });
+
+    rerender(<SkillsSection locale="zh-CN" />);
+    const zhDisabledPlay = screen.getByRole<HTMLButtonElement>("button", {
+      name: /已开启减少动态效果，自动播放已禁用/,
+    });
+    expect(zhDisabledPlay.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "暂停" })).toBeNull();
+  });
+
   it("SandboxSection renders mount topology, backend pills, interactive console tabs, and zh-CN copy", () => {
     const { container, rerender } = render(<SandboxSection locale="en-US" />);
 
@@ -148,6 +217,7 @@ describe("Landing Section shell & content sections", () => {
     expect(screen.getByText("Local")).toBeDefined();
     expect(screen.getByText("Docker")).toBeDefined();
     expect(screen.getByText("Kubernetes")).toBeDefined();
+    expect(screen.getByText("BytePlus veFaaS")).toBeDefined();
     expect(screen.getByText("cat requirements.txt")).toBeDefined();
 
     const buildTab = screen.getByRole("tab", { name: "build-and-test" });
@@ -159,6 +229,7 @@ describe("Landing Section shell & content sections", () => {
     expect(buildTab.getAttribute("aria-controls")).toBe(panel.id);
     expect(dataTab.getAttribute("aria-controls")).toBe(panel.id);
     expect(panel.getAttribute("aria-labelledby")).toBe(buildTab.id);
+    expect(panel.tabIndex).toBe(0);
 
     // Keyboard navigation updates selection, focus, tabpanel linkage, and terminal content
     buildTab.focus();
@@ -183,6 +254,15 @@ describe("Landing Section shell & content sections", () => {
     expect(buildTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(buildTab);
 
+    // ArrowLeft from the first tab wraps to the last tab, ArrowRight wraps back
+    fireEvent.keyDown(buildTab, { key: "ArrowLeft" });
+    expect(dataTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(dataTab);
+
+    fireEvent.keyDown(dataTab, { key: "ArrowRight" });
+    expect(buildTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(buildTab);
+
     fireEvent.click(dataTab);
     expect(screen.getByText("Downloaded 12.4 MB (148,290 rows)")).toBeDefined();
 
@@ -195,9 +275,24 @@ describe("Landing Section shell & content sections", () => {
       ),
     ).toBe(true);
 
+    const vefaasLink = screen.getByRole("link", {
+      name: "BytePlus veFaaS Cloud Sandbox",
+    });
+    expect(vefaasLink.getAttribute("href")).toBe(
+      "https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow",
+    );
+    expect(vefaasLink.getAttribute("target")).toBe("_blank");
+    expect(vefaasLink.getAttribute("rel")).toBe("noopener noreferrer");
+
     rerender(<SandboxSection locale="zh-CN" />);
     expect(screen.getByRole("heading", { level: 2 }).textContent).toBe(
       "智能体运行时沙箱",
+    );
+    const zhVefaasLink = screen.getByRole("link", {
+      name: "BytePlus veFaaS 云端沙箱",
+    });
+    expect(zhVefaasLink.getAttribute("href")).toBe(
+      "https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow",
     );
   });
 

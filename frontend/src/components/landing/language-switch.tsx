@@ -70,9 +70,13 @@ export function LanguageSwitch({ className, locale }: LanguageSwitchProps) {
         currentUrlLang !== null && currentUrlLang !== nextBlogLang;
 
       if (hasUrlLangMismatch || nextLocale !== activeLocale) {
-        params.set("lang", nextBlogLang);
-        const nextSearch = params.toString();
-        router.push(`${pathname}${nextSearch ? `?${nextSearch}` : ""}${hash}`);
+        if (currentUrlLang !== nextBlogLang) {
+          params.set("lang", nextBlogLang);
+          const nextSearch = params.toString();
+          router.push(
+            `${pathname}${nextSearch ? `?${nextSearch}` : ""}${hash}`,
+          );
+        }
         if (nextLocale !== activeLocale) {
           router.refresh();
         }

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "@rstest/core";
@@ -38,11 +38,26 @@ describe("docs search", () => {
 
   it("loads bundled local fonts without build-time next/font/google network requests", () => {
     const rootLayout = source("src/app/layout.tsx");
+    const globalsCss = source("src/styles/globals.css");
 
     expect(rootLayout).toContain('from "next/font/local"');
     expect(rootLayout).not.toContain("next/font/google");
+    expect(rootLayout).not.toContain("fonts.googleapis.com");
+    expect(rootLayout).not.toContain("fonts.gstatic.com");
+    expect(globalsCss).not.toContain("fonts.googleapis.com");
+    expect(globalsCss).not.toContain("fonts.gstatic.com");
     expect(rootLayout).toContain("--font-landing-serif");
     expect(rootLayout).toContain("--font-landing-sans");
     expect(rootLayout).toContain("--font-mono");
+
+    for (const asset of [
+      "src/app/fonts/newsreader-latin.woff2",
+      "src/app/fonts/newsreader-italic-latin.woff2",
+      "src/app/fonts/dm-sans-latin.woff2",
+      "src/app/fonts/jetbrains-mono-latin.woff2",
+      "src/app/fonts/OFL-NOTICE.txt",
+    ]) {
+      expect(existsSync(path.join(FRONTEND_ROOT, asset))).toBe(true);
+    }
   });
 });

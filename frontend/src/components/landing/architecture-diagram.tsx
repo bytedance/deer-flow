@@ -435,6 +435,8 @@ export function ArchitectureDiagram({
         id={panelId}
         role="tabpanel"
         aria-labelledby={`${idPrefix}-tab-${activeMode.id}`}
+        tabIndex={0}
+        className="focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset"
       >
         {/* 3-Tier Blueprint Canvas */}
         <div className="p-3.5 sm:p-5">

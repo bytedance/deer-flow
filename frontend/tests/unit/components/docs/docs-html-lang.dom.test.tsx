@@ -81,4 +81,19 @@ describe("DocsHtmlLang", () => {
     expect(destroy).not.toHaveBeenCalled();
     expect((window as PagefindWindow).pagefind).toBe(instance);
   });
+
+  it("resets Pagefind when lang prop changes in-place from en to zh", () => {
+    const destroyEn = rs.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<DocsHtmlLang lang="en" />);
+    (window as PagefindWindow).pagefind = { destroy: destroyEn };
+
+    rerender(<DocsHtmlLang lang="zh" />);
+
+    expect(destroyEn).toHaveBeenCalledTimes(1);
+    expect((window as PagefindWindow).pagefind).toBeUndefined();
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.documentElement.getAttribute("data-pagefind-lang")).toBe(
+      "zh-CN",
+    );
+  });
 });

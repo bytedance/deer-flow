@@ -156,6 +156,7 @@ describe("landing Hero", () => {
     expect(sandboxTab.getAttribute("aria-controls")).toBe(panel.id);
     expect(imBotTab.getAttribute("aria-controls")).toBe(panel.id);
     expect(panel.getAttribute("aria-labelledby")).toBe(researchTab.id);
+    expect(panel.tabIndex).toBe(0);
 
     // ArrowRight moves selection and focus to Code & Sandbox
     researchTab.focus();

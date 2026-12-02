@@ -229,6 +229,28 @@ describe("LanguageSwitch", () => {
     );
     expect(document.cookie).toContain("locale=en-US");
   });
+
+  it("refreshes /blog without pushing a duplicate URL when ?lang= already matches the selected locale", async () => {
+    mocks.pathname = "/blog/releases/2_0_rc";
+    window.history.replaceState(
+      null,
+      "",
+      "/blog/releases/2_0_rc?lang=zh#overview",
+    );
+
+    render(<LanguageSwitch locale="en-US" />);
+
+    const trigger = screen.getByRole("button", { name: "Switch language" });
+    fireEvent.pointerDown(trigger);
+    fireEvent.click(trigger);
+
+    const zhItem = await screen.findByRole("menuitem", { name: /简体中文/ });
+    fireEvent.click(zhItem);
+
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(mocks.refresh).toHaveBeenCalled();
+    expect(document.cookie).toContain("locale=zh-CN");
+  });
 });
 
 describe("AnnouncementBanner", () => {

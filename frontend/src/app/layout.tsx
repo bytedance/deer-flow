@@ -39,6 +39,17 @@ const jetbrainsMono = localFont({
   weight: "400 600",
   style: "normal",
   variable: "--font-mono",
+  fallback: [
+    "ui-monospace",
+    "SFMono-Regular",
+    "Menlo",
+    "Monaco",
+    "Consolas",
+    "Liberation Mono",
+    "Courier New",
+    "monospace",
+  ],
+  adjustFontFallback: false,
   display: "swap",
   preload: false,
 });
