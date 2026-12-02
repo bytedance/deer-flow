@@ -164,16 +164,21 @@ BYTEPLUS_AGENTPLAN_VIDEO_DURATION=15 \
 
 Use this track for multi-scene 15–30s commercial ads, product launch trailers, or turning a Deep Research report / slide deck into a short narrated explainer video:
 
-1. **Plan 3–4 scene beats (5–10s each)** with one shared visual bible (subject/product identity, wardrobe, color grade, aspect ratio, and audio style).
+1. **Plan 3–4 scene beats from the selected provider's supported settings** with one shared visual bible (subject/product identity, wardrobe, color grade, aspect ratio, and audio style). Choose each clip's duration, resolution, and reference image count from the provider's actual `scripts/generate.py` request surface before writing prompts:
+
+| Provider | Supported Clip Duration & Adapter Setting | Resolution / Draft → Final | Aspect Ratio | Reference Images & Preflight Options |
+| --- | --- | --- | --- | --- |
+| **BytePlus Agent Plan** (`dreamina-seedance-2.5` / `2.5-flash`) | `4`–`30`s (e.g. `5`–`10`s per beat); adapter sends exact `BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` | `BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION`: `480p` draft (`dreamina-seedance-2.5-flash`) → `720p`/`1080p` final (`dreamina-seedance-2.5`) | Sent via `--aspect-ratio` (`9:16`, `16:9`, `1:1`, `4:3`, `3:4`, `21:9`, `adaptive`) | Multi-image (`role: "reference_image"`); declare `@Image 1..N` in `REFERENCE MAP` and pass `--image-count <N> --duration <clip_seconds>` |
+| **MiniMax** (default `MiniMax-Hailuo-2.3`) | Exact `MINIMAX_VIDEO_DURATION=<clip_seconds>` paired with a supported resolution: **`768P` at `6`s or `10`s**, or **`1080P` at `6`s** (do not plan 5s clips or `1080P` at 10s on Hailuo 2.3; other `MINIMAX_VIDEO_MODEL` tiers follow their own allowed pairs) | `MINIMAX_VIDEO_RESOLUTION`: draft at `768P` (`6`s or `10`s), final at `1080P` (`6`s only; no `480p` draft mode) | Ignored by adapter (`--aspect-ratio` is not sent; first-frame framing guides orientation) | At most **1** image (`first_frame_image`; extra `--reference-images` entries are ignored); declare only `@Image 1` in `REFERENCE MAP` and pass `--image-count 1` (or `0` for text-only) + `--duration <clip_seconds>` |
+| **Gemini** (`veo-3.1-generate-preview`) | **Not sent by adapter** (current request sends only `aspectRatio`, prompt, and `referenceImages`; clips render at the model's default duration) | **Not sent by adapter** (no draft/final resolution override) | Sent via `--aspect-ratio` (keep identical across all clips) | Multi-image (`referenceImages` assets); declare `@Image 1..N` in `REFERENCE MAP` and pass `--image-count <N> --duration -1` (checks structure, references, and contiguous timecodes without assuming an API-enforced clip duration) |
+
 2. **Create consistent reference keyframes (optional but strongly recommended)**: load the `image-generation` skill to generate 2–4 matching keyframe/product reference images (with BytePlus Agent Plan, the same `BYTEPLUS_AGENTPLAN_API_KEY` powers Seedream 5.0 Pro / 5.5 image generation).
-3. **Validate & generate clips in parallel**:
-   - Match each clip's reference images, `REFERENCE MAP`, and `scripts/preflight.py --image-count` to the selected provider's actual request surface:
-     - **BytePlus Agent Plan & Gemini**: `scripts/generate.py` sends every image passed to `--reference-images`; declare each in `REFERENCE MAP` (`@Image 1`, `@Image 2`, ...) and pass that exact count via `--image-count <num_clip_images>` alongside `--duration <clip_seconds>` (leaving `--image-count` at its default `0` skips `@Image N` checks).
-     - **MiniMax**: `scripts/generate.py` sends **only the first image** as `first_frame_image` and ignores any additional `--reference-images` entries. For MiniMax clips, supply at most **1** first-frame image per clip, declare only `@Image 1` in `REFERENCE MAP` (do not reference `@Image 2+`), and pass `--image-count 1` (or omit `--reference-images` with `--image-count 0` for text-only clips).
-   - `scripts/preflight.py` validates only prompt text and does **not** configure provider request parameters. On every `scripts/generate.py` call (whether via parallel sub-agents in batches of <= 3 or sequential runs), explicitly carry the exact preflight-checked duration into the provider's duration setting (`BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` for BytePlus Agent Plan, or `MINIMAX_VIDEO_DURATION=<clip_seconds>` for MiniMax) alongside consistent `--aspect-ratio` and resolution settings across all clips (render `480p` drafts first when iterating, then `720p`/`1080p` finals):
+3. **Validate & generate clips in parallel** (via parallel sub-agents in batches of <= 3 or sequential runs):
+   - Always pass `--image-count <num_clip_images>` to `scripts/preflight.py` matching the images actually submitted by the selected provider (leaving `--image-count` at its default `0` skips `@Image N` checks).
+   - `scripts/preflight.py` validates only prompt text and does **not** configure provider request parameters. Only providers whose `scripts/generate.py` adapter sends a duration field (**BytePlus Agent Plan** and **MiniMax**) can enforce exact preflight durations: on every render for those providers, set `BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` (with `480p` Flash draft → `720p`/`1080p` final and consistent `--aspect-ratio`) or `MINIMAX_VIDEO_DURATION=<clip_seconds>` paired with a valid `MINIMAX_VIDEO_RESOLUTION` (`768P` for `6`s/`10`s drafts; `1080P` for `6`s finals). For **Gemini**, pass consistent `--aspect-ratio` across clips and do not assume an exact API-enforced duration or resolution override:
 
 ```bash
-# BytePlus Agent Plan per-clip preflight and render (multi-image references supported)
+# BytePlus Agent Plan per-clip preflight and render (4-30s, 480p Flash draft -> 720p/1080p final, multi-image refs)
 python /mnt/skills/public/video-generation/scripts/preflight.py \
   --prompt-file /mnt/user-data/workspace/scene_01_hook.txt \
   --image-count 2 \
@@ -189,11 +194,19 @@ BYTEPLUS_AGENTPLAN_VIDEO_DURATION=6 \
     --output-file /mnt/user-data/outputs/scene_01_hook.mp4 \
     --aspect-ratio 9:16
 
-# MiniMax per-clip preflight and render (1 first_frame_image only; --image-count 1)
+# MiniMax (Hailuo 2.3) per-clip preflight and render (1 first_frame_image; 768P at 6s/10s for drafts, 1080P at 6s for finals)
 python /mnt/skills/public/video-generation/scripts/preflight.py \
   --prompt-file /mnt/user-data/workspace/scene_01_hook_minimax.txt \
   --image-count 1 \
   --duration 6
+
+VIDEO_GENERATION_PROVIDER=minimax \
+MINIMAX_VIDEO_RESOLUTION=768P \
+MINIMAX_VIDEO_DURATION=6 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/scene_01_hook_minimax.txt \
+    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
+    --output-file /mnt/user-data/outputs/scene_01_hook_draft_768p.mp4
 
 VIDEO_GENERATION_PROVIDER=minimax \
 MINIMAX_VIDEO_RESOLUTION=1080P \
@@ -202,6 +215,19 @@ MINIMAX_VIDEO_DURATION=6 \
     --prompt-file /mnt/user-data/workspace/scene_01_hook_minimax.txt \
     --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
     --output-file /mnt/user-data/outputs/scene_01_hook.mp4
+
+# Gemini Veo per-clip preflight and render (adapter sends only aspectRatio + referenceImages; no duration/resolution param)
+python /mnt/skills/public/video-generation/scripts/preflight.py \
+  --prompt-file /mnt/user-data/workspace/scene_01_hook_gemini.txt \
+  --image-count 2 \
+  --duration -1
+
+VIDEO_GENERATION_PROVIDER=gemini \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/scene_01_hook_gemini.txt \
+    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg /mnt/user-data/uploads/product_detail.jpg \
+    --output-file /mnt/user-data/outputs/scene_01_hook.mp4 \
+    --aspect-ratio 9:16
 ```
 
 4. **Assemble the final video with `scripts/stitch.sh`**:

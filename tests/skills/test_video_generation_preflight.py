@@ -373,15 +373,96 @@ def test_counts_speech_continuing_after_parenthetical_directions():
     assert any("Spoken lines exceed Chinese budget" in err for err in res_zh.errors)
 
 
+def test_keeps_quoted_speech_labels_inside_braced_utterance():
+    explainer = """CHARACTER DIRECTION
+A host in a dark crewneck at a clean studio desk, steady posture.
+REFERENCE MAP
+@Image 1 = editor workspace screenshot showing audio track controls
+ENVIRONMENT
+Softly lit studio desk with a monitor showing the editor interface, clean editorial grade.
+AUDIO DIRECTION
+Continuous original BGM at 120 BPM, light synth pulse playing from 0s to 6s. SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover line.
+SHOT LIST
+0s-3s (shot 1, cut on downbeat of bar 1): 35mm slow push-in on the editor timeline @Image 1 in soft window light. Voiceover: {Select the "On-camera dialogue:" field in the editor.} (music: pulse enters) <soft click>
+3s-6s (shot 2, cut on downbeat of bar 3): 50mm locked-off hero screen @Image 1 highlighting the saved track. 【Clean voiceover】 (music: resolves on final downbeat)
+CONTINUITY AND PRODUCT CONSISTENCY
+Keep the editor layout and typography of @Image 1 consistent across both shots.
+"""
+    res_ok = preflight.validate_prompt(explainer, image_count=1, expected_duration=6)
+    assert res_ok.ok, f"Expected quoted category label inside braced voiceover to pass, got: {res_ok.errors}"
+
+    # A genuine second marker after the closing brace (braced or unbraced) must still fail.
+    for extra in (
+        'Voiceover: {Select the "On-camera dialogue:" field in the editor.} On-camera dialogue (lip-synced): {Ready.}',
+        'Voiceover: {Select the "On-camera dialogue:" field in the editor.} On-camera dialogue: Ready.',
+    ):
+        with_second_marker = explainer.replace(
+            'Voiceover: {Select the "On-camera dialogue:" field in the editor.}',
+            extra,
+        )
+        res_fail = preflight.validate_prompt(with_second_marker, image_count=1, expected_duration=6)
+        assert not res_fail.ok
+        assert any("On-camera dialogue segments must be omitted" in err for err in res_fail.errors)
+
+    # Symmetric case: quoted "Voiceover:" inside braced on-camera dialogue passes,
+    # while a genuine Voiceover: marker after the closing brace still fails.
+    dialogue_explainer = explainer.replace(
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover line.",
+        "SPEECH INVENTORY: 1 on-camera lip-synced line and 0 voiceover lines.",
+    ).replace(
+        'Voiceover: {Select the "On-camera dialogue:" field in the editor.}',
+        'On-camera dialogue (lip-synced): {Open the "Voiceover:" panel first.}',
+    )
+    res_dlg_ok = preflight.validate_prompt(dialogue_explainer, image_count=1, expected_duration=6)
+    assert res_dlg_ok.ok, f"Expected quoted 'Voiceover:' inside braced dialogue to pass, got: {res_dlg_ok.errors}"
+
+    dialogue_with_real_vo = dialogue_explainer.replace(
+        'On-camera dialogue (lip-synced): {Open the "Voiceover:" panel first.}',
+        'On-camera dialogue (lip-synced): {Open the "Voiceover:" panel first.} Voiceover: {Go now.}',
+    )
+    res_dlg_fail = preflight.validate_prompt(dialogue_with_real_vo, image_count=1, expected_duration=6)
+    assert not res_dlg_fail.ok
+    assert any("Voiceover segments must be omitted" in err for err in res_dlg_fail.errors)
+
+    # Words continuing after a quoted label inside braces still count toward the 18-word speech budget.
+    overflow_inside_braces = explainer.replace(
+        'Voiceover: {Select the "On-camera dialogue:" field in the editor.}',
+        f'Voiceover: {{Select the "On-camera dialogue:" {" ".join(["field"] * 17)}}}',
+    )
+    res_overflow = preflight.validate_prompt(overflow_inside_braces, image_count=1, expected_duration=6)
+    assert not res_overflow.ok
+    assert any("Spoken lines exceed English budget" in err for err in res_overflow.errors)
+
+    # An unclosed brace on shot 1 must not swallow a genuine disallowed marker on shot 2.
+    unclosed_then_next_shot = explainer.replace(
+        'Voiceover: {Select the "On-camera dialogue:" field in the editor.}',
+        "Voiceover: {Select the audio panel",
+    ).replace(
+        "(music: resolves on final downbeat)",
+        "On-camera dialogue (lip-synced): {Hidden.} (music: resolves on final downbeat)",
+    )
+    res_unclosed = preflight.validate_prompt(unclosed_then_next_shot, image_count=1, expected_duration=6)
+    assert not res_unclosed.ok
+    assert any("On-camera dialogue segments must be omitted" in err for err in res_unclosed.errors)
+
+
 def test_template_track_b_carries_preflight_duration_and_image_count_to_provider():
     template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
     track_b = template_text.split("Step 6: Track B", 1)[1]
     assert "BYTEPLUS_AGENTPLAN_VIDEO_DURATION" in track_b
     assert "MINIMAX_VIDEO_DURATION" in track_b
+    assert "MINIMAX_VIDEO_RESOLUTION" in track_b
+    assert "MiniMax-Hailuo-2.3" in track_b
+    assert "768P" in track_b
+    assert "1080P" in track_b
     assert "--image-count" in track_b
     assert "--reference-images" in track_b
     assert "first_frame_image" in track_b
     assert "--image-count 1" in track_b
+    assert "Gemini" in track_b
+    assert "aspectRatio" in track_b
+    assert "--duration -1" in track_b
+    assert "5–10s each" not in track_b
 
 
 def test_rejects_invalid_numeric_parameters():

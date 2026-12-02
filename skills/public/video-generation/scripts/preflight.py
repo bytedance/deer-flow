@@ -62,7 +62,7 @@ _IMAGE_REF_RE = re.compile(r"@Image\s+(\d+)")
 _CAPTION_RE = re.compile(r"【([^】]+)】")
 _BRACE_RE = re.compile(r"\{([^}]+)\}")
 _SPEECH_MARKER_RE = re.compile(
-    r"(?P<kind>Voiceover|On-camera dialogue(?:\s*\(lip-synced\))?):\s*",
+    r"(?P<kind>Voiceover|On-camera dialogue(?:\s*\(lip-synced\))?):[^\S\r\n]*",
     re.IGNORECASE,
 )
 _SFX_RE = re.compile(r"<[^>]*>")
@@ -195,26 +195,39 @@ def _extract_speech_segments(text: str) -> list[tuple[str, str]]:
     """Extract (kind, cleaned_text) spoken segments after speech markers outside caption/SFX spans."""
     masked = _mask_non_speech_annotations(text)
     segments: list[tuple[str, str]] = []
-    matches = list(_SPEECH_MARKER_RE.finditer(masked))
-    for idx, match in enumerate(matches):
+    pos = 0
+    length = len(masked)
+    while pos < length:
+        match = _SPEECH_MARKER_RE.search(masked, pos)
+        if match is None:
+            break
+
         start = match.end()
         line_end = masked.find("\n", start)
         if line_end == -1:
-            line_end = len(masked)
-        if idx + 1 < len(matches) and matches[idx + 1].start() < line_end:
-            seg_end = matches[idx + 1].start()
-        else:
-            seg_end = line_end
+            line_end = length
 
-        raw_segment = masked[start:seg_end]
-        lstrip_seg = raw_segment.lstrip()
-        if lstrip_seg.startswith("{") and "}" in lstrip_seg:
-            raw_segment = lstrip_seg[1 : lstrip_seg.find("}")]
+        if start < line_end and masked[start] == "{":
+            close_idx = masked.find("}", start + 1, line_end)
+            if close_idx != -1:
+                raw_segment = masked[start + 1 : close_idx]
+                next_pos = close_idx + 1
+            else:
+                next_match = _SPEECH_MARKER_RE.search(masked, start, line_end)
+                seg_end = next_match.start() if next_match is not None else line_end
+                raw_segment = masked[start:seg_end]
+                next_pos = seg_end
+        else:
+            next_match = _SPEECH_MARKER_RE.search(masked, start, line_end)
+            seg_end = next_match.start() if next_match is not None else line_end
+            raw_segment = masked[start:seg_end]
+            next_pos = seg_end
 
         cleaned = _strip_speech_annotations(raw_segment)
         if cleaned:
             kind = "voiceover" if match.group("kind").lower().startswith("voiceover") else "on_camera"
             segments.append((kind, cleaned))
+        pos = next_pos
     return segments
 
 
