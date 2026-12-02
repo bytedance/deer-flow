@@ -16,9 +16,13 @@ def normalize_domain(value: object) -> str:
     """Accept DNS domains only, using IDNA2008 with UTS #46 mapping."""
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("expected a domain string")
-    domain = value.removesuffix(".").lower()
+    domain = value.removesuffix(".")
     try:
-        domain = idna.encode(domain, uts46=True).decode("ascii")
+        # UTS #46 mapping is context-sensitive; do not lowercase before it.
+        domain = idna.uts46_remap(domain)
+        # Keep legacy DNS validation for ordinary ASCII labels. IDNA2008 owns
+        # Unicode labels and validates existing A-labels.
+        domain = ".".join(idna.encode(label).decode("ascii") if not label.isascii() or label.startswith("xn--") else label for label in domain.split(".")).lower()
     except UnicodeError as exc:
         raise ValueError("invalid IDNA domain") from exc
     labels = domain.split(".")
@@ -53,7 +57,11 @@ def matches_domain_scope(value: object, include: list[str], exclude: list[str]) 
         if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username is not None or parsed.password is not None:
             return False
         _ = parsed.port  # Reject malformed/out-of-range ports; preserve :0 and empty-port behavior.
-        host = normalize_domain(parsed.hostname)
+        # parsed.hostname lowercases before UTS #46; retain the original host.
+        raw_host = parsed.netloc
+        if not raw_host.startswith("[") and ":" in raw_host:
+            raw_host = raw_host.rsplit(":", 1)[0]
+        host = normalize_domain(raw_host)
     except ValueError:
         return False
 

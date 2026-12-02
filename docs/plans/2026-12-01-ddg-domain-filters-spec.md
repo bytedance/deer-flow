@@ -109,7 +109,8 @@ matches_domain_scope(value: object, include: list[str], exclude: list[str]) -> b
 
 - `_decode_ipv4` 及其混淆 IPv4 识别逻辑作为模块私有实现一并移动，不能在提取时丢失。
 - 模块 docstring 必须说明：这是**来源选择**，不是 DNS 解析、重定向检查或 fetch 权限策略。
-- `normalize_domain` 必须使用 `idna.encode(..., uts46=True)` 做 IDNA2008/UTS #46 归一化，与 HTTP URL 解析器一致；Unicode `straße.example` 与其 A-label `xn--strae-oqa.example` 都必须接受并匹配，不能使用标准库的 IDNA2003 codec。
+- `normalize_domain` 必须先对原始输入执行 `idna.uts46_remap`，再对 Unicode 标签和 A-label 使用 IDNA2008；配置域名与结果 host 都不得预先 lowercase。除 `straße.example` 两种拼写外，`ΤΕΛΟΣ-2026.example` 与 `xn---2026-09d6b6azbg.example` 的两个配对方向也都必须匹配。
+- 普通 ASCII 标签继续使用既有 DNS-label 校验，不因整域 IDNA 校验新增拒绝；`ab--docs.example.com` 及它与 A-label 的混合域名必须保持可用。
 - Serper 改为调用共享助手，删除原有重复实现。实际移除 `from ipaddress import IPv4Address, ip_address`；`re` 仍用于 HTTP date 重试解析，`urlparse` 仍用于 endpoint 校验，不得一并删除。
 - Serper 的 `_domain_query`、500 字符预算、Google `site:` 操作符、重试、错误和 image search 行为全部留在 Serper；本变更不把它们泛化。
 - 共享助手不做网络或文件 I/O，不读取全局配置。

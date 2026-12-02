@@ -400,6 +400,22 @@ def test_domain_filters_are_stable_and_exclude_takes_precedence(monkeypatch) -> 
     search.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("domain", "result_url"),
+    [
+        ("ΤΕΛΟΣ-2026.example", "https://xn---2026-09d6b6azbg.example/a"),
+        ("xn---2026-09d6b6azbg.example", "https://ΤΕΛΟΣ-2026.example/a"),
+        ("ab--docs.example.com", "https://ab--docs.example.com/a"),
+    ],
+)
+def test_domain_filters_preserve_uts46_casing_and_ascii_compatibility(monkeypatch, domain: str, result_url: str) -> None:
+    rows = [{"title": "Match", "href": result_url}]
+    result, search = _run_web_search_with_filters(monkeypatch, {"include_domains": [domain]}, rows)
+
+    assert result == {"query": "news", "total_results": 1, "results": [{"title": "Match", "url": result_url, "content": ""}]}
+    search.assert_called_once()
+
+
 def test_filtering_does_not_add_a_local_max_results_slice(monkeypatch) -> None:
     rows = [{"title": f"Result {index}", "href": f"https://sub{index}.example.com"} for index in range(3)]
     result, search = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"], "max_results": 1}, rows)

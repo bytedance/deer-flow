@@ -14,6 +14,10 @@ from deerflow.community.search_filters import domain_list, matches_domain_scope,
         ("xn--bcher-kva.de", "xn--bcher-kva.de"),
         ("straße.example", "xn--strae-oqa.example"),
         ("xn--strae-oqa.example", "xn--strae-oqa.example"),
+        ("ΤΕΛΟΣ-2026.example", "xn---2026-09d6b6azbg.example"),
+        ("xn---2026-09d6b6azbg.example", "xn---2026-09d6b6azbg.example"),
+        ("ab--docs.example.com", "ab--docs.example.com"),
+        ("ab--docs.xn--bcher-kva.de", "ab--docs.xn--bcher-kva.de"),
     ],
 )
 def test_normalize_domain_canonicalizes_dns_names(value: str, expected: str) -> None:
@@ -97,6 +101,18 @@ def test_scope_matches_idna_hosts() -> None:
     assert matches_domain_scope("https://straße.example/a", include, [])
     assert matches_domain_scope("https://xn--strae-oqa.example/a", include, [])
     assert matches_domain_scope("https://cafe.com", ["cafe.com"], [])
+
+
+@pytest.mark.parametrize(
+    ("configured", "result_url"),
+    [
+        ("ΤΕΛΟΣ-2026.example", "https://xn---2026-09d6b6azbg.example/a"),
+        ("xn---2026-09d6b6azbg.example", "https://ΤΕΛΟΣ-2026.example/a"),
+    ],
+)
+def test_scope_preserves_uts46_casing_for_config_and_result_hosts(configured: str, result_url: str) -> None:
+    include = domain_list({"include_domains": [configured]}, "include_domains")
+    assert matches_domain_scope(result_url, include, [])
 
 
 @pytest.mark.parametrize(
