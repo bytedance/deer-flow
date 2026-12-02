@@ -799,8 +799,6 @@ def build_middlewares(
     if has_run_input_control:
         from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
 
-        # New direct input goes through the ordinary sanitization chain.
-        middlewares.insert(0, RunInputAdmissionMiddleware())
         # after_agent runs in reverse order: decide whether to continue before
         # sandbox and other terminal cleanup hooks execute.
         middlewares.append(RunInputMiddleware())
@@ -813,17 +811,13 @@ def build_middlewares(
 
     from deerflow.extensions.stack import compose_with_extensions
 
-    if not resolved_extensions.has_middleware_contributors:
-        return compose_with_extensions(middlewares, AgentScope.LEAD, None, resolved_extensions)
+    extension_context = None
+    if resolved_extensions.has_middleware_contributors:
+        from deerflow_extension_api import AgentBuildContext
 
-    from deerflow_extension_api import AgentBuildContext
+        from deerflow.extensions.policy import project_host_policy
 
-    from deerflow.extensions.policy import project_host_policy
-
-    return compose_with_extensions(
-        middlewares,
-        AgentScope.LEAD,
-        AgentBuildContext(
+        extension_context = AgentBuildContext(
             scope=AgentScope.LEAD,
             agent_name=agent_name,
             model_name=model_name,
@@ -832,9 +826,15 @@ def build_middlewares(
                 token_budget_config=token_budget_config,
                 max_subagents_per_run=effective_max_subagents_per_run,
             ),
-        ),
-        resolved_extensions,
-    )
+        )
+
+    stack = compose_with_extensions(middlewares, AgentScope.LEAD, extension_context, resolved_extensions)
+    if has_run_input_control:
+        # Keep admission outside extensions too. Direct input goes through the
+        # normal sanitization chain, and the reverse after_model pass rechecks
+        # for a steer immediately before the graph routes to tools.
+        stack.insert(0, RunInputAdmissionMiddleware())
+    return stack
 
 
 def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:

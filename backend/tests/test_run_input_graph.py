@@ -1014,6 +1014,84 @@ async def test_build_middlewares_places_run_input_replan_before_downstream_after
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["standard", "tool_visible"])
+async def test_late_steer_replans_after_extension_before_dispatch(tmp_path, monkeypatch, placement):
+    from deerflow_extension_api import MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+    inputs, saver, control = await _run_controller()
+    entered, release = asyncio.Event(), asyncio.Event()
+    executed = []
+
+    class PauseBeforeDispatch(AgentMiddleware):
+        async def aafter_model(self, state, runtime):
+            if isinstance(state["messages"][-1], AIMessage) and state["messages"][-1].tool_calls:
+                entered.set()
+                await release.wait()
+
+    class Contributor:
+        def contribute_middlewares(self, app_store, ctx):
+            return [MiddlewarePlacement(PauseBeforeDispatch(), Placement(placement))]
+
+    @tool
+    async def obsolete_action() -> str:
+        """Record whether a planned action ran."""
+        executed.append("obsolete")
+        return "Recorded"
+
+    class MarkerModel(InputModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.observed.append(messages)
+            if any(msg.additional_kwargs.get("run_input_id") == "update" for msg in messages):
+                output = AIMessage(content="New requirement applied")
+            else:
+                output = AIMessage(content="", tool_calls=[{"name": "obsolete_action", "args": {}, "id": "old"}])
+            return ChatResult(generations=[ChatGeneration(message=output)])
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test:steer"):
+        registry.middlewares(Contributor())
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    context = {INPUT_CONTEXT_KEY: control, "thread_id": "thread", "run_id": "run"}
+    stack = build_middlewares(
+        config={"context": context},
+        model_name="offline",
+        app_config=app_config,
+        extensions=registry.build(),
+        memory_enabled=False,
+        owns_agent_skill_projection=False,
+    )
+    graph = create_agent(MarkerModel(observed=[]), tools=[obsolete_action], middleware=stack, state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Original request")]}, {"configurable": {"thread_id": "thread"}}, context=context))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await inputs.submit("update", "Continue without running the old action", "steer")
+        release.set()
+        result = await asyncio.wait_for(run, 10)
+        assert executed == []
+        assert result["messages"][-1].content == "New requirement applied"
+        assert not any(isinstance(msg, AIMessage) and msg.tool_calls for msg in result["messages"])
+        assert (await inputs.read())["items"][0]["status"] == "applied"
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await control.close()
+
+
+@pytest.mark.asyncio
 async def test_mid_inference_steer_replans_before_delegation_quota_and_loop_guards():
     from pydantic import ConfigDict
 
