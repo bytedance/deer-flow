@@ -1210,6 +1210,7 @@ async def run_agent(
     snapshot_capture_failed = True
     llm_error_fallback_message: str | None = None
     checkpoint_rollback_completed = False
+    cancellation_finished = False
     # Message ids checkpointed *before* this run started. The stream loop uses
     # this set to mask out ``deerflow_error_fallback`` markers that belong to
     # earlier runs on the same thread — without it, one stale fallback in
@@ -1285,7 +1286,7 @@ async def run_agent(
         *,
         restore_checkpoint: bool = True,
     ) -> None:
-        nonlocal checkpoint_rollback_completed
+        nonlocal checkpoint_rollback_completed, cancellation_finished
         if record.ownership_lost:
             return
         from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
@@ -1311,6 +1312,7 @@ async def run_agent(
             if record.ownership_lost:
                 return
             if not restore_checkpoint:
+                cancellation_finished = True
                 return
             try:
                 checkpoint_rollback_completed = await _rollback_to_pre_run_checkpoint(
@@ -1332,6 +1334,7 @@ async def run_agent(
                     run_id,
                     exc_info=True,
                 )
+            cancellation_finished = True
         else:
             from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
 
@@ -1343,6 +1346,7 @@ async def run_agent(
                 **terminal_status_kwargs,
             )
             logger.info("Run %s was cancelled", run_id)
+            cancellation_finished = True
 
     try:
         normalized_stream_modes = normalize_stream_modes(stream_modes)
@@ -2399,8 +2403,11 @@ async def run_agent(
                         logger.debug("Failed to persist run duration for thread %s run %s (non-fatal)", thread_id, run_id)
 
                 if scheduled_goal is not None and not record.ownership_lost and checkpointer is not None:
-                    if record.abort_event.is_set() and record.abort_action == "rollback" and not checkpoint_rollback_completed:
-                        await _finish_cancellation("rollback")
+                    if record.abort_event.is_set() and record.abort_action == "rollback" and not cancellation_finished:
+                        await _finish_cancellation(
+                            "rollback",
+                            restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
+                        )
                     # Scheduled goals are occurrence-scoped. Keep the real run slot
                     # active through cleanup so a peer's next user turn cannot
                     # inherit this goal. Ordinary goals retain terminal-first cleanup.
@@ -2424,17 +2431,24 @@ async def run_agent(
                         # let lease recovery rewrite it as an error with a synthetic
                         # zero receipt.
                         if record.abort_event.is_set():
-                            if scheduled_goal is not None or record.status == RunStatus.success:
-                                # A cancel may arrive while receipt or scheduled
-                                # cleanup is awaiting I/O. Apply the accepted action
-                                # to a still-staged success, including
-                                # rollback, before committing any terminal outcome.
-                                await _finish_cancellation(record.abort_action, restore_checkpoint=not checkpoint_rollback_completed)
+                            if not cancellation_finished:
+                                # A cancel may arrive while receipt, duration, or scheduled-goal
+                                # cleanup is awaiting I/O, or after an atomic replacement claimed
+                                # the active row. Apply the accepted action to any still-staged
+                                # outcome (success, waiting_for_input, error, or claimed
+                                # interrupted) before committing any terminal status.
+                                await _finish_cancellation(
+                                    record.abort_action,
+                                    restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
+                                )
                             await run_manager.persist_current_status(run_id)
                         else:
                             cancel_action = await run_manager.set_status_if_not_cancelled(run_id, record.status, error=record.error, stop_reason=record.stop_reason, goal_verdict=record.goal_verdict)
                             if cancel_action is not None:
-                                await _finish_cancellation(cancel_action)
+                                await _finish_cancellation(
+                                    cancel_action,
+                                    restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
+                                )
                                 await run_manager.persist_current_status(run_id)
                     except Exception:
                         logger.warning("Failed to persist terminal status for run %s after delivery receipt attempts", run_id, exc_info=True)

@@ -2514,7 +2514,7 @@ class RunManager:
 
                 # 1) Local inflight check (same-worker guard; cross-worker is the
                 #    store's partial unique index below).
-                local_inflight = [r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing or r.scheduled_goal_cleanup_pending]
+                local_inflight = [r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing or self._awaits_terminal_commit(r)]
 
                 if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
                     raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
