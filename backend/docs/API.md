@@ -1885,9 +1885,9 @@ Owner-scoped task management for `/workspace/scheduled-tasks`. Reads need
 `threads:read`; mutations need `threads:write`, and create, update, resume and
 trigger also need `runs:create`.
 
-An edit to the schedule or its `end_at` deadline, or a resume, can return
-`409 task_changed` if another writer changes the schedule, status, next
-occurrence or deadline after validation. Reload the task and retry the edit.
+Schedule edits, changes to either limit (`end_at` or `max_runs`), and resumes
+can return `409 task_changed` if another writer changes the schedule, status,
+next occurrence or either limit after validation. Reload the task and retry.
 
 ```http
 GET    /api/scheduled-tasks

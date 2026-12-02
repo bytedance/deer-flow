@@ -1885,6 +1885,33 @@ async def test_deadline_and_interval_edits_cannot_commit_incompatible_values(htt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cap_first", [True, False], ids=["max-runs-first", "max-runs-last"])
+@pytest.mark.parametrize(
+    ("initial", "other_edit"),
+    [
+        ({}, {"schedule_spec": {"every_seconds": 1800}}),
+        ({"schedule_spec": {"every_seconds": 1800}, "end_at": datetime(2099, 1, 1, tzinfo=UTC)}, {"end_at": None}),
+    ],
+    ids=["change-interval", "clear-deadline"],
+)
+async def test_chat_created_task_cannot_lose_its_only_cap_on_a_stale_patch(http, fixed_schedule_clock, initial, other_edit, cap_first):
+    now = scheduled_tasks.datetime.now(UTC)
+    original = await _seed(http.repo, origin_thread_id="origin", max_runs=2, next_run_at=now + timedelta(minutes=30), **initial)
+    url = "/api/scheduled-tasks/task-l"
+    clear_cap = {"max_runs": None}
+    first, stale = (clear_cap, other_edit) if cap_first else (other_edit, clear_cap)
+    committed = await http.client.patch(url, json=first)
+    assert committed.status_code == 200, committed.text
+    saved = await http.repo.get("task-l", user_id=OWNER)
+
+    # The other PATCH read the task before the first edit committed.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        coded(await http.client.patch(url, json=stale), 409, "task_changed")
+    coded(await http.client.patch(url, json=stale), 422, "frequent_requires_limit")
+    assert await http.repo.get("task-l", user_id=OWNER) == saved
+
+
+@pytest.mark.asyncio
 async def test_patch_with_a_timezone_directory_name_is_invalid_timezone(http):
     created = (await http.client.post("/api/scheduled-tasks", json={**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}})).json()
     detail = coded(await http.client.patch(f"/api/scheduled-tasks/{created['id']}", json={"timezone": "Europe"}), 422, "invalid_timezone")

@@ -703,13 +703,21 @@ async def _seed_runs(sf, *rows):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("action", "fields"), [("update", {"timezone": "Asia/Shanghai"}), ("update", {"end_at": "2099-01-01T00:00:00Z"}), ("resume", {})])
+@pytest.mark.parametrize(
+    ("action", "fields"),
+    [
+        ("update", {"timezone": "Asia/Shanghai"}),
+        ("update", {"end_at": "2099-01-01T00:00:00Z"}),
+        ("update", {"clear_fields": ["max_runs"]}),
+        ("resume", {}),
+    ],
+)
 async def test_chat_rejects_timing_validated_before_another_schedule_edit(monkeypatch, tmp_path, action, fields):
     from deerflow.persistence.engine import close_engine
 
     prepare, _, repo, *_ = await _real_repos(monkeypatch, tmp_path)
     try:
-        await _seed_task(repo)
+        await _seed_task(repo, max_runs=2)
         if action == "resume":
             await repo.update("task-1", user_id="alice", updates={"status": "paused"})
         capability = await prepare()
@@ -725,7 +733,7 @@ async def test_chat_rejects_timing_validated_before_another_schedule_edit(monkey
         result = await capability.manage(action=action, request={"task_id": "task-1", **fields})
         assert (result["status_code"], result["code"]) == (409, "task_changed")
         task = await repo.get("task-1", user_id="alice")
-        assert (task["schedule_spec"], task["timezone"], task["next_run_at"]) == (cron, "UTC", next_cron.isoformat())
+        assert (task["schedule_spec"], task["timezone"], task["next_run_at"], task["max_runs"]) == (cron, "UTC", next_cron.isoformat(), 2)
     finally:
         await close_engine()
 

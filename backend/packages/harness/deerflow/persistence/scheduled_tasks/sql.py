@@ -63,7 +63,7 @@ class ActiveScheduledTaskMutationConflict(Exception):
 
 
 class ScheduledTaskChanged(ValueError):
-    """The schedule used to validate the next occurrence or deadline has changed."""
+    """The schedule or limits used to validate a task edit have changed."""
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int = 0) -> bool:
@@ -424,10 +424,10 @@ class ScheduledTaskRepository:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
             if expected_schedule is not None:
-                # PATCH and resume validate the next occurrence against the deadline before taking this lock.
+                # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
                 # Compare the same canonical values returned by get(), including legacy once schedules.
                 current = self._row_to_dict(row)
-                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at")):
+                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
                     raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             for key, value in updates.items():
                 if hasattr(row, key):

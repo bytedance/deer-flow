@@ -318,6 +318,11 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
         updates["status"] = "enabled"
 
 
+def expected_schedule_for_update(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Timing edits validate the next occurrence and limits against the stored schedule."""
+    return existing if {"next_run_at", "end_at", "max_runs"} & updates.keys() else None
+
+
 async def validate_scheduled_task_update(
     existing: dict[str, Any],
     fields: dict[str, Any],
