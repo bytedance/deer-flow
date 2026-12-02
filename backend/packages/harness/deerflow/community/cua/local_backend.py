@@ -1,0 +1,335 @@
+"""Local single-user Cua driver backend running a bounded embedded driver child process."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import math
+import os
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import yaml
+
+from deerflow.community.cua.driver_calls import (
+    REQUIRED_DRIVER_TOOLS,
+    CuaDriverBackend,
+    DriverCallResult,
+    map_driver_error_code,
+)
+from deerflow.community.cua.installer import cua_driver_root, load_cua_driver_sdk
+from deerflow.computer.backend import BackendCapabilities, Frame
+from deerflow.computer.errors import ComputerError, ComputerErrorCode
+from deerflow.computer.policy import local_driver_refusal
+from deerflow.config.computer_use_config import ComputerLocalAppGrant
+from deerflow.utils.atomic_write import publish_bytes_atomically
+from deerflow.utils.file_lock import retry_until_locked
+
+logger = logging.getLogger(__name__)
+
+_MANIFEST_TOOLS = [
+    "list_windows",
+    "get_window_state",
+    "click",
+    "type_text",
+    "press_key",
+    "scroll",
+    "drag",
+]
+_ACTION_DRIVER_TOOLS = frozenset({"click", "type_text", "press_key", "scroll", "drag"})
+
+
+def _acquire_desktop_lock(lock_path: Path) -> int:
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            def _acquire() -> None:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def _acquire() -> None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        retry_until_locked(_acquire, deadline=time.monotonic())
+        return fd
+    except TimeoutError:
+        os.close(fd)
+        raise ComputerError(ComputerErrorCode.DESKTOP_BUSY) from None
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _build_manifest_payload(
+    *,
+    apps: Sequence[ComputerLocalAppGrant],
+    ttl_seconds: int,
+    idle_timeout_seconds: int,
+) -> dict[str, Any]:
+    app_entries: list[dict[str, Any]] = []
+    for grant in apps:
+        if grant.bundle_id is not None:
+            app_entries.append({"bundle_id": grant.bundle_id, "launch": False, "windows": "all"})
+        elif grant.executable is not None:
+            app_entries.append({"executable": grant.executable, "launch": False, "windows": "all"})
+    return {
+        "version": 3,
+        "expires_after": f"{max(1, math.ceil(ttl_seconds / 60))}m",
+        "idle_timeout": f"{max(1, math.ceil(idle_timeout_seconds / 60))}m",
+        "allow": {"tools": list(_MANIFEST_TOOLS)},
+        "resources": {
+            "apps": app_entries,
+            "desktop": {"display": False},
+        },
+    }
+
+
+def _extract_listed_tool_names(raw_json: str) -> set[str]:
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError:
+        return set()
+    if isinstance(parsed, list):
+        entries = parsed
+    elif isinstance(parsed, Mapping) and isinstance(parsed.get("tools"), list):
+        entries = parsed["tools"]
+    else:
+        return set()
+    return {item["name"] for item in entries if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"]}
+
+
+class CuaLocalDriverBackend(CuaDriverBackend):
+    """Local bounded cua-driver backend (single-user local mode only)."""
+
+    def __init__(
+        self,
+        *,
+        config: object,
+        apps: Sequence[ComputerLocalAppGrant],
+        lease_id: str,
+        ttl_seconds: int,
+        idle_timeout_seconds: int,
+        sdk_loader: Callable[[], ModuleType] = load_cua_driver_sdk,
+    ) -> None:
+        super().__init__()
+        self._config = config
+        self._apps = tuple(apps)
+        self._lease_id = lease_id
+        self._ttl_seconds = ttl_seconds
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._sdk_loader = sdk_loader
+        self._capabilities = BackendCapabilities(human_input=False, stream=False)
+        self._sdk: ModuleType | None = None
+        self._lock_fd: int | None = None
+        self._manifest_path: Path | None = None
+        self._host: Any | None = None
+        self._driver: Any | None = None
+
+    @property
+    def name(self) -> str:
+        return "local_cua_driver"
+
+    @property
+    def target_id(self) -> str:
+        return "local"
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return self._capabilities
+
+    def _prepare_host_sync(self) -> tuple[ModuleType, int, Path, Any]:
+        if local_driver_refusal(self._config) is not None:
+            raise ComputerError(ComputerErrorCode.LOCAL_BACKEND_REFUSED)
+
+        env_perm_mode = os.environ.get("CUA_DRIVER_PERMISSION_MODE")
+        if env_perm_mode is not None and env_perm_mode.strip() != "bounded":
+            raise ComputerError(ComputerErrorCode.LOCAL_BACKEND_REFUSED)
+        if "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS" in os.environ:
+            raise ComputerError(ComputerErrorCode.LOCAL_BACKEND_REFUSED)
+
+        sdk = self._sdk_loader()
+
+        root = cua_driver_root()
+        root.mkdir(parents=True, exist_ok=True)
+        lock_fd = _acquire_desktop_lock(root / "desktop.lock")
+        manifest_path: Path | None = None
+        try:
+            sessions_dir = root / "sessions"
+            sessions_dir.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(sessions_dir, 0o700)
+            manifest_path = sessions_dir / f"{self._lease_id}.yaml"
+            manifest_data = _build_manifest_payload(
+                apps=self._apps,
+                ttl_seconds=self._ttl_seconds,
+                idle_timeout_seconds=self._idle_timeout_seconds,
+            )
+            publish_bytes_atomically(
+                manifest_path,
+                yaml.safe_dump(manifest_data, sort_keys=False).encode("utf-8"),
+            )
+            options = sdk.EmbeddedDriverHostOptions(
+                binary_path=str(sdk.get_binary_path()),
+                host_bundle_id="org.deerflow.gateway",
+                socket_path=None,
+                startup_timeout_ms=15000,
+                shutdown_timeout_ms=3000,
+                permission_mode=sdk.EmbeddedPermissionMode.BOUNDED,
+                capability_manifest_path=str(manifest_path),
+                approve_capability_manifest=True,
+                session_policy_path=None,
+                approve_session_policy=False,
+                dangerously_bypass_approvals=False,
+                environment=[
+                    sdk.EmbeddedEnvironmentVariable(
+                        name="CUA_DRIVER_RS_TELEMETRY_ENABLED",
+                        value="false",
+                    )
+                ],
+                inherit_stderr=False,
+                no_overlay=False,
+                capture_stderr=True,
+            )
+            host = sdk.EmbeddedCuaDriverHost.with_options(options)
+            return sdk, lock_fd, manifest_path, host
+        except BaseException:
+            if manifest_path is not None:
+                try:
+                    manifest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            raise
+
+    def _sdk_error_types(self, sdk: ModuleType) -> tuple[type[BaseException], ...]:
+        types: list[type[BaseException]] = []
+        for attr in ("DriverError", "EmbeddedDriverError"):
+            candidate = getattr(sdk, attr, None)
+            if isinstance(candidate, type) and issubclass(candidate, BaseException):
+                types.append(candidate)
+        return tuple(types)
+
+    async def open(self) -> None:
+        sdk, lock_fd, manifest_path, host = await asyncio.to_thread(self._prepare_host_sync)
+        self._sdk = sdk
+        self._lock_fd = lock_fd
+        self._manifest_path = manifest_path
+        self._host = host
+        sdk_errors = self._sdk_error_types(sdk)
+
+        try:
+            conn = await host.start()
+            driver = await asyncio.to_thread(sdk.CuaDriver.connect, conn.socket_path)
+            self._driver = driver
+            tools_json = await driver.list_tools_json()
+            tool_names = _extract_listed_tool_names(tools_json)
+            if tool_names and not REQUIRED_DRIVER_TOOLS.issubset(tool_names):
+                raise ComputerError(ComputerErrorCode.BACKEND_INCOMPATIBLE)
+        except ComputerError:
+            await self.close()
+            raise
+        except BaseException as exc:
+            await self.close()
+            if sdk_errors and isinstance(exc, sdk_errors):
+                logger.warning("Local Cua driver startup failed: %s", type(exc).__name__)
+                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+            raise
+
+    async def _call(self, tool: str, arguments: dict[str, Any], *, viewer: bool = False) -> DriverCallResult:
+        if viewer:
+            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+        driver = self._driver
+        sdk = self._sdk
+        if driver is None or sdk is None:
+            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+
+        driver_error_cls = getattr(sdk, "DriverError", None)
+        tool_error_cls = getattr(driver_error_cls, "Tool", None) if driver_error_cls is not None else None
+        sdk_errors = self._sdk_error_types(sdk)
+
+        try:
+            result = await driver.call_tool(tool, json.dumps(arguments))
+        except BaseException as exc:
+            if isinstance(tool_error_cls, type) and issubclass(tool_error_cls, BaseException) and isinstance(exc, tool_error_cls):
+                raw_code = getattr(exc, "error_code", None)
+                raise ComputerError(map_driver_error_code(raw_code if isinstance(raw_code, str) else None, is_action=tool in _ACTION_DRIVER_TOOLS)) from None
+            if sdk_errors and isinstance(exc, sdk_errors):
+                logger.warning("Local Cua driver call failed: %s", type(exc).__name__)
+                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+            raise
+
+        images: list[Frame] = []
+        for img in getattr(result, "images", ()) or ():
+            data_b64 = getattr(img, "data_base64", None)
+            mime = getattr(img, "mime_type", None) or "image/png"
+            if isinstance(data_b64, str):
+                try:
+                    images.append(Frame(data=base64.b64decode(data_b64), mime_type=mime))
+                except ValueError:
+                    continue
+
+        structured_raw = getattr(result, "structured_json", None)
+        structured: Mapping[str, Any] = {}
+        if isinstance(structured_raw, str) and structured_raw:
+            try:
+                parsed = json.loads(structured_raw)
+                if isinstance(parsed, Mapping):
+                    structured = parsed
+            except ValueError:
+                structured = {}
+
+        return DriverCallResult(
+            text=str(getattr(result, "text", "") or ""),
+            images=tuple(images),
+            structured=structured,
+            is_error=getattr(result, "is_error", False) is True,
+            error_code=getattr(result, "error_code", None),
+        )
+
+    def _cleanup_files_sync(self, manifest_path: Path | None, lock_fd: int | None) -> None:
+        if manifest_path is not None:
+            try:
+                manifest_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        driver = self._driver
+        host = self._host
+        manifest_path = self._manifest_path
+        lock_fd = self._lock_fd
+        self._driver = None
+        self._host = None
+        self._manifest_path = None
+        self._lock_fd = None
+        self._sdk = None
+
+        if driver is not None:
+            try:
+                await driver.shutdown()
+            except Exception:
+                pass
+        if host is not None:
+            try:
+                await host.stop()
+            except Exception:
+                pass
+        if manifest_path is not None or lock_fd is not None:
+            await asyncio.to_thread(self._cleanup_files_sync, manifest_path, lock_fd)

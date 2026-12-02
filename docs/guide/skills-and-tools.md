@@ -19,6 +19,7 @@ Missing, empty or duplicate tool-call IDs are rejected before execution so an
 unanswerable approval cannot block the chat.
 See [HITL Tool Approval](../../backend/docs/CONFIGURATION.md#hitl-tool-approval) for
 configuration and safety semantics.
+Optional desktop automation (`computer_use`) relies on HITL approval (`always_ask_tools`) for session consent and host driver installation; see [Computer Use](computer-use.md).
 
 When a sandbox provider rejects a tool call because capacity is unavailable,
 the tool tells the agent how long to wait before retrying. If capacity remains

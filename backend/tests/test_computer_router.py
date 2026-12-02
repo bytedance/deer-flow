@@ -1,0 +1,367 @@
+"""Tests for Computer Use HTTP session status/revocation and WebSocket live stream."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from _router_auth_helpers import make_authed_test_app
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from app.gateway.authz import Permissions
+from app.gateway.routers import computer as computer_router
+from deerflow.computer import ComputerSessionKey, get_computer_session_manager, reset_computer_session_manager
+from deerflow.computer.backend import Frame
+from deerflow.computer.fake import FakeComputerBackend
+from deerflow.computer.session import ComputerScope, ControllerState
+from deerflow.config.authorization_config import AuthorizationConfig
+from deerflow.config.computer_use_config import ComputerStreamConfig, ComputerUseConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolate_computer_router(monkeypatch):
+    reset_computer_session_manager()
+    monkeypatch.setattr("app.gateway.authz._get_route_authorization_config", lambda: AuthorizationConfig(enabled=False))
+    yield
+    reset_computer_session_manager()
+
+
+def _user(user_id: str = "computer-user") -> SimpleNamespace:
+    return SimpleNamespace(id=user_id, system_role="admin")
+
+
+def _ws_app(thread_store=...) -> FastAPI:
+    app = FastAPI()
+    app.include_router(computer_router.router)
+    if thread_store is not ...:
+        app.state.thread_store = thread_store
+    return app
+
+
+def _expect_ws_close(app: FastAPI, code: int, *, headers: dict[str, str] | None = None) -> None:
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream", headers=headers or {}):
+                pass
+    assert exc_info.value.code == code
+
+
+def _enabled_stream_cfg(interval_ms: int = 200) -> ComputerUseConfig:
+    return ComputerUseConfig(
+        enabled=True,
+        stream=ComputerStreamConfig(enabled=True, frame_interval_ms=interval_ms),
+    )
+
+
+def _start_session(
+    *,
+    user_id: str = "computer-user",
+    thread_id: str = "thread-1",
+    incarnation: str = "inc-1",
+    backend: FakeComputerBackend | None = None,
+    takeover_reason: str | None = None,
+):
+    fake = backend or FakeComputerBackend(
+        name="remote_cua",
+        target_id="http://desktop.internal:3211",
+        human_input=True,
+        stream=True,
+    )
+    key = ComputerSessionKey(user_id=user_id, thread_id=thread_id, thread_incarnation=incarnation)
+    session, _ = asyncio.run(
+        get_computer_session_manager().start(
+            key,
+            backend_factory=lambda _lease: fake,
+            backend_name=fake.name,
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=600,
+        )
+    )
+    session.takeover_reason = takeover_reason
+    return session, fake, key
+
+
+def _owned_store(user_id: str = "computer-user", incarnation: str | None = "inc-1"):
+    store = MagicMock()
+    store.get = AsyncMock(return_value={"thread_id": "thread-1", "user_id": user_id, "incarnation": incarnation})
+    return store
+
+
+def test_stream_closes_4401_when_unauthenticated():
+    app = _ws_app()
+    with patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=None)):
+        _expect_ws_close(app, 4401)
+
+
+def test_stream_closes_4403_for_cross_origin_upgrade():
+    app = _ws_app()
+    with patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())):
+        _expect_ws_close(app, 4403, headers={"origin": "https://evil.example.com"})
+
+
+def test_stream_closes_4501_when_permission_resolution_fails(caplog):
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(side_effect=RuntimeError("boom"))),
+    ):
+        with caplog.at_level("WARNING"):
+            _expect_ws_close(app, 4501)
+    assert "Failed to resolve computer stream permissions" in caplog.text
+
+
+def test_stream_closes_4403_when_missing_write_permission():
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_READ})),
+    ):
+        _expect_ws_close(app, 4403)
+
+
+def test_stream_closes_4404_when_thread_store_missing():
+    app = _ws_app()
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+    ):
+        _expect_ws_close(app, 4404)
+
+
+@pytest.mark.parametrize("record", [None, {"user_id": None, "incarnation": "inc-1"}, {"user_id": "other-user", "incarnation": "inc-1"}])
+def test_stream_closes_4404_for_missing_or_unowned_thread(record):
+    store = MagicMock()
+    store.get = AsyncMock(return_value=record)
+    app = _ws_app(store)
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+    ):
+        _expect_ws_close(app, 4404)
+    store.get.assert_awaited_once_with("thread-1", user_id="computer-user")
+
+
+def test_stream_closes_4404_when_stream_config_disabled():
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=None),
+    ):
+        _expect_ws_close(app, 4404)
+
+
+@pytest.mark.parametrize("incarnation", [None, ""])
+def test_stream_closes_4404_when_incarnation_missing(incarnation):
+    app = _ws_app(_owned_store(incarnation=incarnation))
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+    ):
+        _expect_ws_close(app, 4404)
+
+
+def test_stream_closes_4404_when_no_active_session():
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+    ):
+        _expect_ws_close(app, 4404)
+
+
+def test_stream_closes_4404_for_local_driver_without_stream_capability():
+    local_backend = FakeComputerBackend(name="local_cua_driver", target_id="local", human_input=False, stream=False)
+    _start_session(backend=local_backend)
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+    ):
+        _expect_ws_close(app, 4404)
+
+
+def test_stream_closes_4409_for_second_viewer():
+    session, _fake, _key = _start_session()
+    session.attach_viewer("existing-viewer")
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+    ):
+        _expect_ws_close(app, 4409)
+
+
+def test_stream_hello_frames_takeover_input_and_disconnect_release():
+    png = Frame(data=b"\x89PNG\r\n\x1a\nPAYLOAD", mime_type="image/png", width=200, height=100)
+    fake = FakeComputerBackend(name="remote_cua", target_id="http://box:3211", frames=[png, png, png, png])
+    session, _, _ = _start_session(backend=fake, takeover_reason="Complete MFA")
+    app = _ws_app(_owned_store())
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                hello = json.loads(ws.receive_text())
+                assert hello["type"] == "hello"
+                assert hello["backend"] == "remote_cua"
+                assert hello["controller"] == "idle"
+                assert hello["human_input"] is True
+                assert hello["takeover_requested"] is True
+                assert hello["takeover_reason"] == "Complete MFA"
+
+                fmt = json.loads(ws.receive_text())
+                assert fmt == {"type": "frame_format", "mime": "image/png"}
+                frame_bytes = ws.receive_bytes()
+                assert frame_bytes == png.data
+
+                # Input before takeover is rejected with NOT_CONTROLLER
+                ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5}))
+                rejected = _recv_json_type(ws, "input_rejected")
+                assert rejected["reason"] == "NOT_CONTROLLER"
+
+                # Takeover grants control and clears takeover_reason
+                ws.send_text(json.dumps({"type": "takeover"}))
+                control_human = _recv_json_type(ws, "control")
+                assert control_human == {"type": "control", "controller": "human", "you": True}
+                assert session.takeover_reason is None
+
+                # Valid input while holding control dispatches to backend
+                ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.25, "button": "left", "count": 1}))
+                ws.send_text(json.dumps({"type": "text", "text": "hello"}))
+                # Release and then take over again so disconnect exercises release_human
+                ws.send_text(json.dumps({"type": "release"}))
+                control_idle = _recv_json_type(ws, "control")
+                assert control_idle == {"type": "control", "controller": "idle", "you": False}
+                epoch_after_release = session.controller.epoch
+                assert epoch_after_release == 1
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                control_human2 = _recv_json_type(ws, "control")
+                assert control_human2 == {"type": "control", "controller": "human", "you": True}
+
+    # Disconnecting while holding human control releases back to idle and bumps epoch
+    assert session.controller.state is ControllerState.IDLE
+    assert session.controller.epoch == 2
+    assert session.viewer_id is None
+    dispatched = [payload for name, payload in fake.calls if name == "dispatch_human_input"]
+    assert any(ev.kind == "click" and ev.x == 100.0 and ev.y == 25.0 for ev in dispatched)
+    assert any(ev.kind == "text" and ev.text == "hello" for ev in dispatched)
+
+
+def test_stream_deduplicates_takeover_requested_and_cleared_and_closes_4410_on_session_end():
+    session, _fake, key = _start_session()
+    app = _ws_app(_owned_store())
+    seen_events: list[dict] = []
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                hello = json.loads(ws.receive_text())
+                assert hello["takeover_requested"] is False
+                # Consume initial frame_format + binary frame
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                ws.receive_bytes()
+
+                session.takeover_reason = "Solve CAPTCHA"
+                req_msg = _recv_json_type(ws, "takeover_requested")
+                assert req_msg == {"type": "takeover_requested", "reason": "Solve CAPTCHA"}
+                seen_events.append(req_msg)
+
+                # Wait for another frame without changing takeover_reason -> no duplicate takeover_requested
+                got_frame = False
+                for _ in range(5):
+                    msg = ws.receive()
+                    if "bytes" in msg and msg["bytes"] is not None:
+                        got_frame = True
+                        break
+                    if "text" in msg and msg["text"] is not None:
+                        payload = json.loads(msg["text"])
+                        assert payload["type"] != "takeover_requested"
+                assert got_frame
+
+                # Clear takeover_reason -> single takeover_cleared
+                session.takeover_reason = None
+                cleared_msg = _recv_json_type(ws, "takeover_cleared")
+                assert cleared_msg == {"type": "takeover_cleared"}
+
+                # Remove session from manager -> closed + 4410
+                asyncio.run(get_computer_session_manager().close(key))
+                closed_msg = _recv_json_type(ws, "closed")
+                assert closed_msg == {"type": "closed", "reason": "SESSION_ENDED"}
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_text()
+                assert exc_info.value.code == 4410
+
+
+def test_http_get_and_delete_computer_session_and_null_owner_rejected():
+    owner = _user("owner-1")
+    store = MagicMock()
+    store.check_access = AsyncMock(return_value=True)
+    store.get = AsyncMock(return_value={"thread_id": "thread-1", "user_id": "owner-1", "incarnation": "inc-1"})
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.thread_store = store
+    app.include_router(computer_router.router)
+
+    with patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()):
+        with TestClient(app) as client:
+            # No active session yet
+            inactive = client.get("/api/threads/thread-1/computer/session")
+            assert inactive.status_code == 200
+            assert inactive.json()["active"] is False
+
+            session, fake, _key = _start_session(user_id="owner-1", thread_id="thread-1", incarnation="inc-1", takeover_reason="Sign in")
+            active = client.get("/api/threads/thread-1/computer/session")
+            assert active.status_code == 200
+            body = active.json()
+            assert body["active"] is True
+            assert body["backend"] == "remote_cua"
+            assert body["scope"] == "full"
+            assert body["controller"] == "idle"
+            assert body["stream_available"] is True
+            assert body["takeover_requested"] is True
+            assert body["takeover_reason"] == "Sign in"
+
+            revoked = client.delete("/api/threads/thread-1/computer/session")
+            assert revoked.status_code == 200
+            assert revoked.json() == {"closed": True}
+            assert fake.closed is True
+
+            after_delete = client.get("/api/threads/thread-1/computer/session")
+            assert after_delete.status_code == 200
+            assert after_delete.json()["active"] is False
+
+            # NULL-owner legacy thread is rejected with 404
+            store.get = AsyncMock(return_value={"thread_id": "thread-1", "user_id": None, "incarnation": "inc-1"})
+            assert client.get("/api/threads/thread-1/computer/session").status_code == 404
+            assert client.delete("/api/threads/thread-1/computer/session").status_code == 404
+
+
+def _recv_json_type(ws, expected_type: str, *, max_messages: int = 12) -> dict:
+    for _ in range(max_messages):
+        raw = ws.receive()
+        text = raw.get("text")
+        if text is None:
+            continue
+        payload = json.loads(text)
+        if payload.get("type") == expected_type:
+            return payload
+    raise AssertionError(f"Did not receive message of type {expected_type!r}")

@@ -783,6 +783,9 @@ def _validate_mcp_update_request(
     companion argument screen are execution policy, so targeted offline edits
     may defer only those checks until the server is enabled.
     """
+    from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+    warn_raw_cua_driver_mcp(request.mcp_servers, source="api")
     allowed_commands = _allowed_stdio_commands() if enforce_execution_policy else set()
     for name, server in request.mcp_servers.items():
         transport_type = (server.type or "stdio").lower()
