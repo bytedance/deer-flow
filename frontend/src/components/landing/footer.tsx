@@ -5,6 +5,7 @@ import { ArrowUpRight, BookOpen, Check, Copy, Terminal } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { writeTextToClipboard } from "@/core/clipboard";
 import {
   type LandingDocsLang,
   type LandingLocale,
@@ -16,6 +17,8 @@ export type FooterProps = {
   className?: string;
   locale?: LandingLocale;
 };
+
+type CopyStatus = "idle" | "copied" | "failed";
 
 type FooterLink = {
   label: string;
@@ -158,6 +161,12 @@ function getFooterCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
     githubLinkLabel: "GitHub",
     copyCommandAria: isZh ? "复制启动命令" : "Copy quick-start commands",
     copiedLabel: isZh ? "已复制" : "Copied",
+    copiedAnnouncement: isZh
+      ? "已复制启动命令到剪贴板"
+      : "Quick-start commands copied to clipboard",
+    copyFailedHint: isZh
+      ? "无法自动复制，请选中上方命令手动复制。"
+      : "Couldn't copy automatically. Select and copy the command above.",
     license: isZh ? "MIT 开源许可证" : "MIT License",
     attribution: isZh
       ? "由 ByteDance 开源并持续维护"
@@ -170,39 +179,53 @@ export function Footer({ className, locale }: FooterProps) {
   const { locale: activeLocale, docsLang } = useOptionalLandingLocale(locale);
   const year = useMemo(() => new Date().getFullYear(), []);
   const copy = getFooterCopy(activeLocale, docsLang);
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<CopyStatus>("idle");
   const resetTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const copyAttemptRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (resetTimerRef.current !== null) {
         window.clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
       }
     };
   }, []);
 
-  const handleCopyCommand = () => {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-      return;
+  const scheduleReset = (delayMs: number) => {
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
     }
-    void navigator.clipboard
-      .writeText(QUICK_START_COMMANDS)
-      .then(() => {
-        setCopied(true);
-        if (resetTimerRef.current !== null) {
-          window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      setCopyStatus("idle");
+    }, delayMs);
+  };
+
+  const handleCopyCommand = () => {
+    const attemptId = ++copyAttemptRef.current;
+    void writeTextToClipboard(QUICK_START_COMMANDS)
+      .catch(() => false)
+      .then((didCopy) => {
+        if (!mountedRef.current || copyAttemptRef.current !== attemptId) {
+          return;
         }
-        resetTimerRef.current = window.setTimeout(() => {
-          setCopied(false);
-        }, 1800);
-      })
-      .catch(() => {
-        // Ignore clipboard permission errors in restricted contexts.
+        if (didCopy) {
+          setCopyStatus("copied");
+          scheduleReset(1800);
+          return;
+        }
+        setCopyStatus("failed");
+        scheduleReset(4000);
       });
   };
 
   return (
     <footer
+      lang={activeLocale}
       className={cn(
         "border-t border-[var(--df-border)] bg-[var(--df-bg-soft)] pt-14 pb-10 text-[var(--df-ink)] sm:pt-16",
         className,
@@ -239,7 +262,7 @@ export function Footer({ className, locale }: FooterProps) {
                   aria-label={copy.copyCommandAria}
                   className="focus-visible:ring-ring/50 inline-flex h-7 items-center gap-1 rounded-md border border-[var(--df-border-soft)] bg-[var(--df-surface)] px-2 font-mono text-[11px] text-[var(--df-muted-fg)] transition-colors duration-150 hover:border-[var(--df-border-strong)] hover:text-[var(--df-ink)] focus-visible:ring-2 focus-visible:outline-none"
                 >
-                  {copied ? (
+                  {copyStatus === "copied" ? (
                     <>
                       <Check
                         className="size-3 text-[var(--df-accent)]"
@@ -267,6 +290,16 @@ export function Footer({ className, locale }: FooterProps) {
                   &amp;&amp; make dev
                 </code>
               </pre>
+
+              <div role="status" aria-live="polite" aria-atomic="true">
+                {copyStatus === "failed" ? (
+                  <p className="mt-2 text-xs text-[var(--df-text-soft)]">
+                    {copy.copyFailedHint}
+                  </p>
+                ) : copyStatus === "copied" ? (
+                  <span className="sr-only">{copy.copiedAnnouncement}</span>
+                ) : null}
+              </div>
 
               <div className="mt-3.5 flex flex-wrap items-center gap-2">
                 <Link

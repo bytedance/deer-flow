@@ -117,8 +117,35 @@ beforeEach(() => {
   );
 });
 
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
+);
+const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(
+  document,
+  "execCommand",
+);
+
+function restoreClipboardGlobals() {
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  if (originalExecCommandDescriptor) {
+    Object.defineProperty(
+      document,
+      "execCommand",
+      originalExecCommandDescriptor,
+    );
+  } else {
+    Reflect.deleteProperty(document, "execCommand");
+  }
+}
+
 afterEach(() => {
   cleanup();
+  restoreClipboardGlobals();
   rs.restoreAllMocks();
 });
 
@@ -338,7 +365,7 @@ describe("Header & Footer shell", () => {
     expect(container.textContent).toContain("ByteDance");
   });
 
-  it("copies the full config+install+dev quick-start command and renders zh-CN footer links when locale is passed", () => {
+  it("copies the full config+install+dev quick-start command and renders zh-CN footer links when locale is passed", async () => {
     const writeText = rs.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -352,6 +379,9 @@ describe("Header & Footer shell", () => {
     expect(writeText).toHaveBeenCalledWith(
       "git clone https://github.com/bytedance/deer-flow.git && cd deer-flow && make config && make install && make dev",
     );
+    await waitFor(() => {
+      expect(screen.getByText("Copied")).toBeTruthy();
+    });
 
     rerender(<Footer locale="zh-CN" />);
     expect(screen.getByRole("heading", { name: "开源社区" })).toBeTruthy();
@@ -361,6 +391,107 @@ describe("Header & Footer shell", () => {
     expect(
       screen.getByRole("link", { name: "进入工作区" }).getAttribute("href"),
     ).toBe("/workspace");
+  });
+
+  it("uses the shared clipboard fallback when navigator.clipboard is unavailable", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+
+    let copiedValue = "";
+    const execCommand = rs.fn((command: string) => {
+      if (command === "copy") {
+        const textarea = document.body.querySelector("textarea");
+        copiedValue = textarea?.value ?? "";
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    });
+
+    render(<Footer locale="en-US" />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy quick-start commands" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Copied")).toBeTruthy();
+    });
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(copiedValue).toBe(
+      "git clone https://github.com/bytedance/deer-flow.git && cd deer-flow && make config && make install && make dev",
+    );
+    expect(screen.getByRole("status").textContent).toContain(
+      "Quick-start commands copied to clipboard",
+    );
+    expect(document.body.querySelector("textarea")).toBeNull();
+  });
+
+  it("shows localized manual-copy hints without claiming copied when clipboard fallback also fails", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: rs.fn(() => false),
+    });
+
+    const { rerender } = render(<Footer locale="en-US" />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy quick-start commands" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "Couldn't copy automatically. Select and copy the command above.",
+      );
+    });
+    expect(screen.queryByText("Copied")).toBeNull();
+
+    rerender(<Footer locale="zh-CN" />);
+    fireEvent.click(screen.getByRole("button", { name: "复制启动命令" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain(
+        "无法自动复制，请选中上方命令手动复制。",
+      );
+    });
+    expect(screen.queryByText("已复制")).toBeNull();
+
+    const clearTimeoutSpy = rs.spyOn(window, "clearTimeout");
+    cleanup();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+  });
+
+  it("declares lang on header, footer, and portaled navigation menus", async () => {
+    const { container } = render(
+      <>
+        <Header locale="zh-CN" />
+        <Footer locale="zh-CN" />
+      </>,
+    );
+
+    expect(container.querySelector("header")?.getAttribute("lang")).toBe(
+      "zh-CN",
+    );
+    expect(container.querySelector("footer")?.getAttribute("lang")).toBe(
+      "zh-CN",
+    );
+
+    const productTrigger = screen.getByRole("button", { name: "产品" });
+    fireEvent.pointerDown(productTrigger);
+    fireEvent.click(productTrigger);
+    const menu = await screen.findByRole("menu");
+    expect(menu.getAttribute("lang")).toBe("zh-CN");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open menu" }));
+    const drawer = await screen.findByRole("dialog");
+    expect(drawer.getAttribute("lang")).toBe("zh-CN");
   });
 
   it("routes the mobile drawer Get Started CTA through /workspace", () => {

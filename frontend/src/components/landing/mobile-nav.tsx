@@ -125,6 +125,7 @@ export function MobileNav({
       <SheetContent
         ref={contentRef}
         side="right"
+        lang={activeLocale}
         className="w-72 overflow-y-auto border-l border-[var(--df-border)] bg-[var(--df-bg)] text-[var(--df-ink)] sm:w-80"
         aria-describedby={undefined}
         onClick={(event) => {

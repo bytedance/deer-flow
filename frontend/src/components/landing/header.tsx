@@ -304,6 +304,7 @@ export function Header({
 
   return (
     <header
+      lang={activeLocale}
       className={cn(
         "fixed inset-x-0 top-0 z-50 border-b border-[var(--df-border)] bg-[color-mix(in_oklab,var(--df-bg)_92%,transparent)] text-[var(--df-ink)] backdrop-blur-md",
         className,
@@ -355,6 +356,7 @@ export function Header({
                 <DropdownMenuContent
                   align="start"
                   sideOffset={10}
+                  lang={activeLocale}
                   className="w-[348px] rounded-xl border border-[var(--df-border)] bg-[var(--df-panel)] p-2.5 text-[var(--df-ink)] shadow-[0_16px_40px_var(--df-shadow)]"
                 >
                   <p className="mb-1.5 px-2.5 pt-1 font-mono text-[10px] font-medium tracking-[0.16em] text-[var(--df-muted-fg)] uppercase">

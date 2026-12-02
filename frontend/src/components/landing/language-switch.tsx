@@ -113,6 +113,7 @@ export function LanguageSwitch({ className, locale }: LanguageSwitchProps) {
       <DropdownMenuContent
         align="end"
         sideOffset={8}
+        lang={activeLocale}
         className="w-44 rounded-xl border border-[var(--df-border)] bg-[var(--df-panel)] p-1.5 text-[var(--df-ink)] shadow-[0_14px_38px_var(--df-shadow)]"
       >
         {LANGUAGE_OPTIONS.map((option) => {
@@ -127,7 +128,7 @@ export function LanguageSwitch({ className, locale }: LanguageSwitchProps) {
               )}
             >
               <span className="flex items-center gap-2">
-                <span>{option.label}</span>
+                <span lang={option.locale}>{option.label}</span>
                 <span className="font-mono text-[10px] text-[var(--df-muted-fg)]">
                   {option.shortLabel}
                 </span>
