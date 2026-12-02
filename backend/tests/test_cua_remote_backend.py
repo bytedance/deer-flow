@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS
-from deerflow.community.cua.remote_backend import CuaRemoteBackend
+from deerflow.community.cua.remote_backend import CuaRemoteBackend, normalize_remote_target_id
 from deerflow.computer.backend import ActionRequest, HumanInputEvent, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 
@@ -333,3 +333,16 @@ async def test_remote_error_code_mapping_and_non_allowlisted_tool_rejection(
         assert exc_disallowed.value.code is ComputerErrorCode.INTERNAL
     finally:
         await backend.close()
+
+
+def test_remote_target_id_normalizes_equivalent_urls():
+    assert normalize_remote_target_id("HTTP://Desktop.Internal:80/") == "http://desktop.internal"
+    assert normalize_remote_target_id("http://desktop.internal") == "http://desktop.internal"
+    assert normalize_remote_target_id("HTTPS://HOST:443/sub/") == "https://host/sub"
+    assert normalize_remote_target_id("https://host/sub") == "https://host/sub"
+    assert normalize_remote_target_id("https://[::1]:443/") == "https://[::1]"
+    assert normalize_remote_target_id("https://[::1]:3211/a/../b/") == "https://[::1]:3211/b"
+
+    b1 = CuaRemoteBackend(base_url="HTTP://Desktop.Internal:80/", token=None, timeout_seconds=5.0, session_label="df-1")
+    b2 = CuaRemoteBackend(base_url="http://desktop.internal", token=None, timeout_seconds=5.0, session_label="df-2")
+    assert b1.target_id == b2.target_id == "http://desktop.internal"

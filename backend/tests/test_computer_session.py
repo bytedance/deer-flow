@@ -367,3 +367,256 @@ async def test_observation_frame_ring_survives_window_list():
     assert view is not None
     assert view.current_frame == obs_b
     assert view.previous_frame == obs_a
+
+
+@pytest.mark.asyncio
+async def test_b1_renewal_with_other_expired_session_does_not_deadlock():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock)
+    b_short = FakeComputerBackend(name="remote_cua", target_id="http://box-a:3211")
+    b_long = FakeComputerBackend(name="remote_cua", target_id="http://box-b:3211")
+
+    await manager.start(
+        _key(thread="t-short"),
+        backend_factory=lambda _l: b_short,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+    await manager.start(
+        _key(thread="t-long"),
+        backend_factory=lambda _l: b_long,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+    )
+
+    clock.advance(20)
+    session, renewed = await asyncio.wait_for(
+        manager.start(
+            _key(thread="t-long"),
+            backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://box-b:3211"),
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=600,
+            target_id="http://box-b:3211",
+        ),
+        timeout=2.0,
+    )
+    assert renewed is True
+    assert session.backend is b_long
+    await asyncio.gather(*list(manager._cleanup_tasks))
+    assert b_short.closed is True
+
+
+@pytest.mark.asyncio
+async def test_b1_capacity_rejection_with_other_expired_session_does_not_deadlock():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock)
+    b_short = FakeComputerBackend(name="remote_cua", target_id="http://box-a:3211")
+    b_busy = FakeComputerBackend(name="remote_cua", target_id="http://box-b:3211")
+
+    await manager.start(
+        _key(thread="t-short"),
+        backend_factory=lambda _l: b_short,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+    await manager.start(
+        _key(thread="t-busy"),
+        backend_factory=lambda _l: b_busy,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+    )
+
+    clock.advance(20)
+    with pytest.raises(ComputerError) as exc_info:
+        await asyncio.wait_for(
+            manager.start(
+                _key(thread="t-contender"),
+                backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://box-b:3211"),
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+            ),
+            timeout=2.0,
+        )
+    assert exc_info.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+    await asyncio.gather(*list(manager._cleanup_tasks))
+    assert b_short.closed is True
+
+
+@pytest.mark.asyncio
+async def test_b2_close_thread_during_blocked_open_revokes_and_never_publishes():
+    manager = ComputerSessionManager()
+    open_entered = asyncio.Event()
+    open_release = asyncio.Event()
+
+    class _BlockedOpenBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            open_entered.set()
+            await open_release.wait()
+            await super().open()
+
+    backend = _BlockedOpenBackend(name="remote_cua", target_id="http://box:3211")
+    key = _key(user="u1", thread="t-revoked", inc="i1")
+
+    start_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _l: backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+        )
+    )
+    await open_entered.wait()
+
+    closed_count = await manager.close_thread(user_id="u1", thread_id="t-revoked")
+    assert closed_count == 1
+
+    open_release.set()
+    with pytest.raises(ComputerError) as exc_info:
+        await start_task
+    assert exc_info.value.code is ComputerErrorCode.NO_SESSION
+    assert backend.closed is True
+    assert manager.peek(key) is None
+    assert manager._opening_targets == set()
+    assert manager._closing_targets == {}
+
+
+@pytest.mark.asyncio
+async def test_b2_closing_target_blocks_concurrent_start_until_close_completes():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock)
+
+    def _make_blocking_close_backend(started: asyncio.Event, gate: asyncio.Event) -> FakeComputerBackend:
+        class _BlockingCloseBackend(FakeComputerBackend):
+            async def close(self) -> None:
+                started.set()
+                await gate.wait()
+                await super().close()
+
+        return _BlockingCloseBackend(name="remote_cua", target_id="http://box:3211")
+
+    # Case 1: explicit close() in flight blocks another thread on the same target
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+    b1 = _make_blocking_close_backend(close_started, close_gate)
+    await manager.start(
+        _key(thread="t1"),
+        backend_factory=lambda _l: b1,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    close_task = asyncio.create_task(manager.close(_key(thread="t1")))
+    await close_started.wait()
+
+    contender = FakeComputerBackend(name="remote_cua", target_id="http://box:3211")
+    with pytest.raises(ComputerError) as exc_busy:
+        await manager.start(
+            _key(thread="t2"),
+            backend_factory=lambda _l: contender,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+        )
+    assert exc_busy.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+    assert contender.opened is False
+
+    close_gate.set()
+    await close_task
+
+    # Once close completes, the target is free again
+    exp_started = asyncio.Event()
+    exp_gate = asyncio.Event()
+    b2 = _make_blocking_close_backend(exp_started, exp_gate)
+    await manager.start(
+        _key(thread="t2"),
+        backend_factory=lambda _l: b2,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+
+    # Case 2: expiry-triggered background close in flight blocks another thread
+    clock.advance(20)
+    assert manager.peek(_key(thread="t2")) is None
+    await exp_started.wait()
+
+    contender2 = FakeComputerBackend(name="remote_cua", target_id="http://box:3211")
+    with pytest.raises(ComputerError) as exc_busy2:
+        await manager.start(
+            _key(thread="t3"),
+            backend_factory=lambda _l: contender2,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+        )
+    assert exc_busy2.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+    assert contender2.opened is False
+
+    exp_gate.set()
+    await asyncio.gather(*list(manager._cleanup_tasks))
+
+    b3 = FakeComputerBackend(name="remote_cua", target_id="http://box:3211")
+    session3, renewed3 = await manager.start(
+        _key(thread="t3"),
+        backend_factory=lambda _l: b3,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    assert renewed3 is False
+    assert session3.backend is b3
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_b2_target_id_change_reopens_instead_of_in_place_renewal():
+    manager = ComputerSessionManager()
+    key = _key(thread="t1")
+    b1 = FakeComputerBackend(name="remote_cua", target_id="https://desktop-a.internal:3211")
+    b2 = FakeComputerBackend(name="remote_cua", target_id="https://desktop-b.internal:3211")
+
+    s1, renewed1 = await manager.start(
+        key,
+        backend_factory=lambda _l: b1,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+        target_id="https://desktop-a.internal:3211",
+    )
+    assert renewed1 is False
+    assert s1.backend is b1
+
+    s2, renewed2 = await manager.start(
+        key,
+        backend_factory=lambda _l: b2,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=120,
+        idle_timeout_seconds=60,
+        target_id="https://desktop-b.internal:3211",
+    )
+    assert renewed2 is False
+    assert s2.backend is b2
+    assert b1.closed is True
+    assert b2.opened is True
+    await manager.close_all()

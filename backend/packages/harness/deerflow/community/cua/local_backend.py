@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -42,6 +43,36 @@ _MANIFEST_TOOLS = [
     "drag",
 ]
 _ACTION_DRIVER_TOOLS = frozenset({"click", "type_text", "press_key", "scroll", "drag"})
+
+
+class _LocalFileResources:
+    """One-shot, thread-safe owner of the per-session manifest file and OS desktop lock fd."""
+
+    def __init__(self, manifest_path: Path | None, lock_fd: int | None) -> None:
+        self._lock = threading.Lock()
+        self.manifest_path = manifest_path
+        self.lock_fd = lock_fd
+        self._cleaned = False
+
+    def cleanup(self) -> None:
+        with self._lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+            manifest_path = self.manifest_path
+            lock_fd = self.lock_fd
+            self.manifest_path = None
+            self.lock_fd = None
+        if manifest_path is not None:
+            try:
+                manifest_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except Exception:
+                pass
 
 
 def _acquire_desktop_lock(lock_path: Path) -> int:
@@ -129,10 +160,17 @@ class CuaLocalDriverBackend(CuaDriverBackend):
         self._sdk_loader = sdk_loader
         self._capabilities = BackendCapabilities(human_input=False, stream=False)
         self._sdk: ModuleType | None = None
-        self._lock_fd: int | None = None
-        self._manifest_path: Path | None = None
+        self._resources: _LocalFileResources | None = None
         self._host: Any | None = None
         self._driver: Any | None = None
+
+    @property
+    def _manifest_path(self) -> Path | None:
+        return self._resources.manifest_path if self._resources is not None else None
+
+    @property
+    def _lock_fd(self) -> int | None:
+        return self._resources.lock_fd if self._resources is not None else None
 
     @property
     def name(self) -> str:
@@ -146,7 +184,11 @@ class CuaLocalDriverBackend(CuaDriverBackend):
     def capabilities(self) -> BackendCapabilities:
         return self._capabilities
 
-    def _prepare_host_sync(self) -> tuple[ModuleType, int, Path, Any]:
+    @property
+    def supports_in_place_renewal(self) -> bool:
+        return False
+
+    def _prepare_host_sync(self, aborted: threading.Event | None = None) -> tuple[ModuleType, _LocalFileResources, Any]:
         if local_driver_refusal(self._config) is not None:
             raise ComputerError(ComputerErrorCode.LOCAL_BACKEND_REFUSED)
 
@@ -161,13 +203,14 @@ class CuaLocalDriverBackend(CuaDriverBackend):
         root = cua_driver_root()
         root.mkdir(parents=True, exist_ok=True)
         lock_fd = _acquire_desktop_lock(root / "desktop.lock")
-        manifest_path: Path | None = None
+        resources = _LocalFileResources(None, lock_fd)
         try:
             sessions_dir = root / "sessions"
             sessions_dir.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
                 os.chmod(sessions_dir, 0o700)
             manifest_path = sessions_dir / f"{self._lease_id}.yaml"
+            resources.manifest_path = manifest_path
             manifest_data = _build_manifest_payload(
                 apps=self._apps,
                 ttl_seconds=self._ttl_seconds,
@@ -200,17 +243,12 @@ class CuaLocalDriverBackend(CuaDriverBackend):
                 capture_stderr=True,
             )
             host = sdk.EmbeddedCuaDriverHost.with_options(options)
-            return sdk, lock_fd, manifest_path, host
+            if aborted is not None and aborted.is_set():
+                resources.cleanup()
+                raise asyncio.CancelledError()
+            return sdk, resources, host
         except BaseException:
-            if manifest_path is not None:
-                try:
-                    manifest_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+            resources.cleanup()
             raise
 
     def _sdk_error_types(self, sdk: ModuleType) -> tuple[type[BaseException], ...]:
@@ -222,10 +260,34 @@ class CuaLocalDriverBackend(CuaDriverBackend):
         return tuple(types)
 
     async def open(self) -> None:
-        sdk, lock_fd, manifest_path, host = await asyncio.to_thread(self._prepare_host_sync)
+        aborted = threading.Event()
+        loop = asyncio.get_running_loop()
+        prepare_future = loop.run_in_executor(None, self._prepare_host_sync, aborted)
+
+        def _cleanup_aborted_prepare(fut: asyncio.Future[tuple[ModuleType, _LocalFileResources, Any]]) -> None:
+            if fut.cancelled():
+                return
+            try:
+                _sdk, res, _host = fut.result()
+            except BaseException:
+                return
+            try:
+                loop.run_in_executor(None, res.cleanup)
+            except RuntimeError:
+                res.cleanup()
+
+        try:
+            sdk, resources, host = await asyncio.shield(prepare_future)
+        except BaseException:
+            aborted.set()
+            if prepare_future.done():
+                _cleanup_aborted_prepare(prepare_future)
+            else:
+                prepare_future.add_done_callback(_cleanup_aborted_prepare)
+            raise
+
         self._sdk = sdk
-        self._lock_fd = lock_fd
-        self._manifest_path = manifest_path
+        self._resources = resources
         self._host = host
         sdk_errors = self._sdk_error_types(sdk)
 
@@ -298,38 +360,41 @@ class CuaLocalDriverBackend(CuaDriverBackend):
             error_code=getattr(result, "error_code", None),
         )
 
-    def _cleanup_files_sync(self, manifest_path: Path | None, lock_fd: int | None) -> None:
-        if manifest_path is not None:
-            try:
-                manifest_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
-
     async def close(self) -> None:
         driver = self._driver
         host = self._host
-        manifest_path = self._manifest_path
-        lock_fd = self._lock_fd
+        resources = self._resources
         self._driver = None
         self._host = None
-        self._manifest_path = None
-        self._lock_fd = None
+        self._resources = None
         self._sdk = None
 
-        if driver is not None:
-            try:
-                await driver.shutdown()
-            except Exception:
-                pass
-        if host is not None:
-            try:
-                await host.stop()
-            except Exception:
-                pass
-        if manifest_path is not None or lock_fd is not None:
-            await asyncio.to_thread(self._cleanup_files_sync, manifest_path, lock_fd)
+        cancellation: asyncio.CancelledError | None = None
+        try:
+            if driver is not None:
+                try:
+                    await driver.shutdown()
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                except Exception:
+                    pass
+            if host is not None:
+                try:
+                    await host.stop()
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+                except Exception:
+                    pass
+        finally:
+            if resources is not None:
+                try:
+                    await asyncio.shield(asyncio.to_thread(resources.cleanup))
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+                    resources.cleanup()
+                except Exception:
+                    resources.cleanup()
+        if cancellation is not None:
+            raise cancellation

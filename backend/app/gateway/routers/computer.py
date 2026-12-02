@@ -29,6 +29,7 @@ from deerflow.computer.policy import registration_blockers
 from deerflow.computer.session import ComputerSession, ControllerState
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import ThreadId
 
 logger = logging.getLogger(__name__)
@@ -273,6 +274,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
         return
 
     send_lock = asyncio.Lock()
+    closed_sent = False
     token = None
     pump_task: asyncio.Task[None] | None = None
     reader_task: asyncio.Task[None] | None = None
@@ -280,11 +282,28 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
 
     async def _send_json(payload: dict[str, Any]) -> None:
         async with send_lock:
+            if closed_sent:
+                return
             await websocket.send_text(json.dumps(payload))
 
     async def _send_bytes(data: bytes) -> None:
         async with send_lock:
+            if closed_sent:
+                return
             await websocket.send_bytes(data)
+
+    async def _ensure_session_alive() -> bool:
+        nonlocal closed_sent
+        if manager.peek(key) is session:
+            return True
+        async with send_lock:
+            if not closed_sent:
+                closed_sent = True
+                with contextlib.suppress(Exception):
+                    await websocket.send_text(json.dumps({"type": "closed", "reason": "SESSION_ENDED"}))
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=4410)
+        return False
 
     try:
         await websocket.accept()
@@ -321,11 +340,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
         async def _pump_frames() -> None:
             nonlocal sent_reason, last_control, last_mime
             while True:
-                if manager.peek(key) is not session:
-                    with contextlib.suppress(Exception):
-                        await _send_json({"type": "closed", "reason": "SESSION_ENDED"})
-                        async with send_lock:
-                            await websocket.close(code=4410)
+                if not await _ensure_session_alive():
                     return
 
                 current_reason = session.takeover_reason
@@ -344,10 +359,16 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                     last_control = current_control
                     await _send_json({"type": "control", "controller": current_control[0], "you": current_control[1]})
 
+                if not await _ensure_session_alive():
+                    return
+
                 try:
                     frame = await session.backend.capture_frame()
                 except ComputerError:
                     frame = None
+
+                if not await _ensure_session_alive():
+                    return
 
                 if frame is not None:
                     if frame.width is not None and frame.height is not None and frame.width > 0 and frame.height > 0:
@@ -364,7 +385,12 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
 
         async def _read_inputs() -> None:
             while True:
-                raw = await websocket.receive_text()
+                packet = await websocket.receive()
+                if packet.get("type") == "websocket.disconnect":
+                    raise WebSocketDisconnect(code=packet.get("code", 1000))
+                raw = packet.get("text")
+                if not isinstance(raw, str):
+                    continue
                 try:
                     message = json.loads(raw)
                 except (TypeError, ValueError):
@@ -372,7 +398,11 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 if not isinstance(message, dict):
                     continue
                 msg_type = message.get("type")
+                if not isinstance(msg_type, str):
+                    continue
                 if msg_type == "takeover":
+                    if not await _ensure_session_alive():
+                        return
                     try:
                         session.controller.acquire_human(viewer_id)
                     except ComputerError:
@@ -382,11 +412,16 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                     await _send_control_state()
                     continue
                 if msg_type == "release":
+                    if not await _ensure_session_alive():
+                        return
                     session.controller.release_human(viewer_id)
                     await _send_control_state()
                     continue
                 if msg_type not in {"click", "scroll", "key", "text"}:
                     continue
+
+                if not await _ensure_session_alive():
+                    return
 
                 if session.controller.state is not ControllerState.HUMAN or session.controller.human_viewer_id != viewer_id:
                     await _send_json({"type": "input_rejected", "reason": "NOT_CONTROLLER"})
@@ -396,6 +431,9 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 if reject_reason is not None or event is None:
                     await _send_json({"type": "input_rejected", "reason": reject_reason or "INVALID"})
                     continue
+
+                if not await _ensure_session_alive():
+                    return
 
                 try:
                     await session.backend.dispatch_human_input(event)
@@ -416,9 +454,15 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     except Exception as exc:
         logger.warning("computer stream error: thread_id=%s err_type=%s", thread_id, type(exc).__name__)
     finally:
-        for task in (pump_task, reader_task):
-            if task is not None and not task.done():
-                task.cancel()
+        pending = [task for task in (pump_task, reader_task) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            try:
+                await await_drained(asyncio.gather(*pending, return_exceptions=True))
+            except asyncio.CancelledError as exc:
+                if cancellation is None:
+                    cancellation = exc
         session.controller.release_human(viewer_id)
         session.detach_viewer(viewer_id)
         if token is not None:

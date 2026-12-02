@@ -169,7 +169,7 @@ def test_get_available_tools_default_omits_computer_tools():
 
 @pytest.mark.parametrize(
     "case",
-    ["subagent", "bootstrap", "hitl_disabled_resume_escape"],
+    ["subagent", "bootstrap", "hitl_disabled_resume_escape", "non_interactive"],
 )
 def test_assemble_lead_agent_excludes_computer_tools_on_restricted_paths(
     monkeypatch: pytest.MonkeyPatch,
@@ -198,6 +198,8 @@ def test_assemble_lead_agent_excludes_computer_tools_on_restricted_paths(
         runnable_config["configurable"]["is_bootstrap"] = True
     elif case == "hitl_disabled_resume_escape":
         runnable_config["context"] = {"_hitl_disabled_resume_escape": True}
+    elif case == "non_interactive":
+        runnable_config["context"] = {"non_interactive": True}
 
     assemble_lead_agent(runnable_config, app_config=app_config)
     assert len(captured_tools) == 1
@@ -471,3 +473,160 @@ async def test_setup_status_and_install_tool(monkeypatch: pytest.MonkeyPatch, tm
     # Refused when auth is re-enabled at runtime
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     assert json.loads(await install_tool.coroutine(runtime=rt))["code"] == "INSTALL_REFUSED"
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_run_cannot_reuse_active_interactive_lease_even_with_allow_tools(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.computer.middleware import ComputerObservationMiddleware
+
+    cfg = _make_config(always_ask_tools=["computer_session_start"])
+    cfg.hitl_approval.allow_tools = ["computer_observe", "computer_click"]
+
+    fake_backend = FakeComputerBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(
+                kind="window",
+                text="[0] Submit",
+                element_count=1,
+                truncated=False,
+                frame=Frame(data=b"PNG", mime_type="image/png", width=10, height=10),
+                window_id=9,
+                backend_ref="s99",
+            )
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: fake_backend)
+
+    # Start session and record an observation in an interactive run
+    interactive_rt = _make_runtime()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
+    await tools["computer_session_start"].coroutine(runtime=interactive_rt)
+    obs_res = json.loads(await tools["computer_observe"].coroutine(runtime=interactive_rt, tool_call_id="tc_ok", window_id=9))
+    snap_id = obs_res["snapshot_id"]
+
+    # (a) assemble_lead_agent omits all computer_* tools for non-interactive runs
+    captured_tools: list[list[Any]] = []
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: cfg)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: SimpleNamespace(_llm_type="openai-chat"))
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "prompt")
+    monkeypatch.setattr(
+        lead_agent_module,
+        "create_agent",
+        lambda **kwargs: captured_tools.append(list(kwargs.get("tools", []))) or kwargs,
+    )
+    assemble_lead_agent({"configurable": {"thread_id": "thread-1"}, "context": {"non_interactive": True}}, app_config=cfg)
+    assert len(captured_tools) == 1
+    assert not any(t.name.startswith("computer_") for t in captured_tools[0])
+
+    # (b) Even behind real ToolApprovalMiddleware with allow_tools in a compiled graph,
+    # non-interactive observe/action return NON_INTERACTIVE and ComputerObservationMiddleware skips injection
+    class _BindableFakeChatModel(GenericFakeChatModel):
+        def bind_tools(self, bound_tools, **kwargs):
+            _ = (bound_tools, kwargs)
+            return self
+
+    approval_mw = ToolApprovalMiddleware(cfg.hitl_approval, app_config=cfg)
+    obs_mw = ComputerObservationMiddleware(supports_vision=True)
+    calls_before = len(fake_backend.calls)
+    ni_ctx = {
+        "user_id": "user-1",
+        "thread_id": "thread-1",
+        THREAD_INCARNATION_CONTEXT_KEY: "inc-1",
+        "non_interactive": True,
+    }
+
+    model = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "tc_ni_obs", "name": "computer_observe", "args": {"window_id": 9}}],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "tc_ni_click", "name": "computer_click", "args": {"snapshot_id": snap_id, "element_index": 0}},
+                    ],
+                ),
+                AIMessage(content="cannot operate desktop in non-interactive run"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[tools["computer_observe"], tools["computer_click"]],
+        middleware=[approval_mw, obs_mw],
+        checkpointer=MemorySaver(),
+        context_schema=dict,
+    )
+    out = await agent.ainvoke(
+        {"messages": [HumanMessage(content="scheduled check")]},
+        config={"configurable": {"thread_id": "thread-1"}},
+        context=ni_ctx,
+    )
+    tool_messages = [m for m in out["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == 2
+    assert json.loads(tool_messages[0].content)["code"] == "NON_INTERACTIVE"
+    assert json.loads(tool_messages[1].content)["code"] == "NON_INTERACTIVE"
+    assert len(fake_backend.calls) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_observe_records_pre_observe_epoch_when_invalidated_mid_flight(monkeypatch: pytest.MonkeyPatch):
+    cfg = _make_config()
+    manager = get_computer_session_manager()
+    from deerflow.computer.session import ComputerSessionKey
+
+    key = ComputerSessionKey("user-1", "thread-1", "inc-1")
+
+    class _InvalidatingObserveBackend(FakeComputerBackend):
+        async def observe(self, request):
+            session = manager.peek(key)
+            assert session is not None
+            session.controller.invalidate()
+            return await super().observe(request)
+
+    fake_backend = _InvalidatingObserveBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(
+                kind="window",
+                text="[0] Save",
+                element_count=1,
+                truncated=False,
+                frame=None,
+                window_id=3,
+                backend_ref="s300",
+            )
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: fake_backend)
+    rt = _make_runtime()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
+    await tools["computer_session_start"].coroutine(runtime=rt)
+
+    obs_res = json.loads(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_mid", window_id=3))
+    session = manager.peek(key)
+    assert session is not None
+    assert session.controller.epoch == 1
+    assert session.window_snapshot is not None
+    assert session.window_snapshot.epoch == 0
+
+    # Action with that snapshot_id must be rejected as STALE_SNAPSHOT
+    calls_before = len(fake_backend.calls)
+    click_res = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs_res["snapshot_id"], element_index=0))
+    assert click_res["code"] == "STALE_SNAPSHOT"
+    assert len(fake_backend.calls) == calls_before

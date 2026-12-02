@@ -1423,7 +1423,7 @@ def _assemble_lead_agent(
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
         chat_model=chat_model,
-        include_computer_tools=not bool(cfg.get("is_subagent")) and not is_bootstrap and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False),
+        include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
     )
     selected_child_model = cfg.get("subagent_model_name")
     if selected_child_model is not None:

@@ -25,6 +25,7 @@ from deerflow.community.cua.status import computer_setup_status as get_setup_sta
 from deerflow.community.cua.status import readiness_blockers
 from deerflow.computer.backend import ActionRequest, ComputerBackend, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
+from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
 from deerflow.computer.policy import COMPUTER_TOOL_GROUP, local_driver_refusal, registration_blockers
 from deerflow.computer.session import (
     ComputerLease,
@@ -62,6 +63,13 @@ def _check_not_subagent(runtime: Runtime) -> dict[str, Any]:
     context = getattr(runtime, "context", None) or {}
     if context.get("is_subagent"):
         raise ComputerError(ComputerErrorCode.SUBAGENT_FORBIDDEN)
+    return context
+
+
+def _check_interactive(runtime: Runtime) -> dict[str, Any]:
+    context = _check_not_subagent(runtime)
+    if not resolve_run_interaction_policy({"context": context}).allows_clarification:
+        raise ComputerError(ComputerErrorCode.NON_INTERACTIVE)
     return context
 
 
@@ -149,9 +157,7 @@ def build_computer_tools(
             ttl_minutes: Optional consent lease duration in minutes (1 to 60, clamped to max_ttl_minutes).
         """
         try:
-            context = _check_not_subagent(runtime)
-            if not resolve_run_interaction_policy({"context": context}).allows_clarification:
-                raise ComputerError(ComputerErrorCode.NON_INTERACTIVE)
+            _check_interactive(runtime)
             key = session_key_from_context(runtime)
             if backend is not None and backend != cfg.backend:
                 raise ComputerError(ComputerErrorCode.BACKEND_NOT_CONFIGURED)
@@ -167,6 +173,13 @@ def build_computer_tools(
 
             requested_minutes = ttl_minutes if ttl_minutes is not None else cfg.lease.default_ttl_minutes
             ttl_seconds = min(requested_minutes, cfg.lease.max_ttl_minutes) * 60
+            expected_target_id: str | None = None
+            if cfg.backend == "remote_cua" and cfg.remote.base_url is not None:
+                from deerflow.community.cua.remote_backend import normalize_remote_target_id
+
+                expected_target_id = normalize_remote_target_id(cfg.remote.base_url)
+            elif cfg.backend == "local_cua_driver":
+                expected_target_id = "local"
             manager = get_computer_session_manager()
             session, renewed = await manager.start(
                 key,
@@ -175,6 +188,7 @@ def build_computer_tools(
                 scope=ComputerScope(scope),
                 ttl_seconds=ttl_seconds,
                 idle_timeout_seconds=cfg.idle_timeout_seconds,
+                target_id=expected_target_id,
             )
             return json.dumps(
                 {
@@ -209,7 +223,7 @@ def build_computer_tools(
             include_screenshot: Request a screenshot for vision-capable models or pixel targeting.
         """
         try:
-            _check_not_subagent(runtime)
+            _check_interactive(runtime)
             key = session_key_from_context(runtime)
             manager = get_computer_session_manager()
             session = manager.require(key, idle_timeout_seconds=cfg.idle_timeout_seconds)
@@ -218,6 +232,7 @@ def build_computer_tools(
                 raise ComputerError(ComputerErrorCode.INVALID_TARGET)
 
             with session.agent_turn():
+                obs_epoch = session.controller.epoch
                 want_frame = include_screenshot and accepts_images
                 observation = await session.backend.observe(
                     ObserveRequest(
@@ -258,7 +273,7 @@ def build_computer_tools(
                     frame=stored_frame,
                     window_id=observation.window_id,
                     backend_ref=observation.backend_ref,
-                    epoch=session.controller.epoch,
+                    epoch=obs_epoch,
                     created_at=manager._clock(),
                 )
                 session.record(stored)
@@ -285,7 +300,7 @@ def build_computer_tools(
         build_request: Callable[[StoredObservation], ActionRequest],
     ) -> str:
         try:
-            _check_not_subagent(runtime)
+            _check_interactive(runtime)
             key = session_key_from_context(runtime)
             manager = get_computer_session_manager()
             session = manager.require(key, idle_timeout_seconds=cfg.idle_timeout_seconds)
@@ -497,7 +512,7 @@ def build_computer_tools(
 
         return await _run_action(runtime, snapshot_id, _build)
 
-    @tool("computer_request_takeover", parse_docstring=True)
+    @tool("computer_request_takeover", parse_docstring=True, return_direct=True)
     async def computer_request_takeover_tool(
         runtime: Runtime,
         reason: Annotated[str, Field(min_length=1, max_length=500)],
@@ -509,6 +524,11 @@ def build_computer_tools(
         """
         _ = (runtime, reason)
         return _internal_error_json()
+
+    computer_request_takeover_tool.metadata = {
+        **(computer_request_takeover_tool.metadata or {}),
+        COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY: True,
+    }
 
     @tool("computer_session_close", parse_docstring=True)
     async def computer_session_close_tool(runtime: Runtime) -> str:

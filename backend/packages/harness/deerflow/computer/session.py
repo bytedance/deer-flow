@@ -136,6 +136,13 @@ class InjectionView:
     previous_frame: StoredObservation | None
 
 
+@dataclass
+class _InFlightOpen:
+    key: ComputerSessionKey
+    target_id: str
+    revoked: bool = False
+
+
 class ComputerSession:
     """In-memory desktop session bound to one thread incarnation and consent lease."""
 
@@ -228,15 +235,40 @@ class ComputerSessionManager:
         self._clock = clock
         self._lock = threading.Lock()
         self._sessions: dict[ComputerSessionKey, ComputerSession] = {}
-        self._opening_targets: set[str] = set()
+        self._opening: dict[str, _InFlightOpen] = {}
+        self._closing_targets: dict[str, int] = {}
         self._pending_close: list[ComputerBackend] = []
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
+    @property
+    def _opening_targets(self) -> set[str]:
+        with self._lock:
+            return set(self._opening)
+
+    def _mark_closing_locked(self, target_id: str) -> None:
+        self._closing_targets[target_id] = self._closing_targets.get(target_id, 0) + 1
+
+    def _unmark_closing(self, target_id: str) -> None:
+        with self._lock:
+            remaining = self._closing_targets.get(target_id, 0) - 1
+            if remaining <= 0:
+                self._closing_targets.pop(target_id, None)
+            else:
+                self._closing_targets[target_id] = remaining
+
     def _pop_expired_locked(self, now: float) -> list[ComputerSession]:
         expired_keys = [key for key, session in self._sessions.items() if session.is_expired(now)]
-        return [self._sessions.pop(key) for key in expired_keys]
+        expired = [self._sessions.pop(key) for key in expired_keys]
+        for session in expired:
+            self._mark_closing_locked(session.backend.target_id)
+        return expired
 
-    async def _close_session_backend(self, session: ComputerSession) -> None:
+    async def _close_session_backend(
+        self,
+        session: ComputerSession,
+        *,
+        release_closing_target: bool = True,
+    ) -> None:
         try:
             await session.backend.close()
         except Exception:
@@ -244,12 +276,22 @@ class ComputerSessionManager:
         finally:
             session.clear_observations()
             session.takeover_reason = None
+            if release_closing_target:
+                self._unmark_closing(session.backend.target_id)
 
-    async def _close_raw_backend(self, backend: ComputerBackend) -> None:
+    async def _close_raw_backend(
+        self,
+        backend: ComputerBackend,
+        *,
+        release_closing_target: bool = True,
+    ) -> None:
         try:
             await backend.close()
         except Exception:
             logger.warning("Failed to close computer backend %s", backend.name, exc_info=True)
+        finally:
+            if release_closing_target:
+                self._unmark_closing(backend.target_id)
 
     def _schedule_close(self, session: ComputerSession) -> None:
         try:
@@ -261,7 +303,7 @@ class ComputerSessionManager:
                 self._pending_close.append(session.backend)
             return
 
-        task = loop.create_task(self._close_session_backend(session))
+        task = loop.create_task(self._close_session_backend(session, release_closing_target=True))
         with self._lock:
             self._cleanup_tasks.add(task)
 
@@ -280,7 +322,7 @@ class ComputerSessionManager:
             pending = self._pending_close
             self._pending_close = []
         if pending:
-            await asyncio.gather(*(self._close_raw_backend(backend) for backend in pending), return_exceptions=True)
+            await asyncio.gather(*(self._close_raw_backend(backend, release_closing_target=True) for backend in pending), return_exceptions=True)
 
     async def start(
         self,
@@ -291,31 +333,87 @@ class ComputerSessionManager:
         scope: ComputerScope,
         ttl_seconds: int,
         idle_timeout_seconds: int,
+        target_id: str | None = None,
     ) -> tuple[ComputerSession, bool]:
         await self._drain_pending_close()
         now = self._clock()
-        need_close_existing = False
         expired: list[ComputerSession] = []
+        renewed_session: ComputerSession | None = None
+        reopen_existing: ComputerSession | None = None
+        reopen_op: _InFlightOpen | None = None
+        replace_existing: ComputerSession | None = None
+
         with self._lock:
             expired = self._pop_expired_locked(now)
             existing = self._sessions.get(key)
             if existing is not None:
-                if existing.backend.name == backend_name:
-                    existing.lease = ComputerLease(
-                        lease_id=uuid4().hex,
-                        scope=scope,
-                        issued_at=now,
-                        expires_at=now + ttl_seconds,
-                    )
-                    existing.last_used = now
-                    existing.idle_timeout_seconds = idle_timeout_seconds
-                    self._schedule_closes(expired)
-                    return existing, True
-                need_close_existing = True
+                same_endpoint = existing.backend.name == backend_name and (target_id is None or existing.backend.target_id == target_id)
+                if same_endpoint:
+                    if existing.backend.supports_in_place_renewal:
+                        existing.lease = ComputerLease(
+                            lease_id=uuid4().hex,
+                            scope=scope,
+                            issued_at=now,
+                            expires_at=now + ttl_seconds,
+                        )
+                        existing.last_used = now
+                        existing.idle_timeout_seconds = idle_timeout_seconds
+                        renewed_session = existing
+                    else:
+                        reopen_existing = self._sessions.pop(key)
+                        reopen_op = _InFlightOpen(key=key, target_id=reopen_existing.backend.target_id)
+                        self._opening[reopen_op.target_id] = reopen_op
+                else:
+                    replace_existing = self._sessions.pop(key)
+                    self._mark_closing_locked(replace_existing.backend.target_id)
         self._schedule_closes(expired)
 
-        if need_close_existing:
-            await self.close(key)
+        if renewed_session is not None:
+            return renewed_session, True
+
+        if reopen_existing is not None and reopen_op is not None:
+            try:
+                await self._close_session_backend(reopen_existing, release_closing_target=False)
+            except BaseException:
+                with self._lock:
+                    if self._opening.get(reopen_op.target_id) is reopen_op:
+                        self._opening.pop(reopen_op.target_id, None)
+                raise
+
+            with self._lock:
+                if reopen_op.revoked:
+                    if self._opening.get(reopen_op.target_id) is reopen_op:
+                        self._opening.pop(reopen_op.target_id, None)
+                    raise ComputerError(ComputerErrorCode.NO_SESSION)
+
+            reopen_now = self._clock()
+            reopen_lease = ComputerLease(
+                lease_id=uuid4().hex,
+                scope=scope,
+                issued_at=reopen_now,
+                expires_at=reopen_now + ttl_seconds,
+            )
+            try:
+                reopen_backend = backend_factory(reopen_lease)
+            except BaseException:
+                with self._lock:
+                    if self._opening.get(reopen_op.target_id) is reopen_op:
+                        self._opening.pop(reopen_op.target_id, None)
+                raise
+
+            return await self._finish_open(
+                key=key,
+                op=reopen_op,
+                backend=reopen_backend,
+                lease=reopen_lease,
+                idle_timeout_seconds=idle_timeout_seconds,
+                renewed=True,
+            )
+
+        if replace_existing is not None:
+            await self._close_session_backend(replace_existing, release_closing_target=True)
+        elif expired:
+            await asyncio.sleep(0)
 
         now = self._clock()
         lease = ComputerLease(
@@ -325,23 +423,51 @@ class ComputerSessionManager:
             expires_at=now + ttl_seconds,
         )
         backend = backend_factory(lease)
-        target_id = backend.target_id
+        resolved_target = backend.target_id
+        capacity_exhausted = False
+        op: _InFlightOpen | None = None
 
         with self._lock:
             expired = self._pop_expired_locked(now)
-            target_in_use = target_id in self._opening_targets or any(session.backend.target_id == target_id for session in self._sessions.values())
-            if target_in_use or key in self._sessions:
-                self._schedule_closes(expired)
-                raise ComputerError(ComputerErrorCode.CAPACITY_EXHAUSTED)
-            self._opening_targets.add(target_id)
+            target_in_use = resolved_target in self._opening or resolved_target in self._closing_targets or any(session.backend.target_id == resolved_target for session in self._sessions.values())
+            key_in_use = key in self._sessions or any(entry.key == key and not entry.revoked for entry in self._opening.values())
+            if target_in_use or key_in_use:
+                capacity_exhausted = True
+            else:
+                op = _InFlightOpen(key=key, target_id=resolved_target)
+                self._opening[resolved_target] = op
         self._schedule_closes(expired)
 
+        if capacity_exhausted or op is None:
+            raise ComputerError(ComputerErrorCode.CAPACITY_EXHAUSTED)
+
+        return await self._finish_open(
+            key=key,
+            op=op,
+            backend=backend,
+            lease=lease,
+            idle_timeout_seconds=idle_timeout_seconds,
+            renewed=False,
+        )
+
+    async def _finish_open(
+        self,
+        *,
+        key: ComputerSessionKey,
+        op: _InFlightOpen,
+        backend: ComputerBackend,
+        lease: ComputerLease,
+        idle_timeout_seconds: int,
+        renewed: bool,
+    ) -> tuple[ComputerSession, bool]:
         try:
             await backend.open()
         except BaseException:
             with self._lock:
-                self._opening_targets.discard(target_id)
-            await self._close_raw_backend(backend)
+                if self._opening.get(op.target_id) is op:
+                    self._opening.pop(op.target_id, None)
+                self._mark_closing_locked(backend.target_id)
+            await self._close_raw_backend(backend, release_closing_target=True)
             raise
 
         opened_at = self._clock()
@@ -355,24 +481,37 @@ class ComputerSessionManager:
             clock=self._clock,
         )
         with self._lock:
-            self._opening_targets.discard(target_id)
-            self._sessions[key] = session
-        return session, False
+            if self._opening.get(op.target_id) is op:
+                self._opening.pop(op.target_id, None)
+            if op.revoked:
+                self._mark_closing_locked(backend.target_id)
+                was_revoked = True
+            else:
+                self._sessions[key] = session
+                was_revoked = False
 
-    def require(self, key: ComputerSessionKey, *, idle_timeout_seconds: int) -> ComputerSession:
+        if was_revoked:
+            await self._close_raw_backend(backend, release_closing_target=True)
+            raise ComputerError(ComputerErrorCode.NO_SESSION)
+        return session, renewed
+
+    def require(self, key: ComputerSessionKey, *, idle_timeout_seconds: int | None = None) -> ComputerSession:
         now = self._clock()
         expired: list[ComputerSession] = []
         target_expired = False
         with self._lock:
             target = self._sessions.get(key)
             if target is not None and target.is_expired(now, idle_timeout_seconds=idle_timeout_seconds):
-                expired.append(self._sessions.pop(key))
+                popped = self._sessions.pop(key)
+                self._mark_closing_locked(popped.backend.target_id)
+                expired.append(popped)
                 target_expired = True
             expired.extend(self._pop_expired_locked(now))
             session = None if target_expired else self._sessions.get(key)
             if session is not None:
                 session.last_used = now
-                session.idle_timeout_seconds = idle_timeout_seconds
+                if idle_timeout_seconds is not None:
+                    session.idle_timeout_seconds = idle_timeout_seconds
         self._schedule_closes(expired)
         if target_expired:
             raise ComputerError(ComputerErrorCode.LEASE_EXPIRED)
@@ -428,36 +567,63 @@ class ComputerSessionManager:
         if session is not None:
             session.takeover_reason = None
 
+    def request_takeover(self, key: ComputerSessionKey, reason: str) -> ComputerSession:
+        session = self.require(key)
+        session.takeover_reason = reason
+        session.controller.invalidate()
+        return session
+
     async def close(self, key: ComputerSessionKey) -> bool:
         await self._drain_pending_close()
+        revoked_open = False
         with self._lock:
             session = self._sessions.pop(key, None)
-        if session is None:
-            return False
-        await self._close_session_backend(session)
-        return True
+            if session is not None:
+                self._mark_closing_locked(session.backend.target_id)
+            for op in self._opening.values():
+                if op.key == key and not op.revoked:
+                    op.revoked = True
+                    revoked_open = True
+        if session is not None:
+            await self._close_session_backend(session, release_closing_target=True)
+            return True
+        return revoked_open
 
     async def close_thread(self, *, user_id: str, thread_id: str) -> int:
         await self._drain_pending_close()
+        revoked_opens = 0
         with self._lock:
             matching_keys = [key for key in self._sessions if key.user_id == user_id and key.thread_id == thread_id]
             sessions = [self._sessions.pop(key) for key in matching_keys]
+            for session in sessions:
+                self._mark_closing_locked(session.backend.target_id)
+            for op in self._opening.values():
+                if op.key.user_id == user_id and op.key.thread_id == thread_id and not op.revoked:
+                    op.revoked = True
+                    revoked_opens += 1
         if sessions:
-            await asyncio.gather(*(self._close_session_backend(session) for session in sessions), return_exceptions=True)
-        return len(sessions)
+            await asyncio.gather(*(self._close_session_backend(session, release_closing_target=True) for session in sessions), return_exceptions=True)
+        return len(sessions) + revoked_opens
 
     async def close_all(self) -> int:
+        revoked_opens = 0
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            for session in sessions:
+                self._mark_closing_locked(session.backend.target_id)
+            for op in self._opening.values():
+                if not op.revoked:
+                    op.revoked = True
+                    revoked_opens += 1
             pending = self._pending_close
             self._pending_close = []
             tasks = list(self._cleanup_tasks)
-        coros = [self._close_session_backend(session) for session in sessions]
-        coros.extend(self._close_raw_backend(backend) for backend in pending)
+        coros = [self._close_session_backend(session, release_closing_target=True) for session in sessions]
+        coros.extend(self._close_raw_backend(backend, release_closing_target=True) for backend in pending)
         if coros or tasks:
             await asyncio.gather(*coros, *tasks, return_exceptions=True)
-        return len(sessions)
+        return len(sessions) + revoked_opens
 
 
 _manager: ComputerSessionManager | None = None

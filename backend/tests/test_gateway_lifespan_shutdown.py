@@ -1009,7 +1009,42 @@ def test_lifespan_closes_computer_sessions_created_during_run_drain():
 
     asyncio.run(scenario())
 
+
+def test_lifespan_logs_mcp_close_failure_even_when_computer_close_times_out(caplog, monkeypatch):
+    """An immediate MCP close failure must still be logged if computer close exhausts the shared timeout."""
+    import app.gateway.app as gateway_app
+
+    monkeypatch.setattr(gateway_app, "_SHUTDOWN_HOOK_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario():
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+
+        hang = asyncio.Event()
+
+        async def _slow_computer_close():
+            await hang.wait()
+
+        pool = MagicMock(close_all=AsyncMock(side_effect=RuntimeError("mcp immediate boom")))
+        computer_manager = MagicMock(close_all=AsyncMock(side_effect=_slow_computer_close))
+        try:
+            with caplog.at_level("WARNING", logger="app.gateway.app"):
+                with ExitStack() as stack:
+                    for patcher in _gateway_lifespan_patches(startup_config, pool=pool, computer_manager=computer_manager):
+                        stack.enter_context(patcher)
+                    async with gateway_app.lifespan(app):
+                        pass
+        finally:
+            hang.set()
+
     asyncio.run(scenario())
+
+    assert "Failed to close MCP sessions" in caplog.text
+    assert "mcp immediate boom" in caplog.text
+    assert "MCP and computer session shutdown exceeded" in caplog.text
 
 
 # ── notification delivery worker wiring (issue #4254) ───────────────────────

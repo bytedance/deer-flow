@@ -95,6 +95,10 @@ class ComputerBackend(ABC):
     @abstractmethod
     def capabilities(self) -> BackendCapabilities: ...
 
+    @property
+    def supports_in_place_renewal(self) -> bool:
+        return True
+
     @abstractmethod
     async def open(self) -> None: ...
 

@@ -1648,7 +1648,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
         mcp_plugins=mcp_plugins,
         subagent_enabled=enabled,
         include_conversation_reader=False,
-        include_computer_tools=True,
+        include_computer_tools=False,
         app_config=app_config,
         chat_model=ANY,
     )

@@ -645,16 +645,20 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
             try:
                 from deerflow.mcp.session_pool import get_session_pool
 
-                results = await asyncio.wait_for(
+                async def _close_mcp_sessions() -> None:
+                    try:
+                        await get_session_pool().close_all()
+                    except Exception:
+                        logger.error("Failed to close MCP sessions", exc_info=True)
+
+                await asyncio.wait_for(
                     asyncio.gather(
-                        get_session_pool().close_all(),
+                        _close_mcp_sessions(),
                         _close_computer_sessions(),
                         return_exceptions=True,
                     ),
                     timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS,
                 )
-                if isinstance(results[0], BaseException):
-                    logger.error("Failed to close MCP sessions", exc_info=results[0])
             except TimeoutError:
                 logger.warning(
                     "MCP and computer session shutdown exceeded %.1fs; proceeding with worker exit.",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +19,7 @@ from app.gateway.routers import computer as computer_router
 from deerflow.computer import ComputerSessionKey, get_computer_session_manager, reset_computer_session_manager
 from deerflow.computer.backend import Frame
 from deerflow.computer.fake import FakeComputerBackend
-from deerflow.computer.session import ComputerScope, ControllerState
+from deerflow.computer.session import ComputerScope, ComputerSessionManager, ControllerState
 from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.config.computer_use_config import ComputerStreamConfig, ComputerUseConfig
 
@@ -365,3 +366,156 @@ def _recv_json_type(ws, expected_type: str, *, max_messages: int = 12) -> dict:
         if payload.get("type") == expected_type:
             return payload
     raise AssertionError(f"Did not receive message of type {expected_type!r}")
+
+
+def test_stream_closes_4410_without_late_frame_or_human_input_when_lease_expires_mid_capture():
+    now = [1000.0]
+    manager = ComputerSessionManager(clock=lambda: now[0])
+
+    # Case 1: TTL expires while first capture_frame() is blocked -> late frame is never sent.
+    capture_started = threading.Event()
+    capture_loop: list[asyncio.AbstractEventLoop] = []
+    capture_release: list[asyncio.Event] = []
+    late_frame = Frame(data=b"\x89PNG\r\n\x1a\nLATE_FRAME", mime_type="image/png", width=100, height=100)
+
+    class _BlockingFirstCaptureBackend(FakeComputerBackend):
+        async def capture_frame(self) -> Frame:
+            self.calls.append(("capture_frame", None))
+            ev = asyncio.Event()
+            capture_loop.append(asyncio.get_running_loop())
+            capture_release.append(ev)
+            capture_started.set()
+            await ev.wait()
+            return late_frame
+
+    fake1 = _BlockingFirstCaptureBackend(name="remote_cua", target_id="http://box:3211")
+    key1 = ComputerSessionKey(user_id="computer-user", thread_id="thread-1", thread_incarnation="inc-1")
+    asyncio.run(
+        manager.start(
+            key1,
+            backend_factory=lambda _lease: fake1,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=600,
+        )
+    )
+
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "get_computer_session_manager", return_value=manager),
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                hello = json.loads(ws.receive_text())
+                assert hello["type"] == "hello"
+                assert capture_started.wait(timeout=2.0)
+
+                # Expire the lease while capture_frame() is in flight, then let it return.
+                now[0] += 61.0
+                capture_loop[0].call_soon_threadsafe(capture_release[0].set)
+
+                raw = ws.receive()
+                assert raw.get("bytes") is None
+                assert json.loads(raw["text"]) == {"type": "closed", "reason": "SESSION_ENDED"}
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_text()
+                assert exc_info.value.code == 4410
+
+    asyncio.run(manager.close_all())
+
+    # Case 2: TTL expires while second capture_frame() is blocked -> client input is never dispatched.
+    second_started = threading.Event()
+    second_loop: list[asyncio.AbstractEventLoop] = []
+    second_release: list[asyncio.Event] = []
+    initial_frame = Frame(data=b"\x89PNG\r\n\x1a\nINITIAL", mime_type="image/png", width=200, height=100)
+
+    class _BlockingSecondCaptureBackend(FakeComputerBackend):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._count = 0
+
+        async def capture_frame(self) -> Frame:
+            self.calls.append(("capture_frame", None))
+            self._count += 1
+            if self._count == 1:
+                return initial_frame
+            ev = asyncio.Event()
+            second_loop.append(asyncio.get_running_loop())
+            second_release.append(ev)
+            second_started.set()
+            await ev.wait()
+            return late_frame
+
+    fake2 = _BlockingSecondCaptureBackend(name="remote_cua", target_id="http://box2:3211")
+    key2 = ComputerSessionKey(user_id="computer-user", thread_id="thread-1", thread_incarnation="inc-1")
+    session2, _ = asyncio.run(
+        manager.start(
+            key2,
+            backend_factory=lambda _lease: fake2,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=600,
+        )
+    )
+
+    with (
+        patch.object(computer_router, "get_computer_session_manager", return_value=manager),
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                assert ws.receive_bytes() == initial_frame.data
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
+                assert second_started.wait(timeout=2.0)
+
+                # Expire the lease while capture_frame() #2 is blocked and send human input.
+                now[0] += 61.0
+                ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5}))
+
+                closed_msg = _recv_json_type(ws, "closed")
+                assert closed_msg == {"type": "closed", "reason": "SESSION_ENDED"}
+                with pytest.raises(WebSocketDisconnect) as exc_info2:
+                    ws.receive_text()
+                assert exc_info2.value.code == 4410
+
+    if second_loop and second_release:
+        try:
+            second_loop[0].call_soon_threadsafe(second_release[0].set)
+        except RuntimeError:
+            pass
+
+    assert not any(name == "dispatch_human_input" for name, _ in fake2.calls)
+    assert session2.controller.state is ControllerState.IDLE
+    assert session2.viewer_id is None
+
+
+def test_stream_ignores_binary_and_non_string_type_client_messages():
+    _session, _fake, _key = _start_session()
+    app = _ws_app(_owned_store())
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                # Send binary frame and non-string type fields — stream must stay alive.
+                ws.send_bytes(b"\x00\x01\x02")
+                ws.send_text(json.dumps({"type": 123}))
+                ws.send_text(json.dumps({"type": ["takeover"]}))
+                ws.send_text(json.dumps({"type": "takeover"}))
+                control = _recv_json_type(ws, "control")
+                assert control == {"type": "control", "controller": "human", "you": True}

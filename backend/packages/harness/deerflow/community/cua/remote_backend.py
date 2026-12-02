@@ -12,8 +12,10 @@ import asyncio
 import base64
 import json
 import logging
+import posixpath
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -25,6 +27,31 @@ logger = logging.getLogger(__name__)
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 _HANDSHAKE_OPTIONAL_STATUSES = frozenset({400, 404, 405})
+
+
+def normalize_remote_target_id(base_url: str) -> str:
+    """Canonicalize a remote runtime base URL into a stable capacity target identifier."""
+    cleaned = base_url.strip()
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname.lower() if parsed.hostname else ""
+    if not scheme or not hostname:
+        return cleaned.rstrip("/")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    raw_path = parsed.path
+    if not raw_path or raw_path == "/":
+        path = ""
+    else:
+        norm_path = posixpath.normpath(raw_path).rstrip("/")
+        path = "" if norm_path in {"", "/", "."} else norm_path
+    return f"{scheme}://{netloc}{path}"
 
 
 class _RemoteHttpStatusError(Exception):
@@ -70,6 +97,7 @@ class CuaRemoteBackend(CuaDriverBackend):
     ) -> None:
         super().__init__(stream_max_image_dimension=stream_max_image_dimension)
         self._base_url = base_url.rstrip("/")
+        self._target_id = normalize_remote_target_id(self._base_url)
         self._token = token
         self._timeout_seconds = timeout_seconds
         self._agent_label = session_label
@@ -88,7 +116,7 @@ class CuaRemoteBackend(CuaDriverBackend):
 
     @property
     def target_id(self) -> str:
-        return self._base_url
+        return self._target_id
 
     @property
     def capabilities(self) -> BackendCapabilities:

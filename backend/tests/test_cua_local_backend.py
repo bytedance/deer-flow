@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -10,9 +12,11 @@ import pytest
 import yaml
 
 from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS
+from deerflow.community.cua.installer import cua_driver_root
 from deerflow.community.cua.local_backend import CuaLocalDriverBackend
 from deerflow.computer.backend import ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
+from deerflow.computer.session import ComputerScope, ComputerSessionKey, ComputerSessionManager, StoredObservation
 from deerflow.config import paths as paths_module
 from deerflow.config.computer_use_config import ComputerLocalAppGrant, ComputerLocalDriverConfig, ComputerUseConfig
 from deerflow.config.deployment_config import DeploymentConfig
@@ -263,6 +267,187 @@ async def test_local_backend_manifest_options_lock_exclusivity_viewer_rejection_
     # After close, b2 can open
     await b2.open()
     await b2.close()
+
+
+@pytest.mark.asyncio
+async def test_b7_open_cancellation_during_prepare_cleans_manifest_and_lock():
+    sdk, _events, _opts = _make_fake_sdk()
+    prepare_entered = threading.Event()
+    prepare_release = threading.Event()
+    orig_with_options = sdk.EmbeddedCuaDriverHost.with_options
+
+    def _blocking_with_options(options):
+        prepare_entered.set()
+        prepare_release.wait(timeout=5.0)
+        return orig_with_options(options)
+
+    sdk.EmbeddedCuaDriverHost.with_options = staticmethod(_blocking_with_options)
+
+    b1 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-cancel-open",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    open_task = asyncio.create_task(b1.open())
+    while not prepare_entered.is_set():
+        await asyncio.sleep(0.01)
+
+    open_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+
+    prepare_release.set()
+    await asyncio.sleep(0.05)
+
+    manifest_file = cua_driver_root() / "sessions" / "lease-cancel-open.yaml"
+    assert not manifest_file.exists()
+
+    # A subsequent backend can acquire the OS file lock cleanly
+    sdk_ok, _, _ = _make_fake_sdk()
+    b2 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-after-open-cancel",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk_ok,
+    )
+    await b2.open()
+    await b2.close()
+
+
+@pytest.mark.asyncio
+async def test_b7_close_cancellation_during_shutdown_still_stops_host_and_releases_lock():
+    sdk, events, _opts = _make_fake_sdk()
+    shutdown_entered = asyncio.Event()
+    orig_connect = sdk.CuaDriver.connect
+
+    def _connect_with_blocking_shutdown(socket_path: str):
+        driver = orig_connect(socket_path)
+
+        async def _blocking_shutdown() -> None:
+            events.append("driver.shutdown.start")
+            shutdown_entered.set()
+            await asyncio.sleep(30.0)
+
+        driver.shutdown = _blocking_shutdown
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_connect_with_blocking_shutdown)
+
+    b1 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-cancel-close",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    await b1.open()
+    manifest_path = b1._manifest_path
+    assert manifest_path is not None and manifest_path.is_file()
+
+    close_task = asyncio.create_task(b1.close())
+    await shutdown_entered.wait()
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert "host.stop" in events
+    assert not manifest_path.exists()
+
+    # Subsequent session can acquire the desktop lock
+    sdk_ok, _, _ = _make_fake_sdk()
+    b2 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-after-close-cancel",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk_ok,
+    )
+    await b2.open()
+    await b2.close()
+
+
+@pytest.mark.asyncio
+async def test_b8_local_renewal_reopens_host_with_updated_manifest_and_invalidates_snapshot():
+    sdk, events, captured_options = _make_fake_sdk()
+    cfg = _local_config()
+    apps = [ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]
+    manager = ComputerSessionManager()
+    key = ComputerSessionKey(user_id="u1", thread_id="t1", thread_incarnation="inc1")
+
+    def _factory(lease, idle_timeout: int):
+        return CuaLocalDriverBackend(
+            config=cfg,
+            apps=apps,
+            lease_id=lease.lease_id,
+            ttl_seconds=max(1, int(lease.expires_at - lease.issued_at)),
+            idle_timeout_seconds=idle_timeout,
+            sdk_loader=lambda: sdk,
+        )
+
+    s1, renewed1 = await manager.start(
+        key,
+        backend_factory=lambda lease: _factory(lease, 30),
+        backend_name="local_cua_driver",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=30,
+        target_id="local",
+    )
+    assert renewed1 is False
+    assert s1.backend.supports_in_place_renewal is False
+    old_manifest = Path(captured_options[0]["capability_manifest_path"])
+    assert yaml.safe_load(old_manifest.read_text(encoding="utf-8"))["expires_after"] == "1m"
+    assert yaml.safe_load(old_manifest.read_text(encoding="utf-8"))["idle_timeout"] == "1m"
+
+    # Record a snapshot on the first session
+    s1.record(
+        StoredObservation(
+            snapshot_id="obs_old",
+            tool_call_id="tc1",
+            kind="window",
+            text="old",
+            truncated=False,
+            frame=None,
+            window_id=1,
+            backend_ref="s1",
+            epoch=s1.controller.epoch,
+            created_at=1.0,
+        )
+    )
+    assert s1.window_snapshot is not None
+
+    # Renew to 600s / 600s: must reopen native host with new manifest and drop old snapshot
+    s2, renewed2 = await manager.start(
+        key,
+        backend_factory=lambda lease: _factory(lease, 600),
+        backend_name="local_cua_driver",
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        target_id="local",
+    )
+    assert renewed2 is True
+    assert s2 is not s1
+    assert s2.window_snapshot is None
+    assert not old_manifest.exists()
+    assert "host.stop" in events
+    assert len(captured_options) == 2
+
+    new_manifest = Path(captured_options[1]["capability_manifest_path"])
+    assert new_manifest.is_file()
+    new_payload = yaml.safe_load(new_manifest.read_text(encoding="utf-8"))
+    assert new_payload["expires_after"] == "10m"
+    assert new_payload["idle_timeout"] == "10m"
+
+    await manager.close_all()
+    assert not new_manifest.exists()
 
 
 @pytest.mark.asyncio

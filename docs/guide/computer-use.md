@@ -108,6 +108,8 @@ Each session tracks a single controller (`idle`, `agent`, or `human`) and a mono
 - Calling `computer_request_takeover` pauses the run via `human_input_request` (`goto=END`), records the takeover request, and bumps `epoch` so prior snapshots become stale (`STALE_SNAPSHOT`). The takeover request clears when the user replies to start the next turn, takes control over WebSocket, or closes the session.
 - Releasing human control (or disconnecting the WebSocket) returns the controller to `idle` (never directly to `agent`) and bumps `epoch`, requiring a fresh `computer_observe` before the next action.
 
+In Phase 1, `computer_request_takeover` pauses the run by emitting a structured `human_input_request` (`source: "computer_takeover"`) and resumes when the user sends the next reply (or finishes a manual step via WebSocket `takeover` and `release`). If a client does not render a specialized card for that source, the turn still ends with `Waiting for the user to take control of the desktop.` and any normal user reply starts the next turn and clears `takeover_reason`. A dedicated takeover UI card and embedded live desktop viewer panel are planned for Phase 2.
+
 ## Data Handling and Isolation
 
 - Accessibility text, window titles, application names, raw screenshot bytes, and upstream snapshot IDs stay strictly in process-local session memory. They are never returned in `ToolMessage` content or artifacts, never written to checkpoints, run journals, outputs, or share snapshots.
