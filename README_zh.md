@@ -223,6 +223,8 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
 
    Setup Wizard 也支持 [API Route](https://www.api-route.com)，会将密钥保存为 `API_ROUTE_API_KEY`，并使用上面的 Chat Completions 端点。可用模型取决于密钥所属组别和权限；修改 `config.yaml` 中的模型前，请先查询需要认证的 `GET https://global.api-route.com/v1/models` 模型目录，并原样使用返回的模型 ID，不要添加上游 provider 前缀。
 
+   Setup Wizard 也支持 [WorldRouter](https://www.worldrouter.ai)，会将密钥保存为 `WORLDROUTER_API_KEY`，并使用 OpenAI 兼容端点 `https://inference-api.worldrouter.ai/v1`。模型 ID 直接使用 `claude-sonnet-5-5`、`deepseek-v4-flash` 等名称，完整列表见 [模型页面](https://www.worldrouter.ai/models)。
+
    如果要让 OpenAI 模型走 `/v1/responses`，继续使用 `langchain_openai:ChatOpenAI`，并设置 `use_responses_api: true` 和 `output_version: responses/v1`。
 
    如果某个模型的 provider 约定与 DeerFlow 通用的 thinking/effort 假设不同，可以为该模型声明 `reasoning:` 块（thinking 为 `unsupported`/`optional`/`required`、允许的 effort 取值及别名和默认值、payload 方言、推理历史要求）。Setup Wizard 内置的 Z.AI GLM-5.3-Flash 配置就使用了它：前台和后台调用都会保持 thinking 开启，effort 选择器只提供该模型自己的 `low`/`high`/`max` 档位。未声明该块的配置行为保持不变。具体格式与等价的手动配置见 `config.example.yaml`。

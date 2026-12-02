@@ -375,6 +375,8 @@ fences, including unclosed fences, in complete and streamed replies.
 
    [API Route](https://www.api-route.com) is also available in the setup wizard. It saves your key as `API_ROUTE_API_KEY` and uses the Chat Completions endpoint above. Model availability depends on your key's group and permissions; check the authenticated `GET https://global.api-route.com/v1/models` catalog before replacing the model in `config.yaml`, and use its returned ID unchanged without an upstream provider prefix.
 
+   [WorldRouter](https://www.worldrouter.ai) is also available in the setup wizard. It saves your key as `WORLDROUTER_API_KEY` and uses the OpenAI-compatible endpoint `https://inference-api.worldrouter.ai/v1` with bare model IDs such as `claude-sonnet-5-5` or `deepseek-v4-flash`. The full list is on the [Models](https://www.worldrouter.ai/models) page.
+
    The `write_file` tool's output-budget hint uses the active model's effective `max_tokens`. Missing or unusable limits, including YAML `.inf`, `-.inf`, `.nan`, and values too large for the character estimate, omit this hint without failing tool assembly; provider-specific model validation still applies.
 
    To route OpenAI models through `/v1/responses`, keep using `langchain_openai:ChatOpenAI` and set `use_responses_api: true` with `output_version: responses/v1`.

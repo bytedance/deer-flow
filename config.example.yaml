@@ -833,6 +833,22 @@ models:
   #   temperature: 0.7
   #   supports_vision: true
 
+  # Example: WorldRouter (OpenAI-compatible)
+  # WorldRouter is a model gateway: one key for Claude, GPT, Gemini, DeepSeek, GLM
+  # and other models behind an OpenAI-compatible API. Model ids are bare names such
+  # as claude-sonnet-5-5 or deepseek-v4-flash; browse them at
+  # https://www.worldrouter.ai/models. See https://www.worldrouter.ai/docs
+  # - name: worldrouter-claude-sonnet-5-5
+  #   display_name: Claude Sonnet 5.5 (WorldRouter)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: claude-sonnet-5-5
+  #   api_key: $WORLDROUTER_API_KEY
+  #   base_url: https://inference-api.worldrouter.ai/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+
   # Example: vLLM 0.19.0 (OpenAI-compatible, with reasoning toggle)
   # DeerFlow's vLLM provider preserves vLLM reasoning across tool-call turns and
   # toggles Qwen-style reasoning by writing

@@ -595,6 +595,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="worldrouter",
+        display_name="WorldRouter",
+        description="OpenAI-compatible gateway to Claude, GPT, Gemini, DeepSeek and GLM models",
+        use="langchain_openai:ChatOpenAI",
+        models=["claude-sonnet-5-5", "claude-opus-5-5", "deepseek-v4-pro", "deepseek-v4-flash"],
+        default_model="claude-sonnet-5-5",
+        env_var="WORLDROUTER_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://inference-api.worldrouter.ai/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
         name="rapid_mlx",
         display_name="Rapid-MLX (local)",
         description="OpenAI-compatible local inference on Apple Silicon",
