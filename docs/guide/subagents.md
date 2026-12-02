@@ -405,12 +405,15 @@ If an item's final lease expires after exhausting the retry budget, the batch re
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
 
-Explicit item retries atomically check the item's failed status and retry
-generation. A delayed duplicate returns HTTP 409 while the admitted retry is
-pending or active, or after it finishes, preserving that attempt and its result.
-A fresh request can retry a newly failed attempt. Retrying an item in a paused
-batch still waits for explicit resume. Cancelled batches retain their cancelled
-state.
+Explicit item retries atomically check the item's failed status and the retry
+generation observed during the request's repository read. If another request
+retries that observed generation first, the stale request returns HTTP 409,
+preserving the newer attempt and its result even if it has already failed again.
+
+The retry POST carries no client-supplied generation or idempotency key. A delayed
+or replayed POST whose first item read sees a subsequent failure can admit another
+retry and return HTTP 200. Retrying an item in a paused batch still waits for
+explicit resume. Cancelled batches retain their cancelled state.
 
 Direct `create_deerflow_agent(...)` integrations can own the same boundary explicitly instead of relying on Gateway startup. Construct one `SubagentRuntime` and share it across every graph in that application; its `max_running`, ordinary per-run total, bound `task` tool, and optional durable-batch tools then use the same caller-owned snapshot and execution controller. A runtime with a batch repository owns a worker and must be started before graph construction and stopped during application shutdown:
 
