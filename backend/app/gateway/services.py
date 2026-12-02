@@ -3039,6 +3039,7 @@ async def start_run_reporting_reuse(
                 owner_user_id or (str(user.id) if user is not None else None),
                 checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) or clarification else None,
                 scheduled_owner=internal_owner_user if is_internal_caller and admitted_origin == "scheduled" else None,
+                owner_input=admitted_origin == "interactive" and not is_internal_caller and origin is None and not replay_kind,
             )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
 
