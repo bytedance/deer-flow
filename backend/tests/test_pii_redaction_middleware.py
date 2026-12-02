@@ -546,6 +546,23 @@ class TestToolBoundary:
         # The original Command and its message are untouched.
         assert tool_message.content == "page says alice@example.com"
 
+    @pytest.mark.parametrize("shape", ["single", "tuple"])
+    def test_command_non_list_tool_message_shapes_redacted_and_stamped(self, shape):
+        tool_message = ToolMessage(content="page says alice@example.com", tool_call_id="c1", name="web_fetch")
+        messages = tool_message if shape == "single" else (tool_message,)
+        result = Command(update={"messages": messages, "kept": True})
+
+        final = _run_tool_call(_make_middleware(), "web_fetch", result)
+
+        assert isinstance(final, Command)
+        assert final.update["kept"] is True
+        final_messages = final.update["messages"]
+        assert isinstance(final_messages, ToolMessage if shape == "single" else tuple)
+        redacted = final_messages if shape == "single" else final_messages[0]
+        assert redacted.content == f"page says {EMAIL_ALICE}"
+        assert redacted.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "pii_redaction"
+        assert tool_message.content == "page says alice@example.com"
+
     def test_command_without_tool_messages_passthrough(self):
         result = Command(update={"messages": [AIMessage("alice@example.com")]})
         final = _run_tool_call(_make_middleware(), "web_fetch", result)
