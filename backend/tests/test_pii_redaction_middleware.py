@@ -1052,3 +1052,56 @@ def test_knowledge_tool_result_and_artifact_redacted_sync_and_async(tool_name):
     assert EMAIL_ALICE in stacked.content
     assert "&lt;system-reminder&gt;" in stacked.content
     assert len(sources_from_messages([stacked])) == 1
+
+
+def test_knowledge_source_url_redacted_or_omitted_and_benign_url_preserved():
+    from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+    from deerflow.knowledge.sources import format_result, prune_sources, sources_from_messages, transform_source_artifact
+
+    secret_url = "https://example.com/users/alice@example.com/profile"
+    src_pii = KnowledgeSource(
+        provider="web",
+        title="Profile",
+        excerpt="User profile record",
+        url=secret_url,
+    )
+    text, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=src_pii.excerpt, source=src_pii)]))
+    msg = ToolMessage(content=text, artifact=artifact, tool_call_id="tc-url-1", name="knowledge_search")
+
+    mw = _make_middleware()
+    redacted_msg = _run_tool_call(mw, "knowledge_search", msg)
+    assert "alice@example.com" not in str(redacted_msg.artifact)
+    stored = redacted_msg.artifact["knowledge_sources"][0]
+    assert stored["id"] != src_pii.id
+    assert EMAIL_ALICE in stored["url"]
+    assert len(sources_from_messages([redacted_msg])) == 1
+    pruned_text, pruned_art = prune_sources(redacted_msg.content, redacted_msg.artifact)
+    assert len(pruned_art["knowledge_sources"]) == 1
+    assert f"#knowledge-source-{stored['id']}" in pruned_text
+
+    # When redaction makes a URL invalid/unsafe (e.g., bracketed placeholder in host), omit url.
+    host_secret_src = KnowledgeSource(
+        provider="web",
+        title="Internal",
+        excerpt="Host record",
+        url="https://internal-secret-host/doc",
+    )
+    bad_text, bad_artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=host_secret_src.excerpt, source=host_secret_src)]))
+    _, dropped_art, changed = transform_source_artifact(
+        bad_text,
+        bad_artifact,
+        lambda value: value.replace("internal-secret-host", "[REDACTED]"),
+    )
+    assert changed is True
+    assert "url" not in dropped_art["knowledge_sources"][0]
+
+    # Benign URL stays intact without rewriting when nothing changed.
+    clean_src = KnowledgeSource(
+        provider="web",
+        title="Guide",
+        excerpt="Safe public guide",
+        url="https://docs.example.com/guide",
+    )
+    clean_text, clean_art = format_result(RetrievalResult(hits=[RetrievalHit(content=clean_src.excerpt, source=clean_src)]))
+    clean_msg = ToolMessage(content=clean_text, artifact=clean_art, tool_call_id="tc-url-clean", name="knowledge_search")
+    assert _run_tool_call(mw, "knowledge_search", clean_msg) is clean_msg

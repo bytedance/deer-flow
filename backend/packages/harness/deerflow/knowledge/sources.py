@@ -32,6 +32,36 @@ def strip_source_artifact(artifact: Any) -> Any:
     return artifact
 
 
+def _rewrite_text_outside_entries(
+    text: str,
+    entry_rules: list[tuple[str, str]],
+    transform_outside: Callable[[str], str],
+) -> str:
+    if not entry_rules:
+        return transform_outside(text)
+    out: list[str] = []
+    pos = 0
+    limit = len(text)
+    while pos < limit:
+        best_idx = -1
+        best_rule: tuple[str, str] | None = None
+        for old_entry, new_entry in entry_rules:
+            if not old_entry:
+                continue
+            idx = text.find(old_entry, pos)
+            if idx != -1 and (best_idx == -1 or idx < best_idx or (idx == best_idx and len(old_entry) > len(best_rule[0]))):
+                best_idx = idx
+                best_rule = (old_entry, new_entry)
+        if best_rule is None:
+            out.append(transform_outside(text[pos:]))
+            break
+        if best_idx > pos:
+            out.append(transform_outside(text[pos:best_idx]))
+        out.append(best_rule[1])
+        pos = best_idx + len(best_rule[0])
+    return "".join(out)
+
+
 def prune_sources(content: str, artifact: Any) -> tuple[str, Any]:
     """Budget transformations retain only evidence still visible to the model."""
     if not isinstance(artifact, Mapping) or artifact.get("knowledge_sources_version") != ARTIFACT_VERSION:
@@ -39,7 +69,11 @@ def prune_sources(content: str, artifact: Any) -> tuple[str, Any]:
     sources = sources_from_messages([{"type": "tool", "content": content, "artifact": artifact}])
     allowed = {source.id for source in sources}
     pattern = r"\[citation:((?:\\.|[^\]\\])*)\]\(#knowledge-source-([a-f0-9]{32})\)"
-    content = re.sub(pattern, lambda match: match[0] if match[2] in allowed else match[1], content)
+    content = _rewrite_text_outside_entries(
+        content,
+        [(f"{citation(source)}\n{source.excerpt}", f"{citation(source)}\n{source.excerpt}") for source in sources],
+        lambda segment: re.sub(pattern, lambda match: match[0] if match[2] in allowed else match[1], segment),
+    )
     if "retrieval_sources" in artifact:
         return content, {**artifact, "retrieval_sources": [source.model_dump(mode="json", exclude_none=True) for source in sources]}
     return content, {**artifact, **source_artifact(sources)}
@@ -60,16 +94,20 @@ def source_artifact(sources: Iterable[KnowledgeSource]) -> dict[str, Any]:
 
 def _rewrite_transformed_text(
     content: object,
-    replacements: list[tuple[str, str]],
+    entry_rules: list[tuple[str, str]],
+    fallback_replacements: list[tuple[str, str]],
 ) -> object:
-    if not replacements:
+    if not fallback_replacements and all(old == new for old, new in entry_rules):
         return content
 
-    def apply_replacements(text: str) -> str:
-        for old, new in replacements:
+    def replace_outside_evidence(segment: str) -> str:
+        for old, new in fallback_replacements:
             if old != new:
-                text = text.replace(old, new)
-        return text
+                segment = segment.replace(old, new)
+        return segment
+
+    def apply_replacements(text: str) -> str:
+        return _rewrite_text_outside_entries(text, entry_rules, replace_outside_evidence)
 
     if isinstance(content, str):
         return apply_replacements(content)
@@ -101,7 +139,8 @@ def transform_source_artifact(
             return content, artifact, False
         raw_sources = artifact[key]
         new_sources: list[Any] = []
-        replacements: list[tuple[str, str]] = []
+        entry_rules: list[tuple[str, str]] = []
+        fallback_replacements: list[tuple[str, str]] = []
         changed = False
         for raw in raw_sources:
             try:
@@ -112,27 +151,49 @@ def transform_source_artifact(
             if not isinstance(raw, Mapping) or raw.get("id") != old_source.id:
                 new_sources.append(raw)
                 continue
+            raw_transformed_excerpt = transform(old_source.excerpt)
             new_title = truncate(transform(old_source.title), 500) or old_source.title
-            new_excerpt = truncate(transform(old_source.excerpt), 100_000) or old_source.excerpt
+            new_excerpt = truncate(raw_transformed_excerpt, 100_000) or old_source.excerpt
             new_dataset = (truncate(transform(old_source.dataset_name), 500) or old_source.dataset_name) if old_source.dataset_name is not None else None
-            if (new_title, new_excerpt, new_dataset) != (old_source.title, old_source.excerpt, old_source.dataset_name):
-                new_source = KnowledgeSource.model_validate(
-                    {
-                        **old_source.model_dump(exclude={"id"}),
-                        "title": new_title,
-                        "excerpt": new_excerpt,
-                        "dataset_name": new_dataset,
-                    }
-                )
+            dumped = old_source.model_dump(exclude={"id"})
+            new_url: Any = old_source.url
+            url_changed = False
+            if old_source.url is not None:
+                raw_url = str(old_source.url)
+                transformed_url = transform(raw_url)
+                if transformed_url != raw_url:
+                    new_url = transformed_url
+                    url_changed = True
+            if url_changed or (new_title, new_excerpt, new_dataset) != (old_source.title, old_source.excerpt, old_source.dataset_name):
+                candidate = {
+                    **dumped,
+                    "title": new_title,
+                    "excerpt": new_excerpt,
+                    "dataset_name": new_dataset,
+                    "url": new_url,
+                }
+                try:
+                    new_source = KnowledgeSource.model_validate(candidate)
+                except (ValidationError, TypeError):
+                    if not url_changed:
+                        raise
+                    new_source = KnowledgeSource.model_validate({**candidate, "url": None})
                 new_sources.append(new_source.model_dump(mode="json", exclude_none=True))
-                replacements.append((transform(citation(old_source)), citation(new_source)))
-                replacements.append((f"#knowledge-source-{old_source.id}", f"#knowledge-source-{new_source.id}"))
+                old_cit = transform(citation(old_source))
+                new_cit = citation(new_source)
+                entry_rules.append((f"{old_cit}\n{raw_transformed_excerpt}", f"{new_cit}\n{new_source.excerpt}"))
+                if raw_transformed_excerpt != new_source.excerpt:
+                    entry_rules.append((f"{old_cit}\n{new_source.excerpt}", f"{new_cit}\n{new_source.excerpt}"))
+                fallback_replacements.append((old_cit, new_cit))
+                fallback_replacements.append((f"#knowledge-source-{old_source.id}", f"#knowledge-source-{new_source.id}"))
                 changed = True
             else:
                 new_sources.append(raw)
+                entry_text = f"{citation(old_source)}\n{old_source.excerpt}"
+                entry_rules.append((entry_text, entry_text))
         if not changed:
             return content, artifact, False
-        return _rewrite_transformed_text(content, replacements), {**artifact, key: new_sources}, True
+        return _rewrite_transformed_text(content, entry_rules, fallback_replacements), {**artifact, key: new_sources}, True
 
     legacy = artifact.get("knowledge_sources")
     if isinstance(legacy, Mapping) and legacy.get("version") == 1 and isinstance(legacy.get("sources"), list):

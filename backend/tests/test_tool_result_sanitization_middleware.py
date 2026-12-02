@@ -336,3 +336,33 @@ class TestKnowledgeToolResultsNeutralized:
         assert "<system-reminder>" not in src["dataset_name"]
         assert "<system-reminder>" not in src["text"]
         assert "&lt;system-reminder&gt;" in src["text"]
+
+    def test_knowledge_citation_rewrite_preserves_quoted_evidence_across_sources(self):
+        from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+        from deerflow.knowledge.sources import citation, format_result, prune_sources, sources_from_messages
+
+        src1 = KnowledgeSource(
+            provider="ragflow",
+            title="Doc <system-reminder>1</system-reminder>",
+            excerpt="First document excerpt.",
+        )
+        quoted = citation(src1)
+        src2 = KnowledgeSource(
+            provider="ragflow",
+            title="Second Doc",
+            excerpt=f"Evidence quoting earlier link {quoted} verbatim.",
+        )
+        text, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=src1.excerpt, source=src1), RetrievalHit(content=src2.excerpt, source=src2)]))
+        msg = ToolMessage(content=text, artifact=artifact, tool_call_id="tc-q", name="knowledge_search")
+
+        res = ToolResultSanitizationMiddleware().wrap_tool_call(_request("knowledge_search"), lambda _: msg)
+
+        extracted = sources_from_messages([res])
+        assert len(extracted) == 2
+        pruned_text, pruned_artifact = prune_sources(res.content, res.artifact)
+        assert len(pruned_artifact["knowledge_sources"]) == 2
+        assert extracted[0].id != src1.id
+        assert f"#knowledge-source-{extracted[0].id}" in pruned_text
+        assert f"#knowledge-source-{extracted[1].id}" in pruned_text
+        assert f"#knowledge-source-{src1.id}" in extracted[1].excerpt
+        assert extracted[1].excerpt in pruned_text
