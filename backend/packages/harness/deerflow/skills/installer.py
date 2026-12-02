@@ -439,16 +439,19 @@ async def _scan_skill_archive_contents_or_raise(skill_dir: Path, skill_name: str
     review_files = await _prepare_model_review(skill_dir, skill_name)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _ARCHIVE_MODEL_REVIEW_TIMEOUT_SECONDS
-    for rel_path, executable, content in review_files:
-        if content is None:
-            content = await asyncio.to_thread(_read_required_text, skill_dir / rel_path, f"{skill_name}/{rel_path}")
-        try:
+    try:
+        async with asyncio.timeout_at(deadline):
+            for rel_path, executable, content in review_files:
+                if content is None:
+                    content = await asyncio.to_thread(_read_required_text, skill_dir / rel_path, f"{skill_name}/{rel_path}")
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                await _scan_skill_file_or_raise(content, rel_path, skill_name, executable=executable, static_findings=_findings_for_file(static_findings, rel_path), app_config=app_config)
+            # A synchronous verdict can finish before the event loop delivers the timeout.
             if loop.time() >= deadline:
                 raise TimeoutError
-            async with asyncio.timeout_at(deadline):
-                await _scan_skill_file_or_raise(content, rel_path, skill_name, executable=executable, static_findings=_findings_for_file(static_findings, rel_path), app_config=app_config)
-        except TimeoutError as exc:
-            raise SkillSecurityScanError(f"Security scan failed for {skill_name}: archive model review timed out", skill_name=skill_name) from exc
+    except TimeoutError as exc:
+        raise SkillSecurityScanError(f"Security scan failed for {skill_name}: archive model review timed out", skill_name=skill_name) from exc
     return static_findings
 
 

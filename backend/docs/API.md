@@ -1268,9 +1268,9 @@ during extraction, or a `SKILL.md` that is missing or is not a file. A skill nam
 that already exists returns `409`.
 
 Both archive install routes share a 120-second model review deadline across
-all files, starting after static review and review preparation. If the
-deadline expires, the in-flight model review is cancelled and the archive is
-rejected with `400` before installation.
+all files, starting after static review and review preparation. This deadline
+includes file reads deferred during preparation. On expiry, the installer
+cancels any in-flight model request and rejects the archive with `400`.
 
 #### Upload and Install Skill
 

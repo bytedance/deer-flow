@@ -8,8 +8,11 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from langchain_openai import ChatOpenAI
 
+from deerflow.skills import installer, security_scanner
 from deerflow.skills.installer import (
     SkillSecurityScanError,
     is_symlink_member,
@@ -1148,7 +1151,8 @@ def test_safe_extract_rejects_members_that_normalize_to_the_root(tmp_path, name)
 
 
 @pytest.mark.asyncio
-async def test_archive_review_deadline_cancels_inflight_model_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expiry", ["model-request", "final-verdict", "reference-read"])
+async def test_archive_review_deadline_prevents_publication(tmp_path, monkeypatch, expiry):
     archive = tmp_path / "reviewed.skill"
     with zipfile.ZipFile(archive, "w") as package:
         package.writestr("reviewed/SKILL.md", "---\nname: reviewed\ndescription: A test skill\n---\n\n# Reviewed\n")
@@ -1158,37 +1162,87 @@ async def test_archive_review_deadline_cancels_inflight_model_before_publication
     original_time = loop.time
     elapsed = 0
     model_calls = 0
-    cancelled = False
+    request_cancelled = False
+    reference_read_started = asyncio.Event()
+    release_reference_read = threading.Event()
     monkeypatch.setattr(loop, "time", lambda: original_time() + elapsed)
 
-    class ReviewModel:
-        async def ainvoke(self, messages, *, config):
-            nonlocal elapsed, model_calls, cancelled
-            model_calls += 1
-            if model_calls == 1:
-                elapsed += 80
-            else:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed, model_calls, request_cancelled
+        model_calls += 1
+        if model_calls == 1:
+            elapsed += 80
+        elif expiry == "model-request":
+            elapsed += 41
+            try:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                pytest.fail("model request continued after the archive review deadline")
+            except asyncio.CancelledError:
+                request_cancelled = True
+                raise
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-review",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "archive-review",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"allow","reason":"ok"}'}, "finish_reason": "stop"}],
+            },
+        )
+
+    if expiry == "final-verdict":
+        parse_verdict = security_scanner._extract_json_object
+
+        def parse_last_verdict(text):
+            nonlocal elapsed
+            if model_calls == 2:
                 elapsed += 41
-                try:
-                    # Advance past the package budget and let the scheduled timer fire.
-                    await asyncio.sleep(0)
-                    await asyncio.sleep(0)
-                except asyncio.CancelledError:
-                    cancelled = True
-                    raise
-            return SimpleNamespace(content='{"decision":"allow","reason":"ok"}')
+            return parse_verdict(text)
+
+        monkeypatch.setattr(security_scanner, "_extract_json_object", parse_last_verdict)
+    elif expiry == "reference-read":
+        read_text = installer._read_required_text
+
+        def pause_reference_read(path, location):
+            if path.name == "guide.md":
+                loop.call_soon_threadsafe(reference_read_started.set)
+                assert release_reference_read.wait(timeout=10)
+            return read_text(path, location)
+
+        monkeypatch.setattr(installer, "_read_required_text", pause_reference_read)
 
     config = SimpleNamespace(skill_evolution=SimpleNamespace(moderation_model_name=None))
-    monkeypatch.setattr("deerflow.skills.security_scanner.create_chat_model", lambda **kwargs: ReviewModel())
     skills_root = tmp_path / "skills"
     skills_root.mkdir()
     storage = LocalSkillStorage(host_path=str(skills_root), app_config=config)
 
-    with pytest.raises(SkillSecurityScanError, match="archive model review timed out"):
-        await storage.ainstall_skill_from_archive(archive)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="archive-review", api_key="test-key", base_url="https://review.test/v1", http_async_client=client, max_retries=0)
+        monkeypatch.setattr(security_scanner, "create_chat_model", lambda **kwargs: model)
+        installing = asyncio.create_task(storage.ainstall_skill_from_archive(archive))
+        observing_read = None
+        try:
+            if expiry == "reference-read":
+                observing_read = asyncio.create_task(reference_read_started.wait())
+                finished, _ = await asyncio.wait((observing_read, installing), return_when=asyncio.FIRST_COMPLETED)
+                assert observing_read in finished
+                elapsed += 41
+            with pytest.raises(SkillSecurityScanError, match="archive model review timed out"):
+                if expiry == "reference-read":
+                    await asyncio.wait_for(asyncio.shield(installing), timeout=5)
+                else:
+                    await installing
+        finally:
+            release_reference_read.set()
+            if observing_read is not None:
+                observing_read.cancel()
+                await asyncio.gather(observing_read, return_exceptions=True)
+            await asyncio.gather(installing, return_exceptions=True)
 
-    assert model_calls == 2
-    assert cancelled
+    assert model_calls == (1 if expiry == "reference-read" else 2)
+    assert request_cancelled == (expiry == "model-request")
     assert not (skills_root / "custom" / "reviewed").exists()
 
 
