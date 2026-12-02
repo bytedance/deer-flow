@@ -58,6 +58,7 @@ if [ -n "$ENV_FILE_SELECTOR" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ]
 fi
 export DEER_FLOW_COMPOSE_ENV_FILE="$ENV_FILE"
 DOCKER_DIR="$REPO_ROOT/docker"
+source "$REPO_ROOT/scripts/compose-dotenv.sh"
 COMPOSE_ENV_FILE_ARGS=()
 if [ -f "$ENV_FILE" ]; then
     COMPOSE_ENV_FILE_ARGS=(--env-file "$ENV_FILE")
@@ -137,43 +138,37 @@ NC='\033[0m'
 # DEER_FLOW_COMPOSE_ENV_FILE selector, and exported absolute so the script and
 # the mounts name one location (Compose would root it at docker/).
 
-# Set _DOTENV_VALUE to the value Compose interpolates for one key, read from
-# a stub project's JSON. `config` writes every `$` as `$$` so its output stays
+# Set _DOTENV_PATH to the value Compose interpolates for one key, read from the
+# JSON rendering of a stub project: the YAML rendering may quote a value, and a
+# path is used verbatim. `config` writes every `$` as `$$` so its output stays
 # literal, and the JSON string escapes `"`, `\`, `&`, `<`, `>`, control
 # characters and U+2028/U+2029. Undo both, so the path is the one a direct
 # `--env-file` run mounts. A NUL, which no environment variable can hold, fails.
 # The function sets a variable instead of printing, because command
 # substitution would drop a trailing newline.
-compose_dotenv_value() {
+compose_dotenv_path() {
     local key="$1"
     local dollar='$'
-    local rendered=""
     local rest=""
     local char=""
     local code=""
 
-    if ! rendered="$(printf 'services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${%s}\n' "$key" \
-        | docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
-        echo -e "${RED}✗ docker compose could not resolve $key from the environment and $ENV_FILE:${NC}" >&2
-        printf '%s\n' "$rendered" >&2
-        exit 1
-    fi
-    rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
+    rest="$(compose_dotenv_json_value "$key" "$ENV_FILE" docker compose)" || exit 1
     rest="${rest//"$dollar$dollar"/$dollar}"
 
-    _DOTENV_VALUE=""
+    _DOTENV_PATH=""
     while [[ "$rest" == *\\* ]]; do
-        _DOTENV_VALUE+="${rest%%\\*}"
+        _DOTENV_PATH+="${rest%%\\*}"
         rest="${rest#*\\}"
         char="${rest:0:1}"
         rest="${rest:1}"
         case "$char" in
-            \" | \\ | /) _DOTENV_VALUE+="$char" ;;
-            b) _DOTENV_VALUE+=$'\b' ;;
-            f) _DOTENV_VALUE+=$'\f' ;;
-            n) _DOTENV_VALUE+=$'\n' ;;
-            r) _DOTENV_VALUE+=$'\r' ;;
-            t) _DOTENV_VALUE+=$'\t' ;;
+            \" | \\ | /) _DOTENV_PATH+="$char" ;;
+            b) _DOTENV_PATH+=$'\b' ;;
+            f) _DOTENV_PATH+=$'\f' ;;
+            n) _DOTENV_PATH+=$'\n' ;;
+            r) _DOTENV_PATH+=$'\r' ;;
+            t) _DOTENV_PATH+=$'\t' ;;
             u)
                 code="${rest:0:4}"
                 rest="${rest:4}"
@@ -193,7 +188,7 @@ compose_dotenv_value() {
                 else
                     printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
                 fi
-                _DOTENV_VALUE+="$char"
+                _DOTENV_PATH+="$char"
                 ;;
             *)
                 echo -e "${RED}✗ docker compose rendered $key with an escape this script cannot read: \\$char${NC}" >&2
@@ -201,25 +196,18 @@ compose_dotenv_value() {
                 ;;
         esac
     done
-    _DOTENV_VALUE+="$rest"
+    _DOTENV_PATH+="$rest"
 }
 
-compose_postgres="${DEER_FLOW_COMPOSE_POSTGRES-}"
 if [ "$CMD" = "down" ]; then
     # Stop the project's bundled service even if its opt-in env file is gone.
     compose_postgres=1
-elif [ -z "${DEER_FLOW_COMPOSE_POSTGRES+x}" ] && [ -f "$ENV_FILE" ] && grep -qF DEER_FLOW_COMPOSE_POSTGRES "$ENV_FILE"; then
-    compose_dotenv_value DEER_FLOW_COMPOSE_POSTGRES
-    compose_postgres="$_DOTENV_VALUE"
+else
+    compose_postgres="$(compose_postgres_mode "$ENV_FILE" docker compose)"
 fi
-case "$compose_postgres" in
-    1) COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml") ;;
-    0|"") ;;
-    *)
-        echo "DEER_FLOW_COMPOSE_POSTGRES must be 1, 0, or empty" >&2
-        exit 1
-        ;;
-esac
+if [ "$compose_postgres" = "1" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml")
+fi
 
 resolve_runtime_path() {
     local key="$1"
@@ -228,8 +216,8 @@ resolve_runtime_path() {
     # A dotenv entry spells out its key, so a file that never names the key
     # cannot set it, and the common case needs no Compose call.
     if [ -z "$value" ] && [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE"; then
-        compose_dotenv_value "$key"
-        value="$_DOTENV_VALUE"
+        compose_dotenv_path "$key"
+        value="$_DOTENV_PATH"
     fi
     value="${value:-$2}"
     if command -v cygpath >/dev/null 2>&1; then

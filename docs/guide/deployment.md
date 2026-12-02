@@ -637,7 +637,8 @@ run_events:
 
 Run `make up`. On an empty volume, PostgreSQL creates the `deerflow` login
 as the owner of the `deerflow` database. Compose verifies this login over TCP
-before starting the Gateway. Use the same env file for `make down`.
+before starting the Gateway. Use the same env file for `make prod-logs`
+and `make down`.
 The `postgres-data` named volume survives container removal. Back up PostgreSQL
 along with `DEER_FLOW_HOME`. An existing SQLite installation needs a separate
 data migration if you want its history in PostgreSQL.

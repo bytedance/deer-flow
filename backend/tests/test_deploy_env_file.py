@@ -228,16 +228,16 @@ exit 0
 PATH_KEYS = ("DEER_FLOW_HOME", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH")
 
 # Only `docker compose ... config` reaches the real client: the script's own
-# probes, and the project its `up` or `down` call would manage. Every other
+# probes, and the project its `up`, `down` or `logs` call would manage. Every other
 # call is recorded and succeeds, so no container is touched.
 _RENDERING_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$CAPTURE_DOCKER_CALLS"
 case " $* " in
-  *" config "*) exec "$REAL_DOCKER" "$@" ;;
-  *" up "*|*" down "*)
+  *" config "*|*" version "*) exec "$REAL_DOCKER" "$@" ;;
+  *" up "*|*" down "*|*" logs "*)
     args=()
     for arg in "$@"; do
-      case "$arg" in up|down) break ;; esac
+      case "$arg" in up|down|logs) break ;; esac
       args+=("$arg")
     done
     printf '%s\\n' "$@" > "$CAPTURE_ACTION_ARGS"
@@ -266,7 +266,7 @@ def _operator_locations(root: Path) -> dict[str, Path]:
 
 
 def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
-    """Run deploy.sh and return its rendered project, action arguments and Docker calls."""
+    """Run a production entry point and return its rendered project, arguments and Docker calls."""
     docker = _real_docker()
     bin_dir = tmp_path / "rendering-bin"
     bin_dir.mkdir(exist_ok=True)
@@ -287,7 +287,8 @@ def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", sh
         CAPTURE_DOCKER_CALLS=str(calls),
     )
     env.update(shell_env or {})
-    result = subprocess.run([BASH, str(worktree / "scripts" / "deploy.sh"), command], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    entry = [str(worktree / "scripts" / "docker.sh"), "logs", "--prod"] if command == "logs" else [str(worktree / "scripts" / "deploy.sh"), command]
+    result = subprocess.run([BASH, *entry], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(rendered.read_text(encoding="utf-8")), action_args.read_text(encoding="utf-8").splitlines(), calls.read_text(encoding="utf-8").splitlines()
 
@@ -492,6 +493,10 @@ def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_
         assert "postgres" not in services
         assert "postgres" not in gateway["depends_on"]
         assert gateway["build"]["args"]["UV_EXTRAS"] == "discord"
+
+    logged, args, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="logs")
+    assert args[-2:] == ["logs", "-f"]
+    assert set(logged["services"]) == set(services)
 
 
 def test_deploy_can_stop_postgres_after_env_file_is_removed(tmp_path):
