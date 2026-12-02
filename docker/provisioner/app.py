@@ -571,6 +571,10 @@ def _configure_k8s_api_tls(configuration: k8s_client.Configuration, api_server: 
 
     ca_file = (os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip()
     if ca_file:
+        # Keep one absolute path whether the client opens it now or the pool
+        # opens it on the first request; relative paths are relative to the
+        # provisioner working directory in both cases.
+        ca_file = os.path.abspath(ca_file)
         if not os.path.isfile(ca_file):
             raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
         configuration.ssl_ca_cert = ca_file
@@ -670,6 +674,11 @@ def _init_k8s_client() -> k8s_client.CoreV1Api:
     # The variable only means anything with an address override, so an unused one
     # must not fail startup.
     ca_file = ((os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip() if k8s_api_server else "")
+    if ca_file:
+        # The loader resolves a relative certificate-authority against the
+        # kubeconfig's directory, while the check below uses the working
+        # directory; pass one absolute path so both open the same file.
+        ca_file = os.path.abspath(ca_file)
     if ca_file and not os.path.isfile(ca_file):
         if _env_flag("K8S_API_SERVER_INSECURE"):
             # Verification is off, so a missing bundle cannot break the connection;

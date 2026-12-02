@@ -30,6 +30,29 @@ _TLS_ENV_VARS = (
     "K8S_API_SERVER_TLS_SERVER_NAME",
 )
 
+_PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clear_proxy_environment(monkeypatch):
+    """Keep the loopback TLS tests off any proxy configured on the runner.
+
+    ``Configuration.__init__`` copies the proxy variables into the client, so a
+    runner-wide proxy without a loopback bypass sends the handshake to the proxy
+    and fails with ``ProxyError`` before it reaches the local test server.
+    """
+    for name in _PROXY_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
 
 def _prepare_api_server_override(
     monkeypatch,
@@ -432,6 +455,62 @@ def test_k8s_api_server_ca_file_override(tmp_path, monkeypatch, provisioner_modu
         assert configuration.ssl_ca_cert == str(ca_file)
         assert configuration.verify_ssl is True
         assert _pool_kwargs(core_v1)["ca_certs"] == str(ca_file)
+    finally:
+        provisioner_module.k8s_client.Configuration.set_default(original_default)
+
+
+def test_k8s_api_server_ca_file_accepts_a_relative_path(tmp_path, monkeypatch, provisioner_module):
+    """A relative CA path must resolve the same way for the check and the loader.
+
+    The startup check resolves against the working directory, while the loader
+    resolves ``certificate-authority`` against the kubeconfig's directory, so a
+    relative value must be made absolute before it reaches the loader.
+    """
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    ca_file = certs / "ca.pem"
+    ca_file.write_text("ca", encoding="utf-8")
+    kubeconfig_dir = tmp_path / "kube"
+    kubeconfig_dir.mkdir()
+    kubeconfig = kubeconfig_dir / "config"
+    kubeconfig.write_text(
+        "apiVersion: v1\n"
+        "kind: Config\n"
+        "clusters:\n"
+        "- name: c\n"
+        "  cluster:\n"
+        "    server: https://127.0.0.1:26443\n"
+        "users:\n"
+        "- name: u\n"
+        "  user:\n"
+        "    token: test-token\n"
+        "contexts:\n"
+        "- name: ctx\n"
+        "  context:\n"
+        "    cluster: c\n"
+        "    user: u\n"
+        "current-context: ctx\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    provisioner_module.KUBECONFIG_PATH = str(kubeconfig)
+    kubeconfig_bytes = kubeconfig.read_bytes()
+
+    for name in _TLS_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("K8S_API_SERVER", "https://host.docker.internal:26443")
+    monkeypatch.setenv("K8S_API_SERVER_CA_FILE", "certs/ca.pem")
+
+    original_default = provisioner_module.k8s_client.Configuration._default
+    try:
+        core_v1 = provisioner_module._init_k8s_client()
+        configuration = core_v1.api_client.configuration
+        assert configuration.ssl_ca_cert == str(ca_file)
+        assert configuration.host == "https://host.docker.internal:26443"
+        assert configuration.verify_ssl is True
+        assert _pool_kwargs(core_v1)["ca_certs"] == str(ca_file)
+        assert kubeconfig.read_bytes() == kubeconfig_bytes
     finally:
         provisioner_module.k8s_client.Configuration.set_default(original_default)
 
