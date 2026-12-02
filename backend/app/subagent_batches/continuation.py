@@ -55,10 +55,14 @@ class BatchContinuations:
             if existing_id is not None:
                 existing = await runs.get(thread_id=batch["thread_id"], run_id=existing_id)
                 return {"status": "dispatched", "run_id": existing.run_id}
-            source = await runs.get(thread_id=batch["thread_id"], run_id=batch["run_id"])
-            if source.status in ("pending", "running"):
+            await runs.get(thread_id=batch["thread_id"], run_id=batch["run_id"])
+            # The authorized run view may expose staged success before finalization commits.
+            source = await self.app.state.run_store.get(batch["run_id"], user_id=batch["user_id"])
+            if source is None or source["thread_id"] != batch["thread_id"]:
+                return {"status": "suppressed"}
+            if source["status"] in ("pending", "running"):
                 return None
-            if source.status != "success" or source.stop_reason in GOAL_RUN_HARD_STOP_REASONS:
+            if source["status"] != "success" or source.get("stop_reason") in GOAL_RUN_HARD_STOP_REASONS:
                 return {"status": "suppressed"}
             thread = await self.app.state.thread_store.get(batch["thread_id"], user_id=batch["user_id"])
             if thread is None or thread.get("incarnation") != continuation.get("thread_incarnation"):

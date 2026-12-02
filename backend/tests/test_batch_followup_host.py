@@ -172,7 +172,8 @@ async def test_batch_followup_controls_fence_a_launch_already_in_flight(batch_ho
 
 
 @pytest.mark.asyncio
-async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, monkeypatch):
+@pytest.mark.parametrize("terminal_status", ["success", "error"])
+async def test_followup_waits_for_committed_source_success(batch_host, monkeypatch, terminal_status):
     from app.gateway import services
     from deerflow.runtime.runs.schemas import RunStatus
 
@@ -187,7 +188,50 @@ async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, 
     # Mirror the worker's staged success while the durable row still owns the thread slot.
     await state.run_manager.set_status_if_not_cancelled(source.run_id, RunStatus.success, persist=False)
     assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "pending"
-    checked_source, allow_admission, running, lose_reply, finish_run = (asyncio.Event() for _ in range(5))
+    outcome = RunStatus(terminal_status)
+    start_run = services.start_run
+
+    async def commit_before_admission(*args, **kwargs):
+        # A worker that attempts admission from a staged success can see the slot released by an error.
+        await state.run_manager.set_status_if_not_cancelled(source.run_id, outcome)
+        return await start_run(*args, **kwargs)
+
+    monkeypatch.setattr(services, "start_run", commit_before_admission)
+    await state.subagent_batch_service._continue_batch(batch, "continuation-worker")
+
+    premature_run_id = await repo.continuation_run_id(batch["id"], user_id=owner)
+    if premature_run_id is not None:
+        premature_run = await state.run_manager.get(premature_run_id, user_id=owner)
+        await asyncio.wait_for(asyncio.shield(premature_run.task), 5)
+    assert premature_run_id is None
+    assert (await repo.get_batch(batch["id"], user_id=owner))["continuation_status"] == "pending"
+    assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "pending"
+
+    monkeypatch.setattr(services, "start_run", start_run)
+    await state.run_manager.set_status_if_not_cancelled(source.run_id, outcome)
+    (retry,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="retry", lease_seconds=120)
+    await state.subagent_batch_service._continue_batch(retry, "retry")
+    current = await repo.get_batch(batch["id"], user_id=owner)
+    assert current["status"] == "completed"
+    assert current["counts"]["succeeded"] == 1
+    if terminal_status == "error":
+        assert current["continuation_status"] == "suppressed"
+        assert await repo.continuation_run_id(batch["id"], user_id=owner) is None
+    else:
+        assert current["continuation_status"] == "dispatched"
+        run_id = await repo.continuation_run_id(batch["id"], user_id=owner)
+        assert run_id == current["continuation_run_id"]
+        assert (await runs.wait(thread_id=thread_id, run_id=run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.asyncio
+async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.gateway import services
+
+    controller, batch, repo, runs, state, _ = batch_host
+    running, finish_run = asyncio.Event(), asyncio.Event()
     start_run = services.start_run
     factory = services.resolve_agent_factory("lead_agent")
 
@@ -197,29 +241,20 @@ async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, 
         return {"messages": [AIMessage(content="finished follow-up")]}
 
     async def start_without_reply(*args, **kwargs):
-        checked_source.set()
-        await allow_admission.wait()
         await start_run(*args, **kwargs)
-        await lose_reply.wait()
         raise OSError("admission reply lost")
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, hold_followup))
     monkeypatch.setattr(services, "start_run", start_without_reply)
-    worker = asyncio.create_task(state.subagent_batch_service._continue_batch(batch, "continuation-worker"))
     try:
-        await asyncio.wait_for(checked_source.wait(), 5)
-        # Admission can proceed once the source commits its terminal error, using the earlier success read.
-        await state.run_manager.set_status_if_not_cancelled(source.run_id, RunStatus.error)
-        assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "error"
-        allow_admission.set()
+        await state.subagent_batch_service._continue_batch(batch, "continuation-worker")
         await asyncio.wait_for(running.wait(), 5)
         run_id = await repo.continuation_run_id(batch["id"], user_id=batch["user_id"])
         assert run_id is not None
-        lose_reply.set()
-        await asyncio.wait_for(worker, 5)
         assert (await repo.get_batch(batch["id"], user_id=batch["user_id"]))["continuation_status"] == "dispatching"
 
-        await controller.source_finished(source)
+        # Model error cleanup with a follow-up that was already admitted by an earlier dispatcher.
+        await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status="error", stop_reason=None))
 
         current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
         assert current["continuation_status"] == "suppressed"
@@ -228,10 +263,7 @@ async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, 
         assert (await state.run_manager.get(run_id, user_id=batch["user_id"])).abort_event.is_set()
         assert (await runs.wait(thread_id=batch["thread_id"], run_id=run_id, timeout=5)).status == "interrupted"
     finally:
-        allow_admission.set()
-        lose_reply.set()
         finish_run.set()
-        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -20,10 +20,11 @@ reports are not copied into every dependent's context.
 
 ## Requested follow-up
 
-`continuation` describes remaining work the user already requested. After terminal
-batch results are saved, the lead performs that work in the original conversation
-through ordinary Run admission. Preserve the originating model selection, reasoning,
-limits and admitted retrieval scope. Busy conversations wait. While a question is
+`continuation` describes remaining work the user already requested. The lead
+performs that work in the original conversation through ordinary Run admission
+after the batch results and the source Run's successful outcome are both saved.
+Preserve the originating model selection, reasoning, limits and admitted
+retrieval scope. Busy conversations wait. While a question is
 unanswered the claim is kept until its lease expires, so the conversation is not
 reread on every poll.
 
