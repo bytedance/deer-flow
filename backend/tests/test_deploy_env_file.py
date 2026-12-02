@@ -276,7 +276,7 @@ def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", sh
     calls = tmp_path / "docker-calls.txt"
 
     env = os.environ.copy()
-    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "UV_EXTRAS"):
+    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "DEER_FLOW_COMPOSE_POSTGRES", "DEER_FLOW_POSTGRES_PASSWORD", "UV_EXTRAS"):
         env.pop(key, None)
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
@@ -450,3 +450,45 @@ def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_pa
         assert _same_path(mounted, worktree / relative_paths[key])
     assert not (worktree / "runtime-state").exists()
     assert not (worktree / "unmounted").exists()
+
+
+@pytest.mark.parametrize("shell_opt_in", [None, ""], ids=["opt-in-from-profile", "disabled-in-shell"])
+def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_in):
+    worktree = _worktree(tmp_path)
+    (worktree / ".env").write_text("DEER_FLOW_COMPOSE_POSTGRES=0\n", encoding="utf-8")
+    password = "local-test-password"
+    dsn = f"postgresql://deerflow:{password}@postgres:5432/deerflow"
+    (worktree / "pg.env").write_text(
+        f"DEER_FLOW_COMPOSE_POSTGRES: '1'\nDEER_FLOW_POSTGRES_PASSWORD={password}\nDATABASE_URL={dsn}\nUV_EXTRAS=discord\n",
+        encoding="utf-8",
+    )
+    shell = {"DEER_FLOW_COMPOSE_ENV_FILE": "pg.env"}
+    if shell_opt_in is not None:
+        shell["DEER_FLOW_COMPOSE_POSTGRES"] = shell_opt_in
+    project, _, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="")
+
+    services = project["services"]
+    gateway = services["gateway"]
+    assert gateway["environment"]["DATABASE_URL"] == dsn
+    assert gateway["depends_on"]["redis"]["condition"] == "service_healthy"
+    if shell_opt_in is None:
+        postgres = services["postgres"]
+        assert gateway["depends_on"]["postgres"]["condition"] == "service_healthy"
+        assert set(gateway["build"]["args"]["UV_EXTRAS"].split()) == {"discord", "postgres"}
+        assert postgres["environment"]["POSTGRES_PASSWORD"] == password
+        assert not postgres.get("ports")
+        assert "deer-flow" in postgres["networks"]
+        assert any(mount["source"] == "postgres-data" and mount["target"] == "/var/lib/postgresql/data" for mount in postgres["volumes"])
+    else:
+        assert "postgres" not in services
+        assert "postgres" not in gateway["depends_on"]
+        assert gateway["build"]["args"]["UV_EXTRAS"] == "discord"
+
+
+def test_deploy_can_stop_postgres_after_env_file_is_removed(tmp_path):
+    worktree = _worktree(tmp_path)
+    shell = {"DEER_FLOW_COMPOSE_POSTGRES": "1", "DEER_FLOW_COMPOSE_ENV_FILE": "missing.env"}
+    project, args, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="down")
+
+    assert "postgres" in project["services"]
+    assert args[-1] == "down"  # A normal stop preserves the named database volume.

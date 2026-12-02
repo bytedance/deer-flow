@@ -9,6 +9,7 @@
 #   deploy.sh down               — stop and remove containers
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
+# Set DEER_FLOW_COMPOSE_POSTGRES=1 in the deployment env file to include PostgreSQL.
 #
 # Examples:
 #   deploy.sh                    # build + start
@@ -136,15 +137,14 @@ NC='\033[0m'
 # DEER_FLOW_COMPOSE_ENV_FILE selector, and exported absolute so the script and
 # the mounts name one location (Compose would root it at docker/).
 
-# Set _DOTENV_PATH to the value Compose interpolates for one key, read from the
-# JSON rendering of a stub project: the YAML rendering may quote a value, and a
-# path is used verbatim. `config` writes every `$` as `$$` so its output stays
+# Set _DOTENV_VALUE to the value Compose interpolates for one key, read from
+# a stub project's JSON. `config` writes every `$` as `$$` so its output stays
 # literal, and the JSON string escapes `"`, `\`, `&`, `<`, `>`, control
 # characters and U+2028/U+2029. Undo both, so the path is the one a direct
 # `--env-file` run mounts. A NUL, which no environment variable can hold, fails.
 # The function sets a variable instead of printing, because command
 # substitution would drop a trailing newline.
-compose_dotenv_path() {
+compose_dotenv_value() {
     local key="$1"
     local dollar='$'
     local rendered=""
@@ -161,19 +161,19 @@ compose_dotenv_path() {
     rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
     rest="${rest//"$dollar$dollar"/$dollar}"
 
-    _DOTENV_PATH=""
+    _DOTENV_VALUE=""
     while [[ "$rest" == *\\* ]]; do
-        _DOTENV_PATH+="${rest%%\\*}"
+        _DOTENV_VALUE+="${rest%%\\*}"
         rest="${rest#*\\}"
         char="${rest:0:1}"
         rest="${rest:1}"
         case "$char" in
-            \" | \\ | /) _DOTENV_PATH+="$char" ;;
-            b) _DOTENV_PATH+=$'\b' ;;
-            f) _DOTENV_PATH+=$'\f' ;;
-            n) _DOTENV_PATH+=$'\n' ;;
-            r) _DOTENV_PATH+=$'\r' ;;
-            t) _DOTENV_PATH+=$'\t' ;;
+            \" | \\ | /) _DOTENV_VALUE+="$char" ;;
+            b) _DOTENV_VALUE+=$'\b' ;;
+            f) _DOTENV_VALUE+=$'\f' ;;
+            n) _DOTENV_VALUE+=$'\n' ;;
+            r) _DOTENV_VALUE+=$'\r' ;;
+            t) _DOTENV_VALUE+=$'\t' ;;
             u)
                 code="${rest:0:4}"
                 rest="${rest:4}"
@@ -193,7 +193,7 @@ compose_dotenv_path() {
                 else
                     printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
                 fi
-                _DOTENV_PATH+="$char"
+                _DOTENV_VALUE+="$char"
                 ;;
             *)
                 echo -e "${RED}✗ docker compose rendered $key with an escape this script cannot read: \\$char${NC}" >&2
@@ -201,8 +201,22 @@ compose_dotenv_path() {
                 ;;
         esac
     done
-    _DOTENV_PATH+="$rest"
+    _DOTENV_VALUE+="$rest"
 }
+
+compose_postgres="${DEER_FLOW_COMPOSE_POSTGRES-}"
+if [ -z "${DEER_FLOW_COMPOSE_POSTGRES+x}" ] && [ -f "$ENV_FILE" ] && grep -qF DEER_FLOW_COMPOSE_POSTGRES "$ENV_FILE"; then
+    compose_dotenv_value DEER_FLOW_COMPOSE_POSTGRES
+    compose_postgres="$_DOTENV_VALUE"
+fi
+case "$compose_postgres" in
+    1) COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml") ;;
+    0|"") ;;
+    *)
+        echo "DEER_FLOW_COMPOSE_POSTGRES must be 1, 0, or empty" >&2
+        exit 1
+        ;;
+esac
 
 resolve_runtime_path() {
     local key="$1"
@@ -211,8 +225,8 @@ resolve_runtime_path() {
     # A dotenv entry spells out its key, so a file that never names the key
     # cannot set it, and the common case needs no Compose call.
     if [ -z "$value" ] && [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE"; then
-        compose_dotenv_path "$key"
-        value="$_DOTENV_PATH"
+        compose_dotenv_value "$key"
+        value="$_DOTENV_VALUE"
     fi
     value="${value:-$2}"
     if command -v cygpath >/dev/null 2>&1; then
@@ -234,6 +248,9 @@ if [ "$CMD" = "down" ]; then
     # mounts are unavailable. The placeholders are only for interpolation.
     export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
     export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
+    if [ "$compose_postgres" = "1" ]; then
+        export DEER_FLOW_POSTGRES_PASSWORD=placeholder
+    fi
     "${COMPOSE_CMD[@]}" down
     exit 0
 fi

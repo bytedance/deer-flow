@@ -1,0 +1,30 @@
+# Optional PostgreSQL for the production stack (DEER_FLOW_COMPOSE_POSTGRES=1).
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: deerflow
+      POSTGRES_DB: deerflow
+      POSTGRES_PASSWORD: ${DEER_FLOW_POSTGRES_PASSWORD:?Set DEER_FLOW_POSTGRES_PASSWORD in the deploy env file}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # The initialization server only listens on a Unix socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "deerflow", "-d", "deerflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - deer-flow
+    restart: unless-stopped
+
+  gateway:
+    build:
+      args:
+        UV_EXTRAS: "${UV_EXTRAS:-} postgres"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
