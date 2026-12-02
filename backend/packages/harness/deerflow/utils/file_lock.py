@@ -87,13 +87,19 @@ def advisory_lock_path(path: Path) -> Path:
     """Return the sidecar for a directory entry, keeping legacy names when they fit."""
     target_path = Path(path).absolute()
     lock_name = f".{target_path.name}.lock"
-    if path_component_length(lock_name) > 255:
+    # Size the decomposed spelling so normalization aliases choose the same
+    # namespace even when only one supplied spelling fits as a legacy sidecar.
+    decomposed = normalize("NFD", lock_name)
+    if path_component_length(decomposed) > 255:
         # Keep short names compatible with already-running writers. The hashed
         # namespace cannot collide with a legacy name ending in ".lock".
         # Make aliases agree on case-insensitive and normalization-insensitive
         # volumes. On case-sensitive volumes such aliases may share a lock.
-        name = normalize("NFC", target_path.name.casefold())
+        name = normalize("NFC", normalize("NFD", target_path.name).casefold())
         lock_name = f".lock-{sha256(os.fsencode(name)).hexdigest()}"
+    elif path_component_length(lock_name) > 255:
+        # A canonically equivalent spelling can be shorter (for example, K).
+        lock_name = decomposed
 
     return target_path.with_name(lock_name)
 

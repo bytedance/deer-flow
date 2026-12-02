@@ -161,6 +161,23 @@ def test_file_long_names_support_full_and_partial_mutations(file_store, name_len
     assert set(get_paths().managed_subagents_dir.iterdir()) == set(sidecars)
 
 
+def test_file_signature_detects_replacement_with_the_same_size_and_mtime(file_store):
+    definition = _definition(mcp_plugins=["plugin-a"])
+    file_store.create(definition)
+    path = get_paths().managed_subagent_file(definition.name)
+    before = path.stat()
+    signature = file_store.signature()
+
+    updated = definition.model_copy(update={"mcp_plugins": ["plugin-b"]})
+    file_store.update(updated)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+
+    assert file_store.get(definition.name) == updated
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert file_store.signature() != signature
+
+
 @pytest.fixture()
 def sql_store(tmp_path, request):
     if getattr(request, "param", "sqlite") == "sqlite":

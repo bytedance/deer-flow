@@ -92,13 +92,14 @@ class FileManagedSubagentStore(ManagedSubagentStore):
         root = get_paths().managed_subagents_dir
         if not root.exists():
             return ()
-        signature: list[tuple[str, int, int]] = []
+        signature: list[tuple[str, int, int, int, int]] = []
         for path in sorted(root.glob("*.json")):
             try:
                 stat = path.stat()
             except OSError:
                 continue
-            signature.append((path.name, stat.st_mtime_ns, stat.st_size))
+            # Atomic replacement changes file identity even if size and mtime match.
+            signature.append((path.name, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
         return tuple(signature)
 
     @staticmethod

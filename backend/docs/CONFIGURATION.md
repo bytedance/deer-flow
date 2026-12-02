@@ -160,6 +160,11 @@ missing, partially written or invalid file keeps the previously loaded configura
 until a complete revision lands, including when it disappears during a reload;
 the Gateway logs one warning per such revision.
 
+Shared file-backed configuration writes use a lock file next to the config.
+For a custom filename whose decomposed Unicode spelling makes the lock name
+too long, all writers must support the same shortened lock name. Pause writes
+to that file until every Gateway and embedded client has been upgraded.
+
 ### Recursion Limits
 
 Gateway runs use the top-level `recursion_limit` as their LangGraph super-step

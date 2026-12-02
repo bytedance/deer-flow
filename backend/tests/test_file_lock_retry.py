@@ -5,10 +5,12 @@ import errno
 import os
 import subprocess
 import sys
+from unicodedata import normalize
 
 import pytest
 
-from deerflow.utils.file_lock import advisory_file_lock, retry_until_locked
+from deerflow.utils.file_lock import advisory_file_lock, advisory_lock_path, retry_until_locked
+from deerflow.utils.host_paths import path_component_length
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EAGAIN, errno.EDEADLK])
@@ -98,6 +100,15 @@ def test_check_errors_are_not_treated_as_lock_contention():
 
     assert caught.value is error
     assert attempts == sleeps == []
+
+
+def test_normalization_aliases_share_a_sidecar_at_the_component_limit(tmp_path):
+    composed = "é" * (125 if os.name == "nt" else 82) + ".json"
+    decomposed = normalize("NFD", composed)
+    assert path_component_length(decomposed) <= 255
+    assert path_component_length(f".{composed}.lock") <= 255 < path_component_length(f".{decomposed}.lock")
+
+    assert advisory_lock_path(tmp_path / composed) == advisory_lock_path(tmp_path / decomposed)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows CRT sidecar initialization")
