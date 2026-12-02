@@ -279,6 +279,23 @@ def test_explicit_postgres_password_survives_offline_rerender() -> None:
     assert unquote(urlsplit(first["database-url"]).password or "") == password
 
 
+def test_upgrade_preserves_installed_postgres_password_over_configured_value(helm_claim_api) -> None:
+    objects, connection_args = helm_claim_api
+    installed_password = "installed@%40"
+    metadata = _by_kind(_render_chart(), "Secret", "-postgres")["metadata"]
+    objects[f"/api/v1/namespaces/{metadata['namespace']}/secrets/{metadata['name']}"] = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": metadata,
+        "data": {"postgres-password": base64.b64encode(installed_password.encode()).decode()},
+    }
+
+    documents = _render_chart("postgresql.auth.password=stale-config", helm_args=(*connection_args, "--is-upgrade"))
+    data = _by_kind(documents, "Secret", "-postgres")["stringData"]
+    assert data["postgres-password"] == installed_password
+    assert unquote(urlsplit(data["database-url"]).password or "") == installed_password
+
+
 def test_chart_managed_postgres_rejects_boolean_password() -> None:
     with pytest.raises(subprocess.CalledProcessError) as error:
         _render_chart("postgresql.auth.password=false")
