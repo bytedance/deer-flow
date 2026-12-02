@@ -205,7 +205,10 @@ compose_dotenv_value() {
 }
 
 compose_postgres="${DEER_FLOW_COMPOSE_POSTGRES-}"
-if [ -z "${DEER_FLOW_COMPOSE_POSTGRES+x}" ] && [ -f "$ENV_FILE" ] && grep -qF DEER_FLOW_COMPOSE_POSTGRES "$ENV_FILE"; then
+if [ "$CMD" = "down" ]; then
+    # Stop the project's bundled service even if its opt-in env file is gone.
+    compose_postgres=1
+elif [ -z "${DEER_FLOW_COMPOSE_POSTGRES+x}" ] && [ -f "$ENV_FILE" ] && grep -qF DEER_FLOW_COMPOSE_POSTGRES "$ENV_FILE"; then
     compose_dotenv_value DEER_FLOW_COMPOSE_POSTGRES
     compose_postgres="$_DOTENV_VALUE"
 fi
@@ -248,9 +251,7 @@ if [ "$CMD" = "down" ]; then
     # mounts are unavailable. The placeholders are only for interpolation.
     export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
     export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
-    if [ "$compose_postgres" = "1" ]; then
-        export DEER_FLOW_POSTGRES_PASSWORD=placeholder
-    fi
+    export DEER_FLOW_POSTGRES_PASSWORD=placeholder
     "${COMPOSE_CMD[@]}" down
     exit 0
 fi

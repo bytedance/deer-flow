@@ -487,7 +487,13 @@ def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_
 
 def test_deploy_can_stop_postgres_after_env_file_is_removed(tmp_path):
     worktree = _worktree(tmp_path)
-    shell = {"DEER_FLOW_COMPOSE_POSTGRES": "1", "DEER_FLOW_COMPOSE_ENV_FILE": "missing.env"}
+    profile = worktree / "pg.env"
+    profile.write_text("DEER_FLOW_COMPOSE_POSTGRES=1\nDEER_FLOW_POSTGRES_PASSWORD=test-only\n", encoding="utf-8")
+    shell = {"DEER_FLOW_COMPOSE_ENV_FILE": str(profile)}
+    started, _, _ = _render_deploy(tmp_path, worktree, command="start", shell_env=shell)
+    assert "postgres" in started["services"]
+
+    profile.unlink()
     project, args, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="down")
 
     assert "postgres" in project["services"]
