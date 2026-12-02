@@ -31,6 +31,7 @@ Architecture (docker-compose-dev):
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import ipaddress
 import logging
@@ -639,8 +640,9 @@ def _load_kubeconfig(path: str, ca_file: str | None) -> None:
     """Load ``path``, optionally substituting the cluster CA before it is read.
 
     The loader resolves ``certificate-authority`` while loading, so a host-only
-    path aborts startup before any later override could run.  Substituting it in
-    the merged config lets a mounted bundle take effect.  The merge is a private
+    path aborts startup before any later override could run.  Embedding the
+    mounted bundle in the merged config lets it take effect and puts it in the
+    cluster info the exec credential plugin receives.  The merge is a private
     copy: the kubeconfig on disk is never rewritten, and no config persister is
     installed, so a credential refresh cannot write the substitution back.
     """
@@ -655,9 +657,15 @@ def _load_kubeconfig(path: str, ca_file: str | None) -> None:
         raise RuntimeError("the kubeconfig has no current-context, so no cluster can be selected")
     context = config["contexts"].get_with_name(current_context)["context"]
     cluster = config["clusters"].get_with_name(context.value["cluster"])["cluster"]
-    # Embedded data wins over the file path in the loader, so drop it too.
-    cluster.value.pop("certificate-authority-data", None)
-    cluster.value["certificate-authority"] = ca_file
+    # The exec credential plugin receives this cluster dict in
+    # KUBERNETES_EXEC_INFO and reads the cluster CA from
+    # ``certificate-authority-data``; embed the mounted bundle so the plugin
+    # gets it too, instead of a path it may not be able to open.  Embedded data
+    # also wins over ``certificate-authority`` in the loader.
+    with open(ca_file, "rb") as ca_stream:
+        ca_data = base64.b64encode(ca_stream.read()).decode("ascii")
+    cluster.value.pop("certificate-authority", None)
+    cluster.value["certificate-authority-data"] = ca_data
     loader = k8s_config.kube_config.KubeConfigLoader(config_dict=config, config_base_path=None)
     configuration = k8s_client.Configuration()
     loader.load_and_set(configuration)

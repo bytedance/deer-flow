@@ -43,14 +43,16 @@ _PROXY_ENV_VARS = (
 
 
 @pytest.fixture(autouse=True)
-def _clear_proxy_environment(monkeypatch):
-    """Keep the loopback TLS tests off any proxy configured on the runner.
+def _clear_ambient_environment(monkeypatch):
+    """Keep every case independent of variables set on the runner.
 
     ``Configuration.__init__`` copies the proxy variables into the client, so a
     runner-wide proxy without a loopback bypass sends the handshake to the proxy
-    and fails with ``ProxyError`` before it reaches the local test server.
+    and fails with ``ProxyError`` before it reaches the local test server.  The
+    ``K8S_API_SERVER`` variables select the address-override branch, so a runner
+    that sets them makes the plain-kubeconfig cases take that branch instead.
     """
-    for name in _PROXY_ENV_VARS:
+    for name in _PROXY_ENV_VARS + _TLS_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
 
 
@@ -1079,9 +1081,78 @@ def test_k8s_api_server_ca_file_overrides_embedded_kubeconfig_ca(tmp_path, monke
         core_v1 = provisioner_module._init_k8s_client()
         assert _pool_kwargs(core_v1)["ca_certs"] == str(mounted_ca)
         loaded = provisioner_module.k8s_client.Configuration._default
-        assert loaded.ssl_ca_cert == str(mounted_ca)
+        # The loader materializes embedded data as a private file; it must hold
+        # the mounted bundle, never the kubeconfig's own embedded CA.
+        assert pathlib.Path(loaded.ssl_ca_cert).read_bytes() == mounted_ca.read_bytes()
         # The host kubeconfig is never rewritten by the substitution.
         assert f"certificate-authority-data: {embedded}" in kubeconfig.read_text(encoding="utf-8")
+    finally:
+        provisioner_module.k8s_client.Configuration.set_default(original_default)
+
+
+def test_k8s_api_server_ca_file_reaches_the_exec_plugin_cluster_info(tmp_path, monkeypatch, provisioner_module):
+    """The exec plugin must receive the mounted CA in its cluster info.
+
+    The loader hands the cluster dict to the plugin through
+    ``KUBERNETES_EXEC_INFO``, and the plugin reads ``certificate-authority-data``
+    from it. Replacing the kubeconfig CA must therefore embed the mounted bundle
+    rather than drop the field, or the plugin fails and no bearer token is set.
+    """
+    mounted_ca = tmp_path / "mounted-ca.pem"
+    mounted_ca.write_text("mounted-ca", encoding="utf-8")
+    plugin = tmp_path / "read_cluster_ca.py"
+    plugin.write_text(
+        "import base64, json, os, pathlib, sys\n"
+        "info = json.loads(os.environ['KUBERNETES_EXEC_INFO'])\n"
+        "data = info['spec']['cluster'].get('certificate-authority-data')\n"
+        "expected = pathlib.Path(sys.argv[1]).read_bytes()\n"
+        "if data is None or base64.b64decode(data) != expected:\n"
+        "    sys.exit('cluster CA missing or wrong')\n"
+        "print(json.dumps({'apiVersion': 'client.authentication.k8s.io/v1beta1',\n"
+        "                  'kind': 'ExecCredential',\n"
+        "                  'status': {'token': 'exec-token'}}))\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    embedded = base64.b64encode(b"kubeconfig-ca").decode("ascii")
+    kubeconfig = tmp_path / "config"
+    kubeconfig.write_text(
+        "apiVersion: v1\n"
+        "kind: Config\n"
+        "clusters:\n"
+        "- name: c\n"
+        "  cluster:\n"
+        "    server: https://127.0.0.1:26443\n"
+        f"    certificate-authority-data: {embedded}\n"
+        "users:\n"
+        "- name: u\n"
+        "  user:\n"
+        "    exec:\n"
+        "      apiVersion: client.authentication.k8s.io/v1beta1\n"
+        f"      command: {sys.executable}\n"
+        "      args:\n"
+        "      - -I\n"
+        f"      - {plugin.as_posix()}\n"
+        f"      - {mounted_ca.as_posix()}\n"
+        "      provideClusterInfo: true\n"
+        "contexts:\n"
+        "- name: ctx\n"
+        "  context:\n"
+        "    cluster: c\n"
+        "    user: u\n"
+        "current-context: ctx\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    provisioner_module.KUBECONFIG_PATH = str(kubeconfig)
+
+    monkeypatch.setenv("K8S_API_SERVER", "https://host.docker.internal:26443")
+    monkeypatch.setenv("K8S_API_SERVER_CA_FILE", str(mounted_ca))
+
+    original_default = provisioner_module.k8s_client.Configuration._default
+    try:
+        core_v1 = provisioner_module._init_k8s_client()
+        assert core_v1.api_client.configuration.api_key.get("authorization") == "Bearer exec-token"
     finally:
         provisioner_module.k8s_client.Configuration.set_default(original_default)
 

@@ -333,12 +333,14 @@ fails and the provisioner logs which address it verified; set
 `K8S_API_SERVER_CA_FILE` replaces the CA the client trusts. It is applied while
 the kubeconfig is loaded, so it takes effect even when the kubeconfig's own
 `certificate-authority` path does not resolve inside the container, and it
-replaces an embedded `certificate-authority-data` bundle as well. The
-substitution is private to that load: the mounted kubeconfig file is never
-rewritten. The CA file itself must exist inside the container, so mount it; a
-relative path resolves against the provisioner working directory. The variable
-has no effect without `K8S_API_SERVER`, and a missing file is tolerated under
-`K8S_API_SERVER_INSECURE` because verification is off there.
+replaces an embedded `certificate-authority-data` bundle as well. The bundle is
+embedded as `certificate-authority-data` on that private copy, so exec
+credential plugins that read the cluster info from `KUBERNETES_EXEC_INFO`
+receive it too. The substitution is private to that load: the mounted kubeconfig
+file is never rewritten. The CA file itself must exist inside the container, so
+mount it; a relative path resolves against the provisioner working directory.
+The variable has no effect without `K8S_API_SERVER`, and a missing file is
+tolerated under `K8S_API_SERVER_INSECURE` because verification is off there.
 
 The name to verify against is normalized the way the client normalizes it:
 internationalized names are IDNA-encoded, and trailing dots are stripped. A
