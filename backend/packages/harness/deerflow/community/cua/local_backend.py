@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import math
@@ -163,6 +164,9 @@ class CuaLocalDriverBackend(CuaDriverBackend):
         self._resources: _LocalFileResources | None = None
         self._host: Any | None = None
         self._driver: Any | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        self._pending_stop: tuple[Any | None, _LocalFileResources | None] | None = None
+        self._late_cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def _manifest_path(self) -> Path | None:
@@ -293,7 +297,50 @@ class CuaLocalDriverBackend(CuaDriverBackend):
 
         try:
             conn = await host.start()
-            driver = await asyncio.to_thread(sdk.CuaDriver.connect, conn.socket_path)
+            connect_future = loop.run_in_executor(None, sdk.CuaDriver.connect, conn.socket_path)
+
+            def _cleanup_aborted_connect(fut: asyncio.Future[Any]) -> None:
+                if fut.cancelled():
+                    return
+                try:
+                    late_driver = fut.result()
+                except BaseException:
+                    return
+                if late_driver is None:
+                    return
+                shutdown_fn = getattr(late_driver, "shutdown", None)
+                if not callable(shutdown_fn):
+                    return
+                try:
+                    maybe_coro = shutdown_fn()
+                    if inspect.isawaitable(maybe_coro):
+
+                        async def _run_shutdown(coro: Any) -> None:
+                            try:
+                                await coro
+                            except Exception:
+                                pass
+
+                        try:
+                            task = loop.create_task(_run_shutdown(maybe_coro))
+                        except RuntimeError:
+                            if inspect.iscoroutine(maybe_coro):
+                                maybe_coro.close()
+                        else:
+                            self._late_cleanup_tasks.add(task)
+                            task.add_done_callback(self._late_cleanup_tasks.discard)
+                except Exception:
+                    pass
+
+            try:
+                driver = await asyncio.shield(connect_future)
+            except BaseException:
+                if connect_future.done():
+                    _cleanup_aborted_connect(connect_future)
+                else:
+                    connect_future.add_done_callback(_cleanup_aborted_connect)
+                raise
+
             self._driver = driver
             tools_json = await driver.list_tools_json()
             tool_names = _extract_listed_tool_names(tools_json)
@@ -360,41 +407,57 @@ class CuaLocalDriverBackend(CuaDriverBackend):
             error_code=getattr(result, "error_code", None),
         )
 
-    async def close(self) -> None:
-        driver = self._driver
-        host = self._host
-        resources = self._resources
-        self._driver = None
-        self._host = None
-        self._resources = None
-        self._sdk = None
-
-        cancellation: asyncio.CancelledError | None = None
+    async def _stop_host_and_cleanup(
+        self,
+        host: Any | None,
+        resources: _LocalFileResources | None,
+    ) -> None:
         try:
-            if driver is not None:
-                try:
-                    await driver.shutdown()
-                except asyncio.CancelledError as exc:
-                    cancellation = exc
-                except Exception:
-                    pass
             if host is not None:
                 try:
                     await host.stop()
-                except asyncio.CancelledError as exc:
-                    if cancellation is None:
-                        cancellation = exc
                 except Exception:
                     pass
         finally:
             if resources is not None:
                 try:
-                    await asyncio.shield(asyncio.to_thread(resources.cleanup))
-                except asyncio.CancelledError as exc:
-                    if cancellation is None:
-                        cancellation = exc
+                    await asyncio.to_thread(resources.cleanup)
+                except BaseException:
                     resources.cleanup()
-                except Exception:
-                    resources.cleanup()
+                    raise
+
+    async def close(self) -> None:
+        driver = self._driver
+        self._driver = None
+        if self._close_task is None and self._pending_stop is None:
+            host = self._host
+            resources = self._resources
+            self._host = None
+            self._resources = None
+            self._sdk = None
+            if host is not None or resources is not None:
+                self._pending_stop = (host, resources)
+
+        cancellation: asyncio.CancelledError | None = None
+        if driver is not None:
+            try:
+                await driver.shutdown()
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+            except Exception:
+                pass
+
+        if self._close_task is None and self._pending_stop is not None:
+            host, resources = self._pending_stop
+            self._pending_stop = None
+            self._close_task = asyncio.create_task(self._stop_host_and_cleanup(host, resources))
+
+        if self._close_task is not None:
+            try:
+                await asyncio.shield(self._close_task)
+            except asyncio.CancelledError as exc:
+                if cancellation is None:
+                    cancellation = exc
+
         if cancellation is not None:
             raise cancellation

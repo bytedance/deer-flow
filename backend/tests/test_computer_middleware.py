@@ -738,3 +738,231 @@ async def test_compiled_agent_takeover_rejects_unregistered_spoofed_and_invalid_
 
 async def _async_return(value):
     return value
+
+
+@pytest.mark.asyncio
+async def test_takeover_middleware_unregistered_preserves_siblings_and_assembly_flag(monkeypatch):
+    _, _, session = await _start_session()
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    other_ran: list[str] = []
+
+    @tool("other_tool")
+    async def other_tool(x: str) -> str:
+        """Other tool."""
+        other_ran.append(x)
+        return f"other:{x}"
+
+    model = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "tc_take", "name": "computer_request_takeover", "args": {"reason": "Need login"}},
+                        {"id": "tc_other", "name": "other_tool", "args": {"x": "keep"}},
+                    ],
+                ),
+                AIMessage(content="continued with sibling"),
+            ]
+        )
+    )
+    agent = create_agent(
+        model=model,
+        tools=[other_tool],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=False)],
+        context_schema=dict,
+    )
+    out = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx)
+    assert other_ran == ["keep"]
+    assert out["messages"][-1].content == "continued with sibling"
+    assert session.takeover_reason is None
+    assert session.controller.epoch == 0
+
+    # Verify assemble_lead_agent wires takeover_tool_registered accurately for status-only vs full registration
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.computer_use_config import ComputerUseConfig
+    from deerflow.config.hitl_approval_config import HitlApprovalConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tool_config import ToolGroupConfig
+
+    def _app_config(hitl_enabled: bool) -> AppConfig:
+        return AppConfig(
+            models=[ModelConfig(name="gpt-4o", display_name="GPT-4o", use="langchain_openai:ChatOpenAI", model="gpt-4o", supports_vision=True)],
+            tool_groups=[ToolGroupConfig(name="computer")],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            hitl_approval=HitlApprovalConfig(enabled=hitl_enabled, always_ask_tools=["computer_session_start"]),
+            computer_use=ComputerUseConfig(enabled=True),
+        )
+
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: _BindableFakeChatModel(messages=iter([])))
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    # Status-only (HITL disabled -> computer_request_takeover not registered)
+    status_only_res = lead_agent_module.assemble_lead_agent({"context": {"model_name": "gpt-4o"}}, app_config=_app_config(False))
+    takeover_mws_off = [mw for mw in status_only_res.graph["middleware"] if isinstance(mw, ComputerTakeoverMiddleware)]
+    assert len(takeover_mws_off) == 1
+    assert takeover_mws_off[0]._takeover_tool_registered is False
+
+    # Bootstrap (computer tools excluded)
+    bootstrap_res = lead_agent_module.assemble_lead_agent({"context": {"model_name": "gpt-4o", "is_bootstrap": True}}, app_config=_app_config(True))
+    takeover_mws_boot = [mw for mw in bootstrap_res.graph["middleware"] if isinstance(mw, ComputerTakeoverMiddleware)]
+    assert len(takeover_mws_boot) == 1
+    assert takeover_mws_boot[0]._takeover_tool_registered is False
+
+    # Full registration (HITL enabled with computer_session_start in always_ask_tools)
+    full_res = lead_agent_module.assemble_lead_agent({"context": {"model_name": "gpt-4o"}}, app_config=_app_config(True))
+    takeover_mws_on = [mw for mw in full_res.graph["middleware"] if isinstance(mw, ComputerTakeoverMiddleware)]
+    assert len(takeover_mws_on) == 1
+    assert takeover_mws_on[0]._takeover_tool_registered is True
+
+
+@pytest.mark.asyncio
+async def test_takeover_middleware_invalid_only_does_not_drop_siblings():
+    _, _, session = await _start_session()
+    takeover_tool = _registered_takeover_tool()
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    other_ran: list[str] = []
+
+    @tool("other_tool")
+    async def other_tool(x: str) -> str:
+        """Other tool."""
+        other_ran.append(x)
+        return f"other:{x}"
+
+    ai_with_invalid = AIMessage(
+        content="",
+        tool_calls=[{"id": "tc_other", "name": "other_tool", "args": {"x": "survives"}}],
+        invalid_tool_calls=[{"id": "tc_bad", "name": "computer_request_takeover", "args": "{bad json", "error": "parse"}],
+    )
+    model = _BindableFakeChatModel(messages=iter([ai_with_invalid, AIMessage(content="done")]))
+    agent = create_agent(
+        model=model,
+        tools=[takeover_tool, other_tool],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=True)],
+        context_schema=dict,
+    )
+    out = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx)
+    assert other_ran == ["survives"]
+    assert out["messages"][-1].content == "done"
+    assert session.takeover_reason is None
+
+
+@pytest.mark.asyncio
+async def test_takeover_middleware_deduplicates_mixed_and_duplicate_takeover_batches():
+    takeover_tool = _registered_takeover_tool()
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+
+    batches = [
+        (
+            [
+                {"id": "tc_v", "name": "computer_request_takeover", "args": {"reason": "Valid first"}},
+                {"id": "tc_i", "name": "computer_request_takeover", "args": {"reason": ""}},
+            ],
+            "Valid first",
+        ),
+        (
+            [
+                {"id": "tc_i", "name": "computer_request_takeover", "args": {"reason": "   "}},
+                {"id": "tc_v", "name": "computer_request_takeover", "args": {"reason": "Valid second"}},
+            ],
+            "Valid second",
+        ),
+        (
+            [
+                {"id": "tc_v1", "name": "computer_request_takeover", "args": {"reason": "First valid"}},
+                {"id": "tc_v2", "name": "computer_request_takeover", "args": {"reason": "Second valid"}},
+            ],
+            "First valid",
+        ),
+    ]
+
+    for batch, expected_reason in batches:
+        reset_computer_session_manager()
+        _, _, session = await _start_session()
+        model_calls = 0
+
+        class _CountingModel(_BindableFakeChatModel):
+            def _generate(self, *args, **kwargs):
+                nonlocal model_calls
+                model_calls += 1
+                return super()._generate(*args, **kwargs)
+
+        model = _CountingModel(
+            messages=iter(
+                [
+                    AIMessage(content="", tool_calls=batch),
+                    AIMessage(content="should not run"),
+                ]
+            )
+        )
+        agent = create_agent(
+            model=model,
+            tools=[takeover_tool],
+            middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=True)],
+            context_schema=dict,
+        )
+        out = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, context=ctx)
+        assert model_calls == 1
+        assert [type(m).__name__ for m in out["messages"]] == ["HumanMessage", "AIMessage", "ToolMessage"]
+        assert session.takeover_reason == expected_reason
+        assert session.controller.epoch == 1
+
+
+@pytest.mark.asyncio
+async def test_takeover_middleware_non_interactive_does_not_clear_takeover_reason():
+    _, _, session = await _start_session()
+    session.takeover_reason = "Waiting for user login"
+    session.controller.invalidate()
+    assert session.controller.epoch == 1
+
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+
+    # Non-interactive model call must preserve active takeover_reason
+    model_ni = _BindableFakeChatModel(messages=iter([AIMessage(content="background note")]))
+    agent_ni = create_agent(
+        model=model_ni,
+        tools=[],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=False)],
+        context_schema=dict,
+    )
+    out_ni = await agent_ni.ainvoke(
+        {"messages": [HumanMessage(content="background")]},
+        context={**ctx, "non_interactive": True},
+    )
+    assert out_ni["messages"][-1].content == "background note"
+    assert session.takeover_reason == "Waiting for user login"
+    assert session.controller.epoch == 1
+
+    # Subagent model call must also preserve active takeover_reason
+    model_sub = _BindableFakeChatModel(messages=iter([AIMessage(content="subagent note")]))
+    agent_sub = create_agent(
+        model=model_sub,
+        tools=[],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=False)],
+        context_schema=dict,
+    )
+    await agent_sub.ainvoke(
+        {"messages": [HumanMessage(content="sub")]},
+        context={**ctx, "is_subagent": True},
+    )
+    assert session.takeover_reason == "Waiting for user login"
+    assert session.controller.epoch == 1
+
+    # Interactive user turn clears takeover_reason while preserving incremented epoch
+    model_user = _BindableFakeChatModel(messages=iter([AIMessage(content="resumed")]))
+    agent_user = create_agent(
+        model=model_user,
+        tools=[],
+        middleware=[ComputerTakeoverMiddleware(takeover_tool_registered=True)],
+        context_schema=dict,
+    )
+    out_user = await agent_user.ainvoke(
+        {"messages": [HumanMessage(content="Done")]},
+        context=ctx,
+    )
+    assert out_user["messages"][-1].content == "resumed"
+    assert session.takeover_reason is None
+    assert session.controller.epoch == 1

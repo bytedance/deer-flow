@@ -192,6 +192,22 @@ class ComputerObservationMiddleware(AgentMiddleware):
 class ComputerTakeoverMiddleware(AgentMiddleware):
     """Intercept ``computer_request_takeover`` into a ``human_input_request`` pause and clear it on the next turn."""
 
+    def __init__(self, *, takeover_tool_registered: bool = True) -> None:
+        super().__init__()
+        self._takeover_tool_registered = bool(takeover_tool_registered)
+
+    @staticmethod
+    def _validated_takeover_reason(args: object) -> str | None:
+        if not isinstance(args, Mapping) or set(args.keys()) != {"reason"}:
+            return None
+        raw_reason = args.get("reason")
+        if not isinstance(raw_reason, str):
+            return None
+        reason = raw_reason.strip()
+        if not reason or len(raw_reason) > _MAX_TAKEOVER_REASON_CHARS or len(reason) > _MAX_TAKEOVER_REASON_CHARS:
+            return None
+        return reason
+
     @staticmethod
     def _is_registered_takeover_tool(request: ToolCallRequest) -> bool:
         if request.tool_call.get("name") != _TAKEOVER_TOOL_NAME:
@@ -221,8 +237,10 @@ class ComputerTakeoverMiddleware(AgentMiddleware):
             goto="model",
         )
 
-    @staticmethod
-    def _drop_parallel_non_takeover_tools(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+    def _drop_parallel_non_takeover_tools(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        if not self._takeover_tool_registered:
+            return None
+
         context = getattr(runtime, "context", None)
         context_map = context if isinstance(context, Mapping) else {}
         if context_map.get("is_subagent") or not resolve_run_interaction_policy({"context": context_map}).allows_clarification:
@@ -236,23 +254,24 @@ class ComputerTakeoverMiddleware(AgentMiddleware):
             return None
 
         tool_calls = list(last.tool_calls or [])
-        invalid_tool_calls = [tc for tc in (getattr(last, "invalid_tool_calls", None) or []) if isinstance(tc, dict)]
         takeover_calls = [tc for tc in tool_calls if tc.get("name") == _TAKEOVER_TOOL_NAME]
-        invalid_takeover_calls = [tc for tc in invalid_tool_calls if tc.get("name") == _TAKEOVER_TOOL_NAME]
-        if not takeover_calls and not invalid_takeover_calls:
+        if not takeover_calls:
             return None
 
-        sibling_calls = [tc for tc in tool_calls if tc.get("name") != _TAKEOVER_TOOL_NAME]
-        if not sibling_calls:
+        selected = next(
+            (tc for tc in takeover_calls if self._validated_takeover_reason(tc.get("args")) is not None),
+            takeover_calls[0],
+        )
+        if len(tool_calls) == 1 and tool_calls[0] is selected:
             return None
 
-        dropped_names = [str(tc.get("name") or "unknown") for tc in sibling_calls]
+        dropped_names = [str(tc.get("name") or "unknown") for tc in tool_calls if tc is not selected]
         logger.warning(
-            "computer_request_takeover was emitted with %d sibling tool call(s); dropping %s so the turn can pause",
+            "computer_request_takeover was emitted with %d extra tool call(s); keeping one takeover call and dropping %s so the turn can pause",
             len(dropped_names),
             dropped_names,
         )
-        patched = clone_ai_message_with_tool_calls(last, takeover_calls)
+        patched = clone_ai_message_with_tool_calls(last, [selected])
         return {"messages": [patched]}
 
     def _handle_takeover(self, request: ToolCallRequest) -> ToolMessage | Command:
@@ -269,14 +288,8 @@ class ComputerTakeoverMiddleware(AgentMiddleware):
         if not resolve_run_interaction_policy({"context": context_map}).allows_clarification:
             return self._error_response(tool_call_id, ComputerError(ComputerErrorCode.BLOCKED))
 
-        args = tool_call.get("args")
-        if not isinstance(args, Mapping) or set(args.keys()) != {"reason"}:
-            return self._error_response(tool_call_id, ComputerError(ComputerErrorCode.INVALID_TARGET))
-        raw_reason = args.get("reason")
-        if not isinstance(raw_reason, str):
-            return self._error_response(tool_call_id, ComputerError(ComputerErrorCode.INVALID_TARGET))
-        reason = raw_reason.strip()
-        if not reason or len(raw_reason) > _MAX_TAKEOVER_REASON_CHARS or len(reason) > _MAX_TAKEOVER_REASON_CHARS:
+        reason = self._validated_takeover_reason(tool_call.get("args"))
+        if reason is None:
             return self._error_response(tool_call_id, ComputerError(ComputerErrorCode.INVALID_TARGET))
 
         try:
@@ -317,8 +330,13 @@ class ComputerTakeoverMiddleware(AgentMiddleware):
 
     @staticmethod
     def _clear_takeover(request: ModelRequest) -> None:
+        runtime = getattr(request, "runtime", None)
+        context = getattr(runtime, "context", None)
+        context_map = context if isinstance(context, Mapping) else {}
+        if context_map.get("is_subagent") or not resolve_run_interaction_policy({"context": context_map}).allows_clarification:
+            return
         try:
-            key = session_key_from_context(request.runtime)
+            key = session_key_from_context(runtime)
         except ComputerError:
             return
         get_computer_session_manager().clear_takeover(key)

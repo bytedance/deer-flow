@@ -479,3 +479,141 @@ async def test_local_backend_rolls_back_on_host_start_failure():
     )
     await b2.open()
     await b2.close()
+
+
+@pytest.mark.asyncio
+async def test_f4_close_cancellation_during_host_stop_keeps_lock_until_host_stops():
+    sdk, events, _opts = _make_fake_sdk()
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+    orig_with_options = sdk.EmbeddedCuaDriverHost.with_options
+
+    def _with_blocking_stop(options):
+        host = orig_with_options(options)
+
+        async def _blocking_stop() -> None:
+            events.append("host.stop.start")
+            stop_entered.set()
+            await stop_release.wait()
+            events.append("host.stop.done")
+
+        host.stop = _blocking_stop
+        return host
+
+    sdk.EmbeddedCuaDriverHost.with_options = staticmethod(_with_blocking_stop)
+
+    b1 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-stop-cancel",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    await b1.open()
+    manifest_path = b1._manifest_path
+    assert manifest_path is not None and manifest_path.is_file()
+
+    close_task = asyncio.create_task(b1.close())
+    await stop_entered.wait()
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    # Native host is still stopping: manifest and OS lock must NOT be released yet.
+    assert manifest_path.is_file()
+    sdk_contender, _, _ = _make_fake_sdk()
+    contender = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-contender-while-stopping",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk_contender,
+    )
+    with pytest.raises(ComputerError) as exc_busy:
+        await contender.open()
+    assert exc_busy.value.code is ComputerErrorCode.DESKTOP_BUSY
+
+    # Unblock host.stop() and await the idempotent second close() call.
+    stop_release.set()
+    await b1.close()
+    assert "host.stop.done" in events
+    assert not manifest_path.exists()
+
+    # Now the lock is released and a new session can open.
+    sdk_ok, _, _ = _make_fake_sdk()
+    b2 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-after-stop-done",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk_ok,
+    )
+    await b2.open()
+    await b2.close()
+
+
+@pytest.mark.asyncio
+async def test_f4_open_cancellation_during_connect_shuts_down_late_driver_and_releases_lock():
+    sdk, events, _opts = _make_fake_sdk()
+    connect_entered = threading.Event()
+    connect_release = threading.Event()
+    late_driver_shutdown = asyncio.Event()
+    orig_connect = sdk.CuaDriver.connect
+
+    def _blocking_connect(socket_path: str):
+        connect_entered.set()
+        connect_release.wait(timeout=5.0)
+        driver = orig_connect(socket_path)
+        orig_shutdown = driver.shutdown
+
+        async def _tracked_shutdown() -> None:
+            await orig_shutdown()
+            events.append("late_driver.shutdown")
+            late_driver_shutdown.set()
+
+        driver.shutdown = _tracked_shutdown
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_blocking_connect)
+
+    b1 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-connect-cancel",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    open_task = asyncio.create_task(b1.open())
+    assert await asyncio.to_thread(connect_entered.wait, 5.0)
+    manifest_path = b1._manifest_path
+    assert manifest_path is not None and manifest_path.is_file()
+
+    open_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+
+    # Host stopped and lock/manifest cleaned up on cancellation.
+    assert "host.stop" in events
+    assert not manifest_path.exists()
+
+    # Release the background connect thread; the late driver must be shut down automatically.
+    connect_release.set()
+    await asyncio.wait_for(late_driver_shutdown.wait(), timeout=5.0)
+    assert "late_driver.shutdown" in events
+
+    # Subsequent session can acquire the desktop lock.
+    sdk_ok, _, _ = _make_fake_sdk()
+    b2 = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-after-connect-cancel",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk_ok,
+    )
+    await b2.open()
+    await b2.close()

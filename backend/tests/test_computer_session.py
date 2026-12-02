@@ -620,3 +620,90 @@ async def test_b2_target_id_change_reopens_instead_of_in_place_renewal():
     assert b1.closed is True
     assert b2.opened is True
     await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_f3_close_thread_revokes_in_flight_replacement_during_old_close():
+    manager = ComputerSessionManager()
+    key = _key(user="u1", thread="t1", inc="inc1")
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+
+    class _BlockingCloseBackend(FakeComputerBackend):
+        async def close(self) -> None:
+            close_started.set()
+            await close_gate.wait()
+            await super().close()
+
+    old_backend = _BlockingCloseBackend(name="remote_cua", target_id="https://desktop-a.internal:3211")
+    new_backend = FakeComputerBackend(name="remote_cua", target_id="https://desktop-b.internal:3211")
+
+    await manager.start(
+        key,
+        backend_factory=lambda _l: old_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+        target_id="https://desktop-a.internal:3211",
+    )
+
+    replace_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _l: new_backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+            target_id="https://desktop-b.internal:3211",
+        )
+    )
+    await close_started.wait()
+
+    revoked_count = await manager.close_thread(user_id="u1", thread_id="t1")
+    assert revoked_count == 1
+
+    close_gate.set()
+    with pytest.raises(ComputerError) as exc_info:
+        await replace_task
+    assert exc_info.value.code is ComputerErrorCode.NO_SESSION
+    assert old_backend.closed is True
+    assert new_backend.opened is False
+    assert manager.peek(key) is None
+    assert manager._replacing == {}
+    assert manager._opening_targets == set()
+
+
+@pytest.mark.asyncio
+async def test_f2_touch_refreshes_last_used_and_rejects_expired_or_mismatched():
+    clock = _ManualClock(1000.0)
+    manager = ComputerSessionManager(clock=clock)
+    key = _key(thread="t-touch")
+    backend = FakeComputerBackend(name="remote_cua", target_id="https://desktop-touch.internal:3211")
+
+    session, _ = await manager.start(
+        key,
+        backend_factory=lambda _l: backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=30,
+    )
+    other_session = object()
+
+    clock.advance(20.0)
+    assert manager.touch(key, other_session) is False  # type: ignore[arg-type]
+    assert session.last_used == 1000.0
+
+    assert manager.touch(key, session) is True
+    assert session.last_used == 1020.0
+
+    # Past original idle expiry (1030.0) but within refreshed expiry (1050.0)
+    clock.advance(20.0)
+    assert manager.peek(key) is session
+
+    # Past refreshed idle expiry (1050.0)
+    clock.advance(35.0)
+    assert manager.touch(key, session) is False
+    await manager.close_all()

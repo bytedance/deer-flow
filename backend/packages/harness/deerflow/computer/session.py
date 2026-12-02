@@ -236,6 +236,7 @@ class ComputerSessionManager:
         self._lock = threading.Lock()
         self._sessions: dict[ComputerSessionKey, ComputerSession] = {}
         self._opening: dict[str, _InFlightOpen] = {}
+        self._replacing: dict[ComputerSessionKey, _InFlightOpen] = {}
         self._closing_targets: dict[str, int] = {}
         self._pending_close: list[ComputerBackend] = []
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -342,6 +343,7 @@ class ComputerSessionManager:
         reopen_existing: ComputerSession | None = None
         reopen_op: _InFlightOpen | None = None
         replace_existing: ComputerSession | None = None
+        replace_op: _InFlightOpen | None = None
 
         with self._lock:
             expired = self._pop_expired_locked(now)
@@ -366,6 +368,8 @@ class ComputerSessionManager:
                 else:
                     replace_existing = self._sessions.pop(key)
                     self._mark_closing_locked(replace_existing.backend.target_id)
+                    replace_op = _InFlightOpen(key=key, target_id=replace_existing.backend.target_id)
+                    self._replacing[key] = replace_op
         self._schedule_closes(expired)
 
         if renewed_session is not None:
@@ -410,8 +414,20 @@ class ComputerSessionManager:
                 renewed=True,
             )
 
-        if replace_existing is not None:
-            await self._close_session_backend(replace_existing, release_closing_target=True)
+        if replace_existing is not None and replace_op is not None:
+            try:
+                await self._close_session_backend(replace_existing, release_closing_target=True)
+            except BaseException:
+                with self._lock:
+                    if self._replacing.get(key) is replace_op:
+                        self._replacing.pop(key, None)
+                raise
+
+            with self._lock:
+                if replace_op.revoked:
+                    if self._replacing.get(key) is replace_op:
+                        self._replacing.pop(key, None)
+                    raise ComputerError(ComputerErrorCode.NO_SESSION)
         elif expired:
             await asyncio.sleep(0)
 
@@ -422,21 +438,39 @@ class ComputerSessionManager:
             issued_at=now,
             expires_at=now + ttl_seconds,
         )
-        backend = backend_factory(lease)
+        try:
+            backend = backend_factory(lease)
+        except BaseException:
+            if replace_op is not None:
+                with self._lock:
+                    if self._replacing.get(key) is replace_op:
+                        self._replacing.pop(key, None)
+            raise
+
         resolved_target = backend.target_id
         capacity_exhausted = False
+        revoked_during_replace = False
         op: _InFlightOpen | None = None
 
         with self._lock:
             expired = self._pop_expired_locked(now)
-            target_in_use = resolved_target in self._opening or resolved_target in self._closing_targets or any(session.backend.target_id == resolved_target for session in self._sessions.values())
-            key_in_use = key in self._sessions or any(entry.key == key and not entry.revoked for entry in self._opening.values())
-            if target_in_use or key_in_use:
-                capacity_exhausted = True
-            else:
-                op = _InFlightOpen(key=key, target_id=resolved_target)
-                self._opening[resolved_target] = op
+            if replace_op is not None:
+                if self._replacing.get(key) is replace_op:
+                    self._replacing.pop(key, None)
+                if replace_op.revoked:
+                    revoked_during_replace = True
+            if not revoked_during_replace:
+                target_in_use = resolved_target in self._opening or resolved_target in self._closing_targets or any(session.backend.target_id == resolved_target for session in self._sessions.values())
+                key_in_use = key in self._sessions or key in self._replacing or any(entry.key == key and not entry.revoked for entry in self._opening.values())
+                if target_in_use or key_in_use:
+                    capacity_exhausted = True
+                else:
+                    op = _InFlightOpen(key=key, target_id=resolved_target)
+                    self._opening[resolved_target] = op
         self._schedule_closes(expired)
+
+        if revoked_during_replace:
+            raise ComputerError(ComputerErrorCode.NO_SESSION)
 
         if capacity_exhausted or op is None:
             raise ComputerError(ComputerErrorCode.CAPACITY_EXHAUSTED)
@@ -527,6 +561,15 @@ class ComputerSessionManager:
         self._schedule_closes(expired)
         return session
 
+    def touch(self, key: ComputerSessionKey, session: ComputerSession | None = None) -> bool:
+        now = self._clock()
+        with self._lock:
+            active = self._sessions.get(key)
+            if active is None or (session is not None and active is not session) or active.is_expired(now):
+                return False
+            active.last_used = now
+            return True
+
     def injection_view(self, key: ComputerSessionKey, tool_call_ids: Collection[str]) -> InjectionView | None:
         session = self.peek(key)
         if session is None or session.controller.state is ControllerState.HUMAN:
@@ -584,6 +627,10 @@ class ComputerSessionManager:
                 if op.key == key and not op.revoked:
                     op.revoked = True
                     revoked_open = True
+            rep = self._replacing.get(key)
+            if rep is not None and not rep.revoked:
+                rep.revoked = True
+                revoked_open = True
         if session is not None:
             await self._close_session_backend(session, release_closing_target=True)
             return True
@@ -601,6 +648,10 @@ class ComputerSessionManager:
                 if op.key.user_id == user_id and op.key.thread_id == thread_id and not op.revoked:
                     op.revoked = True
                     revoked_opens += 1
+            for rep in self._replacing.values():
+                if rep.key.user_id == user_id and rep.key.thread_id == thread_id and not rep.revoked:
+                    rep.revoked = True
+                    revoked_opens += 1
         if sessions:
             await asyncio.gather(*(self._close_session_backend(session, release_closing_target=True) for session in sessions), return_exceptions=True)
         return len(sessions) + revoked_opens
@@ -615,6 +666,10 @@ class ComputerSessionManager:
             for op in self._opening.values():
                 if not op.revoked:
                     op.revoked = True
+                    revoked_opens += 1
+            for rep in self._replacing.values():
+                if not rep.revoked:
+                    rep.revoked = True
                     revoked_opens += 1
             pending = self._pending_close
             self._pending_close = []

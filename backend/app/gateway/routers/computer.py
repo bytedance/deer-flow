@@ -280,30 +280,41 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     reader_task: asyncio.Task[None] | None = None
     cancellation: asyncio.CancelledError | None = None
 
-    async def _send_json(payload: dict[str, Any]) -> None:
-        async with send_lock:
-            if closed_sent:
-                return
-            await websocket.send_text(json.dumps(payload))
-
-    async def _send_bytes(data: bytes) -> None:
-        async with send_lock:
-            if closed_sent:
-                return
-            await websocket.send_bytes(data)
+    async def _close_locked() -> None:
+        nonlocal closed_sent
+        if not closed_sent:
+            closed_sent = True
+            with contextlib.suppress(Exception):
+                await websocket.send_text(json.dumps({"type": "closed", "reason": "SESSION_ENDED"}))
+            with contextlib.suppress(Exception):
+                await websocket.close(code=4410)
 
     async def _ensure_session_alive() -> bool:
-        nonlocal closed_sent
         if manager.peek(key) is session:
             return True
         async with send_lock:
-            if not closed_sent:
-                closed_sent = True
-                with contextlib.suppress(Exception):
-                    await websocket.send_text(json.dumps({"type": "closed", "reason": "SESSION_ENDED"}))
-                with contextlib.suppress(Exception):
-                    await websocket.close(code=4410)
+            await _close_locked()
         return False
+
+    async def _send_json(payload: dict[str, Any], *, require_alive: bool = True) -> bool:
+        async with send_lock:
+            if closed_sent:
+                return False
+            if require_alive and manager.peek(key) is not session:
+                await _close_locked()
+                return False
+            await websocket.send_text(json.dumps(payload))
+            return True
+
+    async def _send_bytes(data: bytes) -> bool:
+        async with send_lock:
+            if closed_sent:
+                return False
+            if manager.peek(key) is not session:
+                await _close_locked()
+                return False
+            await websocket.send_bytes(data)
+            return True
 
     try:
         await websocket.accept()
@@ -316,7 +327,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
         )
         last_mime: str | None = None
 
-        await _send_json(
+        if not await _send_json(
             {
                 "type": "hello",
                 "backend": session.backend.name,
@@ -326,16 +337,17 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 "takeover_requested": bool(sent_reason),
                 "takeover_reason": sent_reason,
             }
-        )
+        ):
+            return
 
-        async def _send_control_state() -> None:
+        async def _send_control_state() -> bool:
             nonlocal last_control
             current = (
                 session.controller.state.value,
                 session.controller.human_viewer_id == viewer_id,
             )
             last_control = current
-            await _send_json({"type": "control", "controller": current[0], "you": current[1]})
+            return await _send_json({"type": "control", "controller": current[0], "you": current[1]})
 
         async def _pump_frames() -> None:
             nonlocal sent_reason, last_control, last_mime
@@ -346,9 +358,11 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 current_reason = session.takeover_reason
                 if current_reason != sent_reason:
                     if current_reason:
-                        await _send_json({"type": "takeover_requested", "reason": current_reason})
+                        if not await _send_json({"type": "takeover_requested", "reason": current_reason}):
+                            return
                     else:
-                        await _send_json({"type": "takeover_cleared"})
+                        if not await _send_json({"type": "takeover_cleared"}):
+                            return
                     sent_reason = current_reason
 
                 current_control = (
@@ -357,7 +371,8 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 )
                 if current_control != last_control:
                     last_control = current_control
-                    await _send_json({"type": "control", "controller": current_control[0], "you": current_control[1]})
+                    if not await _send_json({"type": "control", "controller": current_control[0], "you": current_control[1]}):
+                        return
 
                 if not await _ensure_session_alive():
                     return
@@ -375,8 +390,10 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                         session.last_frame_size = (frame.width, frame.height)
                     if frame.mime_type != last_mime:
                         last_mime = frame.mime_type
-                        await _send_json({"type": "frame_format", "mime": frame.mime_type})
-                    await _send_bytes(frame.data)
+                        if not await _send_json({"type": "frame_format", "mime": frame.mime_type}):
+                            return
+                    if not await _send_bytes(frame.data):
+                        return
 
                 interval_ms = stream_cfg.stream.frame_interval_ms
                 if session.controller.state is ControllerState.HUMAN:
@@ -406,16 +423,19 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                     try:
                         session.controller.acquire_human(viewer_id)
                     except ComputerError:
-                        await _send_json({"type": "input_rejected", "reason": "CONTROLLER_BUSY"})
+                        if not await _send_json({"type": "input_rejected", "reason": "CONTROLLER_BUSY"}):
+                            return
                         continue
                     session.takeover_reason = None
-                    await _send_control_state()
+                    if not await _send_control_state():
+                        return
                     continue
                 if msg_type == "release":
                     if not await _ensure_session_alive():
                         return
                     session.controller.release_human(viewer_id)
-                    await _send_control_state()
+                    if not await _send_control_state():
+                        return
                     continue
                 if msg_type not in {"click", "scroll", "key", "text"}:
                     continue
@@ -424,12 +444,14 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                     return
 
                 if session.controller.state is not ControllerState.HUMAN or session.controller.human_viewer_id != viewer_id:
-                    await _send_json({"type": "input_rejected", "reason": "NOT_CONTROLLER"})
+                    if not await _send_json({"type": "input_rejected", "reason": "NOT_CONTROLLER"}):
+                        return
                     continue
 
                 event, reject_reason = _build_human_input_event(message, session.last_frame_size)
                 if reject_reason is not None or event is None:
-                    await _send_json({"type": "input_rejected", "reason": reject_reason or "INVALID"})
+                    if not await _send_json({"type": "input_rejected", "reason": reject_reason or "INVALID"}):
+                        return
                     continue
 
                 if not await _ensure_session_alive():
@@ -438,7 +460,10 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 try:
                     await session.backend.dispatch_human_input(event)
                 except ComputerError:
-                    await _send_json({"type": "input_rejected", "reason": "BACKEND_ERROR"})
+                    if not await _send_json({"type": "input_rejected", "reason": "BACKEND_ERROR"}):
+                        return
+                else:
+                    manager.touch(key, session)
 
         pump_task = asyncio.create_task(_pump_frames())
         reader_task = asyncio.create_task(_read_inputs())

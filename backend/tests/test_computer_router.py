@@ -519,3 +519,114 @@ def test_stream_ignores_binary_and_non_string_type_client_messages():
                 ws.send_text(json.dumps({"type": "takeover"}))
                 control = _recv_json_type(ws, "control")
                 assert control == {"type": "control", "controller": "human", "you": True}
+
+
+def test_stream_does_not_send_binary_frame_when_lease_expires_during_frame_format():
+    now = [1000.0]
+    manager = ComputerSessionManager(clock=lambda: now[0])
+    frame = Frame(data=b"\x89PNG\r\n\x1a\nMUST_NOT_SEND", mime_type="image/png", width=100, height=100)
+    fake = FakeComputerBackend(name="remote_cua", target_id="http://box-fmt:3211", frames=[frame])
+    key = ComputerSessionKey(user_id="computer-user", thread_id="thread-1", thread_incarnation="inc-1")
+    asyncio.run(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: fake,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=600,
+        )
+    )
+
+    inner_app = _ws_app(_owned_store())
+
+    async def _expire_on_frame_format_app(scope, receive, send):
+        async def _wrapped_send(message):
+            await send(message)
+            if message.get("type") == "websocket.send" and isinstance(message.get("text"), str):
+                payload = json.loads(message["text"])
+                if payload.get("type") == "frame_format":
+                    now[0] += 61.0
+
+        await inner_app(scope, receive, _wrapped_send)
+
+    with (
+        patch.object(computer_router, "get_computer_session_manager", return_value=manager),
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(_expire_on_frame_format_app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+
+                next_packet = ws.receive()
+                assert next_packet.get("bytes") is None
+                assert json.loads(next_packet["text"]) == {"type": "closed", "reason": "SESSION_ENDED"}
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_text()
+                assert exc_info.value.code == 4410
+
+    asyncio.run(manager.close_all())
+
+
+def test_stream_human_input_touches_session_to_prevent_idle_expiry():
+    now = [1000.0]
+    manager = ComputerSessionManager(clock=lambda: now[0])
+    input_dispatched = threading.Event()
+    initial_frame = Frame(data=b"\x89PNG\r\n\x1a\nFRAME", mime_type="image/png", width=200, height=100)
+
+    class _SignalingInputBackend(FakeComputerBackend):
+        async def dispatch_human_input(self, event) -> None:
+            await super().dispatch_human_input(event)
+            input_dispatched.set()
+
+    fake = _SignalingInputBackend(name="remote_cua", target_id="http://box-touch:3211", frames=[initial_frame])
+    key = ComputerSessionKey(user_id="computer-user", thread_id="thread-1", thread_incarnation="inc-1")
+    session, _ = asyncio.run(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: fake,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=30,
+        )
+    )
+
+    app = _ws_app(_owned_store())
+    with (
+        patch.object(computer_router, "get_computer_session_manager", return_value=manager),
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=500)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                assert ws.receive_bytes() == initial_frame.data
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
+
+                # Advance to 1020.0 (before 1030.0 idle timeout) and send human input to touch last_used.
+                now[0] = 1020.0
+                ws.send_text(json.dumps({"type": "key", "key": "Enter", "modifiers": []}))
+                assert input_dispatched.wait(timeout=2.0)
+
+                # Wait briefly for manager.touch(key, session) right after dispatch_human_input.
+                for _ in range(50):
+                    if session.last_used == 1020.0:
+                        break
+                    threading.Event().wait(0.01)
+                assert session.last_used == 1020.0
+
+                # Advance past original 1030.0 idle deadline, still within refreshed 1050.0 deadline.
+                now[0] = 1040.0
+                assert manager.peek(key) is session
+                ws.send_text(json.dumps({"type": "release"}))
+                assert _recv_json_type(ws, "control") == {"type": "control", "controller": "idle", "you": False}
+
+    asyncio.run(manager.close_all())
