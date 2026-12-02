@@ -137,6 +137,8 @@ class SummarizationEvent:
     # The thread's ``imported_history`` state channel: the summarized messages
     # may no longer carry their own import marks.
     imported_history: str | None = None
+    # Server-verified ``(message_id, run_id)`` provenance for archived messages.
+    message_run_ids: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,6 +150,7 @@ class ContextCompactionResult:
     preserved_messages: tuple[AnyMessage, ...]
     total_tokens: int
     task_history: dict | None = None
+    message_run_ids: tuple[tuple[str, str], ...] = ()
 
 
 @runtime_checkable
@@ -998,6 +1001,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
+        archived_message_run_ids = self._resolve_archived_message_run_ids(state["messages"], messages_to_summarize, runtime)
         source_content_hashes = self._freeze_compaction_sources(messages_to_summarize)
         summary = self._summarize_with(messages_to_summarize, previous_summary=previous_summary, runtime=runtime)
         if summary is None:
@@ -1011,7 +1015,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # messages into durable memory for a summary that never materializes would
         # duplicate that work on the next attempt. Messages are still removed after
         # this returns (in _maybe_summarize), so hooks run before they are gone.
-        self._fire_hooks(messages_to_summarize, preserved_messages, runtime, imported_history=_imported_history(state))
+        self._fire_hooks(
+            messages_to_summarize,
+            preserved_messages,
+            runtime,
+            imported_history=_imported_history(state),
+            message_run_ids=archived_message_run_ids,
+        )
         self._record_compaction(
             source_content_hashes,
             summary=summary,
@@ -1030,6 +1040,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             preserved_messages=tuple(preserved_messages),
             total_tokens=total_tokens,
             task_history=task_history,
+            message_run_ids=archived_message_run_ids,
         )
 
     async def acompact_state(
@@ -1045,6 +1056,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if prepared is None:
             return None
         messages_to_summarize, preserved_messages, previous_summary, total_tokens = prepared
+        archived_message_run_ids = self._resolve_archived_message_run_ids(state["messages"], messages_to_summarize, runtime)
         task_store = task_store_from_runtime(runtime)
         source_content_hashes = self._freeze_compaction_sources(messages_to_summarize)
         summary = await self._asummarize_with(
@@ -1061,7 +1073,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         summary = str(summary)
         self._record_summary_telemetry(runtime, previous_summary, summary, len(messages_to_summarize), llm_call_skipped=llm_call_skipped)
         # Fire hooks only once a replacement summary exists (see compact_state).
-        await self._afire_hooks(messages_to_summarize, preserved_messages, runtime, imported_history=_imported_history(state))
+        await self._afire_hooks(
+            messages_to_summarize,
+            preserved_messages,
+            runtime,
+            imported_history=_imported_history(state),
+            message_run_ids=archived_message_run_ids,
+        )
         self._record_compaction(
             source_content_hashes,
             summary=summary,
@@ -1080,6 +1098,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             preserved_messages=tuple(preserved_messages),
             total_tokens=total_tokens,
             task_history=task_history,
+            message_run_ids=archived_message_run_ids,
         )
 
     def _maybe_summarize(self, state: AgentState, runtime: Runtime) -> dict | None:
@@ -1087,7 +1106,10 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if result is None:
             return None
         if self._emit_archived_messages_event_enabled:
-            self._emit_archived_messages_event(list(result.messages_to_summarize))
+            self._emit_archived_messages_event(
+                list(result.messages_to_summarize),
+                message_run_ids=dict(result.message_run_ids),
+            )
         return {
             "messages": [
                 RemoveMessage(id=REMOVE_ALL_MESSAGES),
@@ -1102,7 +1124,10 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         if result is None:
             return None
         if self._emit_archived_messages_event_enabled:
-            await self._aemit_archived_messages_event(list(result.messages_to_summarize))
+            await self._aemit_archived_messages_event(
+                list(result.messages_to_summarize),
+                message_run_ids=dict(result.message_run_ids),
+            )
         return {
             "messages": [
                 RemoveMessage(id=REMOVE_ALL_MESSAGES),
@@ -1147,6 +1172,26 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 remaining.append(msg)
         return remaining, rescued + preserved_messages
 
+    @staticmethod
+    def _resolve_archived_message_run_ids(
+        all_messages: list[AnyMessage],
+        messages_to_summarize: list[AnyMessage],
+        runtime: Runtime,
+    ) -> tuple[tuple[str, str], ...]:
+        from deerflow.agents.middlewares.message_archive_hook import resolve_verified_message_run_ids
+
+        verified_run_ids = resolve_verified_message_run_ids(all_messages, runtime)
+        if not verified_run_ids:
+            return ()
+        resolved: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for msg in messages_to_summarize:
+            msg_id = getattr(msg, "id", None)
+            if isinstance(msg_id, str) and msg_id and msg_id in verified_run_ids and msg_id not in seen:
+                resolved.append((msg_id, verified_run_ids[msg_id]))
+                seen.add(msg_id)
+        return tuple(resolved)
+
     def _fire_hooks(
         self,
         messages_to_summarize: list[AnyMessage],
@@ -1154,6 +1199,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         runtime: Runtime,
         *,
         imported_history: str | None = None,
+        message_run_ids: tuple[tuple[str, str], ...] = (),
     ) -> None:
         if not self._before_summarization_hooks:
             return
@@ -1165,6 +1211,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             agent_name=_resolve_agent_name(runtime),
             runtime=runtime,
             imported_history=imported_history,
+            message_run_ids=message_run_ids,
         )
 
         for hook in self._before_summarization_hooks:
@@ -1181,6 +1228,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         runtime: Runtime,
         *,
         imported_history: str | None = None,
+        message_run_ids: tuple[tuple[str, str], ...] = (),
     ) -> None:
         """Async counterpart of :meth:`_fire_hooks`, run in a worker thread.
 
@@ -1192,21 +1240,42 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         """
         if not self._before_summarization_hooks:
             return
-        await asyncio.to_thread(partial(self._fire_hooks, imported_history=imported_history), messages_to_summarize, preserved_messages, runtime)
+        await asyncio.to_thread(
+            partial(self._fire_hooks, imported_history=imported_history, message_run_ids=message_run_ids),
+            messages_to_summarize,
+            preserved_messages,
+            runtime,
+        )
 
-    def _emit_archived_messages_event(self, messages_to_summarize: list[AnyMessage]) -> None:
+    def _emit_archived_messages_event(
+        self,
+        messages_to_summarize: list[AnyMessage],
+        *,
+        message_run_ids: dict[str, str] | None = None,
+    ) -> None:
         """Emit a custom stream event so the frontend preserves archived messages live."""
         try:
             writer = get_stream_writer()
-            emit_custom_event({"type": "messages_archived", "messages": messages_to_summarize}, writer=writer)
+            payload: dict[str, Any] = {"type": "messages_archived", "messages": messages_to_summarize}
+            if message_run_ids:
+                payload["message_run_ids"] = message_run_ids
+            emit_custom_event(payload, writer=writer)
         except Exception:
             logger.debug("Failed to emit messages_archived stream event", exc_info=True)
 
-    async def _aemit_archived_messages_event(self, messages_to_summarize: list[AnyMessage]) -> None:
+    async def _aemit_archived_messages_event(
+        self,
+        messages_to_summarize: list[AnyMessage],
+        *,
+        message_run_ids: dict[str, str] | None = None,
+    ) -> None:
         """Async counterpart of :meth:`_emit_archived_messages_event`."""
         try:
             writer = get_stream_writer()
-            await aemit_custom_event({"type": "messages_archived", "messages": messages_to_summarize}, writer=writer)
+            payload: dict[str, Any] = {"type": "messages_archived", "messages": messages_to_summarize}
+            if message_run_ids:
+                payload["message_run_ids"] = message_run_ids
+            await aemit_custom_event(payload, writer=writer)
         except Exception:
             logger.debug("Failed to emit async messages_archived stream event", exc_info=True)
 

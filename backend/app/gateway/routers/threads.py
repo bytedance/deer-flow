@@ -2475,10 +2475,120 @@ def _read_message_archive_sync(thread_id: str, *, user_id: str) -> list[dict[str
     return strip_data_url_image_blocks(messages)
 
 
+_HIDDEN_RUN_ARCHIVE_SCAN_BATCH = 200
+
+
+async def _collect_hidden_run_message_ids(
+    event_store: Any,
+    thread_id: str,
+    hidden_run_ids: set[str],
+    *,
+    user_id: str | None,
+) -> set[str]:
+    """Collect all message IDs recorded under hidden runs via backward pagination."""
+    hidden_message_ids: set[str] = set()
+    for hidden_run_id in sorted(hidden_run_ids):
+        before_seq: int | None = None
+        while True:
+            batch = await event_store.list_messages_by_run(
+                thread_id,
+                hidden_run_id,
+                limit=_HIDDEN_RUN_ARCHIVE_SCAN_BATCH,
+                before_seq=before_seq,
+                user_id=user_id,
+            )
+            if not batch:
+                break
+            min_seq: int | None = None
+            for row in batch:
+                seq = row.get("seq")
+                if isinstance(seq, int) and (min_seq is None or seq < min_seq):
+                    min_seq = seq
+                content = row.get("content")
+                if isinstance(content, dict):
+                    msg_id = content.get("id")
+                    if isinstance(msg_id, str) and msg_id:
+                        hidden_message_ids.add(msg_id)
+            if len(batch) < _HIDDEN_RUN_ARCHIVE_SCAN_BATCH or min_seq is None or (before_seq is not None and min_seq >= before_seq):
+                break
+            before_seq = min_seq
+    return hidden_message_ids
+
+
+def _filter_visible_message_archive(
+    messages: list[dict[str, Any]],
+    *,
+    hidden_run_ids: set[str],
+    hidden_message_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Exclude archived messages from hidden runs and dedupe surviving entries by ID."""
+    visible: list[dict[str, Any]] = []
+    index_by_id: dict[str, int] = {}
+    for item in messages:
+        raw_run_id = item.get("run_id")
+        verified_run_id = raw_run_id if isinstance(raw_run_id, str) and raw_run_id else None
+        raw_msg_id = item.get("id")
+        msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
+        if verified_run_id is not None:
+            if verified_run_id in hidden_run_ids:
+                continue
+        elif msg_id is not None and msg_id in hidden_message_ids:
+            continue
+        if msg_id is not None and msg_id in index_by_id:
+            visible[index_by_id[msg_id]] = item
+        else:
+            if msg_id is not None:
+                index_by_id[msg_id] = len(visible)
+            visible.append(item)
+    return visible
+
+
 @router.get("/{thread_id}/message-archive")
 @require_permission("threads", "read", owner_check=True)
 async def get_message_archive(thread_id: ThreadId, request: Request) -> dict[str, Any]:
-    """Return messages archived by summarization. Empty list if thread has never been summarized."""
+    """Return visible messages archived by summarization. Empty list if thread has never been summarized."""
     user_id = get_effective_user_id()
     messages = await run_file_io(_read_message_archive_sync, thread_id, user_id=user_id)
-    return {"data": messages, "has_more": False}
+    if not messages:
+        return {"data": [], "has_more": False}
+
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    run_manager = getattr(app_state, "run_manager", None)
+    if run_manager is None:
+        return {
+            "data": _filter_visible_message_archive(messages, hidden_run_ids=set(), hidden_message_ids=set()),
+            "has_more": False,
+        }
+
+    from app.gateway.conversation_reader import default_history_hidden_run_ids
+    from app.gateway.routers.thread_runs import _run_scope_user_id
+
+    try:
+        if hasattr(request, "cookies") or getattr(getattr(request, "state", None), "user", None) is not None:
+            scope_user_id = await _run_scope_user_id(request, thread_id)
+        else:
+            scope_user_id = user_id
+        hidden_run_ids = await default_history_hidden_run_ids(run_manager, thread_id, user_id=scope_user_id)
+        hidden_message_ids: set[str] = set()
+        if hidden_run_ids:
+            has_unattributed = any(not (isinstance(item.get("run_id"), str) and item.get("run_id")) for item in messages)
+            event_store = _optional_run_event_store(request)
+            if has_unattributed and event_store is not None:
+                hidden_message_ids = await _collect_hidden_run_message_ids(
+                    event_store,
+                    thread_id,
+                    hidden_run_ids,
+                    user_id=scope_user_id,
+                )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to filter message archive visibility for thread %s", sanitize_log_param(thread_id))
+        raise HTTPException(status_code=500, detail="Failed to get thread message archive") from None
+
+    filtered = _filter_visible_message_archive(
+        messages,
+        hidden_run_ids=hidden_run_ids,
+        hidden_message_ids=hidden_message_ids,
+    )
+    return {"data": filtered, "has_more": False}

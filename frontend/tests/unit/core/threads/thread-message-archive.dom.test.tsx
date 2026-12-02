@@ -292,3 +292,79 @@ test("gracefully ignores missing archive endpoint without failing thread history
     ]);
   });
 });
+
+test("filters pending superseded runs out of archived history while keeping unjournaled legacy messages", async () => {
+  globalThis.fetch = rs.fn((input: RequestInfo | URL) => {
+    const url = requestUrl(input);
+    if (url.includes("/message-archive")) {
+      return Promise.resolve(
+        jsonResponse({
+          data: [
+            {
+              id: "legacy-1",
+              type: "human",
+              content: "genuinely unjournaled turn",
+            },
+            {
+              id: "superseded-ai-1",
+              type: "ai",
+              content: "replaced step 1",
+              run_id: "run-old",
+            },
+            {
+              id: "superseded-tool-1",
+              type: "tool",
+              content: "replaced tool 1",
+              tool_call_id: "tc-1",
+              run_id: "run-old",
+            },
+          ],
+          has_more: false,
+        }),
+      );
+    }
+    if (url.includes("/messages/page")) {
+      return Promise.resolve(
+        jsonResponse({
+          data: [
+            {
+              seq: 10,
+              run_id: "run-new",
+              event_type: "user.input",
+              content: { id: "prompt-1", type: "human", content: "prompt" },
+            },
+            {
+              seq: 11,
+              run_id: "run-new",
+              event_type: "llm.ai.response",
+              content: {
+                id: "regen-answer",
+                type: "ai",
+                content: "regenerated answer",
+              },
+            },
+          ],
+          has_more: false,
+          next_before_seq: null,
+        }),
+      );
+    }
+    return Promise.reject(new Error(`Unexpected fetch URL: ${url}`));
+  }) as typeof fetch;
+
+  const { result } = renderHook(
+    () =>
+      useThreadHistory("thread-superseded-archive", {
+        pendingSupersededRunIds: new Set(["run-old"]),
+      }),
+    { wrapper: makeWrapper() },
+  );
+
+  await waitFor(() => {
+    expect(result.current.messages.map((message) => message.id)).toEqual([
+      "legacy-1",
+      "prompt-1",
+      "regen-answer",
+    ]);
+  });
+});

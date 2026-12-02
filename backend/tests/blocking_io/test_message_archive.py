@@ -23,6 +23,10 @@ from app.gateway.routers import threads
 from deerflow.agents.middlewares.message_archive_hook import message_archive_hook
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.config.paths import Paths
+from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.runs.manager import RunManager
+from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.user_context import get_effective_user_id
 
 pytestmark = pytest.mark.asyncio
@@ -57,7 +61,14 @@ def _seed_archive(paths: Paths, thread_id: str, user_id: str, rows: list[dict]) 
 
 async def test_async_compaction_archives_messages_off_the_event_loop(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     paths = await asyncio.to_thread(Paths, tmp_path)
-    runtime = SimpleNamespace(context={"thread_id": "thread-archive-offloop", "user_id": "alice"})
+    runtime = SimpleNamespace(
+        context={
+            "thread_id": "thread-archive-offloop",
+            "user_id": "alice",
+            "run_id": "run-offloop-1",
+            CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: frozenset(),
+        }
+    )
     middleware = _middleware()
 
     cycle1 = [
@@ -89,11 +100,23 @@ async def test_async_compaction_archives_messages_off_the_event_loop(tmp_path: P
     archive_path = await asyncio.to_thread(lambda: paths.thread_dir("thread-archive-offloop", user_id="alice") / "message_archive.jsonl")
     archived = await asyncio.to_thread(_read_archive_lines, archive_path)
     assert [row["id"] for row in archived] == ["h1", "a1", "h3", "a3"]
+    assert all(row.get("run_id") == "run-offloop-1" for row in archived)
 
 
 async def test_get_message_archive_endpoint_does_not_block_event_loop(tmp_path: Path) -> None:
     user_id = get_effective_user_id()
     paths = await asyncio.to_thread(Paths, tmp_path)
+    run_store = MemoryRunStore()
+    run_manager = RunManager(store=run_store)
+    event_store = MemoryRunEventStore()
+    await run_store.put("run-superseded", thread_id="thread-archive-get", user_id=user_id, status="success")
+    await run_store.put(
+        "run-regen",
+        thread_id="thread-archive-get",
+        user_id=user_id,
+        status="success",
+        metadata={"regenerate_from_run_id": "run-superseded"},
+    )
     await asyncio.to_thread(
         _seed_archive,
         paths,
@@ -101,10 +124,13 @@ async def test_get_message_archive_endpoint_does_not_block_event_loop(tmp_path: 
         user_id,
         [
             {"id": "m1", "type": "human", "content": "archived user turn"},
-            {"id": "m2", "type": "ai", "content": "archived assistant turn"},
+            {"id": "m2", "type": "ai", "content": "archived assistant turn", "run_id": "run-visible"},
+            {"id": "m3", "type": "ai", "content": "superseded turn", "run_id": "run-superseded"},
         ],
     )
-    request = SimpleNamespace()
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(run_manager=run_manager, run_event_store=event_store)),
+    )
 
     with patch("app.gateway.routers.threads.get_paths", return_value=paths):
         response = await threads.get_message_archive.__wrapped__("thread-archive-get", request)
@@ -112,7 +138,7 @@ async def test_get_message_archive_endpoint_does_not_block_event_loop(tmp_path: 
     assert response == {
         "data": [
             {"id": "m1", "type": "human", "content": "archived user turn"},
-            {"id": "m2", "type": "ai", "content": "archived assistant turn"},
+            {"id": "m2", "type": "ai", "content": "archived assistant turn", "run_id": "run-visible"},
         ],
         "has_more": False,
     }

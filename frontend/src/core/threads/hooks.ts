@@ -823,6 +823,7 @@ export function buildThreadMessageArchiveUrl(
 export function combineArchivedAndJournalMessages(
   archivedMessages: readonly Message[],
   journalMessages: readonly Message[],
+  supersededRunIds?: ReadonlySet<string>,
 ): Message[] {
   if (archivedMessages.length === 0) {
     return journalMessages as Message[];
@@ -832,6 +833,12 @@ export function combineArchivedAndJournalMessages(
   );
   const missingArchived = dedupeMessagesByIdentity(
     archivedMessages.filter((message) => {
+      if (supersededRunIds && supersededRunIds.size > 0) {
+        const runId = getMessageRunId(message);
+        if (runId && supersededRunIds.has(runId)) {
+          return false;
+        }
+      }
       const identity = messageIdentity(message);
       return !identity || !journalIdentities.has(identity);
     }),
@@ -2608,7 +2615,28 @@ export function useThreadStream({
         "messages" in (event as object) &&
         Array.isArray((event as { messages: unknown }).messages)
       ) {
-        const archivedMessages = (event as { messages: Message[] }).messages;
+        const rawArchivedMessages = (event as { messages: Message[] }).messages;
+        const rawRunIds =
+          "message_run_ids" in (event as object) &&
+          typeof (event as { message_run_ids?: unknown }).message_run_ids ===
+            "object" &&
+          (event as { message_run_ids?: unknown }).message_run_ids !== null
+            ? (event as { message_run_ids: Record<string, unknown> })
+                .message_run_ids
+            : null;
+        const archivedMessages = rawArchivedMessages.map((message) => {
+          const verifiedRunId =
+            rawRunIds && typeof message.id === "string"
+              ? rawRunIds[message.id]
+              : undefined;
+          if (typeof verifiedRunId === "string" && verifiedRunId) {
+            return {
+              ...message,
+              run_id: verifiedRunId,
+            } as unknown as Message;
+          }
+          return message;
+        });
         if (archivedMessages.length > 0) {
           const currentThreadId = threadIdRef.current;
           if (currentThreadId) {
@@ -3748,6 +3776,9 @@ export function useThreadStream({
           queryKey: threadHistoryQueryKey(threadId),
         });
         void queryClient.invalidateQueries({
+          queryKey: threadMessageArchiveQueryKey(threadId),
+        });
+        void queryClient.invalidateQueries({
           queryKey: threadTokenUsageQueryKey(threadId),
         });
         return true;
@@ -3928,9 +3959,20 @@ export function useThreadStream({
   // idempotent for entries canonical history has absorbed, so memoizing on the
   // coalesced snapshot cannot pin a stale bridge.
   const mergedMessages = useMemo(() => {
+    const visibleTransientBridge =
+      pendingSupersededRunIds.size === 0 &&
+      pendingSupersededMessageIds.size === 0
+        ? transientHistoryBridgeRef.current
+        : transientHistoryBridgeRef.current.filter((message) => {
+            if (message.id && pendingSupersededMessageIds.has(message.id)) {
+              return false;
+            }
+            const runId = getMessageRunId(message);
+            return !runId || !pendingSupersededRunIds.has(runId);
+          });
     const effectiveHistory = resolveThreadTransientHistoryBridge(
       visibleHistory,
-      transientHistoryBridgeRef.current,
+      visibleTransientBridge,
       transientHistoryThreadIdRef.current,
       threadId,
       transientHistoryOrder,
@@ -3995,6 +4037,8 @@ export function useThreadStream({
         );
   }, [
     currentViewThreadId,
+    pendingSupersededMessageIds,
+    pendingSupersededRunIds,
     previouslyRenderedOrder,
     renderMessages,
     threadId,
@@ -4284,8 +4328,18 @@ export function useThreadHistory(
     if (historyQuery.isPending || hasMore) {
       return journalMessages;
     }
-    return combineArchivedAndJournalMessages(archivedMessages, journalMessages);
-  }, [archivedMessages, hasMore, historyQuery.isPending, journalMessages]);
+    return combineArchivedAndJournalMessages(
+      archivedMessages,
+      journalMessages,
+      pendingSupersededRunIds,
+    );
+  }, [
+    archivedMessages,
+    hasMore,
+    historyQuery.isPending,
+    journalMessages,
+    pendingSupersededRunIds,
+  ]);
 
   useEffect(() => {
     if (historyQuery.error) {
