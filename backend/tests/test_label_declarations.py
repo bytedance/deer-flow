@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("label_declarations", REPO_ROOT / "scripts/check_label_declarations.py")
@@ -252,6 +253,63 @@ def test_pr_area_labels_cover_the_helm_chart():
 
     for (paths, expected), labels in zip(cases, replay_area_labels([paths for paths, _ in cases]), strict=True):
         assert sorted(labels) == sorted(expected), paths
+
+
+def test_stale_scan_can_replace_its_continuation_cache():
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/stale.yml").read_text(encoding="utf-8"))
+    assert workflow["jobs"]["stale"]["permissions"]["actions"] == "write"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Workflow replay requires Node.js")
+def test_pr_synchronize_clears_the_stale_label():
+    workflow = yaml.load(checker.TRIAGE_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert "synchronize" in workflow["on"]["pull_request_target"]["types"]
+    job = workflow["jobs"]["clear-stale"]
+    assert job["permissions"] == {"pull-requests": "write"}
+    result = subprocess.run(
+        [
+            "node",
+            "-e",
+            """
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { condition, script } = JSON.parse(readFileSync(0, 'utf8'));
+const shouldRun = new Function('github', 'return ' + condition);
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const clearStale = new AsyncFunction('github', 'context', script);
+
+for (const [event_name, action, expected] of [
+  ['pull_request_target', 'synchronize', true],
+  ['pull_request_target', 'opened', false],
+  ['pull_request_review', 'submitted', false],
+  ['schedule', undefined, false],
+]) {
+  assert.equal(shouldRun({ event_name, event: { action } }), expected);
+}
+
+async function replay(status) {
+  const context = { repo: { owner: 'base-owner', repo: 'base-repo' }, payload: { pull_request: { number: 42 } } };
+  const calls = [];
+  const github = { rest: { issues: { removeLabel(request) {
+    calls.push(request);
+    if (status !== 200) throw Object.assign(new Error('label API error'), { status });
+  } } } };
+  const run = () => clearStale(github, context);
+  if (status === 403) await assert.rejects(run, { status });
+  else await run();
+  assert.deepEqual(calls, [{ owner: 'base-owner', repo: 'base-repo', issue_number: 42, name: 'stale' }]);
+}
+
+Promise.all([200, 404, 403].map(replay));
+""",
+        ],
+        input=json.dumps({"condition": job["if"], "script": job["steps"][0]["with"]["script"]}),
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def replay_area_labels(changes: list[list[str]]) -> list[list[str]]:

@@ -263,6 +263,11 @@ def _is_abs_host_path(path: str) -> bool:
     return posixpath.isabs(path)
 
 
+def _thread_directory_name(thread_id: str) -> str:
+    """Mirror deerflow.config.paths for this standalone image."""
+    return thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
+
+
 def _host_base_dir_for_extra_mounts() -> str:
     """Return the host-visible DeerFlow state root used for controlled mounts."""
     if DEER_FLOW_HOST_BASE_DIR:
@@ -1070,7 +1075,7 @@ def _build_volumes(
         userdata_vol = k8s_client.V1Volume(
             name=USERDATA_VOLUME_NAME,
             host_path=k8s_client.V1HostPathVolumeSource(
-                path=join_host_path(THREADS_HOST_PATH, thread_id, "user-data"),
+                path=join_host_path(THREADS_HOST_PATH, _thread_directory_name(thread_id), "user-data"),
                 type="DirectoryOrCreate",
             ),
         )
@@ -1194,7 +1199,7 @@ def _build_volume_mounts(
         read_only=False,
     )
     if USERDATA_PVC_NAME:
-        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{thread_id}/user-data"
+        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{_thread_directory_name(thread_id)}/user-data"
     mounts.append(userdata_mount)
     mounts.extend(
         _build_extra_volume_mounts(

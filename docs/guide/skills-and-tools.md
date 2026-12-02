@@ -511,6 +511,17 @@ These are deployment settings; the model still supplies only `query` and optiona
 empty list is forwarded and imposes no restriction of that kind. See the
 [tool configuration example](../../backend/docs/CONFIGURATION.md#tools).
 
+DDG `web_search` also supports deployment-level `include_domains` and
+`exclude_domains`. It post-filters returned URL hosts and subdomains without
+rewriting the query with `site:` operators; inclusion only removes rows and can
+return zero results. Exclusion wins, there are no refill requests, and
+`max_results` remains an upstream count rather than a new local result slice.
+With filtering enabled, empty or fully filtered results return a successful
+empty envelope; provider failures remain errors. Omitted or empty lists preserve
+existing behavior. Model arguments and DDG image search are unchanged. See
+[DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
+for validation and the source-selection security boundary.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
