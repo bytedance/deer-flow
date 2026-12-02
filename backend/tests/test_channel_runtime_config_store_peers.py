@@ -8,11 +8,15 @@ two instances inside one test process.
 
 from __future__ import annotations
 
+import json
+import os
 import threading
+from contextlib import contextmanager
 
 import pytest
 from support.symlinks import symlink_or_skip
 
+from app.channels import runtime_config_store
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore
 
 TELEGRAM = {"enabled": True, "bot_token": "tg-token"}
@@ -58,10 +62,11 @@ def test_remove_sees_a_provider_a_peer_saved_after_this_store_loaded(tmp_path):
     assert ChannelRuntimeConfigStore(_path(tmp_path)).load_all() == {}
 
 
-def test_save_over_a_corrupt_file_keeps_this_process_copy(tmp_path):
+@pytest.mark.parametrize("corrupt_content", ["{not json", "[]"])
+def test_save_over_a_corrupt_file_keeps_this_process_copy(tmp_path, corrupt_content):
     store = ChannelRuntimeConfigStore(_path(tmp_path))
     store.set_provider_config("telegram", TELEGRAM)
-    _path(tmp_path).write_text("{not json", encoding="utf-8")
+    _path(tmp_path).write_text(corrupt_content, encoding="utf-8")
 
     store.set_provider_config("slack", SLACK)
 
@@ -98,10 +103,10 @@ def test_peer_mutation_waits_for_the_file_lock_before_reading(tmp_path):
 
     real_save_a = worker_a._save
 
-    def stalled_save(data):
+    def stalled_save(path, data):
         a_saving.set()
         assert release_a.wait(timeout=5)
-        real_save_a(data)
+        real_save_a(path, data)
 
     real_load_b = worker_b._load
 
@@ -144,10 +149,10 @@ def test_symlinked_store_path_shares_the_lock_of_its_target(tmp_path):
 
     real_save = via_link._save
 
-    def stalled_save(data):
+    def stalled_save(path, data):
         link_saving.set()
         assert release_link.wait(timeout=5)
-        real_save(data)
+        real_save(path, data)
 
     real_load = via_target._load
 
@@ -175,3 +180,99 @@ def test_symlinked_store_path_shares_the_lock_of_its_target(tmp_path):
     assert link.is_symlink()
     assert ChannelRuntimeConfigStore(link).load_all() == {"telegram": TELEGRAM, "slack": SLACK}
     assert ChannelRuntimeConfigStore(target).load_all() == {"telegram": TELEGRAM, "slack": SLACK}
+
+
+def _rotate_link(link, target, *, target_is_directory=False):
+    replacement = link.with_name("next-link")
+    symlink_or_skip(replacement, target, target_is_directory=target_is_directory)
+    replacement.replace(link)
+
+
+@pytest.mark.parametrize("operation", ["save", "disconnect", "remove"])
+def test_mutation_after_symlink_rotation_uses_new_destination(tmp_path, operation):
+    path = _path(tmp_path)
+    old = path.with_name("old.json")
+    new = path.with_name("new.json")
+    ChannelRuntimeConfigStore(old).set_provider_config("telegram", TELEGRAM)
+    ChannelRuntimeConfigStore(new).set_provider_config("slack", SLACK)
+    symlink_or_skip(path, old)
+    store = ChannelRuntimeConfigStore(path)
+
+    _rotate_link(path, new)
+    if operation == "save":
+        store.set_provider_config("telegram", TELEGRAM)
+        expected = {"slack": SLACK, "telegram": TELEGRAM}
+    elif operation == "disconnect":
+        store.set_provider_disconnected("slack")
+        expected = {"slack": {"enabled": False, "_runtime_disabled": True}}
+    else:
+        assert store.remove_provider_config("slack") is True
+        expected = {}
+
+    assert path.is_symlink()
+    assert ChannelRuntimeConfigStore(old).load_all() == {"telegram": TELEGRAM}
+    assert ChannelRuntimeConfigStore(path).load_all() == expected
+    assert store.load_all() == expected
+
+
+@pytest.mark.parametrize("corrupt_content", ["{not json", "[]"])
+def test_mutation_after_symlink_rotation_keeps_unreadable_new_destination(tmp_path, corrupt_content):
+    path = _path(tmp_path)
+    old = path.with_name("old.json")
+    new = path.with_name("new.json")
+    ChannelRuntimeConfigStore(old).set_provider_config("telegram", TELEGRAM)
+    symlink_or_skip(path, old)
+    store = ChannelRuntimeConfigStore(path)
+    new.write_text(corrupt_content, encoding="utf-8")
+    _rotate_link(path, new)
+
+    with pytest.raises(ValueError):
+        store.set_provider_config("slack", SLACK)
+
+    assert new.read_text(encoding="utf-8") == corrupt_content
+    assert ChannelRuntimeConfigStore(old).load_all() == {"telegram": TELEGRAM}
+    assert store.load_all() == {"telegram": TELEGRAM}
+
+    # An operator can repair the destination and retry on the same store.
+    new.write_text("{}", encoding="utf-8")
+    store.set_provider_config("slack", SLACK)
+    assert ChannelRuntimeConfigStore(path).load_all() == {"slack": SLACK}
+
+
+@pytest.mark.parametrize(
+    "link_parent",
+    [False, pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace a directory symlink with os.replace"))],
+)
+def test_symlink_rotation_during_mutation_keeps_the_locked_destination(tmp_path, monkeypatch, link_parent):
+    if link_parent:
+        old = tmp_path / "old" / "runtime-config.json"
+        new = tmp_path / "new" / "runtime-config.json"
+        link = tmp_path / "current"
+        path = link / old.name
+        old_target, new_target = old.parent, new.parent
+    else:
+        old = tmp_path / "old.json"
+        new = tmp_path / "new.json"
+        link = path = tmp_path / "runtime-config.json"
+        old_target, new_target = old, new
+    ChannelRuntimeConfigStore(old).set_provider_config("telegram", TELEGRAM)
+    ChannelRuntimeConfigStore(new).set_provider_config("slack", SLACK)
+    symlink_or_skip(link, old_target, target_is_directory=link_parent)
+    store = ChannelRuntimeConfigStore(path)
+    real_lock = runtime_config_store._runtime_config_file_lock
+
+    @contextmanager
+    def rotate_after_lock(target):
+        with real_lock(target):
+            _rotate_link(link, new_target, target_is_directory=link_parent)
+            yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_config_store, "_runtime_config_file_lock", rotate_after_lock)
+        store.remove_provider_config("telegram")
+
+    assert link.is_symlink()
+    assert json.loads(old.read_text(encoding="utf-8")) == {}
+    assert json.loads(new.read_text(encoding="utf-8")) == {"slack": SLACK}
+    store.set_provider_config("telegram", TELEGRAM)
+    assert ChannelRuntimeConfigStore(path).load_all() == {"slack": SLACK, "telegram": TELEGRAM}

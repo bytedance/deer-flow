@@ -86,11 +86,10 @@ def _runtime_config_file_lock(path: Path) -> Iterator[None]:
     """Exclude read-modify-write cycles of this file in other Gateway processes.
 
     The lock is an advisory sidecar next to the store file, so it covers every
-    worker and embedded client that resolves the same ``DEER_FLOW_HOME``. The
-    sidecar follows the symlink destination that the save replaces.
+    worker and embedded client that resolves to the same destination. The
+    caller passes the resolved path used for the entire mutation.
     """
-    target = path.resolve(strict=False) if path.is_symlink() else path
-    lock_path = advisory_lock_path(target)
+    lock_path = advisory_lock_path(path)
     with open(lock_path, "a+b") as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -141,52 +140,54 @@ class ChannelRuntimeConfigStore:
     can_store_credentials = True
 
     def __init__(self, path: str | Path | None = None) -> None:
-        target = Path(path) if path is not None else default_runtime_config_path()
-        self._path = target.resolve(strict=False) if target.is_symlink() else target
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        cleanup_stale_credential_staging(self._path)
-        self._data: dict[str, dict[str, Any]] = self._load()
+        self._path = (Path(path) if path is not None else default_runtime_config_path()).absolute()
+        target = self._path.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_credential_staging(target)
+        self._data = self._load(target, fallback={})
+        self._data_path = target
         self._lock = threading.Lock()
 
-    def _load(self, fallback: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-        if self._path.exists():
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-                if fallback is not None:
-                    logger.warning("Corrupt channel runtime config store at %s, rewriting it from this process's copy", self._path)
-                    return {name: dict(config) for name, config in fallback.items()}
-                logger.warning("Corrupt channel runtime config store at %s, starting fresh", self._path)
-                return {}
-            if isinstance(raw, dict):
-                return {str(name): dict(value) for name, value in raw.items() if isinstance(value, dict)}
-        return {}
+    @staticmethod
+    def _load(path: Path, *, fallback: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Channel runtime config must contain a JSON object")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            if fallback is None:
+                raise
+            if fallback:
+                logger.warning("Corrupt channel runtime config store at %s, rewriting it from this process's copy", path)
+            else:
+                logger.warning("Corrupt channel runtime config store at %s, starting fresh", path)
+            return {name: dict(config) for name, config in fallback.items()}
+        return {name: dict(value) for name, value in raw.items() if isinstance(value, dict)}
 
     @contextmanager
-    def _mutation(self) -> Iterator[dict[str, dict[str, Any]]]:
-        """Yield the file's current providers for one read-modify-write cycle.
+    def _mutation(self) -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
+        """Lock and reload one destination, then publish the new snapshot after the save."""
+        with self._lock:
+            # An operator can repoint the link at any time. Keep locking, reading
+            # and replacing the same file for this mutation.
+            target = self._path.resolve()
+            with _runtime_config_file_lock(target):
+                fallback = self._data if target == self._data_path else None
+                data = self._load(target, fallback=fallback)
+                yield target, data
+                self._data = data
+                self._data_path = target
 
-        Each Gateway worker keeps its own store, loaded when that worker first
-        needed it. Saving that snapshot would overwrite providers a peer worker
-        saved since, so every mutation reloads the file while holding the
-        thread lock and the cross-process file lock, changes one provider, and
-        saves. An unreadable file falls back to this process's copy rather
-        than an empty one. The snapshot this process serves is refreshed only
-        after the cycle completes; a failed save leaves the previous one in
-        place.
-        """
-        with self._lock, _runtime_config_file_lock(self._path):
-            data = self._load(fallback=self._data)
-            yield data
-            self._data = data
-
-    def _save(self, data: dict[str, dict[str, Any]]) -> None:
+    @staticmethod
+    def _save(path: Path, data: dict[str, dict[str, Any]]) -> None:
         fd = tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
             newline="",
-            dir=self._path.parent,
-            prefix=credential_staging_prefix(self._path),
+            dir=path.parent,
+            prefix=credential_staging_prefix(path),
             suffix=".tmp",
             delete=False,
         )
@@ -197,11 +198,11 @@ class ChannelRuntimeConfigStore:
                 logger.debug("Unable to chmod temporary channel runtime config store at %s", fd.name, exc_info=True)
             json.dump(data, fd, indent=2, ensure_ascii=False)
             fd.close()
-            Path(fd.name).replace(self._path)
+            Path(fd.name).replace(path)
             try:
-                self._path.chmod(0o600)
+                path.chmod(0o600)
             except OSError:
-                logger.debug("Unable to chmod channel runtime config store at %s", self._path, exc_info=True)
+                logger.debug("Unable to chmod channel runtime config store at %s", path, exc_info=True)
         except BaseException:
             # Cleanup is best-effort: a failing close or unlink must not take the
             # original save error with it, and the unlink is still attempted after
@@ -228,24 +229,24 @@ class ChannelRuntimeConfigStore:
             return dict(config) if isinstance(config, dict) else None
 
     def set_provider_config(self, provider: str, config: dict[str, Any]) -> None:
-        with self._mutation() as data:
+        with self._mutation() as (target, data):
             data[provider] = dict(config)
-            self._save(data)
+            self._save(target, data)
 
     def set_provider_disconnected(self, provider: str) -> None:
-        with self._mutation() as data:
+        with self._mutation() as (target, data):
             data[provider] = {
                 "enabled": False,
                 RUNTIME_CHANNEL_DISABLED_FLAG: True,
             }
-            self._save(data)
+            self._save(target, data)
 
     def remove_provider_config(self, provider: str) -> bool:
-        with self._mutation() as data:
+        with self._mutation() as (target, data):
             if provider not in data:
                 return False
             del data[provider]
-            self._save(data)
+            self._save(target, data)
             return True
 
     def versions(self) -> dict[str, int]:
