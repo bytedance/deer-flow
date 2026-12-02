@@ -14,6 +14,7 @@ import errno
 import io
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -21,12 +22,14 @@ import threading
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from deerflow.community.boxd_sandbox.boxd_sandbox import BoxdSandbox
 from deerflow.community.boxd_sandbox.boxd_sandbox_provider import BoxdSandboxProvider, _import_client, _ShutdownIncompleteError
 from deerflow.config.paths import Paths
+from deerflow.sandbox.identity import derive_sandbox_scope_token
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="runs generated scripts with the local bash")
 
@@ -335,8 +338,10 @@ def test_create_is_isolated_labelled_and_sized(monkeypatch: pytest.MonkeyPatch, 
         assert kwargs["auto_suspend_timeout"] == 300
         generation = kwargs["labels"].pop("deer-flow-generation")
         assert re.fullmatch(r"[0-9a-f]{32}", generation)
-        assert kwargs["labels"] == {"team": "research", "deer-flow": "sandbox", "deer-flow-scope": sandbox_id}
-        assert re.fullmatch(rf"deer-flow-{sandbox_id}-[0-9a-f]{{6}}", name)
+        scope_id = derive_sandbox_scope_token(user_id="owner", thread_id="thread")
+        assert kwargs["labels"] == {"team": "research", "deer-flow": "sandbox", "deer-flow-scope": scope_id}
+        assert sandbox_id == f"{scope_id}-{generation}"
+        assert re.fullmatch(rf"deer-flow-{scope_id}-[0-9a-f]{{6}}", name)
         assert fake.client_kwargs == {"api_key": "test-key", "region": "fra"}
         # Every later call addresses the machine by the id create returned.
         assert {call["machine"] for call in fake.execs} == {"m-1"}
@@ -396,6 +401,10 @@ def test_each_generation_gets_a_new_machine_name(installed) -> None:
 # ── Acquire, reuse and release ───────────────────────────────────────────
 
 
+def _warm_sandbox_ids(provider: BoxdSandboxProvider) -> set[str]:
+    return {sandbox.id for sandbox, _ in provider._warm_pool.values()}
+
+
 def test_scope_reuse_and_user_thread_isolation(installed) -> None:
     provider, fake = installed
     first = provider.acquire("thread", user_id="alice")
@@ -415,12 +424,63 @@ def test_release_parks_and_same_scope_reclaims_without_create(installed) -> None
     assert len(fake.created) == 1
 
 
+def test_release_mirrors_and_parks_only_after_the_last_claim(installed, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overlapping turns share one machine until the final release (#8382)."""
+    provider, fake = installed
+    first = provider.acquire("thread", user_id="owner")
+    assert provider.acquire("thread", user_id="owner") == first
+    sandbox = provider.get(first)
+    sync_outputs = Mock()
+    monkeypatch.setattr(provider, "_sync_outputs_to_host", sync_outputs)
+
+    provider.release(first)
+
+    assert sandbox is not None and provider.get(first) is sandbox
+    assert provider._warm_pool == {}
+    assert provider._claims[first] == 1
+    sync_outputs.assert_not_called()
+
+    provider.release(first)
+
+    assert provider.get(first) is None
+    assert _warm_sandbox_ids(provider) == {first}
+    sync_outputs.assert_called_once_with(sandbox, user_id="owner", thread_id="thread")
+    assert len(fake.created) == 1
+
+
+@pytest.mark.parametrize("release_method", ["release", "_drop_claim"])
+def test_release_from_invalidated_machine_keeps_replacement_claim(installed, monkeypatch: pytest.MonkeyPatch, release_method: str) -> None:
+    provider, fake = installed
+    old_id = provider.acquire("thread", user_id="owner")
+    provider._invalidate_sandbox(old_id, "gone")
+    replacement_id = provider.acquire("thread", user_id="owner")
+    replacement = provider.get(replacement_id)
+    sync_outputs = Mock()
+    monkeypatch.setattr(provider, "_sync_outputs_to_host", sync_outputs)
+
+    getattr(provider, release_method)(old_id)
+
+    assert replacement is not None and provider.get(replacement_id) is replacement
+    assert provider._claims[replacement_id] == 1
+    assert provider.get(old_id) is None
+    assert provider._warm_pool == {}
+    assert fake.deleted == ["m-1"]
+    sync_outputs.assert_not_called()
+
+    provider.release(replacement_id)
+    sync_outputs.assert_called_once_with(replacement, user_id="owner", thread_id="thread")
+    provider._invalidate_sandbox(old_id, "late terminal failure")
+    assert provider.acquire("thread", user_id="owner") == replacement_id
+    assert provider.get(replacement_id) is replacement
+    assert len(fake.created) == 2
+
+
 def test_unhealthy_warm_machine_is_deleted_and_replaced(installed) -> None:
     provider, fake = installed
     sandbox_id = provider.acquire("thread", user_id="owner")
     provider.release(sandbox_id)
     fake.health_ok = False
-    provider.acquire("thread", user_id="owner")
+    assert provider.acquire("thread", user_id="owner") != sandbox_id
     assert fake.deleted == ["m-1"]
     assert len(fake.created) == 2
 
@@ -568,6 +628,162 @@ def test_sync_agent_skills_replaces_managed_categories(installed, tmp_path: Path
     assert files["/mnt/skills/custom/mine/SKILL.md"] == b"# mine"
     assert "/mnt/skills/public/old/SKILL.md" not in files
     assert files["/mnt/skills/notes.txt"] == b"unmanaged"
+    skill_scripts = [call["argv"][-1] for call in fake.execs if "/mnt/skills" in call["argv"][-1] and "UPLOAD_OK" in call["argv"][-1]]
+    assert skill_scripts
+    assert "chmod -R -- u+w" in skill_scripts[-1]
+    assert "|| rm -rf --" in skill_scripts[-1]
+    assert 'if [ -e "$p" ]; then' in skill_scripts[-1]
+    assert "chmod -R -- a+rX,a-w" in skill_scripts[-1]
+    assert "chown -R -- root:root" in skill_scripts[-1]
+    user_data_scripts = [call["argv"][-1] for call in fake.execs if "/mnt/user-data" in call["argv"][-1] and "UPLOAD_OK" in call["argv"][-1]]
+    assert not any("a-w" in script for script in user_data_scripts)
+
+
+@posix_only
+def test_upload_trees_readonly_handles_empty_categories_and_reupload(installed, tmp_path: Path) -> None:
+    provider, fake = installed
+    sandbox_id = provider.acquire("thread", user_id="owner")
+    sandbox = provider.get(sandbox_id)
+    assert sandbox is not None
+
+    dest_root = tmp_path / "remote-skills"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_sudo = fake_bin / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+
+    def run_in_bash(machine_id: str, argv: list[str], env: dict[str, str]):
+        script = argv[-1]
+        if "UPLOAD_OK" not in script:
+            return None
+        match = re.search(r"tar -xzf (\S+) ", script)
+        assert match is not None
+        remote_tar = match.group(1).strip("'")
+        tar_bytes = fake.files[machine_id].pop(remote_tar)
+        local_tar = tmp_path / Path(remote_tar).name
+        local_tar.write_bytes(tar_bytes)
+        patched_script = script.replace(remote_tar, str(local_tar))
+        completed = subprocess.run(
+            ["bash", "-c", patched_script],
+            env={**os.environ, **env, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return _Result(completed.returncode, completed.stdout, completed.stderr)
+
+    fake.exec_override = run_in_bash
+
+    try:
+        # Leave trailing categories (legacy, integrations) empty to verify set -e handling.
+        first = _projection(tmp_path / "proj-1", {"public/alpha/SKILL.md": "# v1"})
+        sources_1 = [(getattr(first, cat), cat) for cat in ("public", "custom", "legacy", "integrations")]
+        assert provider._upload_trees(sandbox, sources_1, dest_root=str(dest_root), replace=("public", "custom", "legacy", "integrations"), read_only=True)
+        skill_file = dest_root / "public" / "alpha" / "SKILL.md"
+        assert skill_file.read_text(encoding="utf-8") == "# v1"
+        assert not (skill_file.stat().st_mode & 0o222)
+
+        # Second sync must unlock read-only directories before replacing them.
+        second = _projection(tmp_path / "proj-2", {"custom/beta/SKILL.md": "# v2"})
+        sources_2 = [(getattr(second, cat), cat) for cat in ("public", "custom", "legacy", "integrations")]
+        assert provider._upload_trees(sandbox, sources_2, dest_root=str(dest_root), replace=("public", "custom", "legacy", "integrations"), read_only=True)
+        assert not skill_file.exists()
+        new_file = dest_root / "custom" / "beta" / "SKILL.md"
+        assert new_file.read_text(encoding="utf-8") == "# v2"
+        assert not (new_file.stat().st_mode & 0o222)
+    finally:
+        if dest_root.exists():
+            for dirpath, _dirnames, filenames in os.walk(dest_root):
+                os.chmod(dirpath, 0o700)
+                for fname in filenames:
+                    target = Path(dirpath) / fname
+                    if not target.is_symlink():
+                        os.chmod(target, 0o600)
+
+
+@posix_only
+def test_upload_trees_readonly_preserves_runtime_readability_after_chown(installed, tmp_path: Path) -> None:
+    provider, fake = installed
+    sandbox_id = provider.acquire("thread", user_id="owner")
+    sandbox = provider.get(sandbox_id)
+    assert sandbox is not None
+
+    dest_root = tmp_path / "remote-skills"
+    chown_log = tmp_path / "chown.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_sudo = fake_bin / "sudo"
+    fake_sudo.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nif [ "$1" = "chown" ]; then\n  printf \'%s\\n\' "$*" >> "{chown_log}"\n  exit 0\nfi\nexec "$@"\n',
+        encoding="utf-8",
+    )
+    fake_sudo.chmod(0o755)
+
+    def run_in_bash(machine_id: str, argv: list[str], env: dict[str, str]):
+        script = argv[-1]
+        if "UPLOAD_OK" not in script:
+            return None
+        match = re.search(r"tar -xzf (\S+) ", script)
+        assert match is not None
+        remote_tar = match.group(1).strip("'")
+        tar_bytes = fake.files[machine_id].pop(remote_tar)
+        local_tar = tmp_path / Path(remote_tar).name
+        local_tar.write_bytes(tar_bytes)
+        patched_script = script.replace(remote_tar, str(local_tar))
+        completed = subprocess.run(
+            ["bash", "-c", patched_script],
+            env={**os.environ, **env, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return _Result(completed.returncode, completed.stdout, completed.stderr)
+
+    fake.exec_override = run_in_bash
+
+    try:
+        proj = _projection(
+            tmp_path / "proj-private",
+            {
+                "public/private-skill/SKILL.md": "# private-mode",
+                "public/private-skill/run.sh": "#!/bin/sh\necho ok\n",
+            },
+        )
+        src_skill_dir = proj.public / "private-skill"
+        (src_skill_dir / "SKILL.md").chmod(0o600)
+        (src_skill_dir / "run.sh").chmod(0o700)
+        src_skill_dir.chmod(0o700)
+
+        sources = [(getattr(proj, cat), cat) for cat in ("public", "custom", "legacy", "integrations")]
+        assert provider._upload_trees(sandbox, sources, dest_root=str(dest_root), replace=("public", "custom", "legacy", "integrations"), read_only=True)
+
+        assert chown_log.exists()
+        assert f"chown -R -- root:root {dest_root / 'public'}" in chown_log.read_text(encoding="utf-8")
+
+        uploaded_dir = dest_root / "public" / "private-skill"
+        uploaded_skill = uploaded_dir / "SKILL.md"
+        uploaded_script = uploaded_dir / "run.sh"
+
+        skill_mode = stat.S_IMODE(uploaded_skill.stat().st_mode)
+        dir_mode = stat.S_IMODE(uploaded_dir.stat().st_mode)
+        script_mode = stat.S_IMODE(uploaded_script.stat().st_mode)
+
+        # Non-root runtime users read via other bits once ownership changes to root:root.
+        assert skill_mode == 0o444
+        assert (dir_mode & (stat.S_IROTH | stat.S_IXOTH)) == (stat.S_IROTH | stat.S_IXOTH)
+        assert not (dir_mode & 0o222)
+        assert (script_mode & (stat.S_IROTH | stat.S_IXOTH)) == (stat.S_IROTH | stat.S_IXOTH)
+        assert not (script_mode & 0o222)
+        assert uploaded_skill.read_text(encoding="utf-8") == "# private-mode"
+    finally:
+        if dest_root.exists():
+            for dirpath, _dirnames, filenames in os.walk(dest_root):
+                os.chmod(dirpath, 0o700)
+                for fname in filenames:
+                    target = Path(dirpath) / fname
+                    if not target.is_symlink():
+                        os.chmod(target, 0o600)
 
 
 def test_sync_agent_skills_on_unknown_sandbox_raises(installed, tmp_path: Path) -> None:
@@ -622,7 +838,7 @@ def test_output_mirror_passes_remaining_deadline_to_downloads(installed, paths: 
     assert [call["timeout"] for call in downloads] == [1.0, 0.25]
     assert (outputs / "a.txt").read_bytes() == (b"previous" if first_transfer_fails else b"a")
     assert (outputs / "b.txt").read_bytes() == b"b"
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
 
 
 def test_expired_output_mirror_starts_no_download(installed, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -640,7 +856,7 @@ def test_expired_output_mirror_starts_no_download(installed, monkeypatch: pytest
     fake.exec_override = listing
     provider.release(sandbox_id)
     assert all(call["argv"][0] != "head" for call in fake.execs)
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
 
 
 @pytest.mark.parametrize("stop_during_listing", [False, True])
@@ -664,7 +880,7 @@ def test_output_mirror_defers_stopped_machine_recovery(installed, paths: Paths, 
     provider.release(sandbox_id)
     assert fake.starts == []
     assert (outputs / "a.txt").read_bytes() == b"previous"
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
     fake.exec_override = None
     provider.acquire("thread", user_id="owner")
     assert fake.starts == ["m-1"]
@@ -685,7 +901,7 @@ def test_output_mirror_rechecks_deadline_after_local_preflight(installed, monkey
     monkeypatch.setattr(provider, "_output_destination", preflight)
     provider.release(sandbox_id)
     assert all(call["argv"][0] != "head" for call in fake.execs)
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
 
 
 def test_output_sync_skips_ambiguous_and_unsafe_names(installed, paths: Paths) -> None:
@@ -706,20 +922,19 @@ def test_output_sync_failure_still_parks_machine(installed, monkeypatch: pytest.
     sandbox_id = provider.acquire("thread", user_id="owner")
     monkeypatch.setattr(provider, "_sync_outputs_to_host", lambda *a, **k: (_ for _ in ()).throw(OSError("listing failed")))
     provider.release(sandbox_id)
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
 
 
 def test_invalidated_during_sync_is_not_parked(installed, monkeypatch: pytest.MonkeyPatch) -> None:
     provider, fake = installed
     sandbox_id = provider.acquire("thread", user_id="owner")
-    sandbox = provider.get(sandbox_id)
 
     def invalidate(*args, **kwargs):
-        provider._invalidate_sandbox(sandbox_id, "gone", expected_sandbox=sandbox)
+        provider._invalidate_sandbox(sandbox_id, "gone")
 
     monkeypatch.setattr(provider, "_sync_outputs_to_host", invalidate)
     provider.release(sandbox_id)
-    assert sandbox_id not in provider._warm_pool
+    assert provider._warm_pool == {}
     assert fake.deleted == ["m-1"]
 
 
@@ -773,14 +988,13 @@ def test_timeout_runs_inside_the_machine(installed) -> None:
     assert call["timeout"] > 3
 
 
-@posix_only
 def test_timed_out_command_keeps_partial_output_and_exit_124(installed) -> None:
     _, fake = installed
-    fake.local_shell = True
+    # Simulate a remote timeout after the command has already produced output.
+    fake.exec_override = lambda *_: _Result(124, "before")
     output = _box(fake).execute_command("echo before; sleep 30; echo after", timeout=1)
-    assert output.startswith("before")
-    assert "after" not in output
-    assert output.endswith("Exit Code: 124")
+    assert fake.execs[-1]["argv"] == ["timeout", "-k", "5", "1", "bash", "-lc", "echo before; sleep 30; echo after"]
+    assert output == "before\nExit Code: 124"
 
 
 @posix_only
@@ -927,6 +1141,74 @@ def test_download_is_bounded_and_confined(installed) -> None:
         box.download_file("/mnt/user-data/outputs/missing.bin")
 
 
+def test_read_file_raises_efbig_on_oversized_file(installed, monkeypatch: pytest.MonkeyPatch) -> None:
+    import deerflow.community.boxd_sandbox.boxd_sandbox as boxd_module
+
+    _, fake = installed
+    box = _box(fake)
+    monkeypatch.setattr(boxd_module, "_MAX_READ_FILE_SIZE", 1024 * 1024)
+    path = "/mnt/user-data/workspace/huge.log"
+    files = fake.files.setdefault(box.machine_id, {})
+    files[path] = b"x" * (1024 * 1024)
+    assert box.read_file(path, start_line=1, end_line=1) == "x" * (1024 * 1024)
+
+    files[path] = b"x" * (1024 * 1024 + 1)
+    with pytest.raises(OSError, match="larger than 1 MB; read part of it with bash") as raised:
+        box.read_file(path, start_line=1, end_line=10)
+    assert raised.value.errno == errno.EFBIG
+    assert not box.is_closed
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        pytest.param("write_file", {"path": "/mnt/user-data/workspace/huge.log", "content": "replaced"}, id="write_file"),
+        pytest.param("write_file", {"path": "/mnt/user-data/workspace/huge.log", "content": "more", "append": True}, id="append"),
+        pytest.param("str_replace", {"path": "/mnt/user-data/workspace/huge.log", "old_str": "File", "new_str": "x"}, id="str_replace"),
+    ],
+)
+def test_oversized_file_blocks_write_gate_and_preserves_file_on_str_replace(installed, monkeypatch: pytest.MonkeyPatch, name: str, args: dict[str, Any]) -> None:
+    from langchain_core.messages import ToolMessage
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    import deerflow.community.boxd_sandbox.boxd_sandbox as boxd_module
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+    from deerflow.sandbox.tools import str_replace_tool, write_file_tool
+
+    _, fake = installed
+    box = _box(fake)
+    monkeypatch.setattr(boxd_module, "_MAX_READ_FILE_SIZE", 1024)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _rt: box)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _rt: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _rt: False)
+
+    huge_path = "/mnt/user-data/workspace/huge.log"
+    original = b"File line\n" * 200
+    fake.files.setdefault(box.machine_id, {})[huge_path] = original
+    runtime = types.SimpleNamespace(state={"sandbox": {"sandbox_id": box.id}}, context={"thread_id": "t1"})
+    middleware = ReadBeforeWriteMiddleware()
+
+    def _call_gated(call_name: str, call_args: dict[str, Any]):
+        target_tool = {"write_file": write_file_tool, "str_replace": str_replace_tool}[call_name]
+        request = ToolCallRequest(tool_call={"name": call_name, "args": call_args, "id": "call-1"}, tool=None, state={"messages": []}, runtime=runtime)
+        return middleware.wrap_tool_call(request, lambda req: ToolMessage(content=target_tool.func(runtime=runtime, **req.tool_call["args"]), tool_call_id="call-1", name=call_name))
+
+    blocked = _call_gated(name, args)
+    assert blocked.status == "error"
+    assert blocked.additional_kwargs[WRITE_BLOCK_KEY]["tool"] == name
+    assert "too large to read" in blocked.content
+    assert fake.files[box.machine_id][huge_path] == original
+
+    # Un-gated str_replace must refuse rather than replacing "File" inside an error string.
+    assert str_replace_tool.func(runtime=runtime, description="d", path=huge_path, old_str="File", new_str="x").startswith("Error: ")
+    assert fake.files[box.machine_id][huge_path] == original
+
+    # New-file creation still works through ReadBeforeWriteMiddleware.
+    created = _call_gated("write_file", {"path": "/mnt/user-data/workspace/new.txt", "content": "fresh\n"})
+    assert created.status != "error"
+    assert fake.files[box.machine_id]["/mnt/user-data/workspace/new.txt"] == b"fresh\n"
+
+
 @posix_only
 def test_grep_glob_and_list_dir_through_the_shell(installed, tmp_path: Path) -> None:
     _, fake = installed
@@ -1008,7 +1290,7 @@ def test_reset_parks_active_machines_for_later_cleanup(installed) -> None:
     sandbox_id = provider.acquire("thread", user_id="owner")
     provider.reset()
     assert provider.get(sandbox_id) is None
-    assert sandbox_id in provider._warm_pool
+    assert _warm_sandbox_ids(provider) == {sandbox_id}
     assert fake.deleted == []
 
 
@@ -1052,7 +1334,7 @@ def test_cancelled_acquire_releases_its_new_machine(installed) -> None:
             await asyncio.sleep(0.01)
 
     asyncio.run(scenario())
-    assert list(provider._warm_pool) == [provider._sandbox_id("thread", "owner")]
+    assert list(provider._warm_pool) == [derive_sandbox_scope_token(user_id="owner", thread_id="thread")]
     assert provider._sandboxes == {}
 
 
@@ -1104,7 +1386,7 @@ def test_two_cancelled_acquires_release_the_machine(installed) -> None:
             await asyncio.sleep(0.01)
 
     asyncio.run(scenario())
-    assert list(provider._warm_pool) == [provider._sandbox_id("thread", "owner")]
+    assert list(provider._warm_pool) == [derive_sandbox_scope_token(user_id="owner", thread_id="thread")]
     assert provider._sandboxes == {}
     assert len(fake.created) == 1
 

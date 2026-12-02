@@ -24,17 +24,11 @@ from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT, download_limit
 from deerflow.sandbox.env_policy import build_sandbox_env
 from deerflow.sandbox.local.list_dir import list_dir
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, replace_output_path_matches
-from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, path_matches
+from deerflow.sandbox.sandbox import CommandOutput, Sandbox, _validate_extra_env
+from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches, is_user_data_path, path_matches
 from deerflow.utils.atomic_write import publish_bytes_atomically
 
 logger = logging.getLogger(__name__)
-
-
-def _is_user_data_container(container_path: str) -> bool:
-    """Whether a mount's container path belongs to the user-data tree."""
-    normalized = container_path.rstrip("/")
-    return normalized == VIRTUAL_PATH_PREFIX or normalized.startswith(VIRTUAL_PATH_PREFIX + "/")
 
 
 # Default wall-clock timeout (seconds) for a single host bash command. A
@@ -79,6 +73,32 @@ def _existing_regular_file_head(path: str) -> bytes:
     finally:
         with suppress(OSError):
             os.close(fd)
+
+
+def _open_regular_file(path: str, flags: int) -> int:
+    """Give ``open`` a checked regular-file descriptor without waiting on FIFOs.
+
+    ``open()`` on a FIFO blocks in the kernel until the other end connects,
+    which pins the calling thread forever; ``O_NONBLOCK`` keeps the open
+    itself from waiting. The handle is checked with ``fstat`` before any read,
+    so the check and the read use the same descriptor. On POSIX a directory
+    keeps raising ``IsADirectoryError`` so the tools keep their existing
+    message; on Windows ``os.open`` rejects it first with ``PermissionError``,
+    as ``open()`` did. Other special files raise ``EINVAL``, except a device
+    the OS refuses to open, which fails with its own error.
+    """
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    try:
+        file_mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(file_mode):
+            raise IsADirectoryError(errno.EISDIR, "Is a directory", path)
+        if not stat.S_ISREG(file_mode):
+            raise OSError(errno.EINVAL, "Not a regular file", path)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
 
 
 def _content_path_translation_applies(path: str, content: str, *, append: bool, resolved_path: str) -> bool:
@@ -285,6 +305,11 @@ class ResolvedPath(NamedTuple):
 _POWERSHELL_QUOTE_TRANSLATION = str.maketrans("\u2018\u2019\u201c\u201d", "''\"\"")
 
 
+def escape_powershell_single_quoted(value: str) -> str:
+    """Escape text inside a PowerShell single-quoted string."""
+    return re.sub(r"['\u2018\u2019]", lambda char: char.group() * 2, value)
+
+
 def escape_powershell_path(match: re.Match[str], path: str) -> str:
     """Keep mapped paths literal in the caller's quote context, preserving wildcards."""
     quote = None
@@ -330,7 +355,7 @@ def escape_powershell_path(match: re.Match[str], path: str) -> str:
     if closing_quote:
         path = path[:-1]
     if quote == "'":
-        return re.sub(r"['\u2018\u2019]", lambda char: char.group() * 2, path) + closing_quote
+        return escape_powershell_single_quoted(path) + closing_quote
     characters = r'[`$"\u201c\u201d]' if quote is not None else r"[ \t`$'\";&,()@{}#\u2018\u2019\u201c\u201d]"
     return re.sub(characters, lambda char: "`" + char.group(), path) + closing_quote
 
@@ -598,12 +623,12 @@ class LocalSandbox(Sandbox):
         """
         mapping = self._find_path_mapping(path)
         if mapping is not None:
-            return _is_user_data_container(mapping[0].container_path)
+            return is_user_data_path(mapping[0].container_path)
         resolved = os.path.realpath(path)
         for candidate in self._mappings_by_local_specificity:
             root = self._resolved_local_paths[candidate]
             if resolved == root or resolved.startswith(root + os.sep):
-                return _is_user_data_container(candidate.container_path)
+                return is_user_data_path(candidate.container_path)
         return False
 
     def _find_path_mapping(self, path: str) -> tuple[PathMapping, str] | None:
@@ -872,7 +897,9 @@ class LocalSandbox(Sandbox):
         command: str,
         env: dict[str, str] | None = None,
         timeout: float | None = None,
-    ) -> str:
+        *,
+        cwd: str | None = None,
+    ) -> CommandOutput:
         # Validate ``env`` keys against the POSIX env-var rule. Defense in
         # depth: ``subprocess.run(env=...)`` does not go through a shell so a
         # metachar in a key here would not actually inject — but the public
@@ -883,6 +910,8 @@ class LocalSandbox(Sandbox):
         _validate_extra_env(env)
         # Resolve container paths in command before execution
         shell = self._get_shell()
+        if cwd is not None and (os.name != "nt" or not self._is_cmd_shell(shell)):
+            raise ValueError("A process working directory is only supported for the cmd.exe fallback")
         resolved_command = self._resolve_paths_in_command(command, shell=shell)
         if timeout is None:
             timeout = DEFAULT_COMMAND_TIMEOUT_SECONDS
@@ -904,6 +933,12 @@ class LocalSandbox(Sandbox):
                 args = [shell, "-NoProfile", "-Command", utf8_preamble + resolved_command]
             elif self._is_cmd_shell(shell):
                 args = [shell, "/c", resolved_command]
+                if cwd is not None:
+                    if ntpath.splitdrive(cwd)[0].startswith(("\\\\", "//")):
+                        raise ValueError("cmd.exe requires a workspace on a local or mapped drive")
+                    # /d disables AutoRun (which could change cwd). /s strips
+                    # the outer quotes and preserves the command's own quotes.
+                    args = f'{subprocess.list2cmdline([shell])} /d /s /c "{resolved_command}"'
             else:
                 args = [shell, "-c", resolved_command]
                 if self._is_msys_shell(shell):
@@ -965,6 +1000,7 @@ class LocalSandbox(Sandbox):
                     timeout,
                     sandbox_env,
                     encoding=self._get_cmd_output_encoding(),
+                    cwd=cwd,
                 )
             else:
                 stdout, stderr, returncode, timed_out = self._run_windows_command(args, timeout, sandbox_env)
@@ -987,16 +1023,17 @@ class LocalSandbox(Sandbox):
 
         final_output = output if output else "(no output)"
         # Reverse resolve local paths back to container paths in output
-        return self._reverse_resolve_paths_in_output(final_output)
+        return CommandOutput(self._reverse_resolve_paths_in_output(final_output), 124 if timed_out else returncode)
 
     @staticmethod
     def _run_windows_command(
-        args: list[str],
+        args: list[str] | str,
         timeout: float,
         env: dict[str, str] | None = None,
         *,
         encoding: str | None = None,
         fallback_encoding: str | None = None,
+        cwd: str | None = None,
     ) -> tuple[str, str, int, bool]:
         """Run with bounded capture, a process-tree timeout, and locale decoding unless overridden."""
         timed_out = False
@@ -1012,6 +1049,7 @@ class LocalSandbox(Sandbox):
                 stderr=stderr_write_fd,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
                 env=env,
+                cwd=cwd,
             )
         except BaseException:
             # Include interruptions during and after Popen; the read ends have
@@ -1311,25 +1349,46 @@ class LocalSandbox(Sandbox):
     ) -> str:
         resolved_path = self._resolve_path(path)
         should_slice = start_line is not None or end_line is not None
-        try:
-            # newline="\n" returns line endings as stored, like the remote
-            # providers (a translated read hid CRLF from str_replace, which then
-            # wrote the whole file back as LF), and ends lines only at "\n", the
-            # rule count_file_lines and read_file's truncation marker count by.
-            with open(resolved_path, encoding="utf-8", newline="\n") as f:
-                if not should_slice:
-                    content = f.read()
+        limit = DEFAULT_DOWNLOAD_LIMIT
 
-                start = max(start_line or 1, 1)
+        def check_size(size: int) -> None:
+            if size > limit:
+                raise OSError(
+                    errno.EFBIG,
+                    f"File is larger than {limit // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)",
+                    path,
+                )
+
+        try:
+            # Reject oversized files before reading and cap reads in case the
+            # file grows. The read-before-write gate relies on EFBIG here.
+            check_size(os.path.getsize(resolved_path))
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 if should_slice:
+                    start = max(start_line or 1, 1)
                     selected: list[str] = []
-                    for line_number, line in enumerate(f, start=1):
-                        if line_number < start:
-                            continue
-                        if end_line is not None and line_number > end_line:
+                    bytes_read = 0
+                    line_number = 1
+                    # Binary readline splits only at LF. Count the bytes in
+                    # skipped lines and cap even an unterminated line.
+                    while end_line is None or line_number <= end_line:
+                        line = f.readline(limit - bytes_read + 1)
+                        if not line:
                             break
-                        selected.append(line.rstrip("\r\n"))
+                        bytes_read += len(line)
+                        check_size(bytes_read)
+                        text = line.decode("utf-8")
+                        if line_number >= start:
+                            selected.append(text.rstrip("\r\n"))
+                        line_number += 1
+                    # A short slice may end before the bytes appended by a writer.
+                    check_size(os.fstat(f.fileno()).st_size)
                     content = "\n".join(selected)
+                else:
+                    data = f.read(limit + 1)
+                    check_size(len(data))
+                    # Full reads preserve stored line endings for str_replace.
+                    content = data.decode("utf-8")
             # Only reverse-resolve paths in files that were previously written
             # by write_file (agent-authored content). User-uploaded files,
             # external tool output, and other non-agent content should not be
@@ -1355,7 +1414,7 @@ class LocalSandbox(Sandbox):
             file_size = os.path.getsize(resolved_path)
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            with open(resolved_path, "rb") as f:
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
@@ -1470,6 +1529,21 @@ class LocalSandbox(Sandbox):
             raise type(e)(e.errno, e.strerror, filename, getattr(e, "winerror", None), filename2) from None
         return [self._reverse_resolve_path(match) for match in matches], truncated
 
+    def _grep_line_with_virtual_paths(self, line: str) -> str:
+        """Show the mount roots in a matched line as virtual paths, spelled as stored.
+
+        write_file stores host paths in code files. Matched lines show virtual
+        paths for every file, as bash output does: the record of agent-written
+        files that read_file consults does not survive a restart. The output
+        scanner stops at punctuation such as ``:`` that can belong to one
+        filename (``cache:old.txt``), so the tail is kept verbatim instead of
+        canonicalized: following an unrelated symlink at the cut-off prefix
+        (``cache -> data``) would name a different file (``data:old.txt``).
+        """
+        for mapping in self._mappings_by_local_specificity:
+            line = replace_output_path_matches(line, self._resolved_local_paths[mapping], mapping.container_path, separator_agnostic=True)
+        return line
+
     def grep(
         self,
         path: str,
@@ -1495,6 +1569,7 @@ class LocalSandbox(Sandbox):
                         max_results=max_results - len(results) + 1,
                         relative_prefix=child,
                         user_data=user_data,
+                        display_line=self._grep_line_with_virtual_paths,
                     )
                     results.extend(GrepMatch(path=f"{path.rstrip('/')}/{child}/{Path(match.path).relative_to(root).as_posix()}", line_number=match.line_number, line=match.line) for match in matches)
                     if len(results) > max_results:
@@ -1509,6 +1584,7 @@ class LocalSandbox(Sandbox):
                 case_sensitive=case_sensitive,
                 max_results=max_results,
                 user_data=user_data,
+                display_line=self._grep_line_with_virtual_paths,
             )
         except OSError as e:
             if e.filename is None:

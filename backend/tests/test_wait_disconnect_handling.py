@@ -7,8 +7,8 @@ idle long enough for an intermediate HTTP layer to time out, the handler
 would return a stale checkpoint that looked like a normal completion.
 
 The fix introduces ``wait_for_run_completion`` in ``app.gateway.services``:
-it subscribes to the stream bridge until ``END_SENTINEL``, polls
-``request.is_disconnected()`` on every wake-up, and honours the record's
+it subscribes to the stream bridge until ``END_SENTINEL`` while a watcher
+blocks on the request's ASGI ``receive`` channel, and honours the record's
 ``on_disconnect`` mode by cancelling the background run on real client
 disconnect. Store-only consumers wait for the bridge's real terminal marker
 instead of treating an ordinary durable terminal status as proof that all tail
@@ -19,6 +19,7 @@ stop reasons provide the narrow heartbeat fallback when the publisher is gone.
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -27,9 +28,13 @@ from unittest.mock import AsyncMock, patch
 import anyio
 import pytest
 from _router_auth_helpers import call_unwrapped
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
+from support.run_start import reporting_reuse
 
 from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, CancelOutcome, RunManager, RunRecord, RunStatus
 from deerflow.runtime.runs.schemas import DisconnectMode
+from deerflow.runtime.stream_bridge.base import END_SENTINEL
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
 THREAD_ID = "thread-wait-3265"
@@ -37,20 +42,51 @@ THREAD_ID = "thread-wait-3265"
 
 @dataclass
 class _FakeRequest:
-    """Minimal stand-in for FastAPI ``Request`` with controllable disconnect.
+    """Minimal stand-in for FastAPI ``Request`` with a controllable ASGI channel.
 
-    ``is_disconnected`` is awaited each iteration of the helper's loop, so the
-    counter lets a test transition from "still connected" to "disconnected"
-    after N polls without racing the event loop.
+    ``receive`` behaves like a live connection whose body was already read: it
+    blocks until the client goes away. ``disconnected=True`` reports
+    ``http.disconnect`` after ``disconnect_delay`` seconds; ``disconnect_on``
+    reports it once that event is set. ``sse_consumer`` still peeks with
+    ``is_disconnected``, so that reports the same state. End-to-end coverage
+    through the real middleware stack lives in ``test_runtime_lifecycle_e2e.py``.
     """
 
-    disconnect_after: int = 10**9  # effectively "never" by default
+    disconnected: bool = False
+    disconnect_delay: float = 0.0
+    disconnect_on: asyncio.Event | None = None
     headers: dict[str, str] = field(default_factory=dict)
-    _polls: int = 0
+
+    async def receive(self) -> dict[str, Any]:
+        if self.disconnect_on is not None:
+            await self.disconnect_on.wait()
+        elif not self.disconnected:
+            await asyncio.Event().wait()
+        await asyncio.sleep(self.disconnect_delay)
+        return {"type": "http.disconnect"}
 
     async def is_disconnected(self) -> bool:
-        self._polls += 1
-        return self._polls > self.disconnect_after
+        return self.disconnected
+
+
+class _DisconnectWhenEndDelivered:
+    """Bridge proxy whose client leaves the moment END reaches the consumer."""
+
+    def __init__(self, bridge: MemoryStreamBridge, delivered: asyncio.Event) -> None:
+        self._bridge = bridge
+        self._delivered = delivered
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._bridge, name)
+
+    def subscribe(self, run_id, **kwargs):
+        async def _entries():
+            async for entry in self._bridge.subscribe(run_id, **kwargs):
+                if entry is END_SENTINEL:
+                    self._delivered.set()
+                yield entry
+
+        return _entries()
 
 
 class _MissingStreamBridge:
@@ -171,7 +207,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(finish_soon())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
             assert completed is True
@@ -199,7 +235,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(overrun_then_finish())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -220,17 +256,16 @@ class TestWaitForRunCompletion:
             # Attach a real (idle) task so cancel() actually has something to cancel.
             sleeper = asyncio.create_task(asyncio.sleep(30))
             record.task = sleeper
-            request = _FakeRequest(disconnect_after=0)  # disconnected on first poll
+            request = _FakeRequest(disconnected=True)
 
             async def publish_until_cancel() -> None:
-                # Emit one event so subscribe wakes up immediately; helper polls
-                # is_disconnected after each yield.
+                # Keep the run producing; the client is already gone.
                 await asyncio.sleep(0)
                 await bridge.publish(record.run_id, "values", {"step": 1})
 
             asyncio.create_task(publish_until_cancel())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -255,7 +290,7 @@ class TestWaitForRunCompletion:
             record = await _create_running_record(mgr, on_disconnect=DisconnectMode.continue_)
             sleeper = asyncio.create_task(asyncio.sleep(30))
             record.task = sleeper
-            request = _FakeRequest(disconnect_after=0)
+            request = _FakeRequest(disconnected=True)
 
             async def publish_then_end() -> None:
                 await asyncio.sleep(0)
@@ -263,7 +298,7 @@ class TestWaitForRunCompletion:
 
             asyncio.create_task(publish_then_end())
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
@@ -290,7 +325,7 @@ class TestWaitForRunCompletion:
             recorder = _CancelRecorder()
 
             try:
-                await wait_for_run_completion(_FailingBridge(), record, _FakeRequest(), recorder)
+                await wait_for_run_completion(_FailingBridge(), record, _FakeRequest(), recorder, apply_on_disconnect=True)
             except RuntimeError as exc:
                 assert str(exc) == "stream bridge unavailable"
             else:
@@ -314,7 +349,7 @@ class TestWaitForRunCompletion:
             )
             bridge = _BlockingBridge()
             recorder = _CancelRecorder()
-            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), recorder))
+            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), recorder, apply_on_disconnect=True))
             await bridge.subscribed.wait()
 
             wait_task.cancel()
@@ -346,7 +381,7 @@ class TestWaitForRunCompletion:
 
             with anyio.CancelScope() as scope:
                 scope.cancel()
-                await wait_for_run_completion(bridge, record, _FakeRequest(), recorder)
+                await wait_for_run_completion(bridge, record, _FakeRequest(), recorder, apply_on_disconnect=True)
 
             assert recorder.cancelled == ["run-request-cancelled"]
 
@@ -367,7 +402,7 @@ class TestWaitForRunCompletion:
             recorder = _CancelRecorder()
 
             try:
-                await wait_for_run_completion(_ExhaustedBridge(), record, _FakeRequest(), recorder)
+                await wait_for_run_completion(_ExhaustedBridge(), record, _FakeRequest(), recorder, apply_on_disconnect=True)
             except RuntimeError as exc:
                 assert str(exc) == "stream bridge subscription ended before a terminal event"
             else:
@@ -390,15 +425,77 @@ class TestWaitForRunCompletion:
             # poll and return without ever observing the "disconnect".
             await mgr.set_status(record.run_id, RunStatus.success)
             await bridge.publish_end(record.run_id)
-            request = _FakeRequest(disconnect_after=0)
+            # The client goes away exactly when END is delivered.
+            end_delivered = asyncio.Event()
+            request = _FakeRequest(disconnect_on=end_delivered)
 
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, request, mgr),
+                wait_for_run_completion(_DisconnectWhenEndDelivered(bridge, end_delivered), record, request, mgr, apply_on_disconnect=True),
                 timeout=2.0,
             )
 
             assert completed is True
             assert record.status == RunStatus.success
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("reblock", [False, True], ids=["returns-message", "blocks-again"])
+    def test_returns_when_receive_absorbs_watcher_cancellation(self, reblock: bool) -> None:
+        """END still stops the watcher when middleware absorbs its first cancellation.
+
+        BaseHTTPMiddleware can absorb the cancellation and return a body chunk.
+        Starlette's body stream can also skip an empty chunk and block on the
+        next read within the same receive call.
+        """
+        from app.gateway.services import wait_for_run_completion
+
+        class _AbsorbingRequest:
+            headers: dict[str, str] = {}
+
+            def __init__(self) -> None:
+                self.receiving = asyncio.Event()
+                self.release = asyncio.Event()
+                self.watcher: asyncio.Task | None = None
+                self.absorbed_cancel = False
+                self.calls = 0
+
+            async def receive(self) -> dict[str, Any]:
+                self.calls += 1
+                self.watcher = asyncio.current_task()
+                self.receiving.set()
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    if self.absorbed_cancel:
+                        raise
+                    self.absorbed_cancel = True
+                    if not reblock:
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await self.release.wait()
+                return {"type": "http.disconnect"}
+
+        async def run() -> None:
+            mgr = RunManager()
+            bridge = MemoryStreamBridge()
+            record = await _create_running_record(mgr, on_disconnect=DisconnectMode.cancel)
+            request = _AbsorbingRequest()
+
+            async with asyncio.TaskGroup() as group:
+                completion = group.create_task(wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=True))
+                try:
+                    # Bound a stranded watcher while keeping the receive order deterministic.
+                    async with asyncio.timeout(10):
+                        await request.receiving.wait()
+                        await mgr.set_status(record.run_id, RunStatus.success)
+                        await bridge.publish_end(record.run_id)
+                        assert await asyncio.shield(completion) is True
+
+                    assert request.absorbed_cancel
+                    assert request.calls == 1
+                    assert request.watcher is not None and request.watcher.done()
+                    assert request.watcher.cancelled() is reblock
+                finally:
+                    request.release.set()
 
         asyncio.run(run())
 
@@ -419,7 +516,7 @@ class TestWaitForRunCompletion:
             )
             request = _FakeRequest()
 
-            completed = await wait_for_run_completion(bridge, record, request, mgr)
+            completed = await wait_for_run_completion(bridge, record, request, mgr, apply_on_disconnect=False)
 
             assert completed is True
             assert bridge.subscribed is False
@@ -512,7 +609,7 @@ class TestWaitForRunCompletion:
             await bridge.publish(record.run_id, "values", {"step": 1})
             await store.update_status(record.run_id, "error", error="lease expired")
 
-            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), mgr))
+            wait_task = asyncio.create_task(wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False))
             await asyncio.sleep(0.05)
             assert wait_task.done() is False
 
@@ -587,7 +684,7 @@ class TestWaitForRunCompletion:
             )
 
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, _FakeRequest(), mgr),
+                wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False),
                 timeout=1.0,
             )
 
@@ -633,7 +730,7 @@ class TestWaitForRunCompletion:
 
             bridge = _FastHeartbeatBridge()
             completed = await asyncio.wait_for(
-                wait_for_run_completion(bridge, record, _FakeRequest(), mgr),
+                wait_for_run_completion(bridge, record, _FakeRequest(), mgr, apply_on_disconnect=False),
                 timeout=1.0,
             )
 
@@ -714,7 +811,7 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
 
         async def consume():
             if consumer_kind == "wait":
-                return await wait_for_run_completion(bridge, record, _FakeRequest(), manager)
+                return await wait_for_run_completion(bridge, record, _FakeRequest(), manager, apply_on_disconnect=False)
             return [frame async for frame in sse_consumer(bridge, record, _FakeRequest(), manager)]
 
         consumer_task = asyncio.create_task(consume())
@@ -738,76 +835,171 @@ async def test_scheduler_recovery_completes_subscribed_consumers(tmp_path, consu
         await close_engine()
 
 
-@pytest.mark.parametrize("route_name", ["stateless_wait", "thread_wait", "cancel_wait", "cancel_stream_wait"])
-def test_wait_routes_propagate_bridge_failures(route_name: str) -> None:
-    """Every wait caller must preserve infrastructure failures as errors."""
+async def _call_wait_route(route_name: str, wait_for_run_completion: AsyncMock, *, reused: bool = False) -> None:
+    """Call one ``wait_for_run_completion`` caller with *wait_for_run_completion* in its place."""
     from app.gateway.routers import runs, thread_runs
 
-    error = RuntimeError("stream bridge unavailable")
     request = SimpleNamespace()
     body = thread_runs.RunCreateRequest(config={"configurable": {"thread_id": THREAD_ID}})
     record = SimpleNamespace(
-        run_id="run-route-bridge-failure",
+        run_id="run-route-wait",
         thread_id=THREAD_ID,
         task=object(),
         store_only=False,
         status=RunStatus.running,
         error=None,
-        idempotency_reused=False,
+        idempotency_reused=reused,
     )
     bridge = SimpleNamespace(supports_cross_process=True)
     manager = SimpleNamespace(
         get=AsyncMock(return_value=record),
         cancel=AsyncMock(return_value=CancelOutcome.requested),
     )
+    start = reporting_reuse(AsyncMock(return_value=record))
 
-    async def run() -> None:
-        if route_name == "stateless_wait":
-            with (
-                patch.object(runs, "get_stream_bridge", return_value=bridge),
-                patch.object(runs, "get_run_manager", return_value=manager),
-                patch.object(runs, "start_run", AsyncMock(return_value=record)),
-                patch.object(runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
-            ):
-                await call_unwrapped(runs.stateless_wait, body, request)
-            return
-
-        if route_name == "thread_wait":
-            with (
-                patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
-                patch.object(thread_runs, "get_run_manager", return_value=manager),
-                patch.object(thread_runs, "start_run", AsyncMock(return_value=record)),
-                patch.object(thread_runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
-            ):
-                await call_unwrapped(thread_runs.wait_run, THREAD_ID, body, request)
-            return
-
-        record.task = None
-        record.store_only = True
+    if route_name == "stateless_wait":
         with (
-            patch.object(thread_runs, "_require_run_visible_to_scope", AsyncMock()),
+            patch.object(runs, "get_stream_bridge", return_value=bridge),
+            patch.object(runs, "get_run_manager", return_value=manager),
+            patch.object(runs, "start_run_reporting_reuse", start),
+            patch.object(runs, "wait_for_run_completion", wait_for_run_completion),
+        ):
+            await call_unwrapped(runs.stateless_wait, body, request)
+        return
+
+    if route_name == "thread_wait":
+        with (
             patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
             patch.object(thread_runs, "get_run_manager", return_value=manager),
-            patch.object(thread_runs, "require_cancel_permission_when_action"),
-            patch.object(thread_runs, "wait_for_run_completion", AsyncMock(side_effect=error)),
+            patch.object(thread_runs, "start_run_reporting_reuse", start),
+            patch.object(thread_runs, "wait_for_run_completion", wait_for_run_completion),
         ):
-            if route_name == "cancel_wait":
-                await call_unwrapped(
-                    thread_runs.cancel_run,
-                    THREAD_ID,
-                    record.run_id,
-                    request,
-                    wait=True,
-                    action="interrupt",
-                )
-            else:
-                await thread_runs._stream_existing_run(
-                    THREAD_ID,
-                    record.run_id,
-                    request,
-                    action="interrupt",
-                    wait=1,
-                )
+            await call_unwrapped(thread_runs.wait_run, THREAD_ID, body, request)
+        return
+
+    record.task = None
+    record.store_only = True
+    with (
+        patch.object(thread_runs, "_require_run_visible_to_scope", AsyncMock()),
+        patch.object(thread_runs, "get_stream_bridge", return_value=bridge),
+        patch.object(thread_runs, "get_run_manager", return_value=manager),
+        patch.object(thread_runs, "require_cancel_permission_when_action"),
+        patch.object(thread_runs, "wait_for_run_completion", wait_for_run_completion),
+    ):
+        if route_name == "cancel_wait":
+            await call_unwrapped(
+                thread_runs.cancel_run,
+                THREAD_ID,
+                record.run_id,
+                request,
+                wait=True,
+                action="interrupt",
+            )
+        else:
+            await thread_runs._stream_existing_run(
+                THREAD_ID,
+                record.run_id,
+                request,
+                action="interrupt",
+                wait=1,
+            )
+
+
+@pytest.mark.parametrize("route_name", ["stateless_wait", "thread_wait", "cancel_wait", "cancel_stream_wait"])
+def test_wait_routes_propagate_bridge_failures(route_name: str) -> None:
+    """Every wait caller must preserve infrastructure failures as errors."""
+    failing = AsyncMock(side_effect=RuntimeError("stream bridge unavailable"))
 
     with pytest.raises(RuntimeError, match="stream bridge unavailable"):
-        asyncio.run(run())
+        asyncio.run(_call_wait_route(route_name, failing))
+    failing.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("route_name", "reused", "creator"),
+    [
+        ("stateless_wait", False, True),
+        ("thread_wait", False, True),
+        ("thread_wait", True, False),
+        ("cancel_wait", False, False),
+        ("cancel_stream_wait", False, False),
+    ],
+)
+def test_wait_routes_apply_on_disconnect_only_for_the_creating_request(route_name: str, reused: bool, creator: bool) -> None:
+    """Each caller states whether this request created the run; only the creator may cancel on disconnect."""
+    disconnected = AsyncMock(return_value=False)
+
+    asyncio.run(_call_wait_route(route_name, disconnected, reused=reused))
+
+    disconnected.assert_awaited_once()
+    assert disconnected.await_args.kwargs == {"apply_on_disconnect": creator}
+
+
+_DELAYS = st.one_of(st.none(), st.sampled_from([0.0, 0.001, 0.005, 0.01, 0.02]))
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    end_delay=_DELAYS,
+    disconnect_delay=_DELAYS,
+    on_disconnect=st.sampled_from([DisconnectMode.cancel, DisconnectMode.continue_]),
+    store_only=st.booleans(),
+    status=st.sampled_from([RunStatus.pending, RunStatus.running]),
+    created=st.booleans(),
+)
+def test_wait_race_between_end_and_disconnect_keeps_policy_invariants(end_delay, disconnect_delay, on_disconnect, store_only, status, created) -> None:
+    """Whichever of END and disconnect wins, the policy runs at most once, only for disconnect, and only for the creating request."""
+    from app.gateway.services import wait_for_run_completion
+
+    assume(end_delay is not None or disconnect_delay is not None)
+
+    async def run() -> None:
+        bridge = MemoryStreamBridge()
+        record = RunRecord(
+            run_id="run-race",
+            thread_id=THREAD_ID,
+            assistant_id=None,
+            status=status,
+            on_disconnect=on_disconnect,
+            store_only=store_only,
+        )
+        cancels: list[RunStatus] = []
+
+        class _Recorder:
+            async def cancel(self, run_id: str, action: str = "interrupt") -> None:
+                cancels.append(record.status)
+
+            async def get(self, run_id: str, user_id=None):
+                return record
+
+        async def finish() -> None:
+            await asyncio.sleep(end_delay)
+            record.status = RunStatus.success
+            await bridge.publish_end(record.run_id)
+
+        await bridge.publish(record.run_id, "values", {"step": 1})
+        before = asyncio.all_tasks()
+        publisher = asyncio.create_task(finish()) if end_delay is not None else None
+        request = _FakeRequest(disconnected=disconnect_delay is not None, disconnect_delay=disconnect_delay or 0.0)
+
+        completed = await asyncio.wait_for(wait_for_run_completion(bridge, record, request, _Recorder(), apply_on_disconnect=created), timeout=2.0)
+        status_at_return = record.status
+
+        if publisher is not None:
+            publisher.cancel()
+            with suppress(asyncio.CancelledError):
+                await publisher
+        leaked = [task for task in asyncio.all_tasks() - before if not task.done()]
+        assert leaked == [], leaked
+
+        assert len(cancels) <= 1
+        if completed:
+            assert end_delay is not None and cancels == []
+        if cancels:
+            assert created and on_disconnect == DisconnectMode.cancel and not store_only
+            assert cancels[0] in (RunStatus.pending, RunStatus.running)
+        if not completed and created and on_disconnect == DisconnectMode.cancel and not store_only and status_at_return in (RunStatus.pending, RunStatus.running):
+            assert cancels == [status]
+        await bridge.close()
+
+    asyncio.run(run())
