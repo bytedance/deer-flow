@@ -29,6 +29,10 @@ def isolated_config(config: Path, home: Path, directory: Path) -> Path:
     checkpointer at ``home/data`` and drops the legacy ``checkpointer`` section,
     which would take precedence for checkpoints. Other database tuning is kept.
 
+    Memory is disabled too. Otherwise a finished case queues its backstory for
+    memory extraction and later cases recall it, so scores would depend on case
+    order and ``--limit``.
+
     The copy can hold literal credentials, so it is created owner-only (mode
     0600 on POSIX) and must not be written into the results directory.
     """
@@ -36,6 +40,7 @@ def isolated_config(config: Path, home: Path, directory: Path) -> Path:
     database = {key: value for key, value in (data.get("database") or {}).items() if key not in _STORAGE_KEYS}
     data["database"] = {**database, "backend": "sqlite", "sqlite_dir": str((home / "data").resolve())}
     data.pop("checkpointer", None)
+    data["memory"] = {**(data.get("memory") or {}), "enabled": False}
     target = directory / "config.yaml"
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:

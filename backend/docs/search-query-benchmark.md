@@ -30,13 +30,19 @@ remote Gateway does not load them. The local Git revision identifies the runner
 only. The in-process Gateway hashes `config.yaml` and the extensions config it
 resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. The
 uncommitted-changes hash covers tracked edits and untracked, non-ignored files.
+It hashes a symlink by its target path without following it, and records a
+nested repository, pipe or socket by name only, so none of them aborts the run.
 A run aborts if a hashed file changes. Host evidence supplies effective
 sampling parameters and fingerprints; its keyed fingerprints are comparable within a worker
 lifetime. Retained artifact hashes identify deployments across restarts.
 The in-process Gateway stores its database and checkpoints under the run's
 `home/`, so runs never share the normal Gateway database or each other's state.
 It reads its config from an owner-only temporary copy that is deleted when the
-run ends; only the source config's hash is kept.
-Runtime files contain human/system context, including recalled memory and dates,
-and belong in ignored local directories. See the benchmark README for commands,
+run ends; only the source config's hash is kept. That copy disables memory, so
+no case recalls an earlier backstory and scores do not depend on case order. A
+remote Gateway keeps its own memory settings; with memory enabled there, the
+benchmark writes backstories into its memory, so use one with memory disabled.
+Runtime files contain human/system context, including dates and any memory a
+remote Gateway injects, and `results.csv` holds the scored dataset text. Both
+belong in ignored local directories. See the benchmark README for commands,
 required token scopes, output schemas and reproduction limits.

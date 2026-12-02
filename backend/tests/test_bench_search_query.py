@@ -282,6 +282,51 @@ def test_uncommitted_hash_covers_untracked_files(tmp_path):
     assert run.uncommitted_sha256(nested) not in (None, first)
 
 
+def test_uncommitted_hash_fingerprints_untracked_symlinks_without_following_them(tmp_path):
+    def git(*args):
+        run.subprocess.run(["git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "tracked.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    (tmp_path / "skill_dir").mkdir()
+    try:
+        (tmp_path / "linked_skill").symlink_to("skill_dir", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    first = run.uncommitted_sha256(tmp_path)
+    assert first is not None
+    (tmp_path / "linked_skill").unlink()
+    (tmp_path / "linked_skill").symlink_to("missing", target_is_directory=False)
+    dangling = run.uncommitted_sha256(tmp_path)
+    assert dangling not in (None, first)
+    # A regular file holding the link's target text must not fingerprint like the link.
+    (tmp_path / "linked_skill").unlink()
+    (tmp_path / "linked_skill").write_bytes(b"missing")
+    assert run.uncommitted_sha256(tmp_path) not in (None, dangling)
+
+
+def test_uncommitted_hash_records_nested_repositories_and_pipes_without_reading_them(tmp_path):
+    def git(*args, cwd=tmp_path):
+        run.subprocess.run(["git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid", *args], cwd=cwd, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "tracked.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "init")
+    # Git lists an untracked nested repository as one "nested/" entry.
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    git("init", "-q", cwd=nested)
+    (nested / "file.txt").write_text("inner\n")
+    assert run.uncommitted_sha256(tmp_path) is not None
+    if os.name != "nt":
+        # Reading a pipe with no writer would block forever.
+        os.mkfifo(tmp_path / "pipe")
+        assert run.uncommitted_sha256(tmp_path) is not None
+
+
 @pytest.mark.parametrize("change_snapshot", [False, True])
 def test_cli_records_deployment_configuration_and_rejects_snapshot_drift(tmp_path, monkeypatch, change_snapshot):
     dataset = tmp_path / "synthetic.csv"
@@ -480,7 +525,8 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
         "models: []\n"
         "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
         "database:\n  backend: postgres\n  postgres_url: postgresql://u:p@db/deerflow\n  sqlite_dir: .deer-flow/data\n  echo_sql: true\n"
-        "checkpointer:\n  type: sqlite\n  connection_string: .deer-flow/checkpoints.db\n",
+        "checkpointer:\n  type: sqlite\n  connection_string: .deer-flow/checkpoints.db\n"
+        "memory:\n  enabled: true\n  injection_enabled: true\n",
         encoding="utf-8",
     )
     paths = []
@@ -494,6 +540,9 @@ def test_local_gateway_runs_get_separate_databases_from_the_real_config_loader(t
         assert loaded.database.postgres_url == ""
         assert loaded.database.echo_sql is True
         assert loaded.checkpointer is None
+        # Cases must not recall earlier backstories through memory.
+        assert loaded.memory.enabled is False
+        assert loaded.memory.injection_enabled is True
         paths.append(loaded.database.sqlite_path)
     assert paths == [str((tmp_path / name / "home" / "data" / "deerflow.db").resolve()) for name in ("baseline", "candidate")]
     assert str(tmp_path / ".deer-flow") not in " ".join(paths)

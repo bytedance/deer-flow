@@ -291,7 +291,19 @@ def uncommitted_sha256(cwd: Path = HERE) -> str | None:
         return None
     digest = hashlib.sha256((diff or "").encode())
     for name in untracked:
-        digest.update(b"\0" + name.encode() + b"\0" + hashlib.sha256((cwd / name).read_bytes()).digest())
+        path = cwd / name
+        # Only regular files are read. A symlink is hashed by its stored target text:
+        # following it would raise on a directory target or a dangling link. Any other
+        # entry (a nested repository listed as "dir/", a pipe, a socket) is recorded by
+        # name only, because reading it would raise or block. The entry kind is hashed
+        # too, so a link and a file with the same bytes give different fingerprints.
+        if path.is_symlink():
+            kind, content = b"symlink", os.readlink(path).encode()
+        elif path.is_file():
+            kind, content = b"file", path.read_bytes()
+        else:
+            kind, content = b"other", b""
+        digest.update(b"\0" + name.encode() + b"\0" + kind + b"\0" + hashlib.sha256(content).digest())
     return digest.hexdigest()
 
 

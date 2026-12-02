@@ -77,13 +77,15 @@ Make your change, rerun Step 3 with another `--name`, and compare the two `summa
 
 Each run folder (gitignored) contains:
 
-- `results.csv`: one row per backstory with outcome, generated query, scores, thread ID and error.
+- `results.csv`: one row per backstory with outcome, generated query, scores, thread ID and error, plus the dataset text it was scored against (`backstory`, `human_queries`). Keep it in the ignored run folder.
 - `summary.json`: outcome counts, coverage, scored means and provenance.
 - `configuration.json`: case IDs, decision limit, context and provenance.
 - `runtime-NNNN.json`: per-backstory Gateway run IDs, assembly evidence and checkpoint hashes.
-- `home/`: the isolated runtime home of the in-process Gateway. Its database and checkpoints use `home/data/deerflow.db`, so runs never share the normal Gateway database or each other's state. The Gateway reads a copy of `--config` with that storage override from a private, owner-only temporary directory that is deleted when the run ends, so credentials in the config never reach the results; `configuration.json` records the source config's hash.
+- `home/`: the isolated runtime home of the in-process Gateway. Its database and checkpoints use `home/data/deerflow.db`, so runs never share the normal Gateway database or each other's state. The Gateway reads a copy of `--config` with that storage override from a private, owner-only temporary directory that is deleted when the run ends, so credentials in the config never reach the results; `configuration.json` records the source config's hash. That copy also sets `memory.enabled: false`, so no case recalls an earlier backstory and scores do not depend on case order or `--limit`.
 
-Provenance records the git revision, a hash of uncommitted changes (tracked edits and untracked, non-ignored files), dataset and source hashes, encoder revision and package versions. With the in-process Gateway it also hashes the extensions config that Gateway resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. With `--url`, only `--runtime-artifact` files are hashed, because the remote Gateway loads its own config. The run aborts if any hashed file changes during evaluation.
+With `--url`, the remote Gateway uses its own memory settings. If memory is enabled there, the benchmark writes backstories into that Gateway's memory and later cases can recall them; point `--url` at a Gateway with memory disabled.
+
+Provenance records the git revision, a hash of uncommitted changes (tracked edits and untracked, non-ignored files; a symlink is hashed by its target path without being followed, and a nested repository, pipe or socket by its name only), dataset and source hashes, encoder revision and package versions. With the in-process Gateway it also hashes the extensions config that Gateway resolves, including a `DEER_FLOW_EXTENSIONS_CONFIG_PATH` override. With `--url`, only `--runtime-artifact` files are hashed, because the remote Gateway loads its own config. The run aborts if any hashed file changes during evaluation.
 
 ## Relevant research
 
