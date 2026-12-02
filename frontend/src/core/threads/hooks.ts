@@ -128,6 +128,13 @@ export type ThreadStreamOptions = {
   assistantId?: string;
   context: LocalSettings["context"];
   isMock?: boolean;
+  /**
+   * The thread never shows in thread lists, as with a side chat. Its runs then
+   * do not write the run-created "New chat" row into the cached lists. Those
+   * caches drop hidden threads only when they fetch, so a written row would
+   * offer the thread in the conversation pickers until the next refetch.
+   */
+  hiddenFromThreadLists?: boolean;
   onSend?: (threadId: string) => void;
   onStart?: (threadId: string, runId: string) => void;
   onFinish?: (state: AgentThreadState) => void;
@@ -1868,6 +1875,18 @@ export function useCoalescedStreamMessages(
   return isStreaming && snapshot !== null ? snapshot : messages;
 }
 
+function mergeRunCreatedThread(
+  snapshot: AgentThread,
+  cached: AgentThread,
+): AgentThread {
+  return {
+    ...snapshot,
+    ...cached,
+    metadata: { ...snapshot.metadata, ...cached.metadata },
+    values: { ...snapshot.values, ...cached.values },
+  };
+}
+
 export function upsertThreadInSearchCache(
   queryClient: QueryClient,
   thread: AgentThread,
@@ -1893,18 +1912,7 @@ export function upsertThreadInSearchCache(
         if (index !== existingIndex) {
           return t;
         }
-        return {
-          ...thread,
-          ...t,
-          metadata: {
-            ...(thread.metadata ?? {}),
-            ...(t.metadata ?? {}),
-          },
-          values: {
-            ...thread.values,
-            ...t.values,
-          },
-        };
+        return mergeRunCreatedThread(thread, t);
       });
     },
   );
@@ -1938,18 +1946,7 @@ export function upsertThreadInInfiniteCache(
         ...page,
         threads: page.threads.map((t) =>
           t.thread_id === thread.thread_id
-            ? {
-                ...thread,
-                ...t,
-                metadata: {
-                  ...(thread.metadata ?? {}),
-                  ...(t.metadata ?? {}),
-                },
-                values: {
-                  ...thread.values,
-                  ...t.values,
-                },
-              }
+            ? mergeRunCreatedThread(thread, t)
             : t,
         ),
       }));
@@ -2149,6 +2146,7 @@ export function useThreadStream({
   assistantId = "lead_agent",
   context,
   isMock,
+  hiddenFromThreadLists = false,
   onSend,
   onStart,
   onFinish,
@@ -2441,33 +2439,26 @@ export function useThreadStream({
       }
       submittedRunIdRef.current = meta.run_id;
       handleStreamStart(meta.thread_id, meta.run_id);
-      const now = new Date().toISOString();
-      upsertThreadInSearchCache(queryClient, {
-        thread_id: meta.thread_id,
-        created_at: now,
-        updated_at: now,
-        metadata: context.agent_name ? { agent_name: context.agent_name } : {},
-        status: "busy",
-        values: {
-          title: t.pages.newChat,
-          messages: [],
-          artifacts: [],
-        },
-        interrupts: {},
-      });
-      upsertThreadInInfiniteCache(queryClient, {
-        thread_id: meta.thread_id,
-        created_at: now,
-        updated_at: now,
-        metadata: context.agent_name ? { agent_name: context.agent_name } : {},
-        status: "busy",
-        values: {
-          title: t.pages.newChat,
-          messages: [],
-          artifacts: [],
-        },
-        interrupts: {},
-      });
+      if (!hiddenFromThreadLists) {
+        const now = new Date().toISOString();
+        const snapshot: AgentThread = {
+          thread_id: meta.thread_id,
+          created_at: now,
+          updated_at: now,
+          metadata: context.agent_name
+            ? { agent_name: context.agent_name }
+            : {},
+          status: "busy",
+          values: {
+            title: t.pages.newChat,
+            messages: [],
+            artifacts: [],
+          },
+          interrupts: {},
+        };
+        upsertThreadInSearchCache(queryClient, snapshot);
+        upsertThreadInInfiniteCache(queryClient, snapshot);
+      }
       if (context.agent_name && !isMock) {
         void getAPIClient()
           .threads.update(meta.thread_id, {

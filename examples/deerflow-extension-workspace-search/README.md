@@ -5,6 +5,9 @@ provides title search, permission checks, highlighted excerpts and deep links;
 this package maintains the rebuildable message index. Requires a host with the
 extension-api 0.2.12 workspace search contribution.
 
+For a PostgreSQL upgrade, follow the
+[coordinated restart steps](../../docs/guide/workspace.md#postgresql-upgrade).
+
 From the repository root, install through the existing extension manager:
 
 ```sh

@@ -16,11 +16,24 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
+
+from deerflow.config.paths import SkillSandboxScope
 
 SANDBOX_ID_VERSION = 1
 
 _TOKEN_HEX_LEN = 16
 _TOKEN_RE = re.compile(r"[0-9a-f]{16}")
+
+SKILL_SANDBOX_SCOPE_KEY = "__skill_sandbox_scope"
+
+
+def sandbox_thread_id(thread_id: str | None, context: Mapping[str, object]) -> str | None:
+    """Use only an internal scope constructed for this execution's thread."""
+    scope = context.get(SKILL_SANDBOX_SCOPE_KEY)
+    if isinstance(scope, SkillSandboxScope) and scope.data_thread_id == thread_id:
+        return scope
+    return thread_id
 
 
 def derive_sandbox_scope_token(*, user_id: str, thread_id: str) -> str:

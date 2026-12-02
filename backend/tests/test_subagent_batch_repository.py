@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from sqlalchemy import event
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
@@ -655,6 +656,19 @@ async def test_item_list_selects_only_the_heavy_columns_it_returns(tmp_path) -> 
     assert "result_preview" in public_items[0]
     assert full_items[0]["prompt"] == "Process 0"
     assert full_items[0]["result"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_independent_batch_counts_pending_items_without_autoflush(tmp_path) -> None:
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    session_factory = async_sessionmaker(get_engine(), autoflush=False, expire_on_commit=False)
+    repo = SubagentBatchRepository(session_factory)
+
+    created = await _create(repo, count=1)
+    stored = await repo.get_batch(created["id"], user_id="user-1")
+
+    assert stored is not None
+    assert created["counts"]["pending"] == stored["counts"]["pending"] == 1
 
 
 @pytest.mark.asyncio

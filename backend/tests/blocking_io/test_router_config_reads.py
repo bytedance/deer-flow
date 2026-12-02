@@ -33,6 +33,7 @@ from fastapi import HTTPException
 import deerflow.authz.sandbox_authz as sandbox_authz
 import deerflow.community.browser_automation  # noqa: F401  (imported lazily by browser_stream)
 import deerflow.config as deerflow_config
+from app.gateway import stream_auth
 from app.gateway.authz import Permissions
 from app.gateway.routers import agents, artifacts, browser, channel_connections, console, memory, projects, scheduled_tasks
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
@@ -156,10 +157,10 @@ async def test_agent_writes_check_the_model_off_the_loop(route: str, agents_api:
 
 @pytest.fixture
 def browser_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(browser, "_browser_thread_owned_by", AsyncMock(return_value=True))
-    monkeypatch.setattr(browser, "_authenticate_ws", AsyncMock(return_value=SimpleNamespace(id="user-1")))
-    monkeypatch.setattr(browser, "_ws_origin_allowed", lambda _websocket: True)
-    monkeypatch.setattr(browser, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE}))
+    monkeypatch.setattr(stream_auth, "thread_owned_by", AsyncMock(return_value=True))
+    monkeypatch.setattr(stream_auth, "_authenticate_ws", AsyncMock(return_value=SimpleNamespace(id="user-1")))
+    monkeypatch.setattr(stream_auth, "_ws_origin_allowed", lambda _websocket: True)
+    monkeypatch.setattr(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE}))
 
 
 def _websocket() -> SimpleNamespace:

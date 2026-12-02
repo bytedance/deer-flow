@@ -50,6 +50,18 @@ Title search is built in. Enable message search with the packaged
 [workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
 Its first search backfills existing history and shows progress while indexing.
 
+### PostgreSQL upgrade
+
+When upgrading from a version that predates serialized index refreshes, stop
+every Gateway process sharing the workspace search index and wait for them all
+to exit. Then start the upgraded processes. Use the same sequence when rolling
+back across this change. Mixed versions can deadlock refreshes and repeatedly
+rebuild the same index.
+
+After upgrading the workspace search extension, each user's first message search
+rebuilds any PostgreSQL thread indexes created before concurrent refreshes were
+serialized. This clears duplicate hits even for conversations that have not changed.
+
 ## Chat Archive
 
 Deleting a chat from the sidebar requires confirmation showing its title. Deletion removes the conversation and its files and cannot be undone.

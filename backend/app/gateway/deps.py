@@ -3,8 +3,8 @@
 **Getters** (used by routers): raise 503 when a required dependency is
 missing, except ``get_store`` which returns ``None``.
 
-``AppConfig`` is intentionally *not* cached on ``app.state``. Routers and the
-run path resolve it through :func:`deerflow.config.app_config.get_app_config`,
+Routers and the run path resolve request configuration through
+:func:`deerflow.config.app_config.get_app_config`,
 which performs mtime-based hot reload, so edits to ``config.yaml`` take
 effect on the next request without a process restart. The engines created in
 :func:`langgraph_runtime` (stream bridge, persistence, checkpointer, store,
@@ -822,11 +822,9 @@ def get_config() -> AppConfig:
 
     Routes through :func:`deerflow.config.app_config.get_app_config`, which
     honours runtime ``ContextVar`` overrides and reloads ``config.yaml`` from
-    disk when its mtime changes. ``AppConfig`` is not cached on ``app.state``
-    at all — the only startup-time snapshot lives as a local
-    ``startup_config`` variable inside ``lifespan()`` and is passed
-    explicitly into :func:`langgraph_runtime` for the engines that are
-    restart-required by design. Routing every request through
+    disk when its mtime changes. The lifespan passes its startup
+    snapshot to :func:`langgraph_runtime` for restart-required infrastructure.
+    Routing requests through
     :func:`get_app_config` closes the bytedance/deer-flow issue #3107 BUG-001
     split-brain where the worker / lead-agent thread saw a stale startup
     snapshot.
@@ -949,6 +947,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             stack.push_async_callback(reset_notify_loop_safely)
 
         config = startup_config
+        # Retained files may need cleanup before the first sandbox acquire.
+        # Bind that cold path to the same configuration as the Gateway startup.
+        app.state.thread_workspace_config = config if getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None else None
         app.state.checkpoint_channel_mode = freeze_checkpoint_channel_mode(config.database.checkpoint_channel_mode)
         app.state.checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(config.database.checkpoint_delta.snapshot_frequency)
 
@@ -984,7 +985,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Initialize repositories — one get_session_factory() call for all.
         sf = get_session_factory()
         from deerflow.approvals.store import ApprovalStore
+        from deerflow.persistence.thread_meta.directory_upgrade import upgrade_user_thread_directories
 
+        await upgrade_user_thread_directories(sf)
         app.state.approval_store = ApprovalStore(sf)
 
         # The login throttle store is resolved once per process from the startup
