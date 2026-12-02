@@ -1868,6 +1868,7 @@ async def run_agent(
 
         # 8. Final status
         await _ensure_stream_producer_lease()
+        stop_reason = runtime_ctx.get("stop_reason")
         if record.abort_event.is_set():
             await _finish_cancellation(record.abort_action)
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
@@ -1880,12 +1881,12 @@ async def run_agent(
                 run_id,
                 RunStatus.error,
                 error=error_msg,
+                stop_reason=stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None,
                 **terminal_status_kwargs,
             )
             if cancel_action is not None:
                 await _finish_cancellation(cancel_action)
         else:
-            runtime_context = runtime.context if isinstance(runtime.context, dict) else None
             # Guard middlewares that hard-stop a run by stripping tool_calls
             # stamp stop_reason into runtime.context so the worker can surface
             # it on the run record:
@@ -1900,7 +1901,6 @@ async def run_agent(
             # reason to a dedicated runtime.context channel, and the worker
             # collects the most severe / first / all reasons) instead of each
             # guard writing directly to the same key.
-            stop_reason = runtime_context.get("stop_reason") if runtime_context is not None else None
             if stop_reason in GOAL_RUN_HARD_STOP_REASONS:
                 from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
 
@@ -1934,6 +1934,8 @@ async def run_agent(
         await _finish_cancellation(record.abort_action)
 
     except Exception as exc:
+        stop_reason = runtime_ctx.get("stop_reason") if evidence_execution_started and runtime_ctx is not None else None
+        hard_stop_reason = stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None
         try:
             from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
 
@@ -1983,6 +1985,8 @@ async def run_agent(
             stop_status_kwargs = {"stop_reason": _RECURSION_CAPPED_STOP_REASON, "goal_verdict": record.goal_verdict}
         else:
             logger.exception("Run %s failed: %s", run_id, error_msg)
+        if hard_stop_reason is not None:
+            stop_status_kwargs["stop_reason"] = hard_stop_reason
         await _ensure_stream_producer_lease()
         await _ensure_finalizing_before_edit_failure(run_manager, record)
         cancel_action = await run_manager.set_status_if_not_cancelled(

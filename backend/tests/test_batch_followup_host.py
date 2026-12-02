@@ -172,6 +172,69 @@ async def test_batch_followup_controls_fence_a_launch_already_in_flight(batch_ho
 
 
 @pytest.mark.asyncio
+async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, monkeypatch):
+    from app.gateway import services
+    from deerflow.runtime.runs.schemas import RunStatus
+
+    controller, previous, repo, runs, state, _ = batch_host
+    thread_id, owner = previous["thread_id"], previous["user_id"]
+    source = await state.run_manager.create_or_reject(thread_id, user_id=owner)
+    await create(repo, [{"key": "b", "prompt": "Read B"}], user_id=owner, thread_id=thread_id, run_id=source.run_id, continuation=previous["continuation"])
+    now = datetime.now(UTC)
+    (item,) = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=120, limit=1)
+    assert await finish(repo, item)
+    (batch,) = await repo.claim_continuations(now=now, lease_owner="continuation-worker", lease_seconds=120)
+    # Mirror the worker's staged success while the durable row still owns the thread slot.
+    await state.run_manager.set_status_if_not_cancelled(source.run_id, RunStatus.success, persist=False)
+    assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "pending"
+    checked_source, allow_admission, running, lose_reply, finish_run = (asyncio.Event() for _ in range(5))
+    start_run = services.start_run
+    factory = services.resolve_agent_factory("lead_agent")
+
+    async def hold_followup(_values):
+        running.set()
+        await finish_run.wait()
+        return {"messages": [AIMessage(content="finished follow-up")]}
+
+    async def start_without_reply(*args, **kwargs):
+        checked_source.set()
+        await allow_admission.wait()
+        await start_run(*args, **kwargs)
+        await lose_reply.wait()
+        raise OSError("admission reply lost")
+
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, hold_followup))
+    monkeypatch.setattr(services, "start_run", start_without_reply)
+    worker = asyncio.create_task(state.subagent_batch_service._continue_batch(batch, "continuation-worker"))
+    try:
+        await asyncio.wait_for(checked_source.wait(), 5)
+        # Admission can proceed once the source commits its terminal error, using the earlier success read.
+        await state.run_manager.set_status_if_not_cancelled(source.run_id, RunStatus.error)
+        assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "error"
+        allow_admission.set()
+        await asyncio.wait_for(running.wait(), 5)
+        run_id = await repo.continuation_run_id(batch["id"], user_id=batch["user_id"])
+        assert run_id is not None
+        lose_reply.set()
+        await asyncio.wait_for(worker, 5)
+        assert (await repo.get_batch(batch["id"], user_id=batch["user_id"]))["continuation_status"] == "dispatching"
+
+        await controller.source_finished(source)
+
+        current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
+        assert current["continuation_status"] == "suppressed"
+        assert current["status"] == "completed"
+        assert current["counts"]["succeeded"] == 1
+        assert (await state.run_manager.get(run_id, user_id=batch["user_id"])).abort_event.is_set()
+        assert (await runs.wait(thread_id=batch["thread_id"], run_id=run_id, timeout=5)).status == "interrupted"
+    finally:
+        allow_admission.set()
+        lose_reply.set()
+        finish_run.set()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_revoked_original_account_cannot_launch_followup(batch_host):
     controller, batch, repo, _, state, request = batch_host
     state.agent_runs_host.load_user.return_value = request.state.user.model_copy(update={"token_version": request.state.user.token_version + 1})
@@ -317,6 +380,53 @@ async def test_source_completion_preserves_existing_hard_stop_policy(batch_host,
     await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=batch["thread_id"], status=status, stop_reason=reason))
     current = await repo.get_batch(batch["id"], user_id=batch["user_id"])
     assert (current["continuation_status"] == "cancelled") is cancelled
+
+
+@pytest.mark.asyncio
+async def test_source_rollback_cancels_running_and_pending_batch_items(batch_host, monkeypatch):
+    from app.gateway import services
+    from deerflow.runtime.runs.manager import CancelOutcome
+
+    controller, completed, repo, runs, state, _ = batch_host
+    thread_id, owner = completed["thread_id"], completed["user_id"]
+    started, release = asyncio.Event(), asyncio.Event()
+    factory = services.resolve_agent_factory("lead_agent")
+
+    async def hold_source(_values):
+        started.set()
+        await release.wait()
+        return {"messages": [AIMessage(content="finished source")]}
+
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, hold_source))
+    state.batch_continuations = controller
+    source = await runs.start(thread_id=thread_id, input={"messages": [{"role": "user", "content": "start another batch"}]})
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        batch = await create(
+            repo,
+            [{"key": "b", "prompt": "Read B"}, {"key": "c", "prompt": "Read C"}],
+            user_id=owner,
+            thread_id=thread_id,
+            run_id=source.run_id,
+            continuation=completed["continuation"],
+            max_live_items=1,
+            max_running_items=1,
+        )
+        now = datetime.now(UTC)
+        (first,) = await repo.claim_items(now=now, lease_owner="worker", lease_seconds=120, limit=1)
+        assert await repo.mark_item_running(first["id"], lease_owner="worker", now=now)
+        record = await state.run_manager.get(source.run_id, user_id=owner)
+
+        assert await state.run_manager.cancel(source.run_id, action="rollback") == CancelOutcome.cancelled
+        await asyncio.wait_for(asyncio.shield(record.task), 5)
+
+        assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "error"
+        current = await repo.get_batch(batch["id"], user_id=owner)
+        assert (current["status"], current["continuation_status"]) == ("cancelled", "cancelled")
+        assert current["counts"]["cancelled"] == 2
+        assert await repo.claim_items(now=datetime.now(UTC), lease_owner="next", lease_seconds=120, limit=1) == []
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -543,3 +653,34 @@ async def test_batch_cancellation_failure_does_not_skip_remaining_batches(batch_
     assert [entry for entry in caplog.record_tuples if entry[0] == "app.subagent_batches.continuation"] == [
         ("app.subagent_batches.continuation", logging.WARNING, f"Batch {failed_id} cancellation failed for run {batch['run_id']} (non-fatal)")
     ]
+
+
+@pytest.mark.asyncio
+async def test_source_suppression_failure_does_not_skip_goal_cleanup(batch_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from deerflow.runtime.goal import build_goal_state, write_thread_goal
+
+    controller, batch, repo, _, state, _ = batch_host
+    thread_id, owner = batch["thread_id"], batch["user_id"]
+    goal = build_goal_state("Read and summarize sources")
+    await write_thread_goal(state.checkpointer, thread_id, goal)
+    earlier = await create(
+        repo,
+        [{"key": "b", "prompt": "Read B"}],
+        user_id=owner,
+        thread_id=thread_id,
+        run_id="earlier-source",
+        continuation={**batch["continuation"], "goal": goal},
+    )
+
+    async def fail_suppression(run_id):
+        assert run_id == batch["run_id"]
+        raise OSError("source suppression write failed")
+
+    monkeypatch.setattr(repo, "suppress_run_continuations", fail_suppression)
+    await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=thread_id, status="error", stop_reason=None))
+
+    current = await repo.get_batch(earlier["id"], user_id=owner)
+    assert current["continuation_status"] == "suppressed"
+    assert current["counts"]["pending"] == 1

@@ -129,6 +129,19 @@ class BatchContinuations:
         if record is not None:
             await self.app.state.run_manager.cancel(run_id)
 
+    async def _suppress_source_followups(self, run_id: str) -> None:
+        try:
+            affected = await self.app.state.subagent_batch_repo.suppress_run_continuations(run_id)
+        except Exception:
+            logger.warning("Batch follow-up suppression failed for run %s (non-fatal)", run_id, exc_info=True)
+            return
+        # Admission may have committed before the lease was revoked, even if the worker lost its reply.
+        for batch_id, user_id in affected:
+            try:
+                await self.cancel(batch_id, user_id)
+            except Exception:
+                logger.warning("Batch %s follow-up cancellation failed for run %s (non-fatal)", batch_id, run_id, exc_info=True)
+
     async def source_finished(self, record):
         if record.stop_reason == "goal_wakeup_superseded":
             return
@@ -136,8 +149,9 @@ class BatchContinuations:
         if record.status == "success" and not hard_stopped:
             return
         repo = self.app.state.subagent_batch_repo
-        if record.status == "error" and not hard_stopped:
-            await repo.suppress_run_continuations(record.run_id)
+        rolled_back = getattr(record, "abort_action", None) == "rollback" and record.abort_event.is_set()
+        if record.status == "error" and not (hard_stopped or rolled_back):
+            await self._suppress_source_followups(record.run_id)
         else:
             for batch in await repo.list_continuation_batches_for_run(record.run_id):
                 try:
