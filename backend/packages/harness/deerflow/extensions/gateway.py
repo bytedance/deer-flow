@@ -667,29 +667,30 @@ async def start_services(
     return diagnostics
 
 
-async def drain_model_invocation_services(service_entries: Sequence[tuple[str, Any]]) -> list[Diagnostic]:
-    """Graceful phase only; actual stop always follows through the exit stack."""
-    diagnostics: list[Diagnostic] = []
-    for source, service in reversed(service_entries):
-        if not isinstance(service, ModelInvocationService):
-            continue
+async def drain_model_invocation_services(service_entries: Sequence[tuple[str, Any]], *, deadline: float) -> list[Diagnostic]:
+    """Drain opted-in services concurrently against one monotonic deadline."""
+
+    async def drain_service(source: str, service: ModelInvocationService) -> Diagnostic | None:
         cancellation_count = _cancellation_count()
         try:
-            if not await service.drain_before_stop():
+            if not await service.drain_before_stop(deadline=deadline):
                 message = "model invocation drain timed out; stopping service"
-                diagnostics.append(Diagnostic.warning(source, message))
                 logger.warning("Extension %s: %s", source, message)
+                return Diagnostic.warning(source, message)
         except asyncio.CancelledError:
             if _cancellation_count() > cancellation_count:
                 raise
             message = "model invocation drain raised CancelledError; stopping service"
-            diagnostics.append(Diagnostic.error(source, message))
             logger.error("Extension %s: %s", source, message)
+            return Diagnostic.error(source, message)
         except Exception as exc:
             message = f"model invocation drain failed ({type(exc).__name__}); stopping service"
-            diagnostics.append(Diagnostic.error(source, message))
             logger.error("Extension %s: %s", source, message)
-    return diagnostics
+            return Diagnostic.error(source, message)
+        return None
+
+    results = await asyncio.gather(*(drain_service(source, service) for source, service in reversed(service_entries) if isinstance(service, ModelInvocationService)))
+    return [diagnostic for diagnostic in results if diagnostic is not None]
 
 
 async def stop_services(

@@ -9,8 +9,6 @@ from typing import Any
 from deerflow_extension_api import ModelInvocationDrain
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-_MODEL_DRAIN_TIMEOUT_SECONDS = 5
-
 
 class ModelInvocationGrant(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -100,8 +98,8 @@ class ModelInvocationService:
         if invoker is not None:
             invoker.close()
 
-    async def drain_before_stop(self) -> bool:
-        """Return False if an opted-in service used up its grace period."""
+    async def drain_before_stop(self, *, deadline: float) -> bool:
+        """Return False if an opted-in service reaches the shared deadline."""
         if not self._started or not isinstance(self.service, ModelInvocationDrain):
             return True
         drain = None
@@ -109,7 +107,8 @@ class ModelInvocationService:
             drain = asyncio.create_task(self.service.drain_before_model_revocation())
             self._drain_task = drain
             drain.add_done_callback(self._drain_finished)
-            done, _ = await asyncio.wait((drain,), timeout=_MODEL_DRAIN_TIMEOUT_SECONDS)
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            done, _ = await asyncio.wait((drain,), timeout=remaining)
             if not done:
                 return False
             drain.result()

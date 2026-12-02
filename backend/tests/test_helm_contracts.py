@@ -625,9 +625,10 @@ def test_default_replica_count_stays_conservative_with_a_rollout_budget() -> Non
 
 
 def test_termination_grace_period_covers_the_shutdown_work() -> None:
+    """Allow for preStop, server connections and the lifespan's shared runtime drain."""
     gateway = _values()["gateway"]
     required = gateway["preStopSleepSeconds"] + gateway["uvicornGracefulShutdownSeconds"] + lifespan_shutdown_seconds()
-    assert gateway["terminationGracePeriodSeconds"] > required, f"grace period must exceed {required}s of shutdown work"
+    assert gateway["terminationGracePeriodSeconds"] > required, f"terminationGracePeriodSeconds must exceed {required:g}s of shutdown work"
 
 
 def test_app_secret_template_preserves_the_jwt_secret_across_upgrades() -> None:

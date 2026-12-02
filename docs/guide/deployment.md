@@ -32,6 +32,15 @@ Requires Docker Desktop / Docker Engine and **Docker Compose v2.24+**
 (`docker compose version`). Older Compose clients cannot parse the optional
 `env_file` syntax in `docker/docker-compose.yaml` and `docker/docker-compose-dev.yaml`.
 
+Both Compose stacks give the Gateway 90 seconds to stop. The modeled shutdown
+takes up to 81 seconds with defaults, including 10 seconds for uvicorn
+connections and 71 seconds for the Gateway lifespan. The in-flight run drain
+and all opted-in extension model drains run concurrently within one 5-second
+window. The default memory queue flush takes up to 30 seconds. If you raise
+`memory.shutdown_flush_timeout_seconds`, raise the Gateway's `stop_grace_period`
+to leave room for the rest of shutdown. The [Helm chart's shutdown guidance](../../deploy/helm/deer-flow/README.md#architecture-notes)
+also budgets for the Kubernetes `preStop` hook.
+
 **Development** (hot-reload, source mounts):
 
 ```bash

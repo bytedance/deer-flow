@@ -3,10 +3,9 @@
 The chart's ``terminationGracePeriodSeconds`` and both compose files'
 ``stop_grace_period`` must outlast the Gateway's lifespan shutdown. Besides the
 memory queue flush, ``app.gateway.app.lifespan`` runs several *sequential*,
-individually bounded hooks around it, and ``langgraph_runtime`` drains in-flight
-runs on exit. These numbers are read from the Gateway rather than copied into
-the tests, so raising a drain budget or adding a bounded hook here fails the
-grace-period tests instead of silently outgrowing the deployments.
+individually bounded hooks, and ``langgraph_runtime`` drains runs and opted-in
+extension model work concurrently. The tests read the Gateway constants to
+check that the deployment budgets still leave room for cleanup.
 """
 
 from __future__ import annotations
@@ -50,8 +49,8 @@ def retrieval_warm_wait_seconds() -> float:
     return retrieval_warm_timeout
 
 
-def run_drain_seconds() -> float:
-    """Bound on draining in-flight runs before the checkpointer is torn down."""
+def runtime_drain_seconds() -> float:
+    """One deadline covers the concurrent run and extension model drains."""
     return float(_RUN_DRAIN_TIMEOUT_SECONDS)
 
 
@@ -61,11 +60,12 @@ def memory_flush_seconds() -> float:
 
 
 def lifespan_shutdown_seconds() -> float:
-    """Worst-case lifespan shutdown: every bounded hook + retrieval-warm wait + run drain + memory flush.
+    """Sum of the bounded lifespan hooks, retrieval-warm wait, shared drain, and memory flush.
 
     Unbounded steps (OIDC close, MCP task-service stop, backend close) are
     expected to be quick and are not modeled; deployments keep slack on top of
-    this figure for them. Sandbox provider shutdown is unbounded too and is not
-    quick: it runs one backend destroy per tracked sandbox after the run drain.
+    this figure for them. Final extension stops depend on the installed services.
+    Sandbox provider shutdown is unbounded too and runs one backend destroy per
+    tracked sandbox after the run drain.
     """
-    return bounded_hooks_seconds() + retrieval_warm_wait_seconds() + run_drain_seconds() + memory_flush_seconds()
+    return bounded_hooks_seconds() + retrieval_warm_wait_seconds() + runtime_drain_seconds() + memory_flush_seconds()

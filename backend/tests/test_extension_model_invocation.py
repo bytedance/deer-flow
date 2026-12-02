@@ -189,17 +189,40 @@ async def test_start_failure_revokes_only_failed_service(host):
     with pytest.raises(ModelInvocationUnavailable):
         await services[0].deps.model_invoker.invoke(request())
     assert (await services[1].deps.model_invoker.invoke(request())).content == '{"label":"positive"}'
-    assert not await drain_model_invocation_services(loaded.services)
+    assert not await drain_model_invocation_services(loaded.services, deadline=asyncio.get_running_loop().time())
     await stop_services(loaded)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["exception", "timeout", "ungranted"])
-async def test_opt_in_drain_cannot_retain_model_authority_during_stop(host, monkeypatch, mode):
-    from deerflow.extensions import model_access
+async def test_opted_in_services_share_the_drain_window(host):
+    events = []
+    release, all_cancelled = asyncio.Event(), asyncio.Event()
 
-    if mode == "timeout":
-        monkeypatch.setattr(model_access, "_MODEL_DRAIN_TIMEOUT_SECONDS", 0)
+    class Drainable(Service):
+        async def drain_before_model_revocation(self):
+            events.append("started")
+            try:
+                await release.wait()
+            finally:
+                events.append("cancelled")
+                if events.count("cancelled") == 2:
+                    all_cancelled.set()
+
+    loaded, _, _ = await host.start([GRANT], services_per_install=2, service_type=Drainable)
+    try:
+        deadline = asyncio.get_running_loop().time()
+        diagnostics = await asyncio.wait_for(drain_model_invocation_services(loaded.services, deadline=deadline), timeout=2)
+        await asyncio.wait_for(all_cancelled.wait(), timeout=2)
+        assert [diagnostic.level for diagnostic in diagnostics] == ["warning", "warning"]
+        assert events == ["started", "started", "cancelled", "cancelled"]
+    finally:
+        release.set()
+        await stop_services(loaded)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["exception", "timeout", "ungranted"])
+async def test_opt_in_drain_cannot_retain_model_authority_during_stop(host, mode):
     events = []
     release_drain, ignored_cancellation = asyncio.Event(), asyncio.Event()
 
@@ -228,7 +251,8 @@ async def test_opt_in_drain_cannot_retain_model_authority_during_stop(host, monk
     loaded, _, start_diagnostics = await host.start([None if mode == "ungranted" else GRANT], service_type=Drainable)
     assert not start_diagnostics
     try:
-        diagnostics = await asyncio.wait_for(drain_model_invocation_services(loaded.services), timeout=2)
+        deadline = asyncio.get_running_loop().time() + (0 if mode == "timeout" else 1)
+        diagnostics = await asyncio.wait_for(drain_model_invocation_services(loaded.services, deadline=deadline), timeout=2)
         assert [diagnostic.level for diagnostic in diagnostics] == ({"exception": ["error"], "timeout": ["warning"], "ungranted": []}[mode])
         assert not await stop_services(loaded)
         assert events == (["stop"] if mode == "ungranted" else ["drain", "stop"])

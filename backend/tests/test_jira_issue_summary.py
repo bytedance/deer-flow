@@ -274,8 +274,6 @@ async def test_signed_bot_mention_posts_one_summary_to_same_issue_even_on_redeli
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["drains", "times-out", "cancelled", "runtime-error"])
 async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(integration_app, monkeypatch, tmp_path, outcome):
-    from deerflow.extensions import model_access
-
     app, jira, summarize = integration_app
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.delenv("DEER_FLOW_CREDENTIALS_KEY", raising=False)
@@ -285,11 +283,13 @@ async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(int
         models=[ModelConfig(name="synthetic-model", model="fake", use="langchain_core.language_models.fake_chat_models:FakeListChatModel")],
     )
     if outcome == "times-out":
-        monkeypatch.setattr(model_access, "_MODEL_DRAIN_TIMEOUT_SECONDS", 0)
+        monkeypatch.setattr("app.gateway.deps._RUN_DRAIN_TIMEOUT_SECONDS", 0)
     ((_, adapter),) = app.state.extensions.services
     runtime_started, shutdown_requested = asyncio.Event(), asyncio.Event()
+    run_drain_started, release_run_drain = asyncio.Event(), asyncio.Event()
+    hold_runs = outcome in ("drains", "cancelled")
     comment_started, release_comment = asyncio.Event(), asyncio.Event()
-    drain_started, comment_cancelled = asyncio.Event(), asyncio.Event()
+    drain_started, drain_cancelled, comment_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def hold_comment_read():
         comment_started.set()
@@ -303,7 +303,11 @@ async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(int
 
     async def observe_drain():
         drain_started.set()
-        await wait_idle()
+        try:
+            await wait_idle()
+        except asyncio.CancelledError:
+            drain_cancelled.set()
+            raise
 
     jira.before_comment_read = hold_comment_read
     monkeypatch.setattr(adapter.service, "wait_idle", observe_drain)
@@ -322,6 +326,16 @@ async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(int
     requested_shutdown = False
     try:
         await asyncio.wait_for(runtime_started.wait(), timeout=5)
+        if hold_runs:
+            # Exercise Jira's grace and cancellation while the run drain is pending.
+            shutdown_runs = app.state.run_manager.shutdown
+
+            async def hold_run_drain(*, timeout: float) -> None:
+                run_drain_started.set()
+                await release_run_drain.wait()
+                await shutdown_runs(timeout=timeout)
+
+            monkeypatch.setattr(app.state.run_manager, "shutdown", hold_run_drain)
         invoker = adapter.invoker
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
             assert (await client.post(WEBHOOK_PATH, **_signed_request(_event()))).status_code == 202
@@ -332,6 +346,8 @@ async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(int
                 await asyncio.wait_for(comment_cancelled.wait(), timeout=2)
                 assert not drain_started.is_set()
             else:
+                if hold_runs:
+                    await asyncio.wait_for(run_drain_started.wait(), timeout=2)
                 await asyncio.wait_for(drain_started.wait(), timeout=2)
             another = _event()
             another["comment"]["id"] = "20003"
@@ -341,8 +357,13 @@ async def test_gateway_shutdown_fences_jira_and_drains_already_admitted_work(int
             else:
                 if outcome == "cancelled":
                     runtime.cancel()
+                    await asyncio.wait_for(drain_cancelled.wait(), timeout=2)
+                    assert adapter.invoker is None
+                    assert not comment_cancelled.is_set()
+                    release_run_drain.set()
                 await asyncio.wait_for(comment_cancelled.wait(), timeout=2)
     finally:
+        release_run_drain.set()
         release_comment.set()
         shutdown_requested.set()
         if expected_error is not None and requested_shutdown:

@@ -303,7 +303,22 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
   `%40`). The chart uses an external `databaseUrl` verbatim and does not
   rewrite the DSN in a user-managed Secret.
 
-- **Graceful shutdown & memory drain.** The gateway pod sets `terminationGracePeriodSeconds` (default 90s, overridable via `gateway.terminationGracePeriodSeconds`) plus an optional `preStop` sleep (`gateway.preStopSleepSeconds`, default 5s), and bounds uvicorn's `--timeout-graceful-shutdown` (`gateway.uvicornGracefulShutdownSeconds`, default 10s) so an idle SSE connection cannot hold up lifespan shutdown indefinitely. The grace period MUST exceed the Gateway's graceful-shutdown work — the preStop sleep, the uvicorn timeout, and the lifespan's worst case: seven hooks bounded at 5s each (startup trash sweep, notification delivery worker, channel service, scheduled task service, subagent batch service, browser sessions, MCP session pool), the 1s retrieval-warm wait, the in-flight run drain (5s) and the memory-queue drain (`memory.shutdown_flush_timeout_seconds`, default 30s), about 71s in total, plus a buffer — because the drain runs on a daemon thread and K8s SIGKILLs anything still running at the end of the grace window. K8s defaults to 30s, which SIGKILLs the drain mid-flight and silently re-introduces the memory loss the drain is fixing. `backend/tests/_gateway_shutdown_budget.py` reads these bounds from the Gateway and pins the chart and compose budgets against them. **When you raise `memory.shutdown_flush_timeout_seconds`, raise `gateway.terminationGracePeriodSeconds` to match** (preStop + uvicorn timeout + ~41s of bounded hooks and drains + memory drain + buffer).
+- **Graceful shutdown and memory drain.** The Gateway pod defaults to a 90s
+  `gateway.terminationGracePeriodSeconds`. The `gateway.preStopSleepSeconds`
+  sleep (default 5s) and `gateway.uvicornGracefulShutdownSeconds` (default 10s)
+  count against that window. After those waits, the modeled Gateway lifespan
+  takes up to 71s. That includes seven 5s hooks (startup trash sweep,
+  notification delivery worker, channel service, scheduled task service,
+  subagent batch service, browser sessions, and MCP session pool), the 1s
+  retrieval-warm wait, a single 5s window shared by both the in-flight run drain
+  and all opted-in extension model drains, and the 30s default memory queue flush.
+  The default 86s total leaves 4s of headroom for other cleanup. Kubernetes
+  sends SIGKILL when the grace period expires, which can interrupt the memory
+  flush. Increase `gateway.terminationGracePeriodSeconds` when raising
+  `memory.shutdown_flush_timeout_seconds`. Allow time for any final extension
+  stops and sandbox provider cleanup in your deployment.
+  `backend/tests/_gateway_shutdown_budget.py` uses the Gateway's timeout constants
+  to check the Helm and Compose budgets.
 - **Gateway replicas.** Run control is cross-pod-safe since the work tracked
   by [issue #3948](https://github.com/bytedance/deer-flow/issues/3948) landed
   (#4003, #4064, #4500): admission is a durable one-active-run-per-thread

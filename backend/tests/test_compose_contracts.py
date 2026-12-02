@@ -393,20 +393,21 @@ def _stop_grace_seconds(compose_path: Path) -> int:
 
 
 def test_gateway_bounds_uvicorn_graceful_shutdown():
-    """Open SSE connections must not hold lifespan shutdown (bounded hooks, run drain, memory flush) past the stop grace period."""
+    """Bound how long open SSE connections can delay the Gateway lifespan."""
     assert _graceful_shutdown_bound(_gateway_command()) <= 30
 
 
 def test_gateway_stop_grace_period_covers_the_shutdown_work():
-    """Docker's 10s default SIGKILLed the 30s memory queue flush on every restart."""
-    assert _stop_grace_seconds(COMPOSE_PATH) >= _graceful_shutdown_bound(_gateway_command()) + lifespan_shutdown_seconds()
+    required = _graceful_shutdown_bound(_gateway_command()) + lifespan_shutdown_seconds()
+    assert _stop_grace_seconds(COMPOSE_PATH) > required, f"Compose stop_grace_period must exceed {required:g}s of shutdown work"
 
 
 def test_dev_gateway_bounds_uvicorn_graceful_shutdown_and_covers_it():
     """The dev stack launches uvicorn from dev-entrypoint.sh and is restarted far more often."""
     bound = _graceful_shutdown_bound(DEV_ENTRYPOINT_PATH.read_text(encoding="utf-8"))
     assert bound <= 30
-    assert _stop_grace_seconds(DEV_COMPOSE_PATH) >= bound + lifespan_shutdown_seconds()
+    required = bound + lifespan_shutdown_seconds()
+    assert _stop_grace_seconds(DEV_COMPOSE_PATH) > required, f"Development Compose stop_grace_period must exceed {required:g}s of shutdown work"
 
 
 def test_shutdown_budget_models_every_bounded_lifespan_hook():

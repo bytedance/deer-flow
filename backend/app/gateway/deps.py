@@ -43,14 +43,9 @@ from deerflow.utils.file_io import await_drained
 
 logger = logging.getLogger(__name__)
 
-# Upper bound (seconds) for draining in-flight runs during shutdown, before the
-# AsyncExitStack tears down the checkpointer (and its connection pool). Kept
-# local to avoid an app -> deps -> app import cycle. This is a *separate* budget
-# from ``app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS`` (currently also 5.0s,
-# which bounds channel-service stop): the two govern independent teardown steps
-# and may diverge, but both count toward the lifespan shutdown window — revisit
-# them together if their sum must stay within the server's graceful-shutdown
-# timeout.
+# Shared runtime drain window for in-flight runs, stream cleanup and opted-in
+# extension model work, before the exit stack closes the runtime resources.
+# Deployment tests also budget the independent shutdown hooks in app.py.
 _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
 
 # Upper bound (seconds) a delegated-restore call may wait for the AgentRuns
@@ -534,7 +529,7 @@ def _validate_memory_retrieval_index(config: AppConfig) -> None:
     )
 
 
-async def _drain_inflight_runs(run_manager: RunManager) -> None:
+async def _drain_inflight_runs(run_manager: RunManager, *, timeout: float = _RUN_DRAIN_TIMEOUT_SECONDS) -> None:
     """Drain in-flight runs before the checkpointer is torn down (issue #3373).
 
     Shields the (internally-bounded) drain so that even if the lifespan
@@ -544,7 +539,7 @@ async def _drain_inflight_runs(run_manager: RunManager) -> None:
     and propagated only after the already-running drain reaches a safe terminal
     point.
     """
-    drain = asyncio.create_task(run_manager.shutdown(timeout=_RUN_DRAIN_TIMEOUT_SECONDS))
+    drain = asyncio.create_task(run_manager.shutdown(timeout=timeout))
     cancellation: asyncio.CancelledError | None = None
 
     while not drain.done():
@@ -1207,38 +1202,44 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Start the lease heartbeat if enabled (multi-worker deployments).
         await app.state.run_manager.start_heartbeat()
 
+        async def drain_runs_and_streams(run_manager: RunManager, deadline: float) -> None:
+            # Let runs flush their final checkpoint before the exit stack
+            # closes the checkpointer and its pool (issue #3373).
+            loop = asyncio.get_running_loop()
+            try:
+                await _drain_inflight_runs(run_manager, timeout=max(0.0, deadline - loop.time()))
+            finally:
+                await _flush_recovered_stream_cleanups(
+                    app.state.stream_bridge,
+                    recovered_stream_cleanup_tasks,
+                    timeout=min(1.0, max(0.0, deadline - loop.time())),
+                )
+
+        normal_shutdown = False
         try:
             yield
+            normal_shutdown = True
         finally:
             app.state.agent_runs_host.close()
-            # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
-            # checkpointer (and its connection pool). A run still mid-graph would
-            # otherwise leak into asyncio.run() shutdown, where langgraph's
-            # _checkpointer_put_after_previous aput races the closed pool and
-            # raises PoolClosed (issue #3373).
-            run_manager = getattr(app.state, "run_manager", None)
-            if run_manager is not None:
-                shutdown_deadline = asyncio.get_running_loop().time() + _RUN_DRAIN_TIMEOUT_SECONDS
-                try:
-                    await _drain_inflight_runs(run_manager)
-                finally:
-                    await _flush_recovered_stream_cleanups(
-                        app.state.stream_bridge,
-                        recovered_stream_cleanup_tasks,
-                        timeout=min(
-                            1.0,
-                            max(
-                                0.0,
-                                shutdown_deadline - asyncio.get_running_loop().time(),
-                            ),
-                        ),
-                    )
+            shutdown_deadline = asyncio.get_running_loop().time() + _RUN_DRAIN_TIMEOUT_SECONDS
+            model_drain = run_drain = None
+            async with asyncio.TaskGroup() as drains:
+                # On normal shutdown, let admitted extension work use its model
+                # grant during the same window as run shutdown. The exit stack
+                # always stops services with their grants revoked.
+                if normal_shutdown and attempted_services:
+                    model_drain = drains.create_task(drain_model_invocation_services(attempted_services, deadline=shutdown_deadline))
 
-        # Only normal shutdown drains opted-in extension work while its model
-        # grant is still usable. Startup failure/cancellation jumps straight to
-        # the exit stack, whose actual stop always revokes grants before cleanup.
-        if attempted_services:
-            record_runtime_diagnostics(await drain_model_invocation_services(attempted_services))
+                run_manager = getattr(app.state, "run_manager", None)
+                if run_manager is not None:
+                    # A shielded run drain must not delay cancellation of the
+                    # model drain, so the group owns both as sibling tasks.
+                    run_drain = drains.create_task(drain_runs_and_streams(run_manager, shutdown_deadline))
+
+            if run_drain is not None:
+                run_drain.result()  # Propagate cancellation originating inside the run drain.
+            if model_drain is not None:
+                record_runtime_diagnostics(model_drain.result())
 
 
 # ---------------------------------------------------------------------------

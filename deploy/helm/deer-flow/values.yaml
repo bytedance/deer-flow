@@ -91,16 +91,12 @@ gateway:
   # client can push the whole shutdown past the grace period into SIGKILL.
   # 0 closes open connections immediately on SIGTERM.
   uvicornGracefulShutdownSeconds: 10
-  # Pod termination grace period (seconds). MUST exceed the Gateway's graceful
-  # shutdown work: preStopSleepSeconds + uvicornGracefulShutdownSeconds + the
-  # lifespan's worst case (five 5s-bounded hooks: trash sweep, notification
-  # worker, channel service, browser sessions, MCP session pool; the 1s
-  # retrieval-warm wait; the 5s run drain; the memory queue drain,
-  # memory.shutdown_flush_timeout_seconds, default 30s -- about 61s) + buffer.
-  # backend/tests/_gateway_shutdown_budget.py pins the arithmetic. K8s defaults
-  # to 30s, which SIGKILLs the memory drain mid-flight and silently re-introduces
-  # the memory loss that shutdown_flush is fixing. Raise this when you raise the
-  # memory timeout. See gateway-deployment.yaml + README "Graceful shutdown".
+  # Pod termination grace period (seconds). The default 5s preStop and 10s
+  # uvicorn limits plus the 71s modeled lifespan total 86s. The lifespan
+  # includes a shared 5s window for draining in-flight runs and extension model
+  # work, and the default 30s memory queue flush. Leave room for other cleanup
+  # and raise this when raising memory.shutdown_flush_timeout_seconds.
+  # See README "Graceful shutdown and memory drain" for the breakdown.
   terminationGracePeriodSeconds: 90
   # preStop hook sleep (seconds) before SIGTERM, so the Service/ingress
   # deregisters the pod and in-flight HTTP requests drain before graceful

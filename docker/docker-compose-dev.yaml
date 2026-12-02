@@ -209,8 +209,8 @@ services:
     # Docker's 10s default SIGKILLed the 30s memory queue flush
     # (memory.shutdown_flush_timeout_seconds) on every `make docker-restart`;
     # dev-entrypoint.sh bounds uvicorn's graceful shutdown to 10s inside this.
-    # Must cover that bound plus the lifespan's worst case (~61s, see the
-    # gateway comment in docker-compose.yaml) with slack.
+    # The modeled Gateway lifespan adds 71s. See the Gateway comment in
+    # docker-compose.yaml for the shutdown budget.
     stop_grace_period: 90s
     volumes:
       # Mount the dev entrypoint as a read-only file so edits to the script
