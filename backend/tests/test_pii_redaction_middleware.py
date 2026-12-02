@@ -563,6 +563,18 @@ class TestToolBoundary:
         assert redacted.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "pii_redaction"
         assert tool_message.content == "page says alice@example.com"
 
+    @pytest.mark.parametrize("shape", ["single", "tuple"])
+    def test_clean_command_non_list_tool_message_shapes_keep_identity(self, shape):
+        tool_message = ToolMessage(content="page has no personal data", tool_call_id="c1", name="web_fetch")
+        messages = tool_message if shape == "single" else (tool_message,)
+        result = Command(update={"messages": messages, "kept": True})
+
+        final = _run_tool_call(_make_middleware(), "web_fetch", result)
+
+        assert final is result
+        assert final.update["messages"] is messages
+        assert tool_message.additional_kwargs == {}
+
     def test_command_without_tool_messages_passthrough(self):
         result = Command(update={"messages": [AIMessage("alice@example.com")]})
         final = _run_tool_call(_make_middleware(), "web_fetch", result)

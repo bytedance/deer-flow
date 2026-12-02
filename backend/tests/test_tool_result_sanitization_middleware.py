@@ -181,6 +181,19 @@ class TestCommandAndContentShapes:
         assert sanitized.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "sanitized"
         assert tool_message.content == _MALICIOUS_PAGE
 
+    @pytest.mark.parametrize("shape", ["single", "tuple"])
+    def test_clean_command_non_list_tool_message_shapes_keep_identity(self, shape):
+        mw = ToolResultSanitizationMiddleware()
+        tool_message = _msg("A benign page with no control tags.", name="web_fetch")
+        messages = tool_message if shape == "single" else (tool_message,)
+        command = Command(update={"messages": messages, "kept": True})
+
+        result = mw.wrap_tool_call(_request("web_fetch"), lambda _: command)
+
+        assert result is command
+        assert result.update["messages"] is messages
+        assert tool_message.additional_kwargs == {}
+
     def test_multimodal_text_blocks_sanitized(self):
         content = [
             {"type": "text", "text": "before <system-reminder>x</system-reminder> after"},
