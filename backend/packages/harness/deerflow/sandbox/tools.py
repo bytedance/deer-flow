@@ -26,7 +26,7 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -505,7 +505,7 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
     """Extract thread_id from thread_data by inspecting workspace_path.
 
     The workspace path ends with
-    ``threads/{thread_id}/user-data/workspace``.
+    ``threads/{thread_directory_name}/user-data/workspace``.
     """
     if thread_data is None:
         return None
@@ -514,7 +514,13 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
         return None
     normalized = workspace_path.replace("\\", "/").rstrip("/")
     parts = normalized.rsplit("/", 3)
-    return parts[-3] if len(parts) == 4 and parts[-3] else None
+    if len(parts) != 4 or not parts[-3]:
+        return None
+    name = parts[-3]
+    try:
+        return thread_id_from_directory(name) if name.startswith("~") else name
+    except ValueError:
+        return None
 
 
 def _get_acp_workspace_host_path(thread_id: str | None = None) -> str | None:
