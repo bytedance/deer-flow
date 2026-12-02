@@ -4418,6 +4418,7 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
     ("entry_point", "expect_rules"),
     [
         pytest.param("resume", True, id="approval-resume"),
+        pytest.param("fresh", True, id="fresh-visible-owner-decision"),
         pytest.param("selected-checkpoint", True, id="null-input-history"),
         pytest.param("clarification", True, id="clarification-chain"),
         pytest.param("compacted", True, id="compacted-clarification"),
@@ -4447,7 +4448,9 @@ async def test_project_rule_projection_uses_the_source_turn_and_owner_permission
     prompt = "Apply the BadgeDesk rule as of 2024-01-15"
     checkpoint = request.app.state.checkpointer
     body = None
-    if entry_point == "resume":
+    if entry_point == "fresh":
+        body = RunCreateRequest(input={"messages": [{"role": "user", "id": "owner-decision", "content": prompt}]})
+    elif entry_point == "resume":
         await _seed_generic_resume_checkpoint(checkpoint, thread_id, prompt=prompt)
         body = RunCreateRequest(command={"resume": "continue"})
     elif entry_point != "scheduled":
@@ -4525,6 +4528,7 @@ async def test_project_rule_projection_uses_the_source_turn_and_owner_permission
             permissions.assert_not_awaited()
 
     assert "rule_versions" not in captured["memory"]
+    assert captured.get("source_message_ids", []) == (["owner-decision"] if entry_point == "fresh" else [])
     if expect_rules:
         assert "Project rule lookup for 2024-01-15." in captured["rules"]
         assert f"Effective rule badge: {rule['content']}" in captured["rules"]

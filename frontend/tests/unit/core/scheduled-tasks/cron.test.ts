@@ -746,6 +746,20 @@ describe("describeTaskSchedule", () => {
     expect(describeTaskSchedule(interval, "en-US").text).not.toContain("UTC");
   });
 
+  test("marks stored intervals without a duration as invalid", () => {
+    for (const spec of [42, [42], { cron: "0 9 * * *" }]) {
+      const task = {
+        schedule_type: "interval" as const,
+        schedule_spec: spec,
+        timezone: "UTC",
+      };
+      expect(describeTaskSchedule(task, "zh-CN")).toEqual({
+        text: "无效的执行计划",
+        raw: null,
+      });
+    }
+  });
+
   test("one-time tasks read their local time, relative when labels are given", () => {
     const once = {
       schedule_type: "once" as const,
