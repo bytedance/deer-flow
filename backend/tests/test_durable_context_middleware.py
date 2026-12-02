@@ -1300,6 +1300,28 @@ class TestDurableContextInjection:
         assert "EARLIER_WORK_SUMMARY" not in authority[0].content
         assert "research auth" not in authority[0].content
 
+    def test_summary_owned_task_notes_heading_survives_without_task_notes(self):
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(task_continuity_enabled=False)],
+            state_schema=ThreadState,
+        )
+        summary = "Earlier work.\n## Task working notes\nDeadline stays Friday."
+
+        agent.invoke(
+            {
+                "messages": [HumanMessage(content="continue")],
+                "summary_text": summary,
+            }
+        )
+
+        data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
+        assert data, "summary-only durable block was not injected"
+        assert "## Task working notes" in data[0].content
+        assert "Deadline stays Friday." in data[0].content
+
     def test_untrusted_context_values_stay_out_of_system_message(self):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
         agent = create_agent(

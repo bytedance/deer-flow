@@ -324,7 +324,7 @@ def _project_artifact_injection_in_content(content: object, artifacts_digest: st
 
 def _project_task_continuity(text: str, task_notes_digest: str | None) -> str:
     """Remove only the renderer-owned task-notes section from a model projection."""
-    if _TASK_NOTES_SECTION_HEADER not in text:
+    if task_notes_digest is None or _TASK_NOTES_SECTION_HEADER not in text:
         return text
     lines = text.split("\n")
     projected: list[str] = []
