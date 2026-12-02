@@ -227,6 +227,18 @@ class TestWebFetch:
 
         assert await self._fetch(olostep) == "# Untitled\n\ntext"
 
+    @pytest.mark.parametrize("status_code", [404, 503])
+    async def test_target_http_failure_is_an_error_not_content(self, olostep, status_code):
+        olostep.payload = {"result": {"markdown_content": "# Not Found\n\nerror page", "page_metadata": {"status_code": status_code, "title": "Not Found"}}}
+
+        assert await self._fetch(olostep) == f"Error: Target page returned HTTP {status_code}"
+
+    @pytest.mark.parametrize("status_code", [200, 301, None, "404", True])
+    async def test_non_failure_or_unreadable_target_status_keeps_content(self, olostep, status_code):
+        olostep.payload = {"result": {"markdown_content": "text", "page_metadata": {"status_code": status_code, "title": "Page"}}}
+
+        assert await self._fetch(olostep) == "# Page\n\ntext"
+
     async def test_content_capped_at_4096_chars(self, olostep):
         olostep.payload = {"result": {"markdown_content": "x" * 5000}}
 

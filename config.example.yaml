@@ -1125,8 +1125,8 @@ tools:
 
   # Web search tool (uses Olostep, requires OLOSTEP_API_KEY)
   # Olostep is web data infrastructure for AI agents: live web search, scraping
-  # and crawling. Each search costs 5 credits. Get a key at
-  # https://www.olostep.com/dashboard/api-keys
+  # and crawling. Billing: https://docs.olostep.com/features/search#billing
+  # Get a key at https://www.olostep.com/dashboard/api-keys
   # Avoid putting literal API keys in config.yaml; use the $VAR form instead.
   # - name: web_search
   #   group: web

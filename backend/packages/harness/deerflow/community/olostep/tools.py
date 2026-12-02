@@ -253,10 +253,16 @@ async def web_fetch_tool(url: str) -> str:
     if result is None:
         return "Error: Olostep returned an unexpected response format"
 
+    metadata = result.get("page_metadata")
+    # A 200 from Olostep can still describe a failed target page (404, 503...).
+    # Report it instead of rendering the error page as retrieved content.
+    target_status = metadata.get("status_code") if isinstance(metadata, dict) else None
+    if isinstance(target_status, int) and not isinstance(target_status, bool) and target_status >= 400:
+        return f"Error: Target page returned HTTP {target_status}"
+
     content = _text(result.get("markdown_content"))
     if not content.strip():
         return "Error: No content found"
 
-    metadata = result.get("page_metadata")
     title = _text(metadata.get("title")).strip() if isinstance(metadata, dict) else ""
     return f"# {title or 'Untitled'}\n\n{content[:_FETCH_MAX_CHARS]}"
