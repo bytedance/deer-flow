@@ -1468,7 +1468,7 @@ def _prepare_server_discovery(
     for server_name, connection in list(connections.items()):
         server_config = extensions_config.mcp_servers[server_name]
         user_auth = server_config.user_auth
-        if connection.get("transport", "stdio") != "stdio" or user_auth is None or not user_auth.enabled:
+        if connection.get("transport", "stdio") != "stdio" or not server_config.uses_user_scoped_stdio_auth:
             continue
         credential = user_auth.users.get(stdio_user_id, "") if stdio_user_id is not None else ""
         if not user_auth.env_var or not credential:

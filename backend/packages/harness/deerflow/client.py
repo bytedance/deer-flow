@@ -497,7 +497,7 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
-        tools = self._get_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=tool_groups, chat_model=chat_model)
+        tools = self._get_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=tool_groups, chat_model=chat_model, mcp_user_id=effective_user_id)
 
         # Add framework-provided tools before authorization so Layer 1 sees
         # every capability that can become model-visible.
@@ -603,11 +603,11 @@ class DeerFlowClient:
         return graph, model_name
 
     @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None):
+    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model)
+        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model, mcp_user_id=mcp_user_id)
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:

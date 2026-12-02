@@ -372,9 +372,7 @@ class McpServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent_credentials(self) -> "McpServerConfig":
-        if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and not self.user_auth.env_var:
-            raise ValueError("stdio user_auth requires an env_var")
-        if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and self.user_auth.on_missing != "deny":
+        if self.uses_user_scoped_stdio_auth and self.user_auth.on_missing != "deny":
             raise ValueError("stdio user_auth requires on_missing='deny'")
         if self.uses_user_scoped_stdio_auth and self.task_toolsets:
             raise ValueError("stdio user_auth cannot be combined with durable task toolsets")
@@ -404,7 +402,7 @@ class McpServerConfig(BaseModel):
 
     @property
     def uses_user_scoped_stdio_auth(self) -> bool:
-        return self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled
+        return self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and bool(self.user_auth.env_var)
 
     @field_validator("headers")
     @classmethod

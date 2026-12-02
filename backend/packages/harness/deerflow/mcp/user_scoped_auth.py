@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 import secrets
+import threading
 from typing import Any
 
 from langchain_core.tools import ToolException
@@ -39,6 +40,22 @@ from deerflow.runtime.user_context import resolve_runtime_user_id
 
 logger = logging.getLogger(__name__)
 _CREDENTIAL_SCOPE_KEY = secrets.token_bytes(32)
+_CREDENTIAL_GENERATIONS_LOCK = threading.Lock()
+_CREDENTIAL_GENERATIONS: dict[tuple[str, str, str], tuple[str | None, int]] = {}
+
+
+def _credential_generation(server_name: str, user_id: str, env_var: str, credential: str | None) -> str | None:
+    """Return a fresh opaque generation each time a credential value changes."""
+    key = (server_name, user_id, env_var)
+    fingerprint = None if credential is None else hmac.new(_CREDENTIAL_SCOPE_KEY, credential.encode("utf-8"), "sha256").hexdigest()
+    with _CREDENTIAL_GENERATIONS_LOCK:
+        previous = _CREDENTIAL_GENERATIONS.get(key)
+        generation = 1 if previous is None else previous[1] + int(previous[0] != fingerprint)
+        _CREDENTIAL_GENERATIONS[key] = (fingerprint, generation)
+    if credential is None:
+        return None
+    material = json.dumps([server_name, user_id, env_var, generation], ensure_ascii=True).encode("utf-8")
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
 async def resolve_stdio_user_connection(
@@ -64,15 +81,16 @@ async def resolve_stdio_user_connection(
     if server is None or not server.enabled or server.type != "stdio" or auth is None or not auth.enabled or auth.env_var != env_var:
         raise ToolException("This MCP server credential configuration changed; start a new run")
     credential = auth.users.get(user_id, "")
+    generation = _credential_generation(server_name, user_id, env_var, credential or None)
     if not credential:
         raise ToolException(f"No credential is configured for your account on MCP server '{server_name}'.")
     connection = without_env_var(build_server_params(server_name, server), env_var)
     if normalized_connection_fingerprint(connection) != normalized_connection_fingerprint(base_connection):
         raise ToolException("This MCP server configuration changed; start a new run")
     connection["env"][env_var] = credential
-    # A keyed digest avoids retaining secrets or a per-user generation registry.
-    material = json.dumps([server_name, user_id, credential], ensure_ascii=True).encode("utf-8")
-    generation = hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+    # Track changes without retaining credentials. The counter makes rolling a
+    # credential back to an earlier value produce a new session generation.
+    assert generation is not None
     return connection, generation
 
 

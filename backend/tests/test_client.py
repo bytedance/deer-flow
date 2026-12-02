@@ -1836,12 +1836,13 @@ class TestEnsureAgent:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
-            patch.object(client, "_get_tools", return_value=tools),
+            patch.object(client, "_get_tools", return_value=tools) as mock_get_tools,
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
         ):
             client._ensure_agent(config, context={"user_id": "owner-1"})
 
         assert mock_apply_prompt.call_args.kwargs["bash_available"] is expected
+        assert mock_get_tools.call_args.kwargs["mcp_user_id"] == "owner-1"
 
     def test_reuses_named_agent_config_on_cached_agent_fast_path(self, client):
         client._agent_name = "stateful-agent"

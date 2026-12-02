@@ -553,9 +553,12 @@ def test_stdio_discovery_skips_only_servers_without_the_callers_credential():
     assert prepared.connections["shared"]["env"]["SERVICE_TOKEN"] == "alice-secret"
 
 
-def test_stdio_user_auth_requires_an_environment_mapping_and_fail_closed_policy():
-    with pytest.raises(ValidationError, match="requires an env_var"):
-        McpServerConfig(type="stdio", command="python", user_auth=McpUserScopedAuthConfig(users={"alice": "secret"}))
+def test_stdio_user_auth_requires_explicit_environment_opt_in_and_fail_closed_policy():
+    legacy = McpServerConfig(type="stdio", command="python", user_auth=McpUserScopedAuthConfig(users={"alice": "secret"}))
+    ordinary = McpServerConfig(type="http", url="https://mcp.example.com/mcp", enabled=True)
+    loaded = ExtensionsConfig.model_validate({"mcpServers": {"legacy": legacy.model_dump(), "ordinary": ordinary.model_dump()}})
+    assert set(loaded.mcp_servers) == {"legacy", "ordinary"}
+    assert not loaded.mcp_servers["legacy"].uses_user_scoped_stdio_auth
 
     with pytest.raises(ValidationError, match="on_missing='deny'"):
         McpServerConfig(
@@ -571,6 +574,45 @@ def test_stdio_user_auth_requires_an_environment_mapping_and_fail_closed_policy(
             user_auth=McpUserScopedAuthConfig(env_var="API_TOKEN"),
             task_toolsets=[{"name": "jobs", "submit_tool": "submit", "status_tool": "status", "cancel_tool": "cancel"}],
         )
+
+
+@pytest.mark.asyncio
+async def test_stdio_credential_rollback_uses_a_fresh_session_generation(monkeypatch, tmp_path):
+    from deerflow.mcp import tools as mcp_tools
+
+    class EmptyArgs(BaseModel):
+        pass
+
+    class RecordingPool:
+        def __init__(self):
+            self.scopes = []
+
+        async def get_session(self, server_name, scope_key, connection, *, binding):
+            self.scopes.append(scope_key)
+            return object()
+
+    pool = RecordingPool()
+    current = _stdio_config({"alice": "credential-a"})
+    monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: current))
+    monkeypatch.setattr(mcp_tools, "get_paths", lambda: SimpleNamespace())
+    monkeypatch.setattr(mcp_tools, "_prepare_stdio_workspace", lambda *_args, **_kwargs: (tmp_path, tmp_path, {}))
+    monkeypatch.setattr(mcp_tools, "call_pooled_session_tool", AsyncMock(return_value=CallToolResult(content=[], isError=False)))
+
+    tool = StructuredTool(name="shared_read", description="read", args_schema=EmptyArgs, coroutine=AsyncMock())
+    connection = {"transport": "stdio", "command": "python", "args": ["-m", "sample_server"], "env": {"SERVICE_TOKEN": "credential-a"}}
+    base_connection = {**connection, "env": {}}
+    binding = MCPSessionPool().ensure_binding("shared", normalized_connection_fingerprint(base_connection))
+    wrapped = _make_session_pool_tool(tool, "shared", connection, pool=pool, binding=binding, stdio_user_id="alice", stdio_user_auth_env_var="SERVICE_TOKEN")
+    runtime = SimpleNamespace(context={"thread_id": "thread-rollback", "thread_incarnation": None, "user_id": "alice"}, config={})
+
+    await wrapped.coroutine(deerflow_runtime=runtime)
+    current = _stdio_config({"alice": "credential-b"})
+    await wrapped.coroutine(deerflow_runtime=runtime)
+    current = _stdio_config({"alice": "credential-a"})
+    await wrapped.coroutine(deerflow_runtime=runtime)
+
+    assert len(set(pool.scopes)) == 3
+    assert all(secret not in scope for scope in pool.scopes for secret in ("credential-a", "credential-b"))
 
 
 def test_stdio_user_discovery_uses_caller_credential_with_shared_binding():

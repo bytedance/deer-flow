@@ -93,6 +93,8 @@ Use the authenticated DeerFlow storage user ID as each `users` key. Credential
 values support whole-string `$ENV_VAR` references. The mapping requires an ASCII
 environment-variable identifier and `on_missing: "deny"`. Code-loading variables
 such as `LD_PRELOAD`, `PYTHONPATH`, `PYTHONSTARTUP`, and `NODE_OPTIONS` are rejected.
+For backward compatibility, an older stdio `user_auth` block without `env_var`
+does not enable per-user authentication and remains ignored by this feature.
 
 Selected servers are discovered with the authenticated user's credential during
 Agent assembly. Each run gets its own catalog. An empty MCP selection launches
@@ -102,7 +104,8 @@ is skipped while other selected servers remain available.
 Tool calls reload the credential configuration before acquiring a session. They
 replace every case-insensitive spelling of the mapped variable in the static
 `env`. Sessions are scoped by user, thread, incarnation, and an opaque credential
-generation. Rotation creates a fresh session. Removal or an empty resolved value
+generation. Every credential change, including a rollback to an earlier value,
+creates a fresh session. Removal or an empty resolved value
 denies subsequent calls. Changes to the underlying launch configuration require
 a new run. Thread deletion closes all credential generations, including sessions
 still initializing.
