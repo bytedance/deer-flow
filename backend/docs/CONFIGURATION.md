@@ -161,9 +161,17 @@ until a complete revision lands, including when it disappears during a reload;
 the Gateway logs one warning per such revision.
 
 Shared file-backed configuration writes use a lock file next to the config.
-For a custom filename whose decomposed Unicode spelling makes the lock name
-too long, all writers must support the same shortened lock name. Pause writes
-to that file until every Gateway and embedded client has been upgraded.
+Lock names use Unicode normalization and case folding before checking the
+volume's filename limit. If a custom filename uses a different lock name
+after this change, pause writes to that file until every Gateway and embedded
+client has been upgraded. This can occur with mixed-case or non-ASCII names
+on case-sensitive volumes, or when the old spelling crossed the length limit.
+
+Pause runtime writes before repointing a symlinked extensions configuration.
+A writer that has already entered its file lock uses the pinned destination
+for the rest of the transaction. The deployment MCP API returns HTTP 409
+when it detects a destination change during publication. Retry the request
+against the newly selected file.
 
 ### Recursion Limits
 

@@ -1022,20 +1022,20 @@ def _write_extensions_skill_state(
     from deerflow.skills.mutations.guard import managed_global_state_write
 
     with managed_global_state_write(storage, skill_name), projection_update:
-        with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
             # The projection lock is cross-process, but the singleton cache is
             # not. Existing files are therefore re-read under the lock, raw, so
             # $VAR placeholders are not persisted as resolved secrets. A new
             # file starts from the cached skill states only: the cached model
             # holds resolved values and must never be serialized.
-            if config_path.exists():
-                raw_config = read_raw_extensions_config(config_path)
+            if target.exists():
+                raw_config = read_raw_extensions_config(target)
             else:
                 raw_config = {"skills": {name: {"enabled": state.enabled} for name, state in get_extensions_config().skills.items()}}
             set_raw_skill_enabled(raw_config, skill_name, enabled)
 
             validate_raw_extensions_config(raw_config)
-            atomic_write_extensions_config(config_path, raw_config)
+            atomic_write_extensions_config(target, raw_config)
 
             logger.info(f"Skills configuration updated and saved to: {config_path}")
             reload_extensions_config()

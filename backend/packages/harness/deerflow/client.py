@@ -1551,17 +1551,21 @@ class DeerFlowClient:
         pending = None
         committed_failure = None
         reloaded = None
-        with extensions_config_write_lock, extensions_config_file_lock(config_path):
+        with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
             # The singleton is process-local, so re-read the shared file under
             # the cross-process lock before merging the replacement MCP map.
             # Read it raw so sibling keys keep their $VAR placeholders.
-            previous_raw = read_raw_extensions_config(config_path)
+            previous_raw = read_raw_extensions_config(target)
             config_data = copy.deepcopy(previous_raw)
             config_data["mcpServers"] = copy.deepcopy(mcp_servers)
             config_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, config_data)
 
             candidate = validate_raw_extensions_config(config_data)
-            self._atomic_write_json(config_path, config_data)
+            if os.fspath(config_path.resolve()) != os.fspath(target):
+                raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+            self._atomic_write_json(target, config_data)
+            if os.fspath(config_path.resolve()) != os.fspath(target):
+                raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
             try:
                 reloaded = reload_extensions_config()
                 pending = prepare_mcp_reconciliation(candidate, config_path=config_path)
@@ -1648,10 +1652,10 @@ class DeerFlowClient:
 
             removal_names = (name,) if not enabled else ()
             with managed_global_state_write(storage, name), skill_projection_mutation(storage, "public", remove_names=removal_names):
-                with extensions_config_write_lock, extensions_config_file_lock(config_path):
+                with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
                     # The projection lock is cross-process, but the singleton
                     # cache is not. Reload raw from disk under the config lock.
-                    self._write_skill_enabled_state(config_path, name, enabled)
+                    self._write_skill_enabled_state(target, name, enabled)
         else:
             # CUSTOM / LEGACY: write per-user state
             from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
@@ -1665,8 +1669,8 @@ class DeerFlowClient:
                 config_path = ExtensionsConfig.resolve_config_path()
                 if config_path is None:
                     raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
-                with managed_global_state_write(storage, name), extensions_config_write_lock, extensions_config_file_lock(config_path):
-                    self._write_skill_enabled_state(config_path, name, enabled)
+                with managed_global_state_write(storage, name), extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+                    self._write_skill_enabled_state(target, name, enabled)
 
         # Invalidate the prompt cache for this caller (and for all users if
         # the changed skill is PUBLIC, since PUBLIC state is shared). Mirrors

@@ -12,6 +12,7 @@ sharing one marker file.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from deerflow.config.shared_reset_marker import (
     SharedResetMarkerTracker,
     resolve_shared_config_path,
 )
+from deerflow.utils.host_paths import path_component_length, path_component_limit
 
 
 class _Clock:
@@ -64,6 +66,22 @@ def test_marker_path_follows_a_symlinked_config(tmp_path: Path, config_path: Pat
     assert SharedResetMarker("skills-cache-reset").path_for(link) == config_path.parent / ".extensions_config.json.skills-cache-reset.json"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires ordinary Win32 path aliases")
+@pytest.mark.parametrize("suffix", [".", " "])
+def test_publish_and_read_share_the_marker_across_win32_aliases(config_path: Path, suffix: str) -> None:
+    alias = config_path.with_name(config_path.name + suffix)
+    if not alias.exists() or not alias.samefile(config_path):
+        pytest.skip("volume keeps the suffix as part of the filename")
+    marker = SharedResetMarker("skills-cache-reset")
+
+    generation = marker.publish(alias)
+
+    for path in (alias, config_path):
+        payload, signature = marker.read(path)
+        assert payload is not None and payload.generation == generation
+        assert signature is not None
+
+
 @pytest.mark.parametrize("suffix", ["", "has/slash", "has\\backslash", ".."])
 def test_marker_rejects_unsafe_suffixes(suffix: str) -> None:
     with pytest.raises(ValueError):
@@ -83,6 +101,53 @@ def test_publish_writes_an_atomic_json_marker(config_path: Path) -> None:
     assert payload["user_id"] == "alice"
     assert payload["published_at"]
     assert not list(config_path.parent.glob(f".{marker_path.name}.*.tmp"))
+
+
+def test_publish_supports_a_config_at_the_component_limit(tmp_path: Path) -> None:
+    limit = path_component_limit(tmp_path)
+    config = tmp_path / ("a" * (limit - len(".json")) + ".json")
+    config.write_text("{}", encoding="utf-8")
+    mcp = SharedResetMarker("mcp-cache-reset")
+    skills = SharedResetMarker("skills-cache-reset")
+
+    for marker in (mcp, skills):
+        generation = marker.publish(config)
+        payload, signature = marker.read(config)
+        assert payload is not None and payload.generation == generation
+        assert signature is not None
+        assert path_component_length(marker.path_for(config).name) <= limit
+    assert mcp.path_for(config) != skills.path_for(config)
+
+
+def test_distinct_case_variants_have_independent_markers(tmp_path: Path) -> None:
+    first = tmp_path / "Config.json"
+    second = tmp_path / "config.json"
+    first.write_text("{}", encoding="utf-8")
+    if second.exists() and second.samefile(first):
+        pytest.skip("volume folds case")
+    second.write_text("{}", encoding="utf-8")
+    marker = SharedResetMarker("mcp-cache-reset")
+
+    first_generation = marker.publish(first)
+    assert marker.read(second) == (None, None)
+    second_generation = marker.publish(second)
+    for path, generation in ((first, first_generation), (second, second_generation)):
+        payload, _ = marker.read(path)
+        assert payload is not None and payload.generation == generation
+
+
+def test_long_case_aliases_share_a_marker_if_they_share_a_file(tmp_path: Path) -> None:
+    first = tmp_path / ("Ⱥ" * 82 + ".json")
+    second = tmp_path / ("ⱥ" * 82 + ".json")
+    first.write_text("{}", encoding="utf-8")
+    if not second.exists() or not second.samefile(first):
+        pytest.skip("volume does not fold these Unicode case aliases")
+    marker = SharedResetMarker("mcp-cache-reset")
+
+    generation = marker.publish(first)
+
+    payload, _ = marker.read(second)
+    assert payload is not None and payload.generation == generation
 
 
 def test_publish_chains_the_previous_generation_and_omits_user_id_for_global_resets(config_path: Path) -> None:

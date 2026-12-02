@@ -8,7 +8,8 @@ import os
 import stat
 import tempfile
 import threading
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal
@@ -1023,10 +1024,15 @@ def get_extensions_config() -> ExtensionsConfig:
 extensions_config_write_lock = threading.Lock()
 
 
-def extensions_config_file_lock(path: Path) -> AbstractContextManager[None]:
-    """Serialize configuration mutations across processes sharing the directory."""
-    # Atomic config writes follow the final symlink and replace its destination.
-    return advisory_file_lock(path.resolve(strict=False) if path.is_symlink() else path)
+@contextmanager
+def extensions_config_file_lock(path: Path) -> Iterator[Path]:
+    """Yield the resolved destination covered by the cross-process lock."""
+    while True:
+        target = path.resolve()
+        with advisory_file_lock(target):
+            if os.fspath(path.resolve()) == os.fspath(target):
+                yield target
+                return
 
 
 def reload_extensions_config(config_path: str | None = None) -> ExtensionsConfig:

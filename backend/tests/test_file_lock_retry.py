@@ -10,7 +10,7 @@ from unicodedata import normalize
 import pytest
 
 from deerflow.utils.file_lock import advisory_file_lock, advisory_lock_path, retry_until_locked
-from deerflow.utils.host_paths import path_component_length
+from deerflow.utils.host_paths import path_component_length, path_component_limit
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EAGAIN, errno.EDEADLK])
@@ -103,12 +103,70 @@ def test_check_errors_are_not_treated_as_lock_contention():
 
 
 def test_normalization_aliases_share_a_sidecar_at_the_component_limit(tmp_path):
-    composed = "é" * (125 if os.name == "nt" else 82) + ".json"
+    limit = path_component_limit(tmp_path)
+    repetitions = (limit - len(".json")) // path_component_length("e\N{COMBINING ACUTE ACCENT}")
+    composed = "é" * repetitions + ".json"
     decomposed = normalize("NFD", composed)
-    assert path_component_length(decomposed) <= 255
-    assert path_component_length(f".{composed}.lock") <= 255 < path_component_length(f".{decomposed}.lock")
+    assert path_component_length(decomposed) <= limit
+    assert path_component_length(f".{composed}.lock") <= limit < path_component_length(f".{decomposed}.lock")
 
     assert advisory_lock_path(tmp_path / composed) == advisory_lock_path(tmp_path / decomposed)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param("Ⱥ" * 82 + ".json", "ⱥ" * 82 + ".json", id="case-crosses-byte-limit"),
+        pytest.param("É" * 82 + ".json", "e\N{COMBINING ACUTE ACCENT}" * 82 + ".json", id="case-and-decomposition-long"),
+        pytest.param("Écho.json", "e\N{COMBINING ACUTE ACCENT}cho.json", id="case-and-decomposition-short"),
+        pytest.param("Config.JSON", "config.json", id="ascii"),
+    ],
+)
+def test_case_and_normalization_aliases_choose_the_same_lock(tmp_path, first, second):
+    assert advisory_lock_path(tmp_path / first).name == advisory_lock_path(tmp_path / second).name
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX NAME_MAX override")
+def test_sidecar_respects_small_component_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "pathconf", lambda directory, key: 14)
+    upper = tmp_path / "ABCDEFgh.json"
+    lower = tmp_path / "abcdefgh.json"
+    sidecar = advisory_lock_path(upper)
+    assert sidecar == advisory_lock_path(lower)
+    assert path_component_length(sidecar.name) <= 14
+    assert sidecar.name.startswith(".lock-")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires ordinary Win32 path aliases")
+@pytest.mark.parametrize("alias", ["config.json.", "config.json ", "Config.JSON", "ⱥ.json"])
+def test_win32_file_aliases_contend_on_the_same_sidecar(tmp_path, alias):
+    target = tmp_path / ("Ⱥ.json" if alias == "ⱥ.json" else "config.json")
+    target.write_text("{}", encoding="utf-8")
+    alias_path = tmp_path / alias
+    if not alias_path.exists() or not alias_path.samefile(target):
+        pytest.skip("volume does not treat these names as aliases")
+
+    probe_alias_lock = """
+import errno
+import msvcrt
+import sys
+from pathlib import Path
+
+from deerflow.utils.file_lock import advisory_lock_path
+
+with advisory_lock_path(Path(sys.argv[1])).open("a+b") as handle:
+    handle.seek(0)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+        print("contended")
+    else:
+        print("acquired")
+"""
+    with advisory_file_lock(target):
+        peer = subprocess.run([sys.executable, "-c", probe_alias_lock, str(alias_path)], check=True, capture_output=True, text=True, timeout=30)
+    assert peer.stdout.strip() == "contended"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows CRT sidecar initialization")

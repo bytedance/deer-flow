@@ -34,15 +34,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
+from unicodedata import normalize
 
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
+from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
 
 logger = logging.getLogger(__name__)
 
@@ -111,16 +115,32 @@ class SharedResetMarker:
         return self._suffix
 
     def path_for(self, config_path: Path) -> Path:
-        """Return the marker path beside *config_path* (following a symlinked config)."""
-        path = Path(config_path)
-        target = path.resolve(strict=False) if path.is_symlink() else path
-        return target.parent / f".{target.name}.{self._suffix}.json"
+        """Return the bounded marker path beside the config destination."""
+        target = Path(config_path).resolve()
+        name = target.name
+        folded = normalized_filename(target)
+        if folded != name:
+            # Unlike an advisory lock, this marker conveys state. Fold an alias
+            # only when the volume confirms that both spellings name this file.
+            try:
+                if target.samefile(target.with_name(folded)):
+                    name = folded
+            except OSError:
+                pass
+        marker = f".{name}.{self._suffix}.json"
+        limit = path_component_limit(target.parent)
+        if max(path_component_length(marker), path_component_length(normalize("NFD", marker))) > limit:
+            marker = f".reset-{sha256(os.fsencode(marker)).hexdigest()}"[:limit]
+        return target.with_name(marker)
 
     def current_signature(self, config_path: Path | None) -> ConfigSignature | None:
         """Return the marker's current signature, or ``None`` without a config or marker."""
         if config_path is None:
             return None
-        return get_config_signature(self.path_for(config_path))
+        try:
+            return get_config_signature(self.path_for(config_path))
+        except OSError:
+            return None
 
     def read(self, config_path: Path) -> tuple[SharedResetMarkerPayload | None, ConfigSignature | None]:
         """Read the marker once, returning its payload and the signature of those bytes.
@@ -130,8 +150,8 @@ class SharedResetMarker:
         reader still notices that *something* was written, and reports no
         payload so the reader widens to a full reset.
         """
-        marker_path = self.path_for(config_path)
         try:
+            marker_path = self.path_for(config_path)
             data, signature = read_config_with_signature(marker_path)
         except OSError:
             return None, None
@@ -153,8 +173,8 @@ class SharedResetMarker:
         """
         from deerflow.config.extensions_config import extensions_config_file_lock, extensions_config_write_lock
 
-        with extensions_config_write_lock, extensions_config_file_lock(config_path):
-            return self.publish_locked(config_path, user_id=user_id)
+        with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+            return self.publish_locked(target, user_id=user_id)
 
     def publish_locked(self, config_path: Path, *, user_id: str | None = None) -> str:
         """Publish a new generation; the caller already holds both config locks.

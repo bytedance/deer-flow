@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from unicodedata import normalize
 
 
 def path_component_length(name: str) -> int:
@@ -11,6 +12,34 @@ def path_component_length(name: str) -> int:
     if os.name == "nt":
         return len(name.encode("utf-16-le", "surrogatepass")) // 2
     return len(os.fsencode(name))
+
+
+def path_component_limit(directory: Path) -> int:
+    """Read the containing volume's filename component limit."""
+    if os.name != "nt":
+        limit = os.pathconf(directory, "PC_NAME_MAX")
+        return limit if limit > 0 else 255
+
+    import ctypes
+    from ctypes import wintypes
+
+    root = ctypes.create_unicode_buffer(32768)
+    limit = wintypes.DWORD()
+    kernel = ctypes.windll.kernel32
+    if not kernel.GetVolumePathNameW(str(directory), root, len(root)):
+        raise ctypes.WinError()
+    if not kernel.GetVolumeInformationW(root, None, 0, None, ctypes.byref(limit), None, None, 0):
+        raise ctypes.WinError()
+    return limit.value
+
+
+def normalized_filename(path: Path) -> str:
+    """Fold path spellings used to derive names for coordination files."""
+    name = path.name
+    if os.name == "nt" and not str(path).startswith(("\\\\?\\", "\\\\.\\")):
+        # Ordinary Win32 paths ignore a trailing period or space.
+        name = name.rstrip(" .")
+    return normalize("NFC", normalize("NFD", name).casefold())
 
 
 def extended_length_path(path: Path) -> Path:

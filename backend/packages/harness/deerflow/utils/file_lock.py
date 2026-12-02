@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from unicodedata import normalize
 
-from deerflow.utils.host_paths import path_component_length
+from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
 
 LOCK_RETRY_INTERVAL_SECONDS = 0.2
 
@@ -84,31 +84,23 @@ def retry_until_locked(
 
 
 def advisory_lock_path(path: Path) -> Path:
-    """Return the sidecar for a directory entry, keeping legacy names when they fit."""
+    """Return a bounded sidecar name shared by case and normalization aliases."""
     target_path = Path(path).absolute()
-    lock_name = f".{target_path.name}.lock"
-    # Size the decomposed spelling so normalization aliases choose the same
-    # namespace even when only one supplied spelling fits as a legacy sidecar.
-    decomposed = normalize("NFD", lock_name)
-    if path_component_length(decomposed) > 255:
-        # Keep short names compatible with already-running writers. The hashed
-        # namespace cannot collide with a legacy name ending in ".lock".
-        # Make aliases agree on case-insensitive and normalization-insensitive
-        # volumes. On case-sensitive volumes such aliases may share a lock.
-        name = normalize("NFC", normalize("NFD", target_path.name).casefold())
-        lock_name = f".lock-{sha256(os.fsencode(name)).hexdigest()}"
-    elif path_component_length(lock_name) > 255:
-        # A canonically equivalent spelling can be shorter (for example, K).
-        lock_name = decomposed
-
+    name = normalized_filename(target_path)
+    lock_name = f".{name}.lock"
+    limit = path_component_limit(target_path.parent)
+    # A filesystem may store the decomposed spelling even when given NFC.
+    if max(path_component_length(lock_name), path_component_length(normalize("NFD", lock_name))) > limit:
+        # This namespace is disjoint from legacy names ending in ".lock".
+        lock_name = f".lock-{sha256(os.fsencode(name)).hexdigest()}"[:limit]
     return target_path.with_name(lock_name)
 
 
 @contextmanager
 def advisory_file_lock(path: Path) -> Iterator[None]:
     """Lock the directory entry that the caller will mutate or replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = advisory_lock_path(path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lock file across replacement, deletion and recreation. Unlinking
     # it would let a new writer lock a different inode while peers still wait.
     with exclusive_file_lock(lock_path, mode=0o666, initialize_windows_byte=True):

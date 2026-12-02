@@ -7,7 +7,6 @@ import json
 import logging
 import multiprocessing
 import os
-import queue
 import stat
 from pathlib import Path
 
@@ -28,15 +27,31 @@ def _locked_rmw_worker(
     entered: multiprocessing.Queue,
     release_first: multiprocessing.Event,
 ) -> None:
+    import fcntl
+
+    if key == "second":
+        flock = fcntl.flock
+
+        def observe_contention(fd, operation):
+            if operation != fcntl.LOCK_EX:
+                return flock(fd, operation)
+            try:
+                flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                entered.put("contended")
+                return flock(fd, operation)
+
+        fcntl.flock = observe_contention
+
     path = Path(config_path)
     with extensions_config_file_lock(path):
         data = json.loads(path.read_text(encoding="utf-8"))
         entered.put(key)
         if key == "first":
-            if not release_first.wait(timeout=5):
+            if not release_first.wait(timeout=30):
                 raise TimeoutError("parent did not release first writer")
         data[key] = True
-        path.write_text(json.dumps(data), encoding="utf-8")
+        atomic_write_extensions_config(path, data)
 
 
 def test_atomic_write_replaces_config_without_leaving_temp_files(tmp_path: Path) -> None:
@@ -222,28 +237,48 @@ def test_atomic_write_fallback_warns_once_per_target(
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX fork and advisory file locks")
-def test_extensions_config_file_lock_serializes_cross_process_read_modify_write(tmp_path: Path) -> None:
-    config_path = tmp_path / "extensions_config.json"
+@pytest.mark.parametrize(
+    ("first_name", "second_name"),
+    [
+        ("extensions_config.json", "extensions_config.json"),
+        pytest.param("Ⱥ" * 82 + ".json", "ⱥ" * 82 + ".json", id="case-aliases"),
+    ],
+)
+def test_extensions_config_file_lock_serializes_cross_process_read_modify_write(tmp_path: Path, first_name: str, second_name: str) -> None:
+    config_path = tmp_path / first_name
+    peer_path = tmp_path / second_name
     config_path.write_text("{}", encoding="utf-8")
+    if not peer_path.exists() or not peer_path.samefile(config_path):
+        pytest.skip("temporary directory does not fold these Unicode case aliases")
     context = multiprocessing.get_context("fork")
     entered = context.Queue()
     release_first = context.Event()
 
     first = context.Process(target=_locked_rmw_worker, args=(str(config_path), "first", entered, release_first))
-    second = context.Process(target=_locked_rmw_worker, args=(str(config_path), "second", entered, release_first))
+    second = context.Process(target=_locked_rmw_worker, args=(str(peer_path), "second", entered, release_first))
     first.start()
-    assert entered.get(timeout=5) == "first"
-    second.start()
-    with pytest.raises(queue.Empty):
-        entered.get(timeout=0.2)
-
-    release_first.set()
-    first.join(timeout=5)
-    second.join(timeout=5)
+    try:
+        assert entered.get(timeout=30) == "first"
+        second.start()
+        result = entered.get(timeout=30)
+        if result == "second":
+            # Without a shared lock, finish the peer write before the first
+            # process publishes its stale snapshot.
+            second.join(timeout=10)
+            assert second.exitcode == 0
+    finally:
+        release_first.set()
+        for process in (first, second):
+            if process.pid is not None:
+                process.join(timeout=10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=10)
     assert first.exitcode == 0
     assert second.exitcode == 0
-    assert entered.get(timeout=5) == "second"
     assert json.loads(config_path.read_text(encoding="utf-8")) == {"first": True, "second": True}
+    assert result == "contended"
+    assert entered.get(timeout=5) == "second"
 
 
 def test_atomic_write_propagates_non_ebusy_replace_errors(

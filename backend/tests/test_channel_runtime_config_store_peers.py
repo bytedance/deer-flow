@@ -243,7 +243,7 @@ def test_mutation_after_symlink_rotation_keeps_unreadable_new_destination(tmp_pa
     "link_parent",
     [False, pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace a directory symlink with os.replace"))],
 )
-def test_symlink_rotation_during_mutation_keeps_the_locked_destination(tmp_path, monkeypatch, link_parent):
+def test_symlink_rotation_while_acquiring_lock_reloads_the_live_destination(tmp_path, monkeypatch, link_parent):
     if link_parent:
         old = tmp_path / "old" / "runtime-config.json"
         new = tmp_path / "new" / "runtime-config.json"
@@ -264,15 +264,43 @@ def test_symlink_rotation_during_mutation_keeps_the_locked_destination(tmp_path,
     @contextmanager
     def rotate_after_lock(target):
         with real_lock(target):
-            _rotate_link(link, new_target, target_is_directory=link_parent)
+            if target == old:
+                _rotate_link(link, new_target, target_is_directory=link_parent)
             yield
 
     with monkeypatch.context() as patch:
         patch.setattr(runtime_config_store, "_runtime_config_file_lock", rotate_after_lock)
-        store.remove_provider_config("telegram")
+        store.set_provider_disconnected("telegram")
 
     assert link.is_symlink()
-    assert json.loads(old.read_text(encoding="utf-8")) == {}
-    assert json.loads(new.read_text(encoding="utf-8")) == {"slack": SLACK}
-    store.set_provider_config("telegram", TELEGRAM)
-    assert ChannelRuntimeConfigStore(path).load_all() == {"slack": SLACK, "telegram": TELEGRAM}
+    assert json.loads(old.read_text(encoding="utf-8")) == {"telegram": TELEGRAM}
+    assert ChannelRuntimeConfigStore(path).load_all() == {
+        "slack": SLACK,
+        "telegram": {"enabled": False, "_runtime_disabled": True},
+    }
+
+
+def test_symlink_rotation_during_publication_replays_only_the_provider_change(tmp_path, monkeypatch):
+    path = _path(tmp_path)
+    old = path.with_name("old.json")
+    new = path.with_name("new.json")
+    ChannelRuntimeConfigStore(old).set_provider_config("telegram", TELEGRAM)
+    ChannelRuntimeConfigStore(new).set_provider_config("slack", SLACK)
+    symlink_or_skip(path, old)
+    store = ChannelRuntimeConfigStore(path)
+    real_save = store._save
+    published = []
+
+    def rotate_during_save(target, data):
+        if target == old:
+            _rotate_link(path, new)
+        real_save(target, data)
+        published.append(target)
+
+    monkeypatch.setattr(store, "_save", rotate_during_save)
+    store.set_provider_config("wecom", {"enabled": True})
+
+    assert published == [old, new]
+    expected = {"slack": SLACK, "wecom": {"enabled": True}}
+    assert ChannelRuntimeConfigStore(path).load_all() == expected
+    assert store.load_all() == expected

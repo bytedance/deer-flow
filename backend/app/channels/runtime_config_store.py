@@ -166,19 +166,31 @@ class ChannelRuntimeConfigStore:
             return {name: dict(config) for name, config in fallback.items()}
         return {name: dict(value) for name, value in raw.items() if isinstance(value, dict)}
 
-    @contextmanager
-    def _mutation(self) -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
-        """Lock and reload one destination, then publish the new snapshot after the save."""
+    def _update_provider(self, provider: str, config: dict[str, Any] | None) -> bool:
+        """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
-            # An operator can repoint the link at any time. Keep locking, reading
-            # and replacing the same file for this mutation.
-            target = self._path.resolve()
-            with _runtime_config_file_lock(target):
-                fallback = self._data if target == self._data_path else None
-                data = self._load(target, fallback=fallback)
-                yield target, data
-                self._data = data
-                self._data_path = target
+            while True:
+                target = self._path.resolve()
+                with _runtime_config_file_lock(target):
+                    # Legacy writers can replace the symlink while we wait.
+                    if os.fspath(self._path.resolve()) != os.fspath(target):
+                        continue
+                    fallback = self._data if os.fspath(target) == os.fspath(self._data_path) else None
+                    data = self._load(target, fallback=fallback)
+                    if config is None:
+                        changed = data.pop(provider, None) is not None
+                    else:
+                        data[provider] = dict(config)
+                        changed = True
+                    if changed:
+                        self._save(target, data)
+                    # If an operator switched the link during publication, apply
+                    # only this provider change to the newly selected snapshot.
+                    if os.fspath(self._path.resolve()) != os.fspath(target):
+                        continue
+                    self._data = data
+                    self._data_path = target
+                    return changed
 
     @staticmethod
     def _save(path: Path, data: dict[str, dict[str, Any]]) -> None:
@@ -229,25 +241,13 @@ class ChannelRuntimeConfigStore:
             return dict(config) if isinstance(config, dict) else None
 
     def set_provider_config(self, provider: str, config: dict[str, Any]) -> None:
-        with self._mutation() as (target, data):
-            data[provider] = dict(config)
-            self._save(target, data)
+        self._update_provider(provider, config)
 
     def set_provider_disconnected(self, provider: str) -> None:
-        with self._mutation() as (target, data):
-            data[provider] = {
-                "enabled": False,
-                RUNTIME_CHANNEL_DISABLED_FLAG: True,
-            }
-            self._save(target, data)
+        self._update_provider(provider, _TOMBSTONE)
 
     def remove_provider_config(self, provider: str) -> bool:
-        with self._mutation() as (target, data):
-            if provider not in data:
-                return False
-            del data[provider]
-            self._save(target, data)
-            return True
+        return self._update_provider(provider, None)
 
     def versions(self) -> dict[str, int]:
         # One process owns the file (a ``memory`` database cannot be shared), so

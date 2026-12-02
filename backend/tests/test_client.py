@@ -19,6 +19,7 @@ import pytest
 from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_saver, put_goal_write, put_thread
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage  # noqa: F401
 from langchain_core.tools import StructuredTool
+from support.symlinks import symlink_or_skip
 from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
 
 from app.gateway.routers.mcp import McpConfigResponse
@@ -41,6 +42,38 @@ from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbo
 from deerflow.skills.types import SkillCategory
 from deerflow.tools.mcp_metadata import tag_mcp_tool
 from deerflow.uploads.manager import PathTraversalError
+
+
+def test_update_mcp_config_reports_a_destination_switch_during_publication(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    config.write_text("sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    configured = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    retired, live = (tmp_path / name for name in ("old.json", "new.json"))
+    server = {"enabled": True, "type": "http", "url": "https://example.com/mcp"}
+    original = {"mcpServers": {"sample": server}, "skills": {"keep": {"enabled": True}}}
+    for path in (retired, live):
+        path.write_text(json.dumps(original), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    client = DeerFlowClient(config_path=str(config))
+    real_publish = client._atomic_write_json
+
+    def rotate_then_publish(path, document):
+        replacement.replace(configured)
+        real_publish(path, document)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_atomic_write_json", rotate_then_publish)
+        with pytest.raises(RuntimeError, match="Extensions config moved"):
+            client.update_mcp_config({"sample": {**server, "enabled": False}})
+
+    assert json.loads(live.read_text(encoding="utf-8")) == original
+    result = client.update_mcp_config({"sample": {**server, "enabled": False}})
+    assert result["mcp_servers"]["sample"]["enabled"] is False
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
