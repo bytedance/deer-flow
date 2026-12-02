@@ -112,10 +112,15 @@ def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
     update = getattr(result, "update", None)
     if isinstance(update, dict):
         messages = update.get("messages")
-        if isinstance(messages, list) and any(isinstance(m, ToolMessage) for m in messages):
+        if isinstance(messages, ToolMessage):
+            sanitized = _sanitize_tool_message(messages)
+            if sanitized is not messages:
+                return dc_replace(result, update={**update, "messages": sanitized})
+        elif isinstance(messages, (list, tuple)) and any(isinstance(m, ToolMessage) for m in messages):
             new_messages = [_sanitize_tool_message(m) if isinstance(m, ToolMessage) else m for m in messages]
-            if new_messages != messages:
-                return dc_replace(result, update={**update, "messages": new_messages})
+            if any(new is not old for new, old in zip(new_messages, messages, strict=True)):
+                rebuilt_messages = tuple(new_messages) if isinstance(messages, tuple) else new_messages
+                return dc_replace(result, update={**update, "messages": rebuilt_messages})
     return result
 
 

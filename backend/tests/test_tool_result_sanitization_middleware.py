@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
@@ -160,6 +161,25 @@ class TestCommandAndContentShapes:
         sanitized = result.update["messages"][0]
         assert "&lt;system-reminder&gt;" in sanitized.content
         assert "<system-reminder>" not in sanitized.content
+
+    @pytest.mark.parametrize("shape", ["single", "tuple"])
+    def test_command_non_list_tool_message_shapes_sanitized(self, shape):
+        mw = ToolResultSanitizationMiddleware()
+        tool_message = _msg(_MALICIOUS_PAGE, name="web_fetch")
+        messages = tool_message if shape == "single" else (tool_message,)
+        command = Command(update={"messages": messages, "kept": True})
+
+        result = mw.wrap_tool_call(_request("web_fetch"), lambda _: command)
+
+        assert isinstance(result, Command)
+        assert result.update["kept"] is True
+        final_messages = result.update["messages"]
+        assert isinstance(final_messages, ToolMessage if shape == "single" else tuple)
+        sanitized = final_messages if shape == "single" else final_messages[0]
+        assert "&lt;system-reminder&gt;" in sanitized.content
+        assert "<system-reminder>" not in sanitized.content
+        assert sanitized.additional_kwargs["deerflow_tool_transforms"][-1]["kind"] == "sanitized"
+        assert tool_message.content == _MALICIOUS_PAGE
 
     def test_multimodal_text_blocks_sanitized(self):
         content = [
