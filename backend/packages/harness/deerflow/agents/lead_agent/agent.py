@@ -692,16 +692,17 @@ def build_middlewares(
         middlewares.append(ViewImageMiddleware())
 
     computer_cfg = getattr(resolved_app_config, "computer_use", None)
-    if isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True:
-        from deerflow.computer.middleware import ComputerObservationMiddleware, ComputerTakeoverMiddleware
+    computer_use_enabled = isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerObservationMiddleware
 
         middlewares.append(
             ComputerObservationMiddleware(
                 supports_vision=bool(model_config is not None and model_config.supports_vision),
                 max_frames=computer_cfg.observation.max_frames,
+                pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
             )
         )
-        middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
     # Auto-promote deferred MCP schemas from PR1 routing metadata before the
     # deferred filter decides which schemas to hide for this model call.
@@ -795,6 +796,11 @@ def build_middlewares(
     safety_config = resolved_app_config.safety_finish_reason
     if safety_config.enabled:
         middlewares.append(SafetyFinishReasonMiddleware.from_config(safety_config))
+
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerTakeoverMiddleware
+
+        middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())

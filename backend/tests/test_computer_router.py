@@ -630,3 +630,197 @@ def test_stream_human_input_touches_session_to_prevent_idle_expiry():
                 assert _recv_json_type(ws, "control") == {"type": "control", "controller": "idle", "you": False}
 
     asyncio.run(manager.close_all())
+
+
+def test_stream_slow_human_input_does_not_block_disconnect_cleanup():
+    dispatch_started = threading.Event()
+    dispatch_cancelled = threading.Event()
+    initial_frame = Frame(data=b"\x89PNG\r\n\x1a\nFRAME", mime_type="image/png", width=200, height=100)
+
+    class _HangingInputBackend(FakeComputerBackend):
+        async def dispatch_human_input(self, event) -> None:
+            self.calls.append(("dispatch_human_input", event))
+            dispatch_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                dispatch_cancelled.set()
+                raise
+
+    fake = _HangingInputBackend(name="remote_cua", target_id="http://box-hang:3211", frames=[initial_frame])
+    session, _, _ = _start_session(backend=fake)
+    app = _ws_app(_owned_store())
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                assert ws.receive_bytes() == initial_frame.data
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
+
+                ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5}))
+                assert dispatch_started.wait(timeout=2.0)
+                # Closing the socket while dispatch_human_input is hanging must finish promptly.
+
+            assert dispatch_cancelled.wait(timeout=2.0)
+            assert session.controller.state is ControllerState.IDLE
+            assert session.viewer_id is None
+
+            # A second viewer must be able to reconnect immediately without 4409.
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws2:
+                hello2 = json.loads(ws2.receive_text())
+                assert hello2["type"] == "hello"
+                assert hello2["controller"] == "idle"
+
+
+@pytest.mark.parametrize(
+    "modifiers",
+    [
+        ["ctrl", "ctrl"],
+        ["cmd", "shift", "cmd"],
+        ["cmd", "ctrl", "alt", "shift", "cmd"],
+        ["cmd", "ctrl", "alt", "shift", "extra"],
+    ],
+)
+def test_build_human_input_event_rejects_duplicate_or_oversized_modifiers(modifiers):
+    event, reason = computer_router._build_human_input_event({"type": "key", "key": "a", "modifiers": modifiers}, (100, 100))
+    assert event is None
+    assert reason == "INVALID"
+
+
+def test_build_human_input_event_accepts_unique_valid_modifiers():
+    event, reason = computer_router._build_human_input_event({"type": "key", "key": "a", "modifiers": ["ctrl", "shift"]}, (100, 100))
+    assert reason is None
+    assert event is not None
+    assert event.modifiers == ("ctrl", "shift")
+
+
+def test_stream_rejects_takeover_and_input_when_human_input_disabled():
+    frame = Frame(data=b"\x89PNG\r\n\x1a\nFRAME", mime_type="image/png", width=200, height=100)
+    fake = FakeComputerBackend(name="remote_cua", target_id="http://box-ro:3211", human_input=False, stream=True, frames=[frame])
+    session, _, _ = _start_session(backend=fake, takeover_reason="Manual step")
+    app = _ws_app(_owned_store())
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                hello = json.loads(ws.receive_text())
+                assert hello["human_input"] is False
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                assert ws.receive_bytes() == frame.data
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                assert _recv_json_type(ws, "input_rejected") == {"type": "input_rejected", "reason": "UNSUPPORTED"}
+                assert session.controller.state is ControllerState.IDLE
+                assert session.takeover_reason == "Manual step"
+
+                for payload in (
+                    {"type": "click", "nx": 0.5, "ny": 0.5},
+                    {"type": "scroll", "nx": 0.5, "ny": 0.5, "direction": "down", "amount": 3},
+                    {"type": "key", "key": "Enter", "modifiers": []},
+                    {"type": "text", "text": "hello"},
+                ):
+                    ws.send_text(json.dumps(payload))
+                    assert _recv_json_type(ws, "input_rejected") == {"type": "input_rejected", "reason": "UNSUPPORTED"}
+
+    assert not any(name == "dispatch_human_input" for name, _ in fake.calls)
+
+
+def test_stream_capability_false_is_consistent_across_http_session_and_ws():
+    owner = _user("owner-1")
+    store = MagicMock()
+    store.check_access = AsyncMock(return_value=True)
+    store.get = AsyncMock(return_value={"thread_id": "thread-1", "user_id": "owner-1", "incarnation": "inc-1"})
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.thread_store = store
+    app.include_router(computer_router.router)
+
+    local_backend = FakeComputerBackend(name="local_cua_driver", target_id="local", human_input=False, stream=False)
+    _start_session(user_id="owner-1", thread_id="thread-1", incarnation="inc-1", backend=local_backend)
+
+    with (
+        patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=owner)),
+        patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+    ):
+        with TestClient(app) as client:
+            resp = client.get("/api/threads/thread-1/computer/session")
+            assert resp.status_code == 200
+            assert resp.json()["active"] is True
+            assert resp.json()["stream_available"] is False
+
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                with client.websocket_connect("/api/threads/thread-1/computer/stream"):
+                    pass
+            assert exc_info.value.code == 4404
+
+
+@pytest.mark.asyncio
+async def test_stream_drains_exceptions_from_all_completed_tasks():
+    import gc
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    fake = FakeComputerBackend(name="remote_cua", target_id="http://desktop.internal:3211", human_input=True, stream=True)
+    key = ComputerSessionKey(user_id="computer-user", thread_id="thread-1", thread_incarnation="inc-1")
+    session, _ = await get_computer_session_manager().start(
+        key,
+        backend_factory=lambda _lease: fake,
+        backend_name=fake.name,
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+    )
+    store = _owned_store()
+    ws = MagicMock()
+    ws.app = SimpleNamespace(state=SimpleNamespace(thread_store=store))
+    ws.accept = AsyncMock()
+    ws.send_text = AsyncMock()
+    ws.send_bytes = AsyncMock()
+    ws.close = AsyncMock()
+    ws.receive = AsyncMock(side_effect=RuntimeError("reader-boom"))
+
+    async def _failing_wait(tasks, *, return_when):
+        task_list = list(tasks)
+        for task in task_list:
+            task.cancel()
+        await asyncio.gather(*task_list, return_exceptions=True)
+
+        async def _boom(label: str) -> None:
+            raise RuntimeError(label)
+
+        failed_a = asyncio.create_task(_boom("boom-a"))
+        failed_b = asyncio.create_task(_boom("boom-b"))
+        await asyncio.gather(failed_a, failed_b, return_exceptions=True)
+        return {failed_a, failed_b}, set()
+
+    try:
+        with (
+            patch.object(computer_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+            patch.object(computer_router, "_ws_origin_allowed", return_value=True),
+            patch.object(computer_router, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+            patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg()),
+            patch.object(computer_router.asyncio, "wait", side_effect=_failing_wait),
+        ):
+            await computer_router.computer_stream(ws, "thread-1")
+        gc.collect()
+        await asyncio.sleep(0)
+        assert unhandled == []
+        assert session.viewer_id is None
+    finally:
+        loop.set_exception_handler(previous_handler)

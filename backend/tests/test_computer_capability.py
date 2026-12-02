@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.gateway import computer_capability as cc
 from app.gateway.routers import mcp as mcp_router
@@ -19,6 +21,7 @@ from deerflow.config.computer_use_config import (
     ComputerUseConfig,
 )
 from deerflow.config.deployment_config import DeploymentConfig
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 
 
@@ -84,7 +87,7 @@ def test_warn_raw_cua_driver_mcp_respects_auth_disabled_and_enabled_flag(monkeyp
     assert cc.warn_raw_cua_driver_mcp(servers, source="config") == []
 
 
-def test_validate_mcp_update_request_warns_without_rejecting_raw_cua_driver(monkeypatch, caplog):
+def test_validate_mcp_update_request_accepts_raw_cua_driver_without_premature_warning(monkeypatch, caplog):
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     request = mcp_router.McpConfigUpdateRequest.model_validate(
         {
@@ -100,7 +103,113 @@ def test_validate_mcp_update_request_warns_without_rejecting_raw_cua_driver(monk
     )
     with caplog.at_level("WARNING"):
         mcp_router._validate_mcp_update_request(request, enforce_execution_policy=True)
-    assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+    assert "runs raw cua-driver in a multi-user deployment" not in caplog.text
+
+
+def test_mcp_router_warns_raw_cua_driver_only_after_save_and_when_enabled(tmp_path, monkeypatch, caplog):
+    import json
+
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    path = tmp_path / "extensions_config.json"
+    path.write_text(json.dumps({"mcpServers": {}, "skills": {}}))
+    monkeypatch.setattr(ExtensionsConfig, "resolve_config_path", lambda *args: path)
+    monkeypatch.setattr(mcp_router, "reload_extensions_config", lambda: None)
+    monkeypatch.setattr(mcp_router, "reset_mcp_tools_cache", lambda: None)
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def identity(request, call_next):
+        request.state.user = SimpleNamespace(id="admin-1", system_role="admin")
+        return await call_next(request)
+
+    app.include_router(mcp_router.router)
+
+    with TestClient(app) as client:
+        # Failed validation (disallowed direct binary command) must NOT warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            bad_resp = client.post(
+                "/api/mcp/config/servers",
+                json={"mcp_servers": {"bad-raw": {"enabled": True, "type": "stdio", "command": "cua-driver", "args": ["mcp"]}}},
+            )
+        assert bad_resp.status_code == 400
+        assert "runs raw cua-driver" not in caplog.text
+
+        # Failed validation on PUT /api/mcp/config (code-injecting env var) must NOT warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            bad_put = client.put(
+                "/api/mcp/config",
+                json={
+                    "mcp_servers": {
+                        "bad-env": {
+                            "enabled": True,
+                            "type": "stdio",
+                            "command": "uvx",
+                            "args": ["cua-driver", "mcp"],
+                            "env": {"PYTHONPATH": "/tmp/evil"},
+                        }
+                    }
+                },
+            )
+        assert bad_put.status_code == 400
+        assert "runs raw cua-driver" not in caplog.text
+
+        # Creating disabled raw cua-driver server must NOT warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            disabled_resp = client.post(
+                "/api/mcp/config/servers",
+                json={"mcp_servers": {"raw-desktop": {"enabled": False, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]}}},
+            )
+        assert disabled_resp.status_code == 200
+        assert "runs raw cua-driver" not in caplog.text
+
+        # PATCH enabling the previously disabled raw cua-driver server MUST warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            patch_enable = client.patch("/api/mcp/config", json={"server_name": "raw-desktop", "enabled": True})
+        assert patch_enable.status_code == 200
+        assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+        assert "raw-desktop" in caplog.text
+
+        # PATCH disabling it must NOT warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            patch_disable = client.patch("/api/mcp/config", json={"server_name": "raw-desktop", "enabled": False})
+        assert patch_disable.status_code == 200
+        assert "runs raw cua-driver" not in caplog.text
+
+        # PUT /api/mcp/config/server enabling it MUST warn; disabling must NOT warn.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            put_single = client.put(
+                "/api/mcp/config/server",
+                json={"server_name": "raw-desktop", "server": {"enabled": True, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]}},
+            )
+        assert put_single.status_code == 200
+        assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            put_single_off = client.put(
+                "/api/mcp/config/server",
+                json={"server_name": "raw-desktop", "server": {"enabled": False, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]}},
+            )
+        assert put_single_off.status_code == 200
+        assert "runs raw cua-driver" not in caplog.text
+
+        # PUT /api/mcp/config with enabled raw server warns after save.
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            put_all = client.put(
+                "/api/mcp/config",
+                json={"mcp_servers": {"raw-all": {"enabled": True, "type": "http", "url": "https://desktop.internal:3211/mcp"}}},
+            )
+        assert put_all.status_code == 200
+        assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+        assert "raw-all" in caplog.text
 
 
 def test_computer_capability_states_and_no_sdk_load_when_probe_permissions_false(monkeypatch):
@@ -183,3 +292,25 @@ def test_computer_capability_states_and_no_sdk_load_when_probe_permissions_false
     status_ready = cua_status.computer_setup_status(local_ready_cfg, probe_permissions=False)
     assert status_ready.installed is True
     assert status_ready.ready is True
+
+
+def test_local_driver_not_installed_blocker_wording_matches_phase1(monkeypatch):
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
+    monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setattr(cua_status, "installed_driver", lambda: None)
+
+    cfg = SimpleNamespace(
+        computer_use=ComputerUseConfig(
+            enabled=True,
+            backend="local_cua_driver",
+            local_driver=ComputerLocalDriverConfig(apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]),
+        ),
+        hitl_approval=HitlApprovalConfig(enabled=True, always_ask_tools=["computer_session_start"]),
+        deployment=DeploymentConfig(),
+    )
+    blockers = cua_status.readiness_blockers(cfg)
+    missing = next(b for b in blockers if b.code == "LOCAL_DRIVER_NOT_INSTALLED")
+    assert "Capability Center" not in missing.message
+    assert "computer_install" in missing.message
+    assert "/api/capabilities/installations" in missing.message

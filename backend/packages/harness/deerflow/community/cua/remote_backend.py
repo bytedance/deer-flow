@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import json
 import logging
 import posixpath
@@ -19,13 +20,19 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS, CuaDriverBackend, DriverCallResult
+from deerflow.community.cua.driver_calls import (
+    MAX_FRAME_BYTES,
+    REQUIRED_DRIVER_TOOLS,
+    CuaDriverBackend,
+    DriverCallResult,
+)
 from deerflow.computer.backend import BackendCapabilities, Frame
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 
 logger = logging.getLogger(__name__)
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
+_MAX_FRAME_B64_CHARS = ((MAX_FRAME_BYTES + 2) // 3) * 4
 _HANDSHAKE_OPTIONAL_STATUSES = frozenset({400, 404, 405})
 
 
@@ -60,26 +67,85 @@ class _RemoteHttpStatusError(Exception):
         super().__init__(f"HTTP {status_code}")
 
 
-def _parse_sse_rpc_response(raw_text: str, request_id: int) -> dict[str, Any] | None:
-    normalized = raw_text.replace("\r\n", "\n")
-    for event_block in normalized.split("\n\n"):
-        data_lines: list[str] = []
-        for line in event_block.split("\n"):
-            if line.startswith("data:"):
+def _parse_sse_event_lines(data_lines: list[str], request_id: int) -> dict[str, Any] | None:
+    if not data_lines:
+        return None
+    payload_text = "\n".join(data_lines)
+    try:
+        parsed = json.loads(payload_text)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and parsed.get("id") == request_id and ("result" in parsed or "error" in parsed):
+        return parsed
+    return None
+
+
+async def _read_bounded_body(response: httpx.Response) -> bytes:
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_BODY_BYTES:
+                raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+        except ValueError:
+            pass
+
+    chunks = bytearray()
+    total_bytes = 0
+    async for chunk in response.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_BODY_BYTES:
+            raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+async def _read_sse_rpc_response(response: httpx.Response, request_id: int) -> dict[str, Any] | None:
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    pending = ""
+    data_lines: list[str] = []
+    total_bytes = 0
+
+    async for chunk in response.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_BODY_BYTES:
+            raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+        if not chunk:
+            continue
+        pending += decoder.decode(chunk, final=False)
+        if pending.endswith("\r"):
+            ready, pending = pending[:-1], "\r"
+        else:
+            ready, pending = pending, ""
+        ready = ready.replace("\r\n", "\n").replace("\r", "\n")
+        parts = ready.split("\n")
+        pending = parts[-1] + pending
+        for line in parts[:-1]:
+            if line == "":
+                parsed = _parse_sse_event_lines(data_lines, request_id)
+                data_lines.clear()
+                if parsed is not None:
+                    return parsed
+            elif line.startswith("data:"):
                 value = line[5:]
                 if value.startswith(" "):
                     value = value[1:]
                 data_lines.append(value)
-        if not data_lines:
-            continue
-        payload_text = "\n".join(data_lines)
-        try:
-            parsed = json.loads(payload_text)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and parsed.get("id") == request_id and ("result" in parsed or "error" in parsed):
-            return parsed
-    return None
+
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        pending = pending.replace("\r\n", "\n").replace("\r", "\n")
+        for line in pending.split("\n"):
+            if line == "":
+                parsed = _parse_sse_event_lines(data_lines, request_id)
+                data_lines.clear()
+                if parsed is not None:
+                    return parsed
+            elif line.startswith("data:"):
+                value = line[5:]
+                if value.startswith(" "):
+                    value = value[1:]
+                data_lines.append(value)
+    return _parse_sse_event_lines(data_lines, request_id)
 
 
 class CuaRemoteBackend(CuaDriverBackend):
@@ -94,6 +160,7 @@ class CuaRemoteBackend(CuaDriverBackend):
         session_label: str,
         transport: httpx.AsyncBaseTransport | None = None,
         stream_max_image_dimension: int = 1280,
+        stream_enabled: bool = True,
     ) -> None:
         super().__init__(stream_max_image_dimension=stream_max_image_dimension)
         self._base_url = base_url.rstrip("/")
@@ -103,12 +170,14 @@ class CuaRemoteBackend(CuaDriverBackend):
         self._agent_label = session_label
         self._viewer_label = f"{session_label}-v"
         self._transport = transport
-        self._capabilities = BackendCapabilities(human_input=True, stream=True)
+        self._stream_enabled = stream_enabled
+        self._capabilities = BackendCapabilities(human_input=True, stream=False)
         self._client: httpx.AsyncClient | None = None
         self._rpc_id: int = 0
         self._mcp_sessions: dict[str, str] = {}
         self._used_labels: list[str] = []
         self._handshaked_labels: set[str] = set()
+        self._handshake_locks: dict[str, asyncio.Lock] = {}
 
     @property
     def name(self) -> str:
@@ -169,40 +238,37 @@ class CuaRemoteBackend(CuaDriverBackend):
             body["params"] = params
 
         try:
-            response = await client.post("/mcp", json=body, headers=headers)
-        except httpx.HTTPError as exc:
+            async with client.stream("POST", "/mcp", json=body, headers=headers) as response:
+                returned_sid = response.headers.get("mcp-session-id")
+                if returned_sid:
+                    self._mcp_sessions[label] = returned_sid
+
+                if not (200 <= response.status_code < 300):
+                    logger.warning("Remote Cua POST /mcp returned HTTP %d", response.status_code)
+                    raise _RemoteHttpStatusError(response.status_code)
+
+                if notification:
+                    return None
+
+                content_type = response.headers.get("content-type", "").lower()
+                if content_type.startswith("text/event-stream"):
+                    assert req_id is not None
+                    payload = await _read_sse_rpc_response(response, req_id)
+                    if payload is None:
+                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+                else:
+                    raw_body = await _read_bounded_body(response)
+                    try:
+                        payload = json.loads(raw_body)
+                    except (ValueError, UnicodeDecodeError):
+                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+                    if not isinstance(payload, dict):
+                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+                    if "id" in payload and payload.get("id") != req_id:
+                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+        except (httpx.HTTPError, RuntimeError) as exc:
             logger.warning("Remote Cua POST /mcp failed: %s", type(exc).__name__)
             raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
-
-        returned_sid = response.headers.get("mcp-session-id")
-        if returned_sid:
-            self._mcp_sessions[label] = returned_sid
-
-        if len(response.content) > _MAX_BODY_BYTES:
-            raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
-
-        if not (200 <= response.status_code < 300):
-            logger.warning("Remote Cua POST /mcp returned HTTP %d", response.status_code)
-            raise _RemoteHttpStatusError(response.status_code)
-
-        if notification:
-            return None
-
-        content_type = response.headers.get("content-type", "").lower()
-        if content_type.startswith("text/event-stream"):
-            assert req_id is not None
-            payload = _parse_sse_rpc_response(response.text, req_id)
-            if payload is None:
-                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
-        else:
-            try:
-                payload = response.json()
-            except ValueError:
-                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
-            if not isinstance(payload, dict):
-                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
-            if "id" in payload and payload.get("id") != req_id:
-                raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
 
         if "error" in payload and payload["error"] is not None:
             raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
@@ -222,6 +288,15 @@ class CuaRemoteBackend(CuaDriverBackend):
             return await self._rpc_raw(label, method, params, notification=notification)
         except _RemoteHttpStatusError:
             raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+
+    async def _ensure_handshaked(self, label: str) -> None:
+        if label in self._handshaked_labels:
+            return
+        lock = self._handshake_locks.setdefault(label, asyncio.Lock())
+        async with lock:
+            if label in self._handshaked_labels:
+                return
+            await self._handshake(label)
 
     async def _handshake(self, label: str) -> None:
         try:
@@ -257,27 +332,30 @@ class CuaRemoteBackend(CuaDriverBackend):
         try:
             try:
                 health = await self._client.get("/health")
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, RuntimeError) as exc:
                 logger.warning("Remote Cua GET /health failed: %s", type(exc).__name__)
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
             if health.status_code >= 300:
                 logger.warning("Remote Cua GET /health returned HTTP %d", health.status_code)
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
 
-            await self._handshake(self._agent_label)
+            await self._ensure_handshaked(self._agent_label)
             listed = await self._rpc(self._agent_label, "tools/list", None)
             tools_raw = listed.get("tools") if isinstance(listed, Mapping) else None
             tool_names = {entry.get("name") for entry in (tools_raw if isinstance(tools_raw, list) else []) if isinstance(entry, Mapping) and isinstance(entry.get("name"), str)}
             if not REQUIRED_DRIVER_TOOLS.issubset(tool_names):
                 raise ComputerError(ComputerErrorCode.BACKEND_INCOMPATIBLE)
+            self._capabilities = BackendCapabilities(
+                human_input=True,
+                stream=bool(self._stream_enabled and "get_desktop_state" in tool_names),
+            )
         except BaseException:
             await self.close()
             raise
 
     async def _call(self, tool: str, arguments: dict[str, Any], *, viewer: bool = False) -> DriverCallResult:
         label = self._viewer_label if viewer else self._agent_label
-        if label not in self._handshaked_labels:
-            await self._handshake(label)
+        await self._ensure_handshaked(label)
         result = await self._rpc(label, "tools/call", {"name": tool, "arguments": arguments})
         if not isinstance(result, Mapping):
             raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
@@ -302,10 +380,21 @@ class CuaRemoteBackend(CuaDriverBackend):
                     if not isinstance(mime, str):
                         mime = block.get("mime_type")
                     if isinstance(b64, str):
-                        try:
-                            decoded = base64.b64decode(b64)
-                        except ValueError:
-                            continue
+                        if viewer:
+                            compact = b64 if ("\n" not in b64 and "\r" not in b64 and " " not in b64 and "\t" not in b64) else "".join(b64.split())
+                            if len(compact) > _MAX_FRAME_B64_CHARS:
+                                raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+                            try:
+                                decoded = base64.b64decode(compact)
+                            except ValueError:
+                                continue
+                            if len(decoded) > MAX_FRAME_BYTES:
+                                raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+                        else:
+                            try:
+                                decoded = base64.b64decode(b64)
+                            except ValueError:
+                                continue
                         images.append(Frame(data=decoded, mime_type=mime if isinstance(mime, str) and mime else "image/png"))
 
         structured = result.get("structuredContent")
@@ -327,6 +416,7 @@ class CuaRemoteBackend(CuaDriverBackend):
         labels = list(self._used_labels)
         self._used_labels.clear()
         self._handshaked_labels.clear()
+        self._handshake_locks.clear()
         self._mcp_sessions.clear()
         try:
             for label in labels:

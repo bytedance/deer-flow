@@ -28,6 +28,7 @@ def create_computer_backend(
             token=token,
             timeout_seconds=cfg.remote.timeout_seconds,
             session_label=f"df-{lease.lease_id[:24]}",
+            stream_enabled=cfg.stream.enabled,
             stream_max_image_dimension=cfg.stream.max_image_dimension,
         )
     if cfg.backend == "local_cua_driver":

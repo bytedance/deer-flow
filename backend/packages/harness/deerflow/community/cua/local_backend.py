@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
 import inspect
 import json
 import logging
 import math
 import os
+import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import ModuleType
 from typing import Any
 
@@ -25,7 +29,7 @@ from deerflow.community.cua.driver_calls import (
     map_driver_error_code,
 )
 from deerflow.community.cua.installer import cua_driver_root, load_cua_driver_sdk
-from deerflow.computer.backend import BackendCapabilities, Frame
+from deerflow.computer.backend import BackendCapabilities, Frame, Observation
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.policy import local_driver_refusal
 from deerflow.config.computer_use_config import ComputerLocalAppGrant
@@ -44,6 +48,292 @@ _MANIFEST_TOOLS = [
     "drag",
 ]
 _ACTION_DRIVER_TOOLS = frozenset({"click", "type_text", "press_key", "scroll", "drag"})
+_PID_DISCOVERY_TIMEOUT_SECONDS = 3.0
+_LSAPPINFO_HEADER_RE = re.compile(r'^\s*\d+\)\s+"(.*)"\s+ASN:')
+_LSAPPINFO_BUNDLE_RE = re.compile(r'^\s*bundleID="([^"]+)"')
+_LSAPPINFO_EXEC_RE = re.compile(r'^\s*executable path="([^"]+)"')
+_LSAPPINFO_PID_RE = re.compile(r"^\s*pid\s*=\s*(\d+)\b")
+
+
+def _safe_realpath(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def _parse_macos_lsappinfo(output: str, apps: Sequence[ComputerLocalAppGrant]) -> list[int]:
+    matched: set[int] = set()
+    app_name: str | None = None
+    bundle_id: str | None = None
+    exec_path: str | None = None
+    pid: int | None = None
+
+    def _flush() -> None:
+        if pid is None or pid <= 0:
+            return
+        exec_real = _safe_realpath(exec_path) if exec_path else None
+        exec_base_cf = PurePosixPath(exec_path).name.casefold() if exec_path else None
+        bundle_cf = bundle_id.casefold() if bundle_id else None
+        name_cf = app_name.casefold() if app_name else None
+        for grant in apps:
+            if grant.bundle_id is not None:
+                target_cf = grant.bundle_id.casefold()
+                if bundle_cf == target_cf or name_cf == target_cf or exec_base_cf == target_cf:
+                    matched.add(pid)
+                    return
+            elif grant.executable is not None and exec_path is not None:
+                if exec_path == grant.executable or exec_real == _safe_realpath(grant.executable):
+                    matched.add(pid)
+                    return
+
+    for line in output.splitlines():
+        header = _LSAPPINFO_HEADER_RE.match(line)
+        if header is not None:
+            _flush()
+            app_name = header.group(1)
+            bundle_id = None
+            exec_path = None
+            pid = None
+            continue
+        if app_name is None:
+            continue
+        bundle_match = _LSAPPINFO_BUNDLE_RE.match(line)
+        if bundle_match is not None:
+            bundle_id = bundle_match.group(1)
+            continue
+        exec_match = _LSAPPINFO_EXEC_RE.match(line)
+        if exec_match is not None:
+            exec_path = exec_match.group(1)
+            continue
+        pid_match = _LSAPPINFO_PID_RE.match(line)
+        if pid_match is not None:
+            try:
+                pid = int(pid_match.group(1))
+            except ValueError:
+                pid = None
+
+    _flush()
+    return sorted(matched)
+
+
+def _parse_macos_ps(output: str, apps: Sequence[ComputerLocalAppGrant]) -> list[int]:
+    matched: set[int] = set()
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        comm = parts[1].strip()
+        if not comm:
+            continue
+        comm_real = _safe_realpath(comm) if "/" in comm else None
+        comm_base_cf = PurePosixPath(comm).name.casefold()
+        for grant in apps:
+            if grant.executable is not None:
+                target = grant.executable
+                target_name = PurePosixPath(target).name
+                if comm == target or (comm_real is not None and comm_real == _safe_realpath(target)) or ("/" not in comm and comm == target_name):
+                    matched.add(pid)
+                    break
+            elif grant.bundle_id is not None and "." not in grant.bundle_id:
+                target_cf = grant.bundle_id.casefold()
+                if comm_base_cf == target_cf or comm.casefold() == target_cf:
+                    matched.add(pid)
+                    break
+    return sorted(matched)
+
+
+def _resolve_pids_macos(
+    apps: Sequence[ComputerLocalAppGrant],
+    *,
+    run_command: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[int]:
+    matched: set[int] = set()
+    lsappinfo_ok = False
+    try:
+        proc = run_command(
+            ["lsappinfo", "list"],
+            capture_output=True,
+            text=True,
+            timeout=_PID_DISCOVERY_TIMEOUT_SECONDS,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            lsappinfo_ok = True
+            matched.update(_parse_macos_lsappinfo(proc.stdout, apps))
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("macOS lsappinfo PID discovery failed: %s", type(exc).__name__)
+
+    need_ps = not lsappinfo_ok or any(grant.executable is not None for grant in apps) or any(grant.bundle_id is not None and "." not in grant.bundle_id for grant in apps)
+    if need_ps:
+        try:
+            proc = run_command(
+                ["ps", "-axo", "pid=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=_PID_DISCOVERY_TIMEOUT_SECONDS,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                matched.update(_parse_macos_ps(proc.stdout, apps))
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("macOS ps PID discovery failed: %s", type(exc).__name__)
+
+    return sorted(matched)
+
+
+def _resolve_pids_linux(
+    apps: Sequence[ComputerLocalAppGrant],
+    *,
+    proc_root: Path = Path("/proc"),
+) -> list[int]:
+    matched: set[int] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 0:
+            continue
+
+        exe_path: str | None = None
+        try:
+            raw_exe = os.readlink(entry / "exe")
+            exe_path = raw_exe.removesuffix(" (deleted)") or None
+        except OSError:
+            exe_path = None
+
+        comm: str | None = None
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() or None
+        except OSError:
+            comm = None
+
+        argv0: str | None = None
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+            first = raw_cmd.split(b"\x00", 1)[0]
+            if first:
+                argv0 = first.decode("utf-8", errors="replace").strip() or None
+        except OSError:
+            argv0 = None
+
+        exe_real = _safe_realpath(exe_path) if exe_path else None
+        argv0_real = _safe_realpath(argv0) if argv0 and argv0.startswith("/") else None
+
+        for grant in apps:
+            if grant.executable is not None:
+                target = grant.executable
+                target_real = _safe_realpath(target)
+                target_name = PurePosixPath(target).name
+                if exe_path is not None:
+                    if exe_path == target or exe_real == target_real or argv0 == target or (argv0_real is not None and argv0_real == target_real):
+                        matched.add(pid)
+                        break
+                else:
+                    if argv0 is not None:
+                        if argv0 == target or (argv0_real is not None and argv0_real == target_real) or (not argv0.startswith("/") and PurePosixPath(argv0).name == target_name):
+                            matched.add(pid)
+                            break
+                    elif comm is not None and comm in {target_name, target_name[:15]}:
+                        matched.add(pid)
+                        break
+            elif grant.bundle_id is not None:
+                target_cf = grant.bundle_id.casefold()
+                if (
+                    (comm is not None and comm.casefold() in {target_cf, target_cf[:15]})
+                    or (argv0 is not None and PurePosixPath(argv0).name.casefold() == target_cf)
+                    or (exe_path is not None and PurePosixPath(exe_path).name.casefold() == target_cf)
+                ):
+                    matched.add(pid)
+                    break
+    return sorted(matched)
+
+
+def _parse_windows_tasklist(output: str, apps: Sequence[ComputerLocalAppGrant]) -> list[int]:
+    matched: set[int] = set()
+    for row in csv.reader(output.splitlines()):
+        if len(row) < 2:
+            continue
+        image_name = row[0].strip()
+        if not image_name:
+            continue
+        try:
+            pid = int(row[1].strip())
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        image_cf = image_name.casefold()
+        for grant in apps:
+            if grant.executable is not None:
+                target_name = PureWindowsPath(grant.executable).name.casefold()
+                if image_cf == target_name or (not target_name.endswith(".exe") and image_cf == f"{target_name}.exe"):
+                    matched.add(pid)
+                    break
+            elif grant.bundle_id is not None:
+                target_cf = grant.bundle_id.casefold()
+                if image_cf in {target_cf, f"{target_cf}.exe"}:
+                    matched.add(pid)
+                    break
+    return sorted(matched)
+
+
+def _resolve_pids_windows(
+    apps: Sequence[ComputerLocalAppGrant],
+    *,
+    run_command: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[int]:
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": _PID_DISCOVERY_TIMEOUT_SECONDS,
+        "check": False,
+        "stdin": subprocess.DEVNULL,
+    }
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if creationflags:
+        kwargs["creationflags"] = creationflags
+    try:
+        proc = run_command(["tasklist", "/FO", "CSV", "/NH"], **kwargs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Windows tasklist PID discovery failed: %s", type(exc).__name__)
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return _parse_windows_tasklist(proc.stdout, apps)
+
+
+def _resolve_allowed_pids_sync(
+    apps: Sequence[ComputerLocalAppGrant],
+    *,
+    platform_name: str | None = None,
+) -> list[int]:
+    if not apps:
+        return []
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "darwin":
+        return _resolve_pids_macos(apps)
+    if plat.startswith("linux"):
+        return _resolve_pids_linux(apps)
+    if plat == "win32":
+        return _resolve_pids_windows(apps)
+    return []
 
 
 class _LocalFileResources:
@@ -113,10 +403,12 @@ def _build_manifest_payload(
             app_entries.append({"bundle_id": grant.bundle_id, "launch": False, "windows": "all"})
         elif grant.executable is not None:
             app_entries.append({"executable": grant.executable, "launch": False, "windows": "all"})
+    expires_minutes = max(1, math.ceil(ttl_seconds / 60))
+    idle_minutes = min(expires_minutes, max(1, math.ceil(idle_timeout_seconds / 60)))
     return {
         "version": 3,
-        "expires_after": f"{max(1, math.ceil(ttl_seconds / 60))}m",
-        "idle_timeout": f"{max(1, math.ceil(idle_timeout_seconds / 60))}m",
+        "expires_after": f"{expires_minutes}m",
+        "idle_timeout": f"{idle_minutes}m",
         "allow": {"tools": list(_MANIFEST_TOOLS)},
         "resources": {
             "apps": app_entries,
@@ -125,7 +417,9 @@ def _build_manifest_payload(
     }
 
 
-def _extract_listed_tool_names(raw_json: str) -> set[str]:
+def _extract_listed_tool_names(raw_json: object) -> set[str]:
+    if not isinstance(raw_json, str):
+        return set()
     try:
         parsed = json.loads(raw_json)
     except ValueError:
@@ -344,7 +638,7 @@ class CuaLocalDriverBackend(CuaDriverBackend):
             self._driver = driver
             tools_json = await driver.list_tools_json()
             tool_names = _extract_listed_tool_names(tools_json)
-            if tool_names and not REQUIRED_DRIVER_TOOLS.issubset(tool_names):
+            if not REQUIRED_DRIVER_TOOLS.issubset(tool_names):
                 raise ComputerError(ComputerErrorCode.BACKEND_INCOMPATIBLE)
         except ComputerError:
             await self.close()
@@ -355,6 +649,80 @@ class CuaLocalDriverBackend(CuaDriverBackend):
                 logger.warning("Local Cua driver startup failed: %s", type(exc).__name__)
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
             raise
+
+    def _resolve_allowed_pids(self) -> list[int]:
+        return _resolve_allowed_pids_sync(self._apps)
+
+    async def _list_windows_observation(self) -> Observation:
+        pids = await asyncio.to_thread(self._resolve_allowed_pids)
+        if not pids:
+            return Observation(
+                kind="windows",
+                text="",
+                element_count=0,
+                truncated=False,
+                frame=None,
+                window_id=None,
+                backend_ref=None,
+            )
+
+        aggregated_windows: list[dict[str, Any]] = []
+        seen_window_ids: set[int] = set()
+        fallback_texts: list[str] = []
+
+        for pid in pids:
+            try:
+                result = await self._invoke("list_windows", {"pid": pid}, viewer=False, is_action=False)
+            except ComputerError as exc:
+                if exc.code in {
+                    ComputerErrorCode.BACKEND_UNAVAILABLE,
+                    ComputerErrorCode.NO_SESSION,
+                    ComputerErrorCode.INTERNAL,
+                }:
+                    raise
+                logger.debug("Skipping local list_windows for one PID due to %s", exc.code.value)
+                continue
+
+            windows = result.structured.get("windows")
+            if isinstance(windows, list):
+                for entry in windows:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    wid = entry.get("window_id")
+                    if isinstance(wid, int) and not isinstance(wid, bool):
+                        if wid in seen_window_ids:
+                            continue
+                        seen_window_ids.add(wid)
+                    if "pid" in entry:
+                        aggregated_windows.append(dict(entry))
+                    else:
+                        aggregated_windows.append({**entry, "pid": pid})
+            elif result.text:
+                fallback_texts.append(result.text)
+
+        if aggregated_windows or not fallback_texts:
+            lines = self._update_window_pids(aggregated_windows)
+            return Observation(
+                kind="windows",
+                text="\n".join(lines),
+                element_count=len(lines),
+                truncated=False,
+                frame=None,
+                window_id=None,
+                backend_ref=None,
+            )
+
+        text = "\n".join(fallback_texts)
+        line_count = len([line for line in text.splitlines() if line.strip()])
+        return Observation(
+            kind="windows",
+            text=text,
+            element_count=line_count,
+            truncated=False,
+            frame=None,
+            window_id=None,
+            backend_ref=None,
+        )
 
     async def _call(self, tool: str, arguments: dict[str, Any], *, viewer: bool = False) -> DriverCallResult:
         if viewer:

@@ -60,6 +60,15 @@ def _make_fake_sdk() -> ModuleType:
         async def list_tools_json(self) -> str:
             return json.dumps([{"name": n} for n in REQUIRED_DRIVER_TOOLS])
 
+        async def call_tool(self, tool: str, _args_json: str):
+            return SimpleNamespace(
+                text="",
+                images=[],
+                structured_json=json.dumps({"windows": []}) if tool == "list_windows" else json.dumps({}),
+                is_error=False,
+                error_code=None,
+            )
+
         async def shutdown(self) -> None:
             pass
 
@@ -179,6 +188,10 @@ async def test_computer_tools_and_local_backend_do_not_block_event_loop(
     )
     start_res = json.loads(await tools["computer_session_start"].coroutine(runtime=runtime))
     assert start_res["status"] == "started"
+
+    # 4. computer_observe (resolves local allowed PIDs off-loop via asyncio.to_thread)
+    observe_res = json.loads(await tools["computer_observe"].coroutine(runtime=runtime, tool_call_id="tc-bio-obs"))
+    assert observe_res["kind"] == "windows"
 
     close_res = json.loads(await tools["computer_session_close"].coroutine(runtime=runtime))
     assert close_res == {"closed": True}

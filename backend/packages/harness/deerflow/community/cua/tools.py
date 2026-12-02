@@ -330,8 +330,8 @@ def build_computer_tools(
         runtime: Runtime,
         snapshot_id: str,
         element_index: Annotated[int | None, Field(ge=0)] = None,
-        x: float | None = None,
-        y: float | None = None,
+        x: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
+        y: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
         button: Literal["left", "right", "middle"] = "left",
         count: Annotated[int, Field(ge=1, le=3)] = 1,
     ) -> str:
@@ -437,8 +437,8 @@ def build_computer_tools(
         direction: Literal["up", "down", "left", "right"],
         amount: Annotated[int, Field(ge=1, le=20)] = 3,
         element_index: Annotated[int | None, Field(ge=0)] = None,
-        x: float | None = None,
-        y: float | None = None,
+        x: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
+        y: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None,
     ) -> str:
         """Scroll the observed window, an element, or a screenshot pixel location. Call computer tools one at a time.
 
@@ -481,10 +481,10 @@ def build_computer_tools(
     async def computer_drag_tool(
         runtime: Runtime,
         snapshot_id: str,
-        from_x: float,
-        from_y: float,
-        to_x: float,
-        to_y: float,
+        from_x: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        from_y: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        to_x: Annotated[float, Field(ge=0, allow_inf_nan=False)],
+        to_y: Annotated[float, Field(ge=0, allow_inf_nan=False)],
     ) -> str:
         """Drag between two screenshot pixel coordinates inside the observed window. Call computer tools one at a time.
 
@@ -512,7 +512,7 @@ def build_computer_tools(
 
         return await _run_action(runtime, snapshot_id, _build)
 
-    @tool("computer_request_takeover", parse_docstring=True, return_direct=True)
+    @tool("computer_request_takeover", parse_docstring=True)
     async def computer_request_takeover_tool(
         runtime: Runtime,
         reason: Annotated[str, Field(min_length=1, max_length=500)],

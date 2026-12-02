@@ -55,6 +55,7 @@ _ELEMENT_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?\[\d+\]", re.M)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _MAX_WINDOWS = 100
 _MAX_TITLE_CHARS = 120
+MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -70,18 +71,52 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def extract_upstream_error_code(result: DriverCallResult) -> str | None:
-    """Extract the upstream error code from the three supported result locations."""
-    if isinstance(result.error_code, str) and result.error_code:
-        return result.error_code
-    top_code = result.structured.get("code")
-    if isinstance(top_code, str) and top_code:
-        return top_code
-    refusal = result.structured.get("refusal")
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _extract_mapping_error_code(mapping: Mapping[str, Any]) -> str | None:
+    direct = _non_empty_str(mapping.get("code"))
+    if direct is not None:
+        return direct
+    refusal = mapping.get("refusal")
     if isinstance(refusal, Mapping):
-        nested_code = refusal.get("code")
-        if isinstance(nested_code, str) and nested_code:
-            return nested_code
+        refusal_code = _non_empty_str(refusal.get("code"))
+        if refusal_code is not None:
+            return refusal_code
+    error = mapping.get("error")
+    if isinstance(error, Mapping):
+        error_code = _non_empty_str(error.get("code"))
+        if error_code is not None:
+            return error_code
+    return None
+
+
+def _is_refused(structured: Mapping[str, Any]) -> bool:
+    for key in ("effect", "status"):
+        value = structured.get(key)
+        if isinstance(value, str) and value.lower() == "refused":
+            return True
+    action = structured.get("action")
+    if isinstance(action, Mapping):
+        for key in ("effect", "status"):
+            value = action.get(key)
+            if isinstance(value, str) and value.lower() == "refused":
+                return True
+    return False
+
+
+def extract_upstream_error_code(result: DriverCallResult) -> str | None:
+    """Extract the upstream error code from top-level and nested action/error/refusal fields."""
+    direct = _non_empty_str(result.error_code)
+    if direct is not None:
+        return direct
+    top_code = _extract_mapping_error_code(result.structured)
+    if top_code is not None:
+        return top_code
+    action = result.structured.get("action")
+    if isinstance(action, Mapping):
+        return _extract_mapping_error_code(action)
     return None
 
 
@@ -142,7 +177,7 @@ class CuaDriverBackend(ComputerBackend):
         if tool not in ALLOWED_DRIVER_TOOLS:
             raise ComputerError(ComputerErrorCode.INTERNAL)
         result = await self._call(tool, arguments, viewer=viewer)
-        if result.is_error or result.structured.get("effect") == "refused" or result.structured.get("status") == "refused":
+        if result.is_error or _is_refused(result.structured):
             code = extract_upstream_error_code(result)
             raise ComputerError(map_driver_error_code(code, is_action=is_action))
         return result
@@ -223,9 +258,24 @@ class CuaDriverBackend(ComputerBackend):
         result = await self._invoke("get_window_state", arguments, viewer=False, is_action=False)
         structured = result.structured
         raw_tree = structured.get("tree_markdown")
-        text = raw_tree if isinstance(raw_tree, str) else result.text
+        raw_diff = structured.get("tree_diff")
         since_status = structured.get("since_status")
-        if isinstance(since_status, str) and since_status:
+        has_since_status = isinstance(since_status, str) and bool(since_status)
+        has_nonempty_tree = isinstance(raw_tree, str) and bool(raw_tree)
+        has_nonempty_diff = isinstance(raw_diff, str) and bool(raw_diff)
+
+        if request.since_latest and has_nonempty_diff:
+            text = raw_diff
+        elif has_nonempty_tree:
+            text = raw_tree
+        elif has_nonempty_diff:
+            text = raw_diff
+        elif "tree_markdown" in structured or "tree_diff" in structured or has_since_status:
+            text = ""
+        else:
+            text = result.text
+
+        if has_since_status:
             text = f"{text}\nsince_status: {since_status}" if text else f"since_status: {since_status}"
 
         raw_ref = structured.get("snapshot_id")
@@ -345,7 +395,10 @@ class CuaDriverBackend(ComputerBackend):
         )
         if not result.images:
             raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
-        return enrich_frame_dimensions(result.images[0], result.structured)
+        frame = enrich_frame_dimensions(result.images[0], result.structured)
+        if len(frame.data) > MAX_FRAME_BYTES:
+            raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+        return frame
 
     async def dispatch_human_input(self, event: HumanInputEvent) -> None:
         desktop = self._desktop_target_args()

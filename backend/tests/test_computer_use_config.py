@@ -64,16 +64,29 @@ def test_remote_base_url_validation():
         "ftp://desktop.internal:3211",
         "https://user:pass@desktop.internal:3211",
         "https://user@desktop.internal:3211",
+        "https://@desktop.internal:3211",
+        "https://:@desktop.internal:3211",
+        "https://:secret@desktop.internal:3211",
         "https://desktop.internal:3211?x=1",
         "https://desktop.internal:3211#frag",
         "https://desktop internal:3211",
         "https://",
         "http://desktop.internal:notaport",
+        "https://desktop.internal:0",
+        "https://desktop.internal:65536",
         "desktop.internal:3211",
     ]
     for bad_url in invalid_urls:
         with pytest.raises(ValidationError, match="computer_use.remote.base_url must be an HTTP\\(S\\) base URL without credentials, query or fragment"):
             ComputerRemoteConfig(base_url=bad_url)
+
+
+@pytest.mark.parametrize("bad_token", ["mysecret\r\nX-Injected: 1", "mysecret\nnext", "mysecret\rnext"])
+def test_remote_token_rejects_crlf(bad_token):
+    with pytest.raises(ValidationError, match="CR or LF") as exc_info:
+        ComputerRemoteConfig(token=SecretStr(bad_token))
+    assert "X-Injected" not in str(exc_info.value)
+    assert "mysecret" not in str(exc_info.value)
 
 
 def test_lease_default_ttl_cannot_exceed_max_ttl():

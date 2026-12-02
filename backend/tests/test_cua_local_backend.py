@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -11,10 +13,20 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
+from deerflow.community.cua import local_backend as local_backend_module
 from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS
 from deerflow.community.cua.installer import cua_driver_root
-from deerflow.community.cua.local_backend import CuaLocalDriverBackend
-from deerflow.computer.backend import ObserveRequest
+from deerflow.community.cua.local_backend import (
+    CuaLocalDriverBackend,
+    _build_manifest_payload,
+    _parse_macos_lsappinfo,
+    _parse_macos_ps,
+    _parse_windows_tasklist,
+    _resolve_pids_linux,
+    _resolve_pids_macos,
+    _resolve_pids_windows,
+)
+from deerflow.computer.backend import ActionRequest, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.session import ComputerScope, ComputerSessionKey, ComputerSessionManager, StoredObservation
 from deerflow.config import paths as paths_module
@@ -267,6 +279,483 @@ async def test_local_backend_manifest_options_lock_exclusivity_viewer_rejection_
     # After close, b2 can open
     await b2.open()
     await b2.close()
+
+
+def test_p1_2_manifest_clamps_idle_timeout_to_expires_after():
+    apps = [ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]
+
+    short_lease = _build_manifest_payload(apps=apps, ttl_seconds=300, idle_timeout_seconds=900)
+    assert short_lease["expires_after"] == "5m"
+    assert short_lease["idle_timeout"] == "5m"
+    assert short_lease["resources"]["desktop"] == {"display": False}
+
+    sub_minute = _build_manifest_payload(apps=apps, ttl_seconds=30, idle_timeout_seconds=600)
+    assert sub_minute["expires_after"] == "1m"
+    assert sub_minute["idle_timeout"] == "1m"
+
+    normal_lease = _build_manifest_payload(apps=apps, ttl_seconds=900, idle_timeout_seconds=120)
+    assert normal_lease["expires_after"] == "15m"
+    assert normal_lease["idle_timeout"] == "2m"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_tools_json", ["[]", "{}", "not-valid-json", json.dumps([{"name": "list_windows"}])])
+async def test_p2_15_local_backend_fails_closed_on_empty_or_invalid_tools_json(raw_tools_json: str):
+    sdk, events, _opts = _make_fake_sdk()
+    orig_connect = sdk.CuaDriver.connect
+
+    def _connect_bad_tools(socket_path: str):
+        driver = orig_connect(socket_path)
+
+        async def _bad_list_tools_json() -> str:
+            return raw_tools_json
+
+        driver.list_tools_json = _bad_list_tools_json
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_connect_bad_tools)
+
+    backend = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-bad-tools",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    with pytest.raises(ComputerError) as exc_info:
+        await backend.open()
+    assert exc_info.value.code is ComputerErrorCode.BACKEND_INCOMPATIBLE
+    assert "host.stop" in events
+    assert backend._lock_fd is None
+    assert not (cua_driver_root() / "sessions" / "lease-bad-tools.yaml").exists()
+
+
+def test_p0_1_pid_resolution_macos_lsappinfo_and_ps():
+    lsappinfo_output = """
+ 1) "Finder" ASN:0x0-0x1001:
+    bundleID="com.apple.finder"
+    bundle path="/System/Library/CoreServices/Finder.app"
+    executable path="/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+    pid = 100 token=[sess=100022 pid=100] type="Foreground"
+ 2) "TextEdit" ASN:0x0-0x2002: (in front)
+    bundleID="com.apple.TextEdit"
+    bundle path="/System/Applications/TextEdit.app"
+    executable path="/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
+    pid = 200 token=[sess=100022 pid=200] type="Foreground"
+ 3) "TextEdit" ASN:0x0-0x3003:
+    bundleID="com.apple.TextEdit"
+    bundle path="/System/Applications/TextEdit.app"
+    executable path="/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"
+    pid = 205 token=[sess=100022 pid=205] type="Foreground"
+ 4) "CustomTool" ASN:0x0-0x4004:
+    bundleID=[ NULL ]
+    executable path="/opt/custom/bin/custom-tool"
+    pid = 300 token=[sess=100022 pid=300] type="BackgroundOnly"
+"""
+    assert _parse_macos_lsappinfo(lsappinfo_output, [ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]) == [200, 205]
+    assert _parse_macos_lsappinfo(lsappinfo_output, [ComputerLocalAppGrant(bundle_id="COM.APPLE.TEXTEDIT")]) == [200, 205]
+    assert _parse_macos_lsappinfo(lsappinfo_output, [ComputerLocalAppGrant(bundle_id="TextEdit")]) == [200, 205]
+    assert _parse_macos_lsappinfo(lsappinfo_output, [ComputerLocalAppGrant(executable="/opt/custom/bin/custom-tool")]) == [300]
+    assert _parse_macos_lsappinfo(lsappinfo_output, [ComputerLocalAppGrant(bundle_id="com.apple.Safari")]) == []
+
+    ps_output = """
+  200 /System/Applications/TextEdit.app/Contents/MacOS/TextEdit
+  301 /opt/custom/bin/custom-tool
+  400 /usr/sbin/syslogd
+  bad not-a-pid
+"""
+    assert _parse_macos_ps(ps_output, [ComputerLocalAppGrant(executable="/opt/custom/bin/custom-tool")]) == [301]
+    assert _parse_macos_ps(ps_output, [ComputerLocalAppGrant(bundle_id="TextEdit")]) == [200]
+    assert _parse_macos_ps(ps_output, [ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")]) == []
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0] == "lsappinfo":
+            return subprocess.CompletedProcess(cmd, 0, stdout=lsappinfo_output, stderr="")
+        if cmd[0] == "ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout=ps_output, stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    pids = _resolve_pids_macos(
+        [
+            ComputerLocalAppGrant(bundle_id="com.apple.TextEdit"),
+            ComputerLocalAppGrant(executable="/opt/custom/bin/custom-tool"),
+        ],
+        run_command=_fake_run,
+    )
+    assert pids == [200, 205, 300, 301]
+    assert calls == [["lsappinfo", "list"], ["ps", "-axo", "pid=,comm="]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX /proc symlink fixture")
+def test_p0_1_pid_resolution_linux_proc(tmp_path: Path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+
+    # Non-PID directory should be ignored
+    (proc / "self").mkdir()
+
+    # PID 101: exact exe symlink
+    p101 = proc / "101"
+    p101.mkdir()
+    os.symlink("/usr/bin/gnome-calculator", p101 / "exe")
+    (p101 / "comm").write_text("gnome-calculato\n", encoding="utf-8")
+    (p101 / "cmdline").write_bytes(b"/usr/bin/gnome-calculator\x00--mode=basic\x00")
+
+    # PID 102: deleted exe symlink suffix stripped
+    p102 = proc / "102"
+    p102.mkdir()
+    os.symlink("/usr/bin/gnome-calculator (deleted)", p102 / "exe")
+
+    # PID 103: no exe symlink, matched by cmdline argv0
+    p103 = proc / "103"
+    p103.mkdir()
+    (p103 / "cmdline").write_bytes(b"/usr/bin/gnome-calculator\x00")
+
+    # PID 104: no exe/cmdline, matched by 15-char comm
+    p104 = proc / "104"
+    p104.mkdir()
+    (p104 / "comm").write_text("gnome-calculato\n", encoding="utf-8")
+
+    # PID 105: unrelated app
+    p105 = proc / "105"
+    p105.mkdir()
+    os.symlink("/usr/bin/other-app", p105 / "exe")
+    (p105 / "comm").write_text("other-app\n", encoding="utf-8")
+
+    assert _resolve_pids_linux([ComputerLocalAppGrant(executable="/usr/bin/gnome-calculator")], proc_root=proc) == [101, 102, 103, 104]
+    assert _resolve_pids_linux([ComputerLocalAppGrant(bundle_id="other-app")], proc_root=proc) == [105]
+    assert _resolve_pids_linux([ComputerLocalAppGrant(executable="/usr/bin/missing-app")], proc_root=proc) == []
+
+
+def test_p0_1_pid_resolution_windows_tasklist():
+    tasklist_csv = "\n".join(
+        [
+            '"System Idle Process","0","Services","0","8 K"',
+            '"notepad.exe","4120","Console","1","12,000 K"',
+            '"Notepad.EXE","4128","Console","1","14,000 K"',
+            '"calc.exe","5000","Console","1","9,000 K"',
+            '"malformed-row"',
+        ]
+    )
+    assert _parse_windows_tasklist(tasklist_csv, [ComputerLocalAppGrant(executable=r"C:\Windows\System32\notepad.exe")]) == [4120, 4128]
+    assert _parse_windows_tasklist(tasklist_csv, [ComputerLocalAppGrant(bundle_id="calc")]) == [5000]
+    assert _parse_windows_tasklist(tasklist_csv, [ComputerLocalAppGrant(executable=r"C:\Windows\System32\mspaint.exe")]) == []
+
+    def _fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        assert cmd == ["tasklist", "/FO", "CSV", "/NH"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=tasklist_csv, stderr="")
+
+    assert _resolve_pids_windows([ComputerLocalAppGrant(executable=r"C:\Windows\System32\notepad.exe")], run_command=_fake_run) == [4120, 4128]
+
+
+@pytest.mark.asyncio
+async def test_p0_1_bounded_observe_and_first_window_observe_use_per_pid_list_windows(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sdk, _events, _opts = _make_fake_sdk()
+    tool_calls: list[tuple[str, dict]] = []
+    orig_connect = sdk.CuaDriver.connect
+
+    def _connect_bounded(socket_path: str):
+        driver = orig_connect(socket_path)
+
+        async def _call_tool(tool: str, args_json: str):
+            args = json.loads(args_json)
+            tool_calls.append((tool, args))
+            if tool == "list_windows":
+                # Mirror real cua-driver 0.68.0 BOUNDED + desktop.display=False:
+                # list_windows({}) and list_windows({"app": ...}) are rejected.
+                if "pid" not in args:
+                    raise sdk.DriverError.Tool("bounded_resource_outside_manifest")
+                pid = args["pid"]
+                if pid == 1001:
+                    return SimpleNamespace(
+                        text="",
+                        images=[],
+                        structured_json=json.dumps(
+                            {
+                                "windows": [
+                                    {"window_id": 42, "pid": 1001, "app_name": "TextEdit", "title": "Draft", "is_on_screen": True},
+                                    {"window_id": 43, "pid": 1001, "app_name": "TextEdit", "title": "Hidden", "is_on_screen": False},
+                                ]
+                            }
+                        ),
+                        is_error=False,
+                        error_code=None,
+                    )
+                if pid == 1002:
+                    # Simulate a PID that exited or was outside manifest
+                    raise sdk.DriverError.Tool("bounded_resource_outside_manifest")
+                if pid == 1003:
+                    return SimpleNamespace(
+                        text="",
+                        images=[],
+                        structured_json=json.dumps(
+                            {
+                                "windows": [
+                                    {"window_id": 77, "app_name": "Calculator", "title": "Calc", "is_on_screen": True},
+                                ]
+                            }
+                        ),
+                        is_error=False,
+                        error_code=None,
+                    )
+            if tool == "get_window_state":
+                assert args["pid"] == 1001
+                assert args["window_id"] == 42
+                return SimpleNamespace(
+                    text="snapshot_id=s00000042\n[0] TextArea Draft",
+                    images=[],
+                    structured_json=json.dumps(
+                        {
+                            "snapshot_id": "s00000042",
+                            "tree_markdown": "[0] TextArea Draft",
+                            "returned_element_count": 1,
+                            "truncated": False,
+                        }
+                    ),
+                    is_error=False,
+                    error_code=None,
+                )
+            raise AssertionError(f"Unexpected tool call: {tool} {args}")
+
+        driver.call_tool = _call_tool
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_connect_bounded)
+    monkeypatch.setattr(local_backend_module, "_resolve_allowed_pids_sync", lambda _apps: [1001, 1002, 1003])
+
+    backend = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[
+            ComputerLocalAppGrant(bundle_id="com.apple.TextEdit"),
+            ComputerLocalAppGrant(executable="/usr/bin/gnome-calculator"),
+        ],
+        lease_id="lease-p0-1",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    await backend.open()
+    try:
+        # Verify desktop.display stays False in manifest
+        assert backend._manifest_path is not None
+        manifest = yaml.safe_load(backend._manifest_path.read_text(encoding="utf-8"))
+        assert manifest["resources"]["desktop"] == {"display": False}
+
+        # 1. First-call computer_observe(window_id=42) with cold _window_pids succeeds
+        obs_window = await backend.observe(ObserveRequest(42, None, False, False, 250, 1280))
+        assert obs_window.kind == "window"
+        assert obs_window.window_id == 42
+        assert obs_window.backend_ref == "s00000042"
+        assert obs_window.text == "[0] TextArea Draft"
+        assert backend._window_pids == {42: 1001, 77: 1003}
+
+        # 2. computer_observe() aggregates across PIDs and tolerates single-PID failure (1002)
+        obs_list = await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert obs_list.kind == "windows"
+        assert obs_list.element_count == 2
+        assert 'window_id=42 pid=1001 app="TextEdit" title="Draft"' in obs_list.text
+        assert 'window_id=77 pid=1003 app="Calculator" title="Calc"' in obs_list.text
+        assert "Hidden" not in obs_list.text
+
+        # Confirm list_windows was NEVER called without a pid
+        list_window_calls = [args for tool, args in tool_calls if tool == "list_windows"]
+        assert list_window_calls
+        assert all("pid" in args for args in list_window_calls)
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p0_1_empty_pids_and_driver_crash_behavior(monkeypatch: pytest.MonkeyPatch):
+    sdk, _events, _opts = _make_fake_sdk()
+    orig_connect = sdk.CuaDriver.connect
+    list_calls: list[dict] = []
+    fail_mode: list[str] = ["none"]
+
+    def _connect_custom(socket_path: str):
+        driver = orig_connect(socket_path)
+
+        async def _call_tool(tool: str, args_json: str):
+            args = json.loads(args_json)
+            if tool == "list_windows":
+                list_calls.append(args)
+                if fail_mode[0] == "crash":
+                    raise sdk.DriverError("socket closed")
+                if fail_mode[0] == "vanished":
+                    raise sdk.DriverError.Tool("window_id_not_found")
+            return SimpleNamespace(text="", images=[], structured_json=json.dumps({"windows": []}), is_error=False, error_code=None)
+
+        driver.call_tool = _call_tool
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_connect_custom)
+    resolved_pids: list[int] = []
+    monkeypatch.setattr(local_backend_module, "_resolve_allowed_pids_sync", lambda _apps: list(resolved_pids))
+
+    backend = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-p0-1-edge",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    await backend.open()
+    try:
+        # No matching processes -> empty observation without calling list_windows
+        obs_empty = await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert obs_empty.kind == "windows"
+        assert obs_empty.text == ""
+        assert obs_empty.element_count == 0
+        assert list_calls == []
+
+        # Single PID vanished -> empty observation cleanly
+        resolved_pids[:] = [5555]
+        fail_mode[0] = "vanished"
+        obs_vanished = await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert obs_vanished.kind == "windows"
+        assert obs_vanished.text == ""
+        assert obs_vanished.element_count == 0
+        assert list_calls == [{"pid": 5555}]
+
+        # Driver crash -> raises BACKEND_UNAVAILABLE
+        fail_mode[0] = "crash"
+        with pytest.raises(ComputerError) as exc_crash:
+            await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert exc_crash.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_8_tree_diff_and_nested_action_refusal_and_error_codes(monkeypatch: pytest.MonkeyPatch):
+    sdk, _events, _opts = _make_fake_sdk()
+    orig_connect = sdk.CuaDriver.connect
+    responses: list[SimpleNamespace] = []
+
+    def _connect_p2_8(socket_path: str):
+        driver = orig_connect(socket_path)
+
+        async def _call_tool(_tool: str, _args_json: str):
+            return responses.pop(0)
+
+        driver.call_tool = _call_tool
+        return driver
+
+    sdk.CuaDriver.connect = staticmethod(_connect_p2_8)
+    monkeypatch.setattr(local_backend_module, "_resolve_allowed_pids_sync", lambda _apps: [1001])
+
+    backend = CuaLocalDriverBackend(
+        config=_local_config(),
+        apps=[ComputerLocalAppGrant(bundle_id="com.apple.TextEdit")],
+        lease_id="lease-p2-8",
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        sdk_loader=lambda: sdk,
+    )
+    await backend.open()
+    backend._window_pids[42] = 1001
+    try:
+        # 1. since="latest" with tree_markdown="" and non-empty tree_diff (cua-driver 0.68.0 WindowStateOutput)
+        responses.append(
+            SimpleNamespace(
+                text="snapshot_id=s00000099\n+ [1] Button Save",
+                images=[],
+                structured_json=json.dumps(
+                    {
+                        "snapshot_id": "s00000099",
+                        "tree_markdown": "",
+                        "tree_diff": "+ [1] Button Save",
+                        "since_status": "changed",
+                        "returned_element_count": 1,
+                    }
+                ),
+                is_error=False,
+                error_code=None,
+            )
+        )
+        obs_diff = await backend.observe(ObserveRequest(42, None, True, False, 250, 1280))
+        assert obs_diff.text == "+ [1] Button Save\nsince_status: changed"
+        assert "s00000099" not in obs_diff.text
+        assert obs_diff.backend_ref == "s00000099"
+
+        # 2. since="latest" unchanged with null tree_markdown/tree_diff does not leak result.text
+        responses.append(
+            SimpleNamespace(
+                text="snapshot_id=s00000100\nunchanged",
+                images=[],
+                structured_json=json.dumps(
+                    {
+                        "snapshot_id": "s00000100",
+                        "tree_markdown": None,
+                        "tree_diff": None,
+                        "since_status": "unchanged",
+                    }
+                ),
+                is_error=False,
+                error_code=None,
+            )
+        )
+        obs_unchanged = await backend.observe(ObserveRequest(42, None, True, False, 250, 1280))
+        assert obs_unchanged.text == "since_status: unchanged"
+        assert "s00000100" not in obs_unchanged.text
+
+        # 3. Nested action.effect == "refused" + nested action.error.code
+        responses.append(
+            SimpleNamespace(
+                text="refused",
+                images=[],
+                structured_json=json.dumps(
+                    {
+                        "action": {
+                            "effect": "refused",
+                            "error": {"code": "stale_element_token", "message": "token expired"},
+                        }
+                    }
+                ),
+                is_error=False,
+                error_code=None,
+            )
+        )
+        with pytest.raises(ComputerError) as exc_stale:
+            await backend.act(ActionRequest(kind="click", window_id=42, backend_ref="s00000099", element_index=1))
+        assert exc_stale.value.code is ComputerErrorCode.STALE_SNAPSHOT
+
+        # 4. Top-level error.code extraction
+        responses.append(
+            SimpleNamespace(
+                text="err",
+                images=[],
+                structured_json=json.dumps({"error": {"code": "window_id_not_found"}}),
+                is_error=True,
+                error_code=None,
+            )
+        )
+        with pytest.raises(ComputerError) as exc_win:
+            await backend.act(ActionRequest(kind="click", window_id=42, backend_ref="s00000099", element_index=1))
+        assert exc_win.value.code is ComputerErrorCode.WINDOW_NOT_FOUND
+
+        # 5. Nested action.effect == "refused" without error code -> ACTION_REFUSED
+        responses.append(
+            SimpleNamespace(
+                text="refused",
+                images=[],
+                structured_json=json.dumps({"action": {"effect": "refused"}}),
+                is_error=False,
+                error_code=None,
+            )
+        )
+        with pytest.raises(ComputerError) as exc_refused:
+            await backend.act(ActionRequest(kind="click", window_id=42, backend_ref="s00000099", element_index=1))
+        assert exc_refused.value.code is ComputerErrorCode.ACTION_REFUSED
+    finally:
+        await backend.close()
 
 
 @pytest.mark.asyncio

@@ -62,7 +62,7 @@ Custom agents with an explicit `tool_groups` allowlist must include `computer` t
 `local_cua_driver` drives applications on the Gateway host through the pinned MIT `cua-driver` runtime and is strictly fail-closed:
 
 - **Single-user local mode only**: Refused in production (`DEER_FLOW_ENV`/`ENVIRONMENT` set to `prod` or `production`), refused whenever authentication is enabled (`DEER_FLOW_AUTH_DISABLED=1` is required), and refused in multi-worker / multi-instance deployments. Caller identity or admin role never relaxes this gate.
-- **Installation paths**: Install the pinned `cua-driver` wheel either from **Capability Center** (`POST /api/capabilities/installations` with `plugin_id: "computer-use"`) or by approving `computer_install` when `local_driver.allow_agent_install: true`.
+- **Installation paths**: Install the pinned `cua-driver` wheel either through the capabilities installation API (`POST /api/capabilities/installations` with `plugin_id: "computer-use"`) or by approving `computer_install` when `local_driver.allow_agent_install: true`.
 - **Offline / air-gapped installation**: Set `DEER_FLOW_CUA_DRIVER_WHEEL_PATH` to an absolute path to the pinned wheel file. Offline installation performs no network requests and still verifies the pinned byte size and SHA-256 digest before extracting.
 - **Bounded application allowlist**: Every local session generates a per-session capability manifest (`version: 3`, `launch: false`, `desktop.display: false`) restricted to the `bundle_id` or absolute `executable` entries in `computer_use.local_driver.apps`, launched with `EmbeddedPermissionMode.BOUNDED` (equivalent to `CUA_DRIVER_PERMISSION_MODE=bounded`).
 - **Telemetry**: The embedded driver child process is started with `CUA_DRIVER_RS_TELEMETRY_ENABLED=false`.
@@ -70,6 +70,20 @@ Custom agents with an explicit `tool_groups` allowlist must include `computer` t
 - **No remote live stream**: `local_cua_driver` does not expose `/api/threads/{thread_id}/computer/stream`; human takeover uses the host desktop directly.
 
 Do not expose raw `cua-driver mcp` as an MCP server in multi-user deployments: doing so bypasses DeerFlow's consent leases, controller arbitration, and screenshot isolation. Gateway logs a warning when raw `cua-driver` MCP entries are detected outside single-user local mode.
+
+## Deployment Modes and Example Workflow
+
+### Remote Mode vs. Local Mode
+
+- **Remote mode (`remote_cua`)**: Intended for hosted or Docker Compose deployments where the Gateway controls an operator-provisioned remote desktop runtime over HTTPS. Because one endpoint serves one active conversation at a time and retains application/login state inside the desktop environment, operators should isolate desktops per user or reset desktop state between sessions/users.
+- **Local mode (`local_cua_driver`)**: Restricted to single-user, native, unauthenticated deployments (`DEER_FLOW_AUTH_DISABLED=1`, non-production, single Gateway worker) controlling allowlisted applications directly on the Gateway host desktop.
+
+### Example Operational Flow
+
+1. **Start and approve a session**: Ask the agent to edit a document on the remote desktop. The agent calls `computer_session_start`, pausing for explicit human approval of the requested scope (`full`) and TTL lease.
+2. **Inspect and act**: Once approved, the agent calls `computer_observe` and targeted `computer_click` / `computer_type` / `computer_key` tools while the user monitors the live stream (`/api/threads/{thread_id}/computer/stream`).
+3. **Manual takeover and hand-back**: When the workflow hits a login prompt or MFA challenge, the agent calls `computer_request_takeover`, pausing the run. The user sends `takeover` over the live stream to take desktop control, completes the manual step, sends `release` (returning the controller to `idle`), and replies in chat so the agent re-observes and continues.
+4. **End the session**: When editing finishes—or immediately if the user wants to halt automation—the agent calls `computer_session_close` or the user revokes the lease via `DELETE /api/threads/{thread_id}/computer/session`, terminating the stream (`4410`) and stopping all desktop input.
 
 ## Tools, Leases, and Takeover
 
@@ -128,7 +142,7 @@ Available for `remote_cua` sessions when `computer_use.stream.enabled: true`. At
 | Server → Client | Binary frame | Raw PNG image bytes from the backend |
 | Server → Client | `{"type": "control", "controller": "idle"\|"agent"\|"human", "you": bool}` | Sent on controller state or owner change |
 | Server → Client | `{"type": "takeover_requested", "reason": str}` / `{"type": "takeover_cleared"}` | Deduplicated edge-triggered takeover notifications |
-| Server → Client | `{"type": "input_rejected", "reason": "CONTROLLER_BUSY"\|"NOT_CONTROLLER"\|"NO_FRAME"\|"INVALID"\|"BACKEND_ERROR"}` | Rejected takeover or input event |
+| Server → Client | `{"type": "input_rejected", "reason": "CONTROLLER_BUSY"\|"NOT_CONTROLLER"\|"NO_FRAME"\|"INVALID"\|"BACKEND_ERROR"\|"UNSUPPORTED"}` | Rejected takeover or input event |
 | Server → Client | `{"type": "closed", "reason": "SESSION_ENDED"}` | Followed by WebSocket close code `4410` |
 | Client → Server | `{"type": "takeover"}` / `{"type": "release"}` | Acquire or release human control |
 | Client → Server | `{"type": "click", "nx": 0..1, "ny": 0..1, "button": "left"\|"right"\|"middle", "count": 1..3}` | Normalized against the latest frame dimensions |

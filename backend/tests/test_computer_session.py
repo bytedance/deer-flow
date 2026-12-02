@@ -456,7 +456,7 @@ async def test_b1_capacity_rejection_with_other_expired_session_does_not_deadloc
 
 @pytest.mark.asyncio
 async def test_b2_close_thread_during_blocked_open_revokes_and_never_publishes():
-    manager = ComputerSessionManager()
+    manager = ComputerSessionManager(shutdown_wait_timeout_seconds=0.05)
     open_entered = asyncio.Event()
     open_release = asyncio.Event()
 
@@ -497,7 +497,7 @@ async def test_b2_close_thread_during_blocked_open_revokes_and_never_publishes()
 @pytest.mark.asyncio
 async def test_b2_closing_target_blocks_concurrent_start_until_close_completes():
     clock = _ManualClock(100.0)
-    manager = ComputerSessionManager(clock=clock)
+    manager = ComputerSessionManager(clock=clock, close_wait_timeout_seconds=0.05)
 
     def _make_blocking_close_backend(started: asyncio.Event, gate: asyncio.Event) -> FakeComputerBackend:
         class _BlockingCloseBackend(FakeComputerBackend):
@@ -624,7 +624,7 @@ async def test_b2_target_id_change_reopens_instead_of_in_place_renewal():
 
 @pytest.mark.asyncio
 async def test_f3_close_thread_revokes_in_flight_replacement_during_old_close():
-    manager = ComputerSessionManager()
+    manager = ComputerSessionManager(shutdown_wait_timeout_seconds=0.05)
     key = _key(user="u1", thread="t1", inc="inc1")
     close_started = asyncio.Event()
     close_gate = asyncio.Event()
@@ -706,4 +706,439 @@ async def test_f2_touch_refreshes_last_used_and_rejects_expired_or_mismatched():
     # Past refreshed idle expiry (1050.0)
     clock.advance(35.0)
     assert manager.touch(key, session) is False
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_p1_3_reopen_after_expiry_waits_for_multi_tick_background_close():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock, close_wait_timeout_seconds=2.0)
+    key = _key(thread="t-reopen")
+
+    class _MultiTickCloseBackend(FakeComputerBackend):
+        async def close(self) -> None:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.02)
+            await super().close()
+
+    # Case 1: require() pops the expired session first, then start() reopens on the same target.
+    first = _MultiTickCloseBackend(name="remote_cua", target_id="http://box:3211")
+    await manager.start(
+        key,
+        backend_factory=lambda _l: first,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+    clock.advance(11)
+    with pytest.raises(ComputerError) as exc_info:
+        manager.require(key)
+    assert exc_info.value.code is ComputerErrorCode.LEASE_EXPIRED
+    assert first.closed is False
+
+    second = _MultiTickCloseBackend(name="remote_cua", target_id="http://box:3211")
+    session2, renewed2 = await manager.start(
+        key,
+        backend_factory=lambda _l: second,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+    assert renewed2 is False
+    assert session2.backend is second
+    assert first.closed is True
+    assert second.opened is True
+
+    # Case 2: start() itself pops the expired session while close() takes multiple async ticks.
+    clock.advance(11)
+    third = FakeComputerBackend(name="remote_cua", target_id="http://box:3211")
+    session3, renewed3 = await manager.start(
+        key,
+        backend_factory=lambda _l: third,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+        target_id="http://box:3211",
+    )
+    assert renewed3 is False
+    assert session3.backend is third
+    assert second.closed is True
+    assert third.opened is True
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_active_expiry_timer_closes_abandoned_session_on_ttl_and_idle():
+    manager = ComputerSessionManager()
+
+    def _make_signaling_backend(target_id: str, closed_event: asyncio.Event) -> FakeComputerBackend:
+        class _SignalingCloseBackend(FakeComputerBackend):
+            async def close(self) -> None:
+                await super().close()
+                closed_event.set()
+
+        return _SignalingCloseBackend(name="remote_cua", target_id=target_id)
+
+    # Case 1: TTL expiry with no viewer and no subsequent tool calls.
+    ttl_closed = asyncio.Event()
+    ttl_backend = _make_signaling_backend("http://ttl-box:3211", ttl_closed)
+    ttl_key = _key(thread="t-ttl-abandoned")
+    ttl_session, _ = await manager.start(
+        ttl_key,
+        backend_factory=lambda _l: ttl_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=0.04,
+        idle_timeout_seconds=10.0,
+    )
+    ttl_session.takeover_reason = "Waiting for user"
+    ttl_session.record(
+        StoredObservation(
+            snapshot_id="obs_ttl",
+            tool_call_id="tc_ttl",
+            kind="window",
+            text="abandoned screen",
+            truncated=False,
+            frame=Frame(data=b"PNG", mime_type="image/png", width=10, height=10),
+            window_id=1,
+            backend_ref="ref-1",
+            epoch=0,
+            created_at=1.0,
+        )
+    )
+
+    await asyncio.wait_for(ttl_closed.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert ttl_backend.closed is True
+    assert ttl_session.window_snapshot is None
+    assert ttl_session.window_list is None
+    assert list(ttl_session.frames) == []
+    assert ttl_session.takeover_reason is None
+    assert ttl_key not in manager._sessions
+    assert ttl_key not in manager._expiry_timers
+    assert manager._closing_targets == {}
+
+    # Case 2: Idle expiry with longer TTL and no subsequent tool calls.
+    idle_closed = asyncio.Event()
+    idle_backend = _make_signaling_backend("http://idle-box:3211", idle_closed)
+    idle_key = _key(thread="t-idle-abandoned")
+    await manager.start(
+        idle_key,
+        backend_factory=lambda _l: idle_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10.0,
+        idle_timeout_seconds=0.04,
+    )
+
+    await asyncio.wait_for(idle_closed.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    assert idle_backend.closed is True
+    assert idle_key not in manager._sessions
+    assert idle_key not in manager._expiry_timers
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_active_expiry_timer_reschedules_on_touch_and_lease_renewal():
+    manager = ComputerSessionManager()
+
+    def _make_signaling_backend(target_id: str, closed_event: asyncio.Event) -> FakeComputerBackend:
+        class _SignalingCloseBackend(FakeComputerBackend):
+            async def close(self) -> None:
+                await super().close()
+                closed_event.set()
+
+        return _SignalingCloseBackend(name="remote_cua", target_id=target_id)
+
+    # Case 1: touch() pushes out idle expiry past the original deadline.
+    touch_closed = asyncio.Event()
+    touch_backend = _make_signaling_backend("http://touch-timer:3211", touch_closed)
+    touch_key = _key(thread="t-touch-timer")
+    touch_session, _ = await manager.start(
+        touch_key,
+        backend_factory=lambda _l: touch_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=5.0,
+        idle_timeout_seconds=0.1,
+    )
+    await asyncio.sleep(0.05)
+    assert manager.touch(touch_key, touch_session) is True
+
+    # Past original 0.1s deadline (~0.11s elapsed), still within refreshed ~0.15s deadline.
+    await asyncio.sleep(0.06)
+    assert touch_backend.closed is False
+    assert manager.peek(touch_key) is touch_session
+
+    await asyncio.wait_for(touch_closed.wait(), timeout=2.0)
+    assert touch_backend.closed is True
+    assert touch_key not in manager._sessions
+
+    # Case 2: in-place lease renewal via start() pushes out TTL past the original deadline.
+    renew_closed = asyncio.Event()
+    renew_backend = _make_signaling_backend("http://renew-timer:3211", renew_closed)
+    renew_key = _key(thread="t-renew-timer")
+    renew_session, _ = await manager.start(
+        renew_key,
+        backend_factory=lambda _l: renew_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=0.1,
+        idle_timeout_seconds=5.0,
+    )
+    await asyncio.sleep(0.05)
+    renewed_session, renewed = await manager.start(
+        renew_key,
+        backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://renew-timer:3211"),
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=0.12,
+        idle_timeout_seconds=5.0,
+    )
+    assert renewed is True
+    assert renewed_session is renew_session
+
+    # Past original 0.1s TTL (~0.11s elapsed), still within renewed ~0.17s TTL.
+    await asyncio.sleep(0.06)
+    assert renew_backend.closed is False
+    assert manager.peek(renew_key) is renew_session
+
+    await asyncio.wait_for(renew_closed.wait(), timeout=2.0)
+    assert renew_backend.closed is True
+    assert renew_key not in manager._sessions
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_p2_14_close_thread_and_close_all_await_in_flight_open_replace_and_closes():
+    clock = _ManualClock(500.0)
+    manager = ComputerSessionManager(clock=clock, shutdown_wait_timeout_seconds=2.0)
+
+    # Part 1: close_thread() waits for in-flight open + its revocation close before returning.
+    open_entered = asyncio.Event()
+    open_release = asyncio.Event()
+    close_entered = asyncio.Event()
+    close_release = asyncio.Event()
+
+    class _GatedOpenCloseBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            open_entered.set()
+            await open_release.wait()
+            await super().open()
+
+        async def close(self) -> None:
+            close_entered.set()
+            await close_release.wait()
+            await super().close()
+
+    key_open = _key(user="u1", thread="t-open", inc="i1")
+    b_open = _GatedOpenCloseBackend(name="remote_cua", target_id="http://open-gate:3211")
+    start_task = asyncio.create_task(
+        manager.start(
+            key_open,
+            backend_factory=lambda _l: b_open,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+        )
+    )
+    await open_entered.wait()
+
+    close_thread_task = asyncio.create_task(manager.close_thread(user_id="u1", thread_id="t-open"))
+    await asyncio.sleep(0.02)
+    assert close_thread_task.done() is False
+
+    open_release.set()
+    await close_entered.wait()
+    assert close_thread_task.done() is False
+
+    close_release.set()
+    closed_count = await asyncio.wait_for(close_thread_task, timeout=2.0)
+    assert closed_count == 1
+    assert b_open.closed is True
+    with pytest.raises(ComputerError) as exc_open:
+        await start_task
+    assert exc_open.value.code is ComputerErrorCode.NO_SESSION
+    assert manager._opening == {}
+    assert manager._closing_targets == {}
+
+    # Part 2: close_all() waits concurrently for in-flight open, in-flight replacement, and background expiry close.
+    rep_close_entered = asyncio.Event()
+    rep_close_release = asyncio.Event()
+    exp_close_entered = asyncio.Event()
+    exp_close_release = asyncio.Event()
+    open2_entered = asyncio.Event()
+    open2_release = asyncio.Event()
+
+    class _GatedCloseOnlyBackend(FakeComputerBackend):
+        def __init__(self, *, entered: asyncio.Event, release: asyncio.Event, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self._entered = entered
+            self._release = release
+
+        async def close(self) -> None:
+            self._entered.set()
+            await self._release.wait()
+            await super().close()
+
+    class _GatedOpenOnlyBackend(FakeComputerBackend):
+        async def open(self) -> None:
+            open2_entered.set()
+            await open2_release.wait()
+            await super().open()
+
+    # (a) Start + expire a session to create an in-flight background close task.
+    b_exp = _GatedCloseOnlyBackend(entered=exp_close_entered, release=exp_close_release, name="remote_cua", target_id="http://exp:3211")
+    key_exp = _key(user="u2", thread="t-exp", inc="i1")
+    await manager.start(
+        key_exp,
+        backend_factory=lambda _l: b_exp,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=10,
+        idle_timeout_seconds=60,
+    )
+    clock.advance(15)
+    assert manager.peek(key_exp) is None
+    await exp_close_entered.wait()
+
+    # (b) Start + begin replacing a session to create an in-flight _replacing op.
+    b_rep_old = _GatedCloseOnlyBackend(entered=rep_close_entered, release=rep_close_release, name="remote_cua", target_id="http://rep-a:3211")
+    b_rep_new = FakeComputerBackend(name="remote_cua", target_id="http://rep-b:3211")
+    key_rep = _key(user="u2", thread="t-rep", inc="i1")
+    await manager.start(
+        key_rep,
+        backend_factory=lambda _l: b_rep_old,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=600,
+        idle_timeout_seconds=600,
+        target_id="http://rep-a:3211",
+    )
+    replace_task = asyncio.create_task(
+        manager.start(
+            key_rep,
+            backend_factory=lambda _l: b_rep_new,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=600,
+            target_id="http://rep-b:3211",
+        )
+    )
+    await rep_close_entered.wait()
+
+    # (c) Start a blocked open to create an in-flight _opening op.
+    b_open2 = _GatedOpenOnlyBackend(name="remote_cua", target_id="http://open2:3211")
+    key_open2 = _key(user="u2", thread="t-open2", inc="i1")
+    open2_task = asyncio.create_task(
+        manager.start(
+            key_open2,
+            backend_factory=lambda _l: b_open2,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=600,
+            idle_timeout_seconds=600,
+        )
+    )
+    await open2_entered.wait()
+
+    close_all_task = asyncio.create_task(manager.close_all())
+    await asyncio.sleep(0.02)
+    assert close_all_task.done() is False
+
+    exp_close_release.set()
+    rep_close_release.set()
+    open2_release.set()
+
+    total_closed = await asyncio.wait_for(close_all_task, timeout=2.0)
+    assert total_closed == 2
+    assert b_exp.closed is True
+    assert b_rep_old.closed is True
+    assert b_rep_new.opened is False
+    assert b_open2.closed is True
+
+    with pytest.raises(ComputerError) as exc_rep:
+        await replace_task
+    assert exc_rep.value.code is ComputerErrorCode.NO_SESSION
+    with pytest.raises(ComputerError) as exc_open2:
+        await open2_task
+    assert exc_open2.value.code is ComputerErrorCode.NO_SESSION
+
+    await asyncio.sleep(0)
+    assert manager._sessions == {}
+    assert manager._opening == {}
+    assert manager._replacing == {}
+    assert manager._closing_targets == {}
+    assert manager._closing_tasks == {}
+    assert manager._expiry_timers == {}
+
+
+@pytest.mark.asyncio
+async def test_injection_view_binds_window_snapshot_once_against_concurrent_clear(monkeypatch):
+    manager = ComputerSessionManager()
+    key = _key(thread="t-race")
+    session, _ = await manager.start(
+        key,
+        backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://race:3211"),
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    obs = StoredObservation(
+        snapshot_id="obs_race",
+        tool_call_id="tc_race",
+        kind="window",
+        text="visible window",
+        truncated=False,
+        frame=Frame(data=b"FRAME", mime_type="image/png", width=20, height=20),
+        window_id=1,
+        backend_ref="s1",
+        epoch=0,
+        created_at=1.0,
+    )
+    session.record(obs)
+
+    # Simulate clear_observations() clearing window_snapshot immediately after the first attribute read.
+    class _ClearingSessionProxy:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.snapshot_reads = 0
+
+        @property
+        def controller(self):
+            return self._inner.controller
+
+        @property
+        def window_list(self):
+            return self._inner.window_list
+
+        @property
+        def window_snapshot(self):
+            self.snapshot_reads += 1
+            if self.snapshot_reads == 1:
+                return self._inner.window_snapshot
+            self._inner.clear_observations()
+            return None
+
+        @property
+        def frames(self):
+            return self._inner.frames
+
+    proxy = _ClearingSessionProxy(session)
+    monkeypatch.setattr(manager, "peek", lambda _key: proxy)
+
+    view = manager.injection_view(key, ["tc_race"])
+    assert view is not None
+    assert proxy.snapshot_reads == 1
+    assert view.texts == (obs,)
+    assert view.current_frame == obs
+    assert view.previous_frame is None
     await manager.close_all()

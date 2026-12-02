@@ -39,6 +39,7 @@ router = APIRouter(prefix="/api", tags=["computer"])
 _VALID_BUTTONS = frozenset({"left", "right", "middle"})
 _VALID_DIRECTIONS = frozenset({"up", "down", "left", "right"})
 _VALID_MODIFIERS = frozenset({"cmd", "ctrl", "alt", "shift"})
+_MAX_PENDING_HUMAN_INPUTS = 64
 
 
 class ComputerSessionStatusResponse(BaseModel):
@@ -143,7 +144,14 @@ def _build_human_input_event(message: dict[str, Any], frame_size: tuple[int, int
     if msg_type == "key":
         key = message.get("key")
         modifiers = message.get("modifiers", [])
-        if not isinstance(key, str) or not (1 <= len(key) <= 32) or not isinstance(modifiers, list) or any(not isinstance(mod, str) or mod not in _VALID_MODIFIERS for mod in modifiers):
+        if (
+            not isinstance(key, str)
+            or not (1 <= len(key) <= 32)
+            or not isinstance(modifiers, list)
+            or len(modifiers) > len(_VALID_MODIFIERS)
+            or any(not isinstance(mod, str) or mod not in _VALID_MODIFIERS for mod in modifiers)
+            or len(set(modifiers)) != len(modifiers)
+        ):
             return None, "INVALID"
         return HumanInputEvent(kind="key", key=key, modifiers=tuple(modifiers)), None
     if msg_type == "text":
@@ -262,7 +270,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
         await websocket.close(code=4404)
         return
 
-    if session.backend.capabilities.stream is False:
+    if not session.backend.capabilities.stream:
         await websocket.close(code=4404)
         return
 
@@ -278,7 +286,9 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     token = None
     pump_task: asyncio.Task[None] | None = None
     reader_task: asyncio.Task[None] | None = None
+    input_task: asyncio.Task[None] | None = None
     cancellation: asyncio.CancelledError | None = None
+    input_queue: asyncio.Queue[tuple[str, dict[str, Any] | None]] = asyncio.Queue(maxsize=_MAX_PENDING_HUMAN_INPUTS + 4)
 
     async def _close_locked() -> None:
         nonlocal closed_sent
@@ -332,7 +342,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 "type": "hello",
                 "backend": session.backend.name,
                 "controller": session.controller.state.value,
-                "human_input": session.backend.capabilities.human_input,
+                "human_input": bool(session.backend.capabilities.human_input),
                 "lease_expires_in_seconds": _lease_expires_in_seconds(session),
                 "takeover_requested": bool(sent_reason),
                 "takeover_reason": sent_reason,
@@ -417,9 +427,42 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                 msg_type = message.get("type")
                 if not isinstance(msg_type, str):
                     continue
-                if msg_type == "takeover":
+                if msg_type not in {"takeover", "release", "click", "scroll", "key", "text"}:
+                    continue
+
+                if msg_type in {"takeover", "click", "scroll", "key", "text"} and not session.backend.capabilities.human_input:
                     if not await _ensure_session_alive():
                         return
+                    if not await _send_json({"type": "input_rejected", "reason": "UNSUPPORTED"}):
+                        return
+                    continue
+
+                if msg_type in {"click", "scroll", "key", "text"} and input_queue.qsize() >= _MAX_PENDING_HUMAN_INPUTS:
+                    if not await _ensure_session_alive():
+                        return
+                    if not await _send_json({"type": "input_rejected", "reason": "CONTROLLER_BUSY"}):
+                        return
+                    continue
+
+                try:
+                    input_queue.put_nowait((msg_type, message))
+                except asyncio.QueueFull:
+                    if not await _ensure_session_alive():
+                        return
+                    if not await _send_json({"type": "input_rejected", "reason": "CONTROLLER_BUSY"}):
+                        return
+
+        async def _process_inputs() -> None:
+            while True:
+                msg_type, message = await input_queue.get()
+                if not await _ensure_session_alive():
+                    return
+
+                if msg_type == "takeover":
+                    if not session.backend.capabilities.human_input:
+                        if not await _send_json({"type": "input_rejected", "reason": "UNSUPPORTED"}):
+                            return
+                        continue
                     try:
                         session.controller.acquire_human(viewer_id)
                     except ComputerError:
@@ -431,24 +474,22 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
                         return
                     continue
                 if msg_type == "release":
-                    if not await _ensure_session_alive():
-                        return
                     session.controller.release_human(viewer_id)
                     if not await _send_control_state():
                         return
                     continue
-                if msg_type not in {"click", "scroll", "key", "text"}:
-                    continue
 
-                if not await _ensure_session_alive():
-                    return
+                if not session.backend.capabilities.human_input:
+                    if not await _send_json({"type": "input_rejected", "reason": "UNSUPPORTED"}):
+                        return
+                    continue
 
                 if session.controller.state is not ControllerState.HUMAN or session.controller.human_viewer_id != viewer_id:
                     if not await _send_json({"type": "input_rejected", "reason": "NOT_CONTROLLER"}):
                         return
                     continue
 
-                event, reject_reason = _build_human_input_event(message, session.last_frame_size)
+                event, reject_reason = _build_human_input_event(message or {}, session.last_frame_size)
                 if reject_reason is not None or event is None:
                     if not await _send_json({"type": "input_rejected", "reason": reject_reason or "INVALID"}):
                         return
@@ -467,11 +508,17 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
 
         pump_task = asyncio.create_task(_pump_frames())
         reader_task = asyncio.create_task(_read_inputs())
-        done, _pending = await asyncio.wait({pump_task, reader_task}, return_when=asyncio.FIRST_COMPLETED)
+        input_task = asyncio.create_task(_process_inputs())
+        done, _pending = await asyncio.wait({pump_task, reader_task, input_task}, return_when=asyncio.FIRST_COMPLETED)
+        first_exc: BaseException | None = None
         for finished in done:
+            if finished.cancelled():
+                continue
             exc = finished.exception()
-            if exc is not None and not isinstance(exc, WebSocketDisconnect):
-                raise exc
+            if exc is not None and not isinstance(exc, WebSocketDisconnect) and first_exc is None:
+                first_exc = exc
+        if first_exc is not None:
+            raise first_exc
     except WebSocketDisconnect:
         pass
     except asyncio.CancelledError as exc:
@@ -479,7 +526,7 @@ async def computer_stream(websocket: WebSocket, thread_id: ThreadId) -> None:
     except Exception as exc:
         logger.warning("computer stream error: thread_id=%s err_type=%s", thread_id, type(exc).__name__)
     finally:
-        pending = [task for task in (pump_task, reader_task) if task is not None and not task.done()]
+        pending = [task for task in (pump_task, reader_task, input_task) if task is not None and not task.done()]
         for task in pending:
             task.cancel()
         if pending:

@@ -85,7 +85,7 @@ def readiness_blockers(config: object) -> tuple[ComputerBlocker, ...]:
         blockers.append(
             ComputerBlocker(
                 "LOCAL_DRIVER_NOT_INSTALLED",
-                "Install the cua-driver runtime from the Capability Center or approve computer_install.",
+                "Install the pinned cua-driver runtime via POST /api/capabilities/installations (plugin_id 'computer-use') or approve computer_install.",
             )
         )
     return tuple(blockers)

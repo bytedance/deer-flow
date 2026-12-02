@@ -78,13 +78,25 @@ class ComputerRemoteConfig(BaseModel):
             return None
         cleaned = value.strip().rstrip("/")
         parsed = urlsplit(cleaned)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or any(char.isspace() for char in cleaned):
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or any(char.isspace() for char in cleaned):
             raise ValueError(_BASE_URL_ERROR)
         try:
-            _ = parsed.port
+            port = parsed.port
         except ValueError as exc:
             raise ValueError(_BASE_URL_ERROR) from exc
+        if port == 0:
+            raise ValueError(_BASE_URL_ERROR)
         return cleaned
+
+    @field_validator("token")
+    @classmethod
+    def _validate_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        if "\r" in raw or "\n" in raw:
+            raise ValueError("computer_use.remote.token must not contain CR or LF characters")
+        return value
 
 
 class ComputerLocalAppGrant(BaseModel):

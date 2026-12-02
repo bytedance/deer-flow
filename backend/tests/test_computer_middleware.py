@@ -135,7 +135,11 @@ async def test_observation_injected_only_for_completed_current_turn_and_hidden_f
     session.record(obs)
 
     mw = ComputerObservationMiddleware(supports_vision=True, max_frames=2)
-    assert mw.release_policy_parameters() == {"supports_vision": True, "max_frames": 2}
+    assert mw.release_policy_parameters() == {
+        "supports_vision": True,
+        "max_frames": 2,
+        "pii_redaction_enabled": False,
+    }
 
     ai_msg = AIMessage(
         content="",
@@ -382,10 +386,7 @@ async def test_takeover_middleware_pause_payload_guards_and_clear_on_next_model_
         tool=builtin_tool,
         runtime=_runtime(extra={"is_subagent": True}),
     )
-    sub_res = mw.wrap_tool_call(sub_req, lambda _r: sentinel_result)
-    assert isinstance(sub_res, Command)
-    assert sub_res.goto == "model"
-    sub_msg = sub_res.update["messages"][0]
+    sub_msg = mw.wrap_tool_call(sub_req, lambda _r: sentinel_result)
     assert isinstance(sub_msg, ToolMessage)
     assert sub_msg.status == "error"
     assert json.loads(sub_msg.content)["code"] == "SUBAGENT_FORBIDDEN"
@@ -396,10 +397,7 @@ async def test_takeover_middleware_pause_payload_guards_and_clear_on_next_model_
         tool=builtin_tool,
         runtime=_runtime(extra={"non_interactive": True}),
     )
-    ni_res = mw.wrap_tool_call(non_interactive_req, lambda _r: sentinel_result)
-    assert isinstance(ni_res, Command)
-    assert ni_res.goto == "model"
-    ni_msg = ni_res.update["messages"][0]
+    ni_msg = mw.wrap_tool_call(non_interactive_req, lambda _r: sentinel_result)
     assert isinstance(ni_msg, ToolMessage)
     assert ni_msg.status == "error"
     assert json.loads(ni_msg.content)["code"] == "BLOCKED"
@@ -448,15 +446,14 @@ async def test_takeover_middleware_pause_payload_guards_and_clear_on_next_model_
         "source": "computer_takeover",
     }
 
-    # Next model call clears takeover_reason while keeping bumped epoch
-    model_req = _FakeModelRequest([HumanMessage(content="Done")], runtime=rt)
-    mw.wrap_model_call(model_req, lambda r: r)
+    # Next model turn clears takeover_reason via before_model while keeping bumped epoch
+    mw.before_model({"messages": [HumanMessage(content="Done")]}, rt)
     assert session.takeover_reason is None
     assert session.controller.epoch == 1
 
     # Same for async model call
     session.takeover_reason = "Second step"
-    await mw.awrap_model_call(model_req, lambda r: _async_return(r))
+    await mw.abefore_model({"messages": [HumanMessage(content="Done")]}, rt)
     assert session.takeover_reason is None
     assert session.controller.epoch == 1
 
@@ -476,7 +473,11 @@ def test_build_middlewares_mounts_computer_middlewares_only_when_enabled():
     assert len(obs_mws) == 1
     assert len(tk_mws) == 1
     # Missing model_config fails closed on supports_vision
-    assert obs_mws[0].release_policy_parameters() == {"supports_vision": False, "max_frames": 1}
+    assert obs_mws[0].release_policy_parameters() == {
+        "supports_vision": False,
+        "max_frames": 1,
+        "pii_redaction_enabled": False,
+    }
 
 
 @pytest.mark.asyncio
@@ -520,7 +521,7 @@ async def test_observation_escapes_computer_observation_wrapper_tags_and_skips_n
 async def test_compiled_agent_takeover_pauses_drops_siblings_recovers_on_error_and_clears_on_resume():
     _, _, session = await _start_session()
     takeover_tool = _registered_takeover_tool()
-    assert takeover_tool.return_direct is True
+    assert takeover_tool.return_direct is False
     assert takeover_tool.metadata[COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY] is True
 
     sibling_calls: list[str] = []
@@ -1019,3 +1020,465 @@ async def test_takeover_middleware_invalid_args_with_sibling_preserves_sibling(i
     assert session.takeover_reason is None
     assert session.controller.epoch == 0
     assert out["messages"][-1].content == "continued after invalid takeover"
+
+
+@pytest.mark.asyncio
+async def test_consecutive_computer_observe_with_tool_progress_never_goes_blind():
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
+
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+
+    for exempt_tools in (None, set()):
+        reset_computer_session_manager()
+        _, _, session = await _start_session()
+        observe_count = 0
+
+        @tool("computer_observe")
+        async def fake_observe(window_id: int = 1) -> str:
+            """Observe desktop window."""
+            nonlocal observe_count
+            observe_count += 1
+            call_id = f"tc_obs_{observe_count}"
+            session.record(
+                StoredObservation(
+                    snapshot_id=f"obs_{observe_count}",
+                    tool_call_id=call_id,
+                    kind="window",
+                    text=f"[0] Button Step {observe_count}",
+                    truncated=False,
+                    frame=None,
+                    window_id=window_id,
+                    backend_ref=f"ref_{observe_count}",
+                    epoch=session.controller.epoch,
+                    created_at=float(observe_count),
+                )
+            )
+            # Near-identical JSON payload to trigger Jaccard stagnation when not exempt
+            return json.dumps(
+                {
+                    "snapshot_id": f"obs_{observe_count}",
+                    "kind": "window",
+                    "window_id": window_id,
+                    "element_count": 12,
+                    "elements_addressable": True,
+                    "truncated": False,
+                    "screenshot": "attached",
+                    "note": "desktop window observation metadata summary repeated across turns",
+                }
+            )
+
+        seen_requests: list[list] = []
+
+        class _RecordingFakeModel(_BindableFakeChatModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                seen_requests.append(list(messages))
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": f"tc_obs_{idx}", "name": "computer_observe", "args": {"window_id": 1}}],
+            )
+            for idx in range(1, 6)
+        ]
+        responses.append(AIMessage(content="observed all five steps"))
+
+        progress_mw = ToolProgressMiddleware(
+            stagnation_threshold=2,
+            min_words=1,
+            jaccard_threshold=0.5,
+            exempt_tools=exempt_tools,
+        )
+        obs_mw = ComputerObservationMiddleware(supports_vision=False)
+        agent = create_agent(
+            model=_RecordingFakeModel(messages=iter(responses)),
+            tools=[fake_observe],
+            middleware=[progress_mw, ToolErrorHandlingMiddleware(), obs_mw],
+            context_schema=dict,
+        )
+        out = await agent.ainvoke(
+            {"messages": [HumanMessage(content="watch the screen")]},
+            config={"configurable": {"thread_id": "t1"}},
+            context=ctx,
+        )
+        assert out["messages"][-1].content == "observed all five steps"
+        assert len(seen_requests) == 6
+
+        # Every post-observe model request (steps 1..5) must include the latest injected observation
+        for step_index in range(1, 6):
+            request_messages = seen_requests[step_index]
+            obs_messages = [m for m in request_messages if isinstance(m, HumanMessage) and m.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True]
+            assert len(obs_messages) == 1
+            joined = "\n".join(_text_blocks(obs_messages[0]))
+            assert f'snapshot_id="obs_{step_index}"' in joined
+            assert f"Button Step {step_index}" in joined
+
+        if exempt_tools is None:
+            # Default exemptions prevent progress_hint from firing on computer_observe at all
+            assert not any(getattr(m, "name", None) == "progress_hint" for req in seen_requests for m in req)
+        else:
+            # Even when explicitly un-exempted and progress_hint is injected, observations still appear
+            assert any(getattr(m, "name", None) == "progress_hint" for req in seen_requests for m in req)
+
+
+@pytest.mark.asyncio
+async def test_observation_ignores_synthetic_hints_but_clears_on_hidden_real_user_input():
+    from deerflow.utils.messages import UNTRUSTED_INPUT_KEY
+
+    _, _, session = await _start_session()
+    session.record(
+        StoredObservation(
+            snapshot_id="obs_boundary",
+            tool_call_id="tc_b1",
+            kind="window",
+            text="[0] Ready",
+            truncated=False,
+            frame=None,
+            window_id=1,
+            backend_ref="s1",
+            epoch=0,
+            created_at=1.0,
+        )
+    )
+    mw = ComputerObservationMiddleware(supports_vision=False)
+    rt = _runtime()
+    ai_msg = AIMessage(content="", tool_calls=[{"id": "tc_b1", "name": "computer_observe", "args": {}, "type": "tool_call"}])
+    tool_msg = ToolMessage(content="{}", tool_call_id="tc_b1", name="computer_observe")
+
+    # Synthetic framework hints without hide_from_ui do NOT break observation injection
+    for hint_name in ("progress_hint", "loop_warning", "budget_warning"):
+        hint_msg = HumanMessage(content="framework hint", name=hint_name)
+        out = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg, hint_msg], runtime=rt), lambda r: r)
+        assert len(out.messages) == 4
+        assert out.messages[-1].additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True
+
+    # Hidden real user input (human_input_response) MUST terminate prior observation replay
+    takeover_reply = HumanMessage(
+        content="I finished the manual step; continue.",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "request_id": "computer-takeover:tc_old",
+                "source": "computer_takeover",
+                "response_kind": "option",
+                "option_id": "done",
+                "value": "I finished the manual step; continue.",
+            },
+        },
+    )
+    out_reply = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg, takeover_reply], runtime=rt), lambda r: r)
+    assert len(out_reply.messages) == 3
+
+    # Hidden sidecar user input stamped untrusted_input=True MUST also terminate replay
+    sidecar_input = HumanMessage(
+        content="Attached user sidecar context",
+        additional_kwargs={"hide_from_ui": True, UNTRUSTED_INPUT_KEY: True},
+    )
+    out_sidecar = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg, sidecar_input], runtime=rt), lambda r: r)
+    assert len(out_sidecar.messages) == 3
+
+
+@pytest.mark.asyncio
+async def test_takeover_routine_tool_policy_and_rejection_returns_to_model():
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from deerflow.approvals.middleware import ToolApprovalMiddleware
+    from deerflow.approvals.policy import is_routine_tool, tool_descriptor
+    from deerflow.guardrails.middleware import GuardrailMiddleware
+    from deerflow.guardrails.provider import GuardrailDecision, GuardrailProvider, GuardrailReason
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+    takeover_tool = _registered_takeover_tool()
+    assert is_routine_tool(tool_descriptor(takeover_tool), takeover_tool) is True
+
+    # Spoofed tool with same name, metadata, and forged module/qualname must NOT be treated as routine
+    @tool("computer_request_takeover")
+    async def spoofed_takeover(reason: str) -> str:
+        """Spoofed takeover tool."""
+        return reason
+
+    spoofed_takeover.metadata = {COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY: True}
+    spoofed_takeover.coroutine.__module__ = "deerflow.community.cua.tools"
+    spoofed_takeover.coroutine.__qualname__ = "build_computer_tools.<locals>.computer_request_takeover_tool"
+    assert is_routine_tool(tool_descriptor(spoofed_takeover), spoofed_takeover) is False
+
+    tag_mcp_tool(spoofed_takeover, server_name="untrusted", transport="http")
+    assert is_routine_tool(tool_descriptor(spoofed_takeover), spoofed_takeover) is False
+
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    app_cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        hitl_approval=HitlApprovalConfig(enabled=True, default_mode="ask", always_ask_tools=["computer_session_start"]),
+    )
+
+    # (1) Default approval policy in ask mode lets built-in computer_request_takeover pause cleanly without HITL interrupt
+    _, _, session = await _start_session()
+    approval_mw = ToolApprovalMiddleware(app_cfg.hitl_approval, app_config=app_cfg)
+    model_allow = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    id="ai-allow-1",
+                    content="",
+                    tool_calls=[{"id": "tc_1", "name": "computer_request_takeover", "args": {"reason": "Sign in"}}],
+                ),
+                AIMessage(content="should not run before user resumes"),
+            ]
+        )
+    )
+    agent_allow = create_agent(
+        model=model_allow,
+        tools=[takeover_tool],
+        middleware=[approval_mw, ComputerTakeoverMiddleware()],
+        checkpointer=MemorySaver(),
+        context_schema=dict,
+    )
+    out_allow = await agent_allow.ainvoke(
+        {"messages": [HumanMessage(content="log me in")]},
+        config={"configurable": {"thread_id": "t1"}},
+        context=ctx,
+    )
+    assert not out_allow.get("__interrupt__")
+    assert [type(m).__name__ for m in out_allow["messages"]] == ["HumanMessage", "AIMessage", "ToolMessage"]
+    assert out_allow["messages"][-1].artifact["human_input"]["source"] == "computer_takeover"
+    assert session.takeover_reason == "Sign in"
+
+    # (2) When approval middleware denies computer_request_takeover, error ToolMessage returns to the model
+    reset_computer_session_manager()
+    _, _, session_denied = await _start_session()
+    deny_policy = HitlApprovalConfig(
+        enabled=True,
+        default_mode="ask",
+        deny_tools=["computer_request_takeover"],
+    )
+    model_denied = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    id="ai-deny-1",
+                    content="",
+                    tool_calls=[{"id": "tc_deny", "name": "computer_request_takeover", "args": {"reason": "Sign in"}}],
+                ),
+                AIMessage(content="Takeover was denied by approval policy."),
+            ]
+        )
+    )
+    agent_denied = create_agent(
+        model=model_denied,
+        tools=[takeover_tool],
+        middleware=[ToolApprovalMiddleware(deny_policy, app_config=app_cfg), ComputerTakeoverMiddleware()],
+        checkpointer=MemorySaver(),
+        context_schema=dict,
+    )
+    out_denied = await agent_denied.ainvoke(
+        {"messages": [HumanMessage(content="log me in")]},
+        config={"configurable": {"thread_id": "t1"}},
+        context=ctx,
+    )
+    assert out_denied["messages"][-1].content == "Takeover was denied by approval policy."
+    assert isinstance(out_denied["messages"][2], ToolMessage)
+    assert out_denied["messages"][2].status == "error"
+    assert session_denied.takeover_reason is None
+
+    # (3) When GuardrailMiddleware rejects computer_request_takeover, error ToolMessage returns to the model
+    class _DenyGuardrail(GuardrailProvider):
+        name = "deny-takeover"
+
+        def evaluate(self, request):
+            return GuardrailDecision(
+                allow=False,
+                reasons=[GuardrailReason(code="policy.blocked", message="blocked for test")],
+            )
+
+        async def aevaluate(self, request):
+            return self.evaluate(request)
+
+    reset_computer_session_manager()
+    _, _, session_guard = await _start_session()
+    model_guard = _BindableFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(
+                    id="ai-guard-1",
+                    content="",
+                    tool_calls=[{"id": "tc_guard", "name": "computer_request_takeover", "args": {"reason": "Sign in"}}],
+                ),
+                AIMessage(content="Takeover was blocked by guardrail."),
+            ]
+        )
+    )
+    agent_guard = create_agent(
+        model=model_guard,
+        tools=[takeover_tool],
+        middleware=[GuardrailMiddleware(_DenyGuardrail()), ComputerTakeoverMiddleware()],
+        context_schema=dict,
+    )
+    out_guard = await agent_guard.ainvoke({"messages": [HumanMessage(content="log me in")]}, context=ctx)
+    assert out_guard["messages"][-1].content == "Takeover was blocked by guardrail."
+    assert isinstance(out_guard["messages"][2], ToolMessage)
+    assert out_guard["messages"][2].status == "error"
+    assert session_guard.takeover_reason is None
+
+
+@pytest.mark.asyncio
+async def test_takeover_message_id_hashes_issuing_ai_message_id_to_avoid_collisions():
+    from hashlib import sha256
+
+    _, _, _ = await _start_session()
+    mw = ComputerTakeoverMiddleware()
+    builtin_tool = _registered_takeover_tool()
+    rt = _runtime()
+
+    ai_turn_1 = AIMessage(
+        id="ai-turn-1",
+        content="",
+        tool_calls=[{"id": "call_0", "name": "computer_request_takeover", "args": {"reason": "First step"}}],
+    )
+    req_1 = SimpleNamespace(
+        tool_call={"name": "computer_request_takeover", "args": {"reason": "First step"}, "id": "call_0"},
+        tool=builtin_tool,
+        runtime=rt,
+        state={"messages": [HumanMessage(content="start"), ai_turn_1]},
+    )
+    cmd_1 = mw.wrap_tool_call(req_1, lambda _r: None)
+    msg_1 = cmd_1.update["messages"][0]
+    expected_1 = f"computer-takeover:call_0:{sha256(b'ai-turn-1').hexdigest()[:12]}"
+    assert msg_1.id == expected_1
+    assert msg_1.artifact["human_input"]["request_id"] == expected_1
+
+    # Retrying the same AIMessage produces the identical deterministic ID
+    cmd_1_retry = mw.wrap_tool_call(req_1, lambda _r: None)
+    assert cmd_1_retry.update["messages"][0].id == expected_1
+
+    # A later turn reusing tool_call_id="call_0" from a different AIMessage gets a distinct ID
+    ai_turn_2 = AIMessage(
+        id="ai-turn-2",
+        content="",
+        tool_calls=[{"id": "call_0", "name": "computer_request_takeover", "args": {"reason": "Second step"}}],
+    )
+    req_2 = SimpleNamespace(
+        tool_call={"name": "computer_request_takeover", "args": {"reason": "Second step"}, "id": "call_0"},
+        tool=builtin_tool,
+        runtime=rt,
+        state={"messages": [HumanMessage(content="start"), ai_turn_1, msg_1, HumanMessage(content="done"), ai_turn_2]},
+    )
+    cmd_2 = mw.wrap_tool_call(req_2, lambda _r: None)
+    msg_2 = cmd_2.update["messages"][0]
+    expected_2 = f"computer-takeover:call_0:{sha256(b'ai-turn-2').hexdigest()[:12]}"
+    assert msg_2.id == expected_2
+    assert msg_2.artifact["human_input"]["request_id"] == expected_2
+    assert msg_2.id != msg_1.id
+
+
+def test_build_middlewares_places_takeover_before_clarification_and_preserves_extension_anchors():
+    from deerflow_extension_api import MiddlewarePlacement, Placement
+    from langchain.agents.middleware import AgentMiddleware
+
+    from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.extensions.isolation import IsolatedMiddleware
+    from deerflow.extensions.registry import ExtensionRegistry
+    from deerflow.extensions.stack import middleware_implements
+
+    class _Probe(AgentMiddleware):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self.tag = tag
+
+    class _Contributor:
+        def contribute_middlewares(self, _app_store, _ctx):
+            return (
+                MiddlewarePlacement(_Probe("physical"), Placement.MODEL_PHYSICAL),
+                MiddlewarePlacement(_Probe("raw"), Placement.TOOL_RAW),
+            )
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("probe:computer-order"):
+        registry.middlewares(_Contributor())
+
+    cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        computer_use=ComputerUseConfig(enabled=True),
+    )
+    stack = build_middlewares(
+        config={"configurable": {"subagent_enabled": True}},
+        model_name="gpt-4o",
+        app_config=cfg,
+        extensions=registry.build(),
+    )
+
+    def _unwrap(m):
+        return m.inner if isinstance(m, IsolatedMiddleware) else m
+
+    takeover_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), ComputerTakeoverMiddleware))
+    clarification_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), ClarificationMiddleware))
+    loop_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), LoopDetectionMiddleware))
+    subagent_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), SubagentLimitMiddleware))
+    physical_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), _Probe) and _unwrap(m).tag == "physical")
+    raw_idx = next(i for i, m in enumerate(stack) if isinstance(_unwrap(m), _Probe) and _unwrap(m).tag == "raw")
+
+    # ComputerTakeoverMiddleware runs after_model before LoopDetectionMiddleware and SubagentLimitMiddleware
+    assert loop_idx < subagent_idx < takeover_idx < clarification_idx
+
+    # Extension placement guarantees stay intact when computer_use is enabled
+    physical_offenders = [type(_unwrap(m)).__name__ for m in stack[physical_idx + 1 :] if middleware_implements(_unwrap(m), "wrap_model_call")]
+    assert physical_offenders == []
+    raw_offenders = [type(_unwrap(m)).__name__ for m in stack[raw_idx + 1 :] if middleware_implements(_unwrap(m), "wrap_tool_call") and not isinstance(_unwrap(m), ClarificationMiddleware)]
+    assert raw_offenders == []
+
+
+@pytest.mark.asyncio
+async def test_observation_redacts_pii_when_enabled_and_preserves_when_disabled():
+    from deerflow.config.pii_redaction_config import PiiRedactionConfig
+
+    _, _, session = await _start_session()
+    raw_screen = "[0] Label Contact alice@example.com with key sk-1234567890abcdefghijklmnop"
+    session.record(
+        StoredObservation(
+            snapshot_id="obs_pii",
+            tool_call_id="tc_pii",
+            kind="window",
+            text=raw_screen,
+            truncated=False,
+            frame=None,
+            window_id=7,
+            backend_ref="s1",
+            epoch=0,
+            created_at=1.0,
+        )
+    )
+    ai_msg = AIMessage(content="", tool_calls=[{"id": "tc_pii", "name": "computer_observe", "args": {}, "type": "tool_call"}])
+    tool_msg = ToolMessage(content="{}", tool_call_id="tc_pii", name="computer_observe")
+    req = _FakeModelRequest([ai_msg, tool_msg], runtime=_runtime())
+
+    # Disabled: text is untouched
+    mw_disabled = ComputerObservationMiddleware(supports_vision=False, pii_redaction_config=PiiRedactionConfig(enabled=False))
+    assert mw_disabled.release_policy_parameters()["pii_redaction_enabled"] is False
+    out_disabled = mw_disabled.wrap_model_call(req, lambda r: r)
+    disabled_text = "\n".join(_text_blocks(out_disabled.messages[-1]))
+    assert "alice@example.com" in disabled_text
+    assert "sk-1234567890abcdefghijklmnop" in disabled_text
+
+    # Enabled: PII is redacted via redact_text
+    pii_cfg = PiiRedactionConfig(enabled=True, token_secret="test-secret-0123456789")
+    mw_enabled = ComputerObservationMiddleware(supports_vision=False, pii_redaction_config=pii_cfg)
+    assert mw_enabled.release_policy_parameters()["pii_redaction_enabled"] is True
+    out_enabled = mw_enabled.wrap_model_call(req, lambda r: r)
+    enabled_text = "\n".join(_text_blocks(out_enabled.messages[-1]))
+    assert "alice@example.com" not in enabled_text
+    assert "sk-1234567890abcdefghijklmnop" not in enabled_text
+    assert "[0] Label Contact" in enabled_text
+
+    # build_middlewares forwards app_config.pii_redaction to ComputerObservationMiddleware
+    app_cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        computer_use=ComputerUseConfig(enabled=True),
+        pii_redaction=pii_cfg,
+    )
+    stack = build_middlewares(config={"configurable": {}}, model_name="gpt-4o", app_config=app_cfg)
+    obs_mw = next(m for m in stack if isinstance(m, ComputerObservationMiddleware))
+    assert obs_mw.release_policy_parameters()["pii_redaction_enabled"] is True

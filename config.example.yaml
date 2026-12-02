@@ -2378,7 +2378,7 @@ computer_use:
   # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
   # One endpoint serves one conversation at a time.
   # remote:
-  #   base_url: http://desktop.internal:3211
+  #   base_url: https://desktop.internal:3211
   #   token: $CUA_ENV_TOKEN
   #   allow_insecure_http: false  # true only on a trusted private network.
   # local_cua_driver: single-user local mode only (DEER_FLOW_AUTH_DISABLED=1,

@@ -630,3 +630,36 @@ async def test_observe_records_pre_observe_epoch_when_invalidated_mid_flight(mon
     click_res = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs_res["snapshot_id"], element_index=0))
     assert click_res["code"] == "STALE_SNAPSHOT"
     assert len(fake_backend.calls) == calls_before
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), -1.0, -0.001])
+def test_coordinate_tools_reject_nan_inf_and_negative_coordinates(bad_value: float):
+    from pydantic import ValidationError
+
+    cfg = _make_config()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
+
+    click_schema = tools["computer_click"].tool_call_schema
+    scroll_schema = tools["computer_scroll"].tool_call_schema
+    drag_schema = tools["computer_drag"].tool_call_schema
+
+    with pytest.raises(ValidationError):
+        click_schema.model_validate({"snapshot_id": "obs_1", "x": bad_value, "y": 10.0})
+    with pytest.raises(ValidationError):
+        click_schema.model_validate({"snapshot_id": "obs_1", "x": 10.0, "y": bad_value})
+
+    with pytest.raises(ValidationError):
+        scroll_schema.model_validate({"snapshot_id": "obs_1", "direction": "down", "x": bad_value, "y": 10.0})
+    with pytest.raises(ValidationError):
+        scroll_schema.model_validate({"snapshot_id": "obs_1", "direction": "down", "x": 10.0, "y": bad_value})
+
+    for field_name in ("from_x", "from_y", "to_x", "to_y"):
+        payload = {"snapshot_id": "obs_1", "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0}
+        payload[field_name] = bad_value
+        with pytest.raises(ValidationError):
+            drag_schema.model_validate(payload)
+
+    # Boundary value 0.0 and finite positive values remain valid
+    assert click_schema.model_validate({"snapshot_id": "obs_1", "x": 0.0, "y": 12.5}).x == 0.0
+    assert scroll_schema.model_validate({"snapshot_id": "obs_1", "direction": "up", "x": 0.0, "y": 0.0}).x == 0.0
+    assert drag_schema.model_validate({"snapshot_id": "obs_1", "from_x": 0.0, "from_y": 0.0, "to_x": 10.0, "to_y": 20.0}).from_x == 0.0

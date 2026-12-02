@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import struct
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import pytest
 
-from deerflow.community.cua.driver_calls import REQUIRED_DRIVER_TOOLS
+from deerflow.community.cua import remote_backend as remote_backend_module
+from deerflow.community.cua.driver_calls import MAX_FRAME_BYTES, REQUIRED_DRIVER_TOOLS
 from deerflow.community.cua.remote_backend import CuaRemoteBackend, normalize_remote_target_id
 from deerflow.computer.backend import ActionRequest, HumanInputEvent, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
@@ -124,6 +127,7 @@ async def test_remote_open_succeeds_when_initialize_not_supported(init_mode: str
         transport=httpx.MockTransport(_handler),
     )
     await backend.open()
+    assert backend.capabilities.stream is True
     await backend.close()
 
 
@@ -287,6 +291,10 @@ async def test_remote_operations_headers_sse_parity_and_delete_without_mcp_sessi
         ({"code": "bounded_resource_outside_manifest"}, True, ComputerErrorCode.PERMISSION_DENIED),
         ({"code": "session_ended"}, True, ComputerErrorCode.NO_SESSION),
         ({"effect": "refused"}, False, ComputerErrorCode.ACTION_REFUSED),
+        ({"error": {"code": "stale_element_token"}}, True, ComputerErrorCode.STALE_SNAPSHOT),
+        ({"action": {"effect": "refused", "error": {"code": "stale_revision"}}}, False, ComputerErrorCode.STALE_SNAPSHOT),
+        ({"action": {"effect": "refused", "error": {"code": "permission_denied"}}}, False, ComputerErrorCode.PERMISSION_DENIED),
+        ({"action": {"effect": "refused"}}, False, ComputerErrorCode.ACTION_REFUSED),
     ],
 )
 async def test_remote_error_code_mapping_and_non_allowlisted_tool_rejection(
@@ -346,3 +354,376 @@ def test_remote_target_id_normalizes_equivalent_urls():
     b1 = CuaRemoteBackend(base_url="HTTP://Desktop.Internal:80/", token=None, timeout_seconds=5.0, session_label="df-1")
     b2 = CuaRemoteBackend(base_url="http://desktop.internal", token=None, timeout_seconds=5.0, session_label="df-2")
     assert b1.target_id == b2.target_id == "http://desktop.internal"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised_tools", "stream_enabled", "expected_stream"),
+    [
+        (sorted(REQUIRED_DRIVER_TOOLS), True, False),
+        (sorted(REQUIRED_DRIVER_TOOLS | {"get_desktop_state"}), True, True),
+        (sorted(REQUIRED_DRIVER_TOOLS | {"get_desktop_state"}), False, False),
+    ],
+)
+async def test_p2_w2_remote_stream_capability_reflects_tools_list_and_config(
+    advertised_tools: list[str],
+    stream_enabled: bool,
+    expected_stream: bool,
+):
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": [{"name": n} for n in advertised_tools]}},
+            )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-stream-cap",
+        transport=httpx.MockTransport(_handler),
+        stream_enabled=stream_enabled,
+    )
+    assert backend.capabilities.stream is False
+    await backend.open()
+    try:
+        assert backend.capabilities.stream is expected_stream
+    finally:
+        await backend.close()
+
+
+class _ChunkedAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], *, hang_after: asyncio.Event | None = None) -> None:
+        self._chunks = chunks
+        self._hang_after = hang_after
+        self.chunks_yielded = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+        if self._hang_after is not None:
+            await self._hang_after.wait()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_sse", [False, True])
+async def test_p2_7_streaming_enforces_max_body_bytes_incrementally(
+    monkeypatch: pytest.MonkeyPatch,
+    as_sse: bool,
+):
+    monkeypatch.setattr(remote_backend_module, "_MAX_BODY_BYTES", 512)
+    oversized_stream = _ChunkedAsyncStream([b"x" * 200] * 10)
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        headers = {"content-type": "text/event-stream"} if as_sse else {"content-type": "application/json"}
+        return httpx.Response(200, headers=headers, stream=oversized_stream)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-maxbody",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+        # Stopped reading on chunk 3 (600 > 512) instead of buffering all 10 chunks
+        assert oversized_stream.chunks_yielded == 3
+        assert oversized_stream.closed is True
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_7_sse_returns_immediately_on_matching_req_id_without_waiting_for_eof():
+    never_eof = asyncio.Event()
+    active_stream: list[_ChunkedAsyncStream] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        payload = {
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": {
+                "content": [],
+                "structuredContent": {"windows": [{"window_id": 7, "pid": 88, "app_name": "Editor", "title": "Main", "is_on_screen": True}]},
+            },
+        }
+        stream = _ChunkedAsyncStream(
+            [
+                b'event: notification\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n',
+                f"event: message\ndata: {json.dumps(payload)}\n\n".encode(),
+            ],
+            hang_after=never_eof,
+        )
+        active_stream.append(stream)
+        return httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, stream=stream)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-sse-early",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        obs = await asyncio.wait_for(backend.observe(ObserveRequest(None, None, False, False, 250, 1280)), timeout=2.0)
+        assert obs.kind == "windows"
+        assert obs.element_count == 1
+        assert 'window_id=7 pid=88 app="Editor" title="Main"' in obs.text
+        assert active_stream and active_stream[0].closed is True
+    finally:
+        never_eof.set()
+        await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_size", [MAX_FRAME_BYTES + 1, MAX_FRAME_BYTES + 64])
+async def test_p2_7_capture_frame_rejects_oversized_frame_bytes(frame_size: int):
+    oversized_b64 = base64.b64encode(b"\x00" * frame_size).decode("ascii")
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [{"type": "image", "data": oversized_b64, "mimeType": "image/png"}],
+                    "structuredContent": {},
+                },
+            },
+        )
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-bigframe",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.capture_frame()
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_7_concurrent_viewer_calls_serialize_lazy_handshake():
+    png_b64 = base64.b64encode(_make_png_header(320, 240)).decode("ascii")
+    viewer_init_started = asyncio.Event()
+    allow_viewer_init = asyncio.Event()
+    viewer_init_count = 0
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal viewer_init_count
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        label = req.headers.get("x-cua-agent-session")
+        method = body["method"]
+        if method == "initialize":
+            if label == "df-concurrent-v":
+                viewer_init_count += 1
+                viewer_init_started.set()
+                await allow_viewer_init.wait()
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}}, headers={"mcp-session-id": f"sid-{label}"})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        if method == "tools/call":
+            name = body["params"]["name"]
+            if name == "get_desktop_state":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "content": [{"type": "image", "data": png_b64, "mimeType": "image/png"}],
+                            "structuredContent": {},
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [], "structuredContent": {"effect": "confirmed"}}},
+            )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-concurrent",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        frame_task = asyncio.create_task(backend.capture_frame())
+        await viewer_init_started.wait()
+        input_task = asyncio.create_task(backend.dispatch_human_input(HumanInputEvent(kind="click", x=10.0, y=20.0, button="left", count=1)))
+        await asyncio.sleep(0.02)
+        allow_viewer_init.set()
+        frame, _ = await asyncio.gather(frame_task, input_task)
+        assert frame.width == 320 and frame.height == 240
+        assert viewer_init_count == 1
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_7_closed_httpx_client_runtime_error_maps_to_backend_unavailable():
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"content": [], "structuredContent": {"windows": []}}})
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-closed-client",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    assert backend._client is not None
+    # Simulate client closed mid-flight while backend still holds reference
+    await backend._client.aclose()
+    try:
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_8_remote_since_latest_uses_tree_diff_without_snapshot_id_leak():
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        name = body["params"]["name"]
+        if name == "list_windows":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "content": [],
+                        "structuredContent": {"windows": [{"window_id": 42, "pid": 9001, "app_name": "Notes", "title": "Doc", "is_on_screen": True}]},
+                    },
+                },
+            )
+        if name == "get_window_state":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "content": [{"type": "text", "text": "snapshot_id=s00000777\n+ [2] Button Apply"}],
+                        "structuredContent": {
+                            "snapshot_id": "s00000777",
+                            "tree_markdown": "",
+                            "tree_diff": "+ [2] Button Apply",
+                            "since_status": "changed",
+                            "returned_element_count": 1,
+                        },
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-diff",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        obs = await backend.observe(ObserveRequest(42, None, True, False, 250, 1280))
+        assert obs.text == "+ [2] Button Apply\nsince_status: changed"
+        assert "s00000777" not in obs.text
+        assert obs.backend_ref == "s00000777"
+    finally:
+        await backend.close()
