@@ -596,6 +596,11 @@ echo ""
 # ── Start / Up ───────────────────────────────────────────────────────────────
 
 report_startup_failure() {
+    local log_services=(gateway)
+    if [ "$compose_postgres" = "1" ]; then
+        log_services+=(postgres)
+    fi
+
     echo -e "${RED}✗ DeerFlow services failed to become ready.${NC}" >&2
     echo '  If Docker Compose reports "unknown flag: --wait", upgrade to a version that' >&2
     echo '  supports `docker compose up --wait`.' >&2
@@ -603,8 +608,8 @@ report_startup_failure() {
     echo "  Container status:" >&2
     "${COMPOSE_CMD[@]}" ps >&2 || true
     echo "" >&2
-    echo "  Recent Gateway logs:" >&2
-    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 gateway >&2 || true
+    echo "  Recent service logs (${log_services[*]}):" >&2
+    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 "${log_services[@]}" >&2 || true
 }
 
 if [ "$CMD" = "start" ]; then
