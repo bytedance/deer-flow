@@ -3764,7 +3764,7 @@ def _make_start_run_persistence_context():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reclaim", [False, True], ids=["current", "reclaimed-by-same-worker"])
-async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp_path, monkeypatch, reclaim):
+async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp_path, monkeypatch, reclaim, set_launch_db_time):
     from datetime import UTC, datetime, timedelta
     from unittest.mock import AsyncMock
 
@@ -3794,6 +3794,7 @@ async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp
         async def delayed_launch(**kwargs):
             if reclaim:
                 # The same worker reclaims the occurrence before its first Gateway request arrives.
+                set_launch_db_time(now + timedelta(minutes=3))
                 assert await occurrences.recover_expired_launch_claims(error="expired", now=now + timedelta(minutes=3)) == 1
                 occurrence_id = kwargs["metadata"]["scheduled_task_run_id"]
                 reclaimed = await occurrences.claim_queued_run(occurrence_id, lease_owner=service._lease_owner, now=now, lease_seconds=120, global_max_concurrent_runs=2)

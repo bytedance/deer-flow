@@ -466,7 +466,7 @@ async def test_queue_drain_rotates_busy_thread_heads_without_breaking_fifo(tmp_p
         await close_engine()
 
 
-async def test_expired_launch_claim_is_requeued_but_waiting_timeout_fails(tmp_path):
+async def test_expired_launch_claim_is_requeued_but_waiting_timeout_fails(tmp_path, set_launch_db_time):
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     try:
         sf = get_session_factory()
@@ -490,7 +490,8 @@ async def test_expired_launch_claim_is_requeued_but_waiting_timeout_fails(tmp_pa
         )
         assert claimed is not None
 
-        reconciled = await run_repo.reconcile_active_runs(error="gateway lease expired", now=now + timedelta(seconds=6))
+        set_launch_db_time(datetime.fromisoformat(claimed["lease_expires_at"]) + timedelta(seconds=1))
+        reconciled = await run_repo.reconcile_active_runs(error="gateway lease expired", now=now)
 
         assert reconciled == 1
         row = (await run_repo.list_by_task("task-stale-claim"))[0]
@@ -508,7 +509,7 @@ async def test_expired_launch_claim_is_requeued_but_waiting_timeout_fails(tmp_pa
         await close_engine()
 
 
-async def test_slow_launch_is_reassociated_after_lease_recovery(tmp_path):
+async def test_slow_launch_is_reassociated_after_lease_recovery(tmp_path, set_launch_db_time):
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     try:
         sf = get_session_factory()
@@ -516,6 +517,7 @@ async def test_slow_launch_is_reassociated_after_lease_recovery(tmp_path):
         task_repo = ScheduledTaskRepository(sf)
         run_repo = ScheduledTaskRunRepository(sf)
         now = datetime.now(UTC)
+        set_launch_db_time(now)
         task = await _seed_reuse_task(task_repo, task_id="task-slow-launch", now=now)
         queued = await run_repo.create(
             run_record_id="task-run-slow-launch",
@@ -544,6 +546,7 @@ async def test_slow_launch_is_reassociated_after_lease_recovery(tmp_path):
         attempt = asyncio.create_task(service._attempt_queued_run(task, queued, now=now))
         await launch_started.wait()
 
+        set_launch_db_time(now + timedelta(seconds=6))
         recovered = await run_repo.recover_expired_launch_claims(
             error="launch lease expired",
             now=now + timedelta(seconds=6),
@@ -1208,7 +1211,7 @@ async def test_manual_queue_timeout_preserves_serialized_next_run_at(tmp_path):
         await close_engine()
 
 
-async def test_expired_launch_claim_attaches_existing_run_instead_of_relaunching(tmp_path):
+async def test_expired_launch_claim_attaches_existing_run_instead_of_relaunching(tmp_path, set_launch_db_time):
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     try:
         sf = get_session_factory()
@@ -1217,6 +1220,7 @@ async def test_expired_launch_claim_attaches_existing_run_instead_of_relaunching
         run_repo = ScheduledTaskRunRepository(sf)
         durable_runs = RunRepository(sf)
         now = datetime.now(UTC)
+        set_launch_db_time(now)
         launched_at = now + timedelta(seconds=1)
         await _seed_reuse_task(task_repo, task_id="task-attached", now=now)
         await run_repo.create(
@@ -1264,6 +1268,7 @@ async def test_expired_launch_claim_attaches_existing_run_instead_of_relaunching
             created_at=launched_at.isoformat(),
         )
 
+        set_launch_db_time(now + timedelta(seconds=6))
         recovered = await run_repo.recover_expired_launch_claims(
             error="launch lease expired",
             now=now + timedelta(seconds=6),

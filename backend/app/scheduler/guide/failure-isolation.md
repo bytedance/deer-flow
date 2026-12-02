@@ -22,6 +22,8 @@ eligible to start; cleanup failure must never turn expired work into a live run.
 A same-thread launch or live run blocks every waiting occurrence, including
 an older one selected with a stale cutoff. The database starts each launch
 lease after the scheduler has finished cleanup and acquired the claim locks.
+Recovery uses the same database clock to scan for expired launch leases and
+rechecks expiry after locking the occurrence.
 Gateway validates the occurrence's launch lease and attempt in the transaction
 that creates the run.
 If recovery has already requeued the occurrence, the delayed attempt yields
