@@ -242,6 +242,44 @@ def test_blocks_speech_inventory_violations_and_budget_overflow():
     assert not res_zero_dlg.ok
     assert any("Spoken dialogue or voiceover segments must be omitted" in err for err in res_zero_dlg.errors)
 
+    # Dialogue-only inventory (1 on-camera, 0 voiceover) must pass with on-camera dialogue alone
+    # and fail when an extra Voiceover: segment is added.
+    dialogue_only_ok = example.replace(
+        "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
+        "SPEECH INVENTORY: 1 on-camera lip-synced line and 0 voiceover lines.",
+    ).replace(
+        "(music: groove continues, plucked synth melody)",
+        "On-camera dialogue (lip-synced): {Ready to run.} (music: groove continues, plucked synth melody)",
+    )
+    assert preflight.validate_prompt(dialogue_only_ok, image_count=2, expected_duration=15).ok
+
+    dialogue_with_extra_vo = dialogue_only_ok.replace(
+        "(music: filter lift begins)",
+        "Voiceover: {Go now.} (music: filter lift begins)",
+    )
+    res_extra_vo = preflight.validate_prompt(dialogue_with_extra_vo, image_count=2, expected_duration=15)
+    assert not res_extra_vo.ok
+    assert any("Voiceover segments must be omitted" in err for err in res_extra_vo.errors)
+
+    # Voiceover-only inventory (0 on-camera, 1 voiceover) must reject extra On-camera dialogue.
+    vo_with_extra_dlg = (
+        example.replace(
+            "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
+            "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
+        )
+        .replace(
+            "(music: groove continues, plucked synth melody)",
+            "Voiceover: {Feel every stride.} (music: groove continues, plucked synth melody)",
+        )
+        .replace(
+            "(music: filter lift begins)",
+            "On-camera dialogue (lip-synced): {Let's go.} (music: filter lift begins)",
+        )
+    )
+    res_extra_dlg = preflight.validate_prompt(vo_with_extra_dlg, image_count=2, expected_duration=15)
+    assert not res_extra_dlg.ok
+    assert any("On-camera dialogue segments must be omitted" in err for err in res_extra_dlg.errors)
+
     over_vo = example.replace(
         "SPEECH INVENTORY: 0 on-camera lip-synced lines and 0 voiceover lines.",
         "SPEECH INVENTORY: 0 on-camera lip-synced lines and 1 voiceover lines.",
@@ -342,6 +380,8 @@ def test_template_track_b_carries_preflight_duration_and_image_count_to_provider
     assert "MINIMAX_VIDEO_DURATION" in track_b
     assert "--image-count" in track_b
     assert "--reference-images" in track_b
+    assert "first_frame_image" in track_b
+    assert "--image-count 1" in track_b
 
 
 def test_rejects_invalid_numeric_parameters():

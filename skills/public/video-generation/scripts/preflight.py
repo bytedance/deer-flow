@@ -62,7 +62,7 @@ _IMAGE_REF_RE = re.compile(r"@Image\s+(\d+)")
 _CAPTION_RE = re.compile(r"【([^】]+)】")
 _BRACE_RE = re.compile(r"\{([^}]+)\}")
 _SPEECH_MARKER_RE = re.compile(
-    r"(?:Voiceover|On-camera dialogue\s*\(lip-synced\)):\s*",
+    r"(?P<kind>Voiceover|On-camera dialogue(?:\s*\(lip-synced\))?):\s*",
     re.IGNORECASE,
 )
 _SFX_RE = re.compile(r"<[^>]*>")
@@ -191,10 +191,10 @@ def _strip_speech_annotations(segment: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _extract_speech_segments(text: str) -> list[str]:
-    """Extract full spoken segments after speech markers outside caption/SFX spans."""
+def _extract_speech_segments(text: str) -> list[tuple[str, str]]:
+    """Extract (kind, cleaned_text) spoken segments after speech markers outside caption/SFX spans."""
     masked = _mask_non_speech_annotations(text)
-    segments: list[str] = []
+    segments: list[tuple[str, str]] = []
     matches = list(_SPEECH_MARKER_RE.finditer(masked))
     for idx, match in enumerate(matches):
         start = match.end()
@@ -213,7 +213,8 @@ def _extract_speech_segments(text: str) -> list[str]:
 
         cleaned = _strip_speech_annotations(raw_segment)
         if cleaned:
-            segments.append(cleaned)
+            kind = "voiceover" if match.group("kind").lower().startswith("voiceover") else "on_camera"
+            segments.append((kind, cleaned))
     return segments
 
 
@@ -230,10 +231,16 @@ def _check_speech(text: str, audio_text: str, errors: list[str]) -> None:
     if zero_speech and braces:
         errors.append("Curly braces '{...}' must be omitted when SPEECH INVENTORY declares 0 speech lines")
 
-    speech_segments = _extract_speech_segments(text)
-    if zero_speech and speech_segments:
+    labeled_segments = _extract_speech_segments(text)
+    if zero_speech and labeled_segments:
         errors.append("Spoken dialogue or voiceover segments must be omitted when SPEECH INVENTORY declares 0 speech lines")
+    else:
+        if zero_on_camera and any(kind == "on_camera" for kind, _ in labeled_segments):
+            errors.append("On-camera dialogue segments must be omitted when SPEECH INVENTORY declares 0 on-camera lines")
+        if zero_voiceover and any(kind == "voiceover" for kind, _ in labeled_segments):
+            errors.append("Voiceover segments must be omitted when SPEECH INVENTORY declares 0 voiceover lines")
 
+    speech_segments = [segment for _, segment in labeled_segments]
     if not speech_segments and not zero_speech and braces:
         speech_segments = [cleaned for raw in braces if (cleaned := _strip_speech_annotations(raw))]
 

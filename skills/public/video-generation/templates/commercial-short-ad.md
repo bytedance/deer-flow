@@ -167,14 +167,16 @@ Use this track for multi-scene 15–30s commercial ads, product launch trailers,
 1. **Plan 3–4 scene beats (5–10s each)** with one shared visual bible (subject/product identity, wardrobe, color grade, aspect ratio, and audio style).
 2. **Create consistent reference keyframes (optional but strongly recommended)**: load the `image-generation` skill to generate 2–4 matching keyframe/product reference images (with BytePlus Agent Plan, the same `BYTEPLUS_AGENTPLAN_API_KEY` powers Seedream 5.0 Pro / 5.5 image generation).
 3. **Validate & generate clips in parallel**:
-   - When using the 6-section beat-synced format per clip, validate each clip prompt with `scripts/preflight.py --prompt-file <clip_prompt> --image-count <num_clip_images> --duration <clip_seconds>`, passing the exact number of images supplied to that clip's `--reference-images` (default `--image-count 0` skips `@Image N` declaration, usage, and range checks).
+   - Match each clip's reference images, `REFERENCE MAP`, and `scripts/preflight.py --image-count` to the selected provider's actual request surface:
+     - **BytePlus Agent Plan & Gemini**: `scripts/generate.py` sends every image passed to `--reference-images`; declare each in `REFERENCE MAP` (`@Image 1`, `@Image 2`, ...) and pass that exact count via `--image-count <num_clip_images>` alongside `--duration <clip_seconds>` (leaving `--image-count` at its default `0` skips `@Image N` checks).
+     - **MiniMax**: `scripts/generate.py` sends **only the first image** as `first_frame_image` and ignores any additional `--reference-images` entries. For MiniMax clips, supply at most **1** first-frame image per clip, declare only `@Image 1` in `REFERENCE MAP` (do not reference `@Image 2+`), and pass `--image-count 1` (or omit `--reference-images` with `--image-count 0` for text-only clips).
    - `scripts/preflight.py` validates only prompt text and does **not** configure provider request parameters. On every `scripts/generate.py` call (whether via parallel sub-agents in batches of <= 3 or sequential runs), explicitly carry the exact preflight-checked duration into the provider's duration setting (`BYTEPLUS_AGENTPLAN_VIDEO_DURATION=<clip_seconds>` for BytePlus Agent Plan, or `MINIMAX_VIDEO_DURATION=<clip_seconds>` for MiniMax) alongside consistent `--aspect-ratio` and resolution settings across all clips (render `480p` drafts first when iterating, then `720p`/`1080p` finals):
 
 ```bash
-# Example per-clip preflight and render carrying both the image count and 6s duration
+# BytePlus Agent Plan per-clip preflight and render (multi-image references supported)
 python /mnt/skills/public/video-generation/scripts/preflight.py \
   --prompt-file /mnt/user-data/workspace/scene_01_hook.txt \
-  --image-count 1 \
+  --image-count 2 \
   --duration 6
 
 VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
@@ -183,9 +185,23 @@ BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=720p \
 BYTEPLUS_AGENTPLAN_VIDEO_DURATION=6 \
   python /mnt/skills/public/video-generation/scripts/generate.py \
     --prompt-file /mnt/user-data/workspace/scene_01_hook.txt \
-    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
+    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg /mnt/user-data/uploads/product_detail.jpg \
     --output-file /mnt/user-data/outputs/scene_01_hook.mp4 \
     --aspect-ratio 9:16
+
+# MiniMax per-clip preflight and render (1 first_frame_image only; --image-count 1)
+python /mnt/skills/public/video-generation/scripts/preflight.py \
+  --prompt-file /mnt/user-data/workspace/scene_01_hook_minimax.txt \
+  --image-count 1 \
+  --duration 6
+
+VIDEO_GENERATION_PROVIDER=minimax \
+MINIMAX_VIDEO_RESOLUTION=1080P \
+MINIMAX_VIDEO_DURATION=6 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/scene_01_hook_minimax.txt \
+    --reference-images /mnt/user-data/outputs/scene_01_ref.jpg \
+    --output-file /mnt/user-data/outputs/scene_01_hook.mp4
 ```
 
 4. **Assemble the final video with `scripts/stitch.sh`**:
