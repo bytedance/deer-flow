@@ -15,7 +15,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import ConfigDict
 
-from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
+from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware, RunInputReplanMiddleware
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.token_budget_config import TokenBudgetConfig
@@ -427,7 +427,7 @@ async def test_input_during_inference_defers_old_actions_but_never_overrides_bud
         return "updated"
 
     model = GatedInputModel(observed=[], entered=entered, release=release)
-    middleware = [RunInputAdmissionMiddleware()]
+    middleware = [RunInputAdmissionMiddleware(), RunInputReplanMiddleware()]
     if capped:
         middleware.append(TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True, max_tokens=1000)))
     middleware.append(RunInputMiddleware())
@@ -951,3 +951,245 @@ async def test_terminal_queue_worker_remains_owned_until_it_stops():
     finally:
         release.set()
         await asyncio.gather(producer, cleanup, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_build_middlewares_places_run_input_replan_before_downstream_after_model_guards(tmp_path, monkeypatch):
+    from deerflow_extension_api import ExtensionData
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
+    from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
+    from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware, TokenUsageMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions.registry import LoadedExtensions
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+    _, _, control = await _run_controller()
+    try:
+        app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+        app_config.title.enabled = False
+        app_config.memory.enabled = False
+        app_config.summarization.enabled = False
+        app_config.token_budget.enabled = True
+        app_config.token_usage.enabled = True
+        app_config.loop_detection.enabled = True
+        app_config.safety_finish_reason.enabled = True
+        stack = build_middlewares(
+            config={"configurable": {"subagent_enabled": True, "is_plan_mode": True}, "context": {INPUT_CONTEXT_KEY: control}},
+            model_name="offline",
+            app_config=app_config,
+            extensions=LoadedExtensions(app_store=ExtensionData("test")),
+            memory_enabled=False,
+            owns_agent_skill_projection=False,
+        )
+        assert isinstance(stack[0], RunInputAdmissionMiddleware)
+        replan_index = next(i for i, mw in enumerate(stack) if isinstance(mw, RunInputReplanMiddleware))
+        for outer_cls in (
+            DurableContextMiddleware,
+            TodoMiddleware,
+            TokenUsageMiddleware,
+            LoopDetectionMiddleware,
+            SubagentLimitMiddleware,
+        ):
+            outer_index = next(i for i, mw in enumerate(stack) if isinstance(mw, outer_cls))
+            assert outer_index < replan_index, f"{outer_cls.__name__} must sit outer of RunInputReplanMiddleware"
+        for inner_cls in (
+            TokenBudgetMiddleware,
+            CompletedSubagentUsageMiddleware,
+            SafetyFinishReasonMiddleware,
+            RunInputMiddleware,
+        ):
+            inner_index = next(i for i, mw in enumerate(stack) if isinstance(mw, inner_cls))
+            assert replan_index < inner_index, f"RunInputReplanMiddleware must sit outer of {inner_cls.__name__}"
+    finally:
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_inference_steer_replans_before_delegation_quota_and_loop_guards():
+    from pydantic import ConfigDict
+
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
+    from deerflow.agents.middlewares.token_usage_middleware import TOKEN_USAGE_ATTRIBUTION_KEY, TokenUsageMiddleware
+    from deerflow.config.loop_detection_config import LoopDetectionConfig
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+    inputs, saver, control = await _run_controller()
+    executed: list[str] = []
+    prompts_seen: list[list] = []
+
+    @tool
+    async def task(tool_call_id: Annotated[str, InjectedToolCallId], description: str, prompt: str = "", subagent_type: str = "general-purpose"):
+        """Execute a delegated task."""
+        executed.append(description)
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"done:{description}",
+                        tool_call_id=tool_call_id,
+                        name="task",
+                        additional_kwargs=make_subagent_additional_kwargs("completed", result=f"done:{description}"),
+                    )
+                ]
+            }
+        )
+
+    class SteerDuringInferenceModel(BaseChatModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        step: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "steer-during-inference-model"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            prompts_seen.append(list(messages))
+            current_step = self.step
+            self.step += 1
+            if current_step == 0:
+                await inputs.submit("steer-1", "Actually do steered task C instead", "steer")
+                msg = AIMessage(
+                    id="ai-obsolete",
+                    content="",
+                    tool_calls=[
+                        {"id": "call-1", "name": "task", "args": {"description": "obsolete task A", "prompt": "p1", "subagent_type": "general-purpose"}},
+                        {"id": "call-2", "name": "task", "args": {"description": "obsolete task B", "prompt": "p2", "subagent_type": "general-purpose"}},
+                    ],
+                    usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+                )
+            elif current_step == 1:
+                msg = AIMessage(
+                    id="ai-steered",
+                    content="",
+                    tool_calls=[
+                        {"id": "call-3", "name": "task", "args": {"description": "steered task C", "prompt": "p3", "subagent_type": "general-purpose"}},
+                    ],
+                    usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+                )
+            else:
+                msg = AIMessage(id="ai-final", content="Completed steered task C", usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    loop_mw = LoopDetectionMiddleware.from_config(LoopDetectionConfig(enabled=True, warn_threshold=1, hard_limit=2))
+    budget = TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True, max_tokens=100_000))
+    middleware = [
+        RunInputAdmissionMiddleware(),
+        DurableContextMiddleware(),
+        TokenUsageMiddleware(),
+        loop_mw,
+        SubagentLimitMiddleware(max_concurrent=3, max_total=2),
+        RunInputReplanMiddleware(),
+        budget,
+        RunInputMiddleware(),
+    ]
+    graph = create_agent(SteerDuringInferenceModel(), tools=[task], middleware=middleware, state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    context = {INPUT_CONTEXT_KEY: control, "run_id": "run", "thread_id": "thread"}
+    try:
+        result = await asyncio.wait_for(
+            graph.ainvoke(
+                {"messages": [HumanMessage(id="h1", content="Do task A and B", additional_kwargs={"run_id": "run"})]},
+                {"configurable": {"thread_id": "thread"}},
+                context=context,
+            ),
+            5,
+        )
+        assert executed == ["steered task C"]
+        assert context.get("stop_reason") is None
+        assert [(d.get("id"), d.get("description"), d.get("status")) for d in (result.get("delegations") or [])] == [
+            ("call-3", "steered task C", "completed"),
+        ]
+        turn2_text = "\n".join(message_content_to_text(m.content) for m in prompts_seen[1])
+        assert "already delegated" not in turn2_text
+        assert "obsolete task A" not in turn2_text
+        assert len(loop_mw._history.get(("thread", "run"), [])) == 1
+        obsolete_ai = next(m for m in result["messages"] if isinstance(m, AIMessage) and m.id == "ai-obsolete")
+        assert TOKEN_USAGE_ATTRIBUTION_KEY not in obsolete_ai.additional_kwargs
+    finally:
+        await control.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_inference_steer_is_not_swallowed_when_obsolete_calls_hit_loop_hard_limit():
+    from pydantic import ConfigDict
+
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.config.loop_detection_config import LoopDetectionConfig
+
+    inputs, saver, control = await _run_controller()
+    executed: list[str] = []
+
+    @tool
+    async def repeat_tool(arg: str = "x") -> str:
+        """Execute a tool."""
+        executed.append(arg)
+        return f"ok:{arg}"
+
+    class LoopHittingSteerModel(BaseChatModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        step: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "loop-hitting-steer-model"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            current_step = self.step
+            self.step += 1
+            if current_step == 0:
+                msg = AIMessage(id="ai-1", content="", tool_calls=[{"id": "c1", "name": "repeat_tool", "args": {"arg": "old"}}])
+            elif current_step == 1:
+                await inputs.submit("steer-loop", "Switch to new target", "steer")
+                msg = AIMessage(id="ai-2-obsolete", content="", tool_calls=[{"id": "c2", "name": "repeat_tool", "args": {"arg": "old"}}])
+            elif current_step == 2:
+                msg = AIMessage(id="ai-3-steered", content="", tool_calls=[{"id": "c3", "name": "repeat_tool", "args": {"arg": "new"}}])
+            else:
+                msg = AIMessage(id="ai-final", content="Done with new target")
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    loop_mw = LoopDetectionMiddleware.from_config(LoopDetectionConfig(enabled=True, warn_threshold=1, hard_limit=2))
+    middleware = [
+        RunInputAdmissionMiddleware(),
+        loop_mw,
+        RunInputReplanMiddleware(),
+        TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True, max_tokens=100_000)),
+        RunInputMiddleware(),
+    ]
+    graph = create_agent(LoopHittingSteerModel(), tools=[repeat_tool], middleware=middleware, state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    context = {INPUT_CONTEXT_KEY: control, "run_id": "run", "thread_id": "thread"}
+    try:
+        await asyncio.wait_for(
+            graph.ainvoke(
+                {"messages": [HumanMessage(id="h1", content="Start", additional_kwargs={"run_id": "run"})]},
+                {"configurable": {"thread_id": "thread"}},
+                context=context,
+            ),
+            5,
+        )
+        assert executed == ["old", "new"]
+        assert context.get("stop_reason") is None
+        assert loop_mw.consume_stop_reason("run") is None
+    finally:
+        await control.close()

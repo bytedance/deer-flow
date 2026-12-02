@@ -66,6 +66,8 @@ async def manage_current_work(action: Literal["continue", "replace", "stop"], ru
 
 
 class RunInputAdmissionMiddleware(AgentMiddleware):
+    """Deliver pending direct run inputs at the start of ``before_model``."""
+
     async def abefore_model(self, state, runtime):
         control = run_input_control(runtime.context)
         update = await control.deliver(state) if control is not None else None
@@ -73,6 +75,19 @@ class RunInputAdmissionMiddleware(AgentMiddleware):
             # Incremental clients consume plain lists. Publish the merged plan after both tools.
             return {**(update or {}), "todos": state["todos"]}
         return update
+
+
+class RunInputReplanMiddleware(AgentMiddleware):
+    """Cancel obsolete planned tool calls when a steer arrived mid-inference.
+
+    Kept separate from ``RunInputAdmissionMiddleware`` because LangChain runs
+    ``after_model`` in reverse registration order: admission must sit at index
+    0 for ``before_model``, whereas replanning must sit inner of delegation,
+    todo, usage-attribution, loop-detection, and subagent-limit guards (so it
+    runs before them in ``after_model`` and jumps to ``model`` before they
+    record unexecuted actions) and outer of ``TokenBudgetMiddleware`` (so
+    billable token caps still win).
+    """
 
     @hook_config(can_jump_to=["model"])
     async def aafter_model(self, state, runtime):

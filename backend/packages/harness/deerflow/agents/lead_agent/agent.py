@@ -732,6 +732,17 @@ def build_middlewares(
         effective_max_subagents_per_run = max_total_subagents
         middlewares.append(SubagentLimitMiddleware(max_concurrent=max_concurrent_subagents, max_total=max_total_subagents))
 
+    from deerflow.runtime.runs.input_control import run_input_control
+
+    has_run_input_control = run_input_control(cfg) is not None
+    if has_run_input_control:
+        from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+
+        # after_model runs in reverse order: replan after billable-token and
+        # finish-reason guards, but before SubagentLimit, LoopDetection,
+        # TokenUsage, Todo, and DurableContext record obsolete tool calls.
+        middlewares.append(RunInputReplanMiddleware())
+
     # TokenBudgetMiddleware - enforce per-run token limits
     token_budget_config = resolved_app_config.token_budget
     if token_budget_config.enabled:
@@ -785,9 +796,7 @@ def build_middlewares(
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
 
-    from deerflow.runtime.runs.input_control import run_input_control
-
-    if run_input_control(cfg) is not None:
+    if has_run_input_control:
         from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
 
         # New direct input goes through the ordinary sanitization chain.
