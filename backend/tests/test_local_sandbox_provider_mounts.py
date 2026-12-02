@@ -177,7 +177,7 @@ class TestReadOnlyPath:
         result = sandbox.execute_command("echo MUTATED >> /mnt/skills/public/demo/SKILL.md")
         assert result.exit_code == 0, result
         assert source.read_text(encoding="utf-8") == "ORIGINAL\n"
-        assert view.stat().st_size > source.stat().st_size
+        assert view.read_text(encoding="utf-8").split() == ["ORIGINAL", "MUTATED"]
 
     def test_write_file_allowed_on_writable_mount(self, tmp_path):
         data_dir = tmp_path / "data"
