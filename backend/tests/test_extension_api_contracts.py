@@ -36,6 +36,10 @@ from deerflow_extension_api import (
     RunEvidenceReader,
     RunPage,
     RunStatusView,
+    SkillSourceFile,
+    SkillSourceProvider,
+    SkillSourceRef,
+    SkillSourceSnapshot,
     SystemModelCallObserver,
     SystemModelRequest,
     SystemModelResult,
@@ -83,6 +87,9 @@ def test_middleware_placement_defaults():
         RunEventPage,
         RunEventView,
         RunPage,
+        SkillSourceRef,
+        SkillSourceFile,
+        SkillSourceSnapshot,
         RunStatusView,
     ],
 )
@@ -327,6 +334,19 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
     assert callable(ExtensionRegistry.service)
     assert callable(ExtensionRegistry.routers)
     assert not hasattr(deerflow_extension_api, "RouterContributor")
+    assert callable(ExtensionRegistry.skill_source)
+
+
+def test_skill_source_contract_normalizes_files_and_has_explicit_provider_defaults():
+    class _Bare:
+        pass
+
+    reference = SkillSourceRef(source="owner/repo", slug="demo")
+    snapshot = SkillSourceSnapshot(reference=reference, source_url="https://source.example/demo", files=[SkillSourceFile("SKILL.md", b"content")])
+    assert snapshot.files == (SkillSourceFile("SKILL.md", b"content"),)
+    assert SkillSourceProvider.is_available(_Bare()) is False
+    with pytest.raises(NotImplementedError):
+        asyncio.run(SkillSourceProvider.fetch_snapshot(_Bare(), reference))
 
 
 def test_run_evidence_pages_are_immutable_and_empty_by_default():
@@ -440,7 +460,7 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.13"
+    assert API_VERSION == "0.2.14"
     assert API_VERSION == version("deerflow-extension-api")
 
 

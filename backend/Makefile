@@ -64,6 +64,7 @@ test-shard-durations:
 # bundled tests themselves change.
 test-bundled-extensions:
 	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest -m "bundled_extension and not live" tests/ -q
+	PYTHONPATH=../examples/deerflow-extension-skills-sh PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run pytest ../examples/deerflow-extension-skills-sh/tests -q
 
 # Offline benchmark script suites carry the `benchmark` marker; the core shards
 # exclude them so benchmark harness scripts do not slow down unrelated core PRs.

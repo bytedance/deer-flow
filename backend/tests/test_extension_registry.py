@@ -12,6 +12,14 @@ class _Contributor:
         self.tag = tag
 
 
+class _SkillSourceProvider:
+    def is_available(self) -> bool:
+        return True
+
+    async def fetch_snapshot(self, reference):
+        raise NotImplementedError
+
+
 def test_empty_registry_builds_with_all_flags_false():
     loaded = ExtensionRegistry().build()
     assert loaded.has_middleware_contributors is False
@@ -119,6 +127,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
         registry.system_model_observer(_Contributor("drop-observer"))
         registry.service(_Contributor("drop-service"))
         registry.routers((_Contributor("drop-router"),))
+        registry.skill_source(_SkillSourceProvider())
 
     registry.rollback_to(mark)
     loaded = registry.build()
@@ -128,6 +137,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
     assert loaded.system_model_observers == ()
     assert loaded.services == ()
     assert loaded.routers == ()
+    assert loaded.skill_source_providers == ()
 
 
 def test_registration_order_is_preserved():
@@ -154,6 +164,7 @@ def test_discard_removes_every_entry_of_one_source():
         registry.system_model_observer(drop)
         registry.service(drop)
         registry.routers((drop,))
+        registry.skill_source(_SkillSourceProvider())
     registry.discard("bad:install")
     loaded = registry.build()
     assert loaded.middleware_contributors == (("good:install", keep),)
@@ -161,6 +172,21 @@ def test_discard_removes_every_entry_of_one_source():
     assert loaded.system_model_observers == ()
     assert loaded.services == ()
     assert loaded.routers == ()
+    assert loaded.skill_source_providers == ()
+
+
+def test_skill_source_registration_rejects_duplicates_and_invalid_contracts():
+    registry = ExtensionRegistry()
+    provider = _SkillSourceProvider()
+    with registry.attributed_to("source:install"):
+        assert registry.skill_source(provider)
+        with pytest.raises(ValueError, match="Only one"):
+            registry.skill_source(_SkillSourceProvider())
+    assert registry.build().skill_source_providers == (("source:install", provider),)
+
+    invalid = ExtensionRegistry()
+    with invalid.attributed_to("invalid:install"), pytest.raises(ValueError, match="async fetch_snapshot"):
+        invalid.skill_source(object())
 
 
 def test_registering_outside_attributed_to_raises():

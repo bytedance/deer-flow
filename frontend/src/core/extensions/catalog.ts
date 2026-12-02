@@ -93,6 +93,11 @@ export const extensionCatalog = [
     package: "deerflow-extension-knowledge",
     namespace: null,
   },
+  {
+    key: "skillsSh",
+    package: "deerflow-extension-skills-sh",
+    namespace: null,
+  },
 ] as const;
 
 export interface ExtensionCatalogEntry {

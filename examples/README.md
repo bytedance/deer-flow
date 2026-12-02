@@ -14,7 +14,8 @@ Additional examples cover [Office file previews](deerflow-extension-office-previ
 [context pruning](deerflow-extension-jev-context/README.md),
 [advisory screening of fetched content](deerflow-extension-jev-screening/README.md),
 [sectioned long-form report writing](deerflow-extension-report-sections/README.md),
-[evidence-gated skill self-evolution](deerflow-extension-skill-evolution/README.md), and
+[evidence-gated skill self-evolution](deerflow-extension-skill-evolution/README.md),
+[skills.sh source snapshots](deerflow-extension-skills-sh/README.md), and
 [run postmortems from sealed evidence](deerflow-extension-run-postmortem/README.md).
 
 ## Describe the extension
