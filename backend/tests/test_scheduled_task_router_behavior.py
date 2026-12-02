@@ -1857,6 +1857,34 @@ async def test_timezone_patch_cannot_restore_an_interval_spec_after_a_cron_edit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("first_field", "next_hours", "end_hours"), [("end_at", 1, 2), ("schedule_spec", 4, 6)])
+async def test_deadline_and_interval_edits_cannot_commit_incompatible_values(http, monkeypatch, fixed_schedule_clock, first_field, next_hours, end_hours):
+    now = scheduled_tasks.datetime.now(UTC)
+    await _seed(http.repo, next_run_at=now + timedelta(hours=1), end_at=now + timedelta(hours=6))
+    url = "/api/scheduled-tasks/task-l"
+    edits = {"end_at": (now + timedelta(hours=2)).isoformat(), "schedule_spec": {"every_seconds": 4 * 3600}}
+    first = {first_field: edits.pop(first_field)}
+    update = http.repo.update
+
+    async def commit_first_patch(*args, **kwargs):
+        # The outer PATCH has validated. Commit the other PATCH before it acquires the row lock.
+        monkeypatch.setattr(http.repo, "update", update)
+        committed = await http.client.patch(url, json=first)
+        assert committed.status_code == 200, committed.text
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(http.repo, "update", commit_first_patch)
+    coded(await http.client.patch(url, json=edits), 409, "task_changed")
+    coded(await http.client.patch(url, json=edits), 422, "end_at_before_first_run")
+
+    stored = (await http.client.get(url)).json()
+    assert stored["status"] == "enabled"
+    assert stored["schedule_spec"] == {"every_seconds": next_hours * 3600}
+    assert _when(stored) == now + timedelta(hours=next_hours)
+    assert datetime.fromisoformat(stored["end_at"]) == now + timedelta(hours=end_hours)
+
+
+@pytest.mark.asyncio
 async def test_patch_with_a_timezone_directory_name_is_invalid_timezone(http):
     created = (await http.client.post("/api/scheduled-tasks", json={**_CREATE, "schedule_type": "cron", "schedule_spec": {"cron": "0 9 * * *"}})).json()
     detail = coded(await http.client.patch(f"/api/scheduled-tasks/{created['id']}", json={"timezone": "Europe"}), 422, "invalid_timezone")

@@ -703,8 +703,8 @@ async def _seed_runs(sf, *rows):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["update", "resume"])
-async def test_chat_rejects_a_cursor_computed_before_another_schedule_edit(monkeypatch, tmp_path, action):
+@pytest.mark.parametrize(("action", "fields"), [("update", {"timezone": "Asia/Shanghai"}), ("update", {"end_at": "2099-01-01T00:00:00Z"}), ("resume", {})])
+async def test_chat_rejects_timing_validated_before_another_schedule_edit(monkeypatch, tmp_path, action, fields):
     from deerflow.persistence.engine import close_engine
 
     prepare, _, repo, *_ = await _real_repos(monkeypatch, tmp_path)
@@ -722,8 +722,7 @@ async def test_chat_rejects_a_cursor_computed_before_another_schedule_edit(monke
             return await update(*args, **kwargs)
 
         monkeypatch.setattr(repo, "update", commit_peer_edit_first)
-        request = {"task_id": "task-1", "timezone": "Asia/Shanghai"} if action == "update" else {"task_id": "task-1"}
-        result = await capability.manage(action=action, request=request)
+        result = await capability.manage(action=action, request={"task_id": "task-1", **fields})
         assert (result["status_code"], result["code"]) == (409, "task_changed")
         task = await repo.get("task-1", user_id="alice")
         assert (task["schedule_spec"], task["timezone"], task["next_run_at"]) == (cron, "UTC", next_cron.isoformat())

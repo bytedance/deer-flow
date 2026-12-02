@@ -406,7 +406,13 @@ class _SchedulerCapability:
             )
         except HTTPException as exc:
             raise _with_now_local(exc, timezone) from None
-        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True, expected_schedule=task if "next_run_at" in updates else None)
+        updated = await self._task_repo.update(
+            task["id"],
+            user_id=self._owner_id,
+            updates=updates,
+            require_mutable=True,
+            expected_schedule=task if {"next_run_at", "end_at"} & updates.keys() else None,
+        )
         if updated is None:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         source = "explicit" if explicit is not None else "saved"
