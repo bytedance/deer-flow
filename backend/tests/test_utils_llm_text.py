@@ -7,11 +7,28 @@ import time
 import pytest
 
 from deerflow.utils.llm_text import (
+    decode_json_payload,
     extract_response_text,
     strip_leading_think_blocks,
     strip_markdown_code_fence,
     strip_think_blocks,
 )
+
+
+@pytest.mark.parametrize("language", ["json", "JSON", ""])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_decode_json_payload_accepts_a_complete_fence_after_citations(language: str, line_ending: str) -> None:
+    text = line_ending.join(("Source [1].", f"  ```{language}\t", "", '{"satisfied": true}', "  ```\t", "See [2]."))
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_handles_many_unterminated_fences() -> None:
+    text = '["Q1"]\n' + "```json\n{\n" * 12_000
+
+    start = time.perf_counter()
+    assert decode_json_payload(text) == ["Q1"]
+    assert time.perf_counter() - start < 1.0
 
 
 @pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])

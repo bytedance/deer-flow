@@ -14,19 +14,31 @@ _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
 
 _JSON_CONTAINER_RE = re.compile(r"[\[{]")
 _NUMERIC_CITATION_RE = re.compile(r"\[[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*\]")
-_JSON_FENCE_RE = re.compile(
-    r"^[ \t]*```(?:json)?[ \t]*\r?\n\s*(?P<body>[\[{].*?)^[ \t]*```[ \t]*\r?$",
-    re.IGNORECASE | re.MULTILINE | re.DOTALL,
-)
+_JSON_FENCE_LINE_RE = re.compile(r"^[ \t]*```(?P<language>json)?[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+_JSON_FENCE_BODY_RE = re.compile(r"\s*(?=[\[{])")
+
+
+def _split_json_fence(text: str) -> tuple[str, tuple[str, str]] | None:
+    """Split out the first complete JSON fence in one pass over delimiter lines."""
+    opening: tuple[int, int] | None = None
+    for line in _JSON_FENCE_LINE_RE.finditer(text):
+        if opening is not None:
+            if line["language"] is None:
+                fence_start, body_start = opening
+                return text[body_start : line.start()], (text[:fence_start], text[line.end() :])
+        elif line.end() < len(text):
+            body = _JSON_FENCE_BODY_RE.match(text, line.end() + 1)
+            if body is not None:
+                opening = (line.start(), body.end())
+    return None
 
 
 def decode_json_payload(text: str) -> object:
     """Decode one outer container, allowing prose and citations around it."""
     text = strip_think_blocks_outside_json_strings(text)
-    fence = _JSON_FENCE_RE.search(text)
+    fence = _split_json_fence(text)
     if fence is not None:
-        candidate = fence["body"]
-        surrounding = (text[: fence.start()], text[fence.end() :])
+        candidate, surrounding = fence
     else:
         for container in _JSON_CONTAINER_RE.finditer(text):
             start = container.start()
