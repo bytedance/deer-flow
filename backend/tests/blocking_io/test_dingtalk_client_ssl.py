@@ -22,10 +22,13 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
+from dingtalk_stream.chatbot import ChatbotMessage
+from dingtalk_stream.credential import Credential
+from dingtalk_stream.handlers import CallbackHandler
+from dingtalk_stream.stream import DingTalkStreamClient
 
 from app.channels import dingtalk as dingtalk_module
 from app.channels.dingtalk import _CONVERSATION_TYPE_GROUP, _CONVERSATION_TYPE_P2P, DingTalkChannel
@@ -118,14 +121,11 @@ async def test_dingtalk_http_client_loads_tls_off_loop(
         assert await channel._get_access_token() == "fresh-tok"
     elif case == "stream_ticket":
         channel = _channel()
-        fake_sdk_client = SimpleNamespace(
-            OPEN_CONNECTION_API="https://api.dingtalk.com/v1.0/gateway/connections/open",
-            credential=SimpleNamespace(client_id="robot-id", client_secret="robot-secret"),
-            callback_handler_map={"/v1.0/im/bot/messages/get": object()},
-            _is_event_required=False,
-            get_host_ip=lambda: "127.0.0.1",
-        )
-        payload = await channel._open_stream_connection(fake_sdk_client)
+        sdk_client = DingTalkStreamClient(Credential("robot-id", "robot-secret"))
+        sdk_client.register_callback_handler(ChatbotMessage.TOPIC, CallbackHandler())
+        # Avoid the SDK's UDP socket.connect(('8.8.8.8', 80)) probe under the strict gate.
+        monkeypatch.setattr(sdk_client, "get_host_ip", lambda: "127.0.0.1")
+        payload = await channel._open_stream_connection(sdk_client)
         assert payload == {"endpoint": "wss://stream.example", "ticket": "t-1"}
     elif case == "download_by_code":
         channel = _channel()
