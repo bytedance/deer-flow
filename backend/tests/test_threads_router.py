@@ -4319,6 +4319,34 @@ def test_history_head_preserves_current_todos(monkeypatch, mode, latest_todos, e
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
+def test_persisted_thread_data_is_private_on_state_and_history_reads(monkeypatch, mode):
+    app, _store, checkpointer = _build_thread_app()
+    factory = _wire_extension_agent(monkeypatch, app, checkpointer, mode)
+    thread_id = "private-state"
+    accessor = CheckpointStateAccessor.bind(factory(), checkpointer, mode=mode)
+    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    paths = {"workspace_path": "/fixture/work", "uploads_path": "/fixture/in", "outputs_path": "/fixture/out"}
+
+    with TestClient(app) as client:
+        _create_extension_thread(client, checkpointer, factory, mode, thread_id)
+        asyncio.run(accessor.aupdate(config, {"thread_data": paths, "title": "public"}, as_node="model"))
+        base = f"/api/threads/{thread_id}"
+        updated = client.post(f"{base}/state", json={"values": {"title": "updated"}})
+        state = client.get(f"{base}/state")
+        detail = client.get(base)
+        history = client.post(f"{base}/history", json={"limit": 2})
+
+    for response in (updated, state, detail, history):
+        assert response.status_code == 200, response.text
+        assert all(path not in response.text for path in paths.values())
+    entries = history.json()
+    assert [entry["values"]["title"] for entry in entries] == ["updated", "public"]
+    for entry in [updated.json(), state.json(), detail.json(), *entries]:
+        assert "thread_data" not in entry["values"]
+    assert asyncio.run(accessor.aget(config)).values["thread_data"] == paths
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
 def test_history_head_carries_goal_state_without_messages(monkeypatch, mode) -> None:
     """useStream rebuilds thread values from the head, so a goal set on /chats/new
     and a met-goal record must be there even before any message exists."""
@@ -4336,7 +4364,7 @@ def test_history_head_carries_goal_state_without_messages(monkeypatch, mode) -> 
 
     assert set_head == {"goal": goal_response.json()["goal"]}
     assert met_history[0]["values"] == {"goal_outcome": record}
-    # Older entries stay title/thread_data only.
+    # Only the head carries the goal.
     assert len(met_history) > 1
     assert all(not {"goal", "goal_outcome"} & set(entry["values"]) for entry in met_history[1:])
 

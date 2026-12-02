@@ -103,7 +103,7 @@ from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, admit_origin
 from deerflow.runtime.runs.manager import ConflictError, RunRecord
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
-from deerflow.runtime.serialization import serialize_lc_object
+from deerflow.runtime.serialization import public_checkpoint_metadata, serialize_lc_object
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.uploads.companions import register_companion, resolve_companion
 from deerflow.utils.file_io import await_drained, run_file_io
@@ -2002,7 +2002,7 @@ async def get_thread_state(thread_id: ThreadId, request: Request) -> ThreadState
     return ThreadStateResponse(
         values=values,
         next=list(snapshot.next or ()),
-        metadata=metadata,
+        metadata=public_checkpoint_metadata(metadata),
         checkpoint={"id": checkpoint_id, "ts": coerce_iso(created_at)},
         checkpoint_id=checkpoint_id,
         parent_checkpoint_id=parent_checkpoint_id,
@@ -2129,7 +2129,7 @@ async def update_thread_state(thread_id: ThreadId, body: ThreadStateUpdateReques
     return ThreadStateResponse(
         values=serialize_channel_values_for_api(snapshot.values),
         next=list(snapshot.next or ()),
-        metadata=metadata,
+        metadata=public_checkpoint_metadata(metadata),
         checkpoint={"id": checkpoint_id, "ts": coerce_iso(created_at)},
         checkpoint_id=checkpoint_id,
         parent_checkpoint_id=parent_checkpoint_id,
@@ -2277,8 +2277,6 @@ async def get_thread_history(
             values: dict[str, Any] = {}
             if title := materialized_values.get("title"):
                 values["title"] = title
-            if thread_data := materialized_values.get("thread_data"):
-                values["thread_data"] = thread_data
 
             if is_latest_checkpoint:
                 if isinstance(todos := materialized_values.get("todos"), list):

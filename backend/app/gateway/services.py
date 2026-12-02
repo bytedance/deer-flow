@@ -107,6 +107,7 @@ from deerflow.runtime.secret_context import (
     redact_config_secrets,
     validate_run_metadata_secrets,
 )
+from deerflow.runtime.serialization import public_stream_payload
 from deerflow.runtime.stream_modes import normalize_stream_modes
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
@@ -234,6 +235,8 @@ def format_sse(event: str, data: Any, *, event_id: str | None = None) -> str:
     This matches the LangGraph Platform wire format consumed by the
     ``useStream`` React hook and the Python ``langgraph-sdk`` SSE decoder.
     """
+    # A reconnect can read frames buffered by a pre-upgrade producer.
+    data = public_stream_payload(event.partition("|")[0], data)
     payload = json.dumps(data, default=str, ensure_ascii=False)
     parts = [f"event: {event}", f"data: {payload}"]
     if event_id:

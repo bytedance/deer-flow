@@ -127,15 +127,77 @@ def strip_data_url_image_blocks(messages: list[dict[str, Any]]) -> list[dict[str
     return result
 
 
-def serialize_channel_values_for_api(channel_values: dict[str, Any]) -> dict[str, Any]:
-    """Serialize channel values and strip base64 image data from messages.
+def _public_channels(values: Any) -> Any:
+    """Project a graph channel map without touching message or tool content."""
+    if isinstance(values, dict) and "thread_data" in values:
+        return {key: value for key, value in values.items() if key != "thread_data"}
+    return values
 
-    Convenience wrapper combining :func:`serialize_channel_values` with
-    :func:`strip_data_url_image_blocks`.  Use this in all REST endpoints
-    that return channel values to the frontend so that ``data:``-scheme
-    base64 image payloads are never sent over the wire.
-    """
-    result = serialize_channel_values(channel_values)
+
+def _public_updates(updates: dict) -> dict:
+    # LangGraph groups writes by node. Multiple writes from one node are a list
+    # of channel maps. Interrupt and cache metadata entries are event envelopes.
+    result = {}
+    for node, writes in updates.items():
+        if node in ("__interrupt__", "__metadata__"):
+            result[node] = writes
+        elif isinstance(writes, list):
+            result[node] = [_public_channels(write) for write in writes]
+        else:
+            result[node] = _public_channels(writes)
+    return result
+
+
+def public_checkpoint_metadata(metadata: dict) -> dict:
+    """Older checkpoints can include node writes in their metadata."""
+    writes = metadata.get("writes")
+    if isinstance(writes, dict):
+        return {**metadata, "writes": _public_updates(writes)}
+    return metadata
+
+
+def _public_task(task: dict) -> dict:
+    result = dict(task)
+    if "input" in task:
+        task_input = task["input"]
+        if isinstance(task_input, dict) and task_input.get("__type") == "tool_call_with_context" and "state" in task_input:
+            result["input"] = {**task_input, "state": _public_channels(task_input["state"])}
+        else:
+            result["input"] = _public_channels(task_input)
+    if "result" in task:
+        result["result"] = _public_channels(task["result"])
+    return result
+
+
+def public_stream_payload(mode: str, payload: Any) -> Any:
+    """Project state-bearing LangGraph envelopes on publish and on legacy replay."""
+    if not isinstance(payload, dict):
+        return payload
+    if mode == "values":
+        return _public_channels(payload)
+    if mode == "updates":
+        return _public_updates(payload)
+    if mode == "tasks":
+        return _public_task(payload)
+    if mode == "checkpoints":
+        result = dict(payload)
+        if "values" in payload:
+            result["values"] = _public_channels(payload["values"])
+        if isinstance(payload.get("metadata"), dict):
+            result["metadata"] = public_checkpoint_metadata(payload["metadata"])
+        if isinstance(payload.get("tasks"), list):
+            result["tasks"] = [_public_task(task) for task in payload["tasks"]]
+        return result
+    if mode == "debug" and "payload" in payload:
+        inner_mode = {"checkpoint": "checkpoints", "task": "tasks", "task_result": "tasks"}.get(payload.get("type"))
+        if inner_mode:
+            return {**payload, "payload": public_stream_payload(inner_mode, payload["payload"])}
+    return payload
+
+
+def serialize_channel_values_for_api(channel_values: dict[str, Any]) -> dict[str, Any]:
+    """Serialize public state for REST and SSE, including legacy image cleanup."""
+    result = serialize_channel_values(_public_channels(channel_values))
     if isinstance(result.get("messages"), list):
         result["messages"] = strip_data_url_image_blocks(result["messages"])
     return result
@@ -162,17 +224,9 @@ def serialize_messages_tuple(obj: Any) -> Any:
 
 
 def serialize(obj: Any, *, mode: str = "") -> Any:
-    """Serialize LangChain objects with mode-specific handling.
-
-    * ``messages`` — obj is ``(message_chunk, metadata_dict)``
-    * ``values`` — obj is the full state dict; ``__pregel_*`` keys stripped and
-      base64 ``data:`` image blocks dropped from hide_from_ui messages
-    * everything else — recursive ``model_dump()`` / ``dict()`` fallback
-    """
+    """Convert a LangGraph frame to its public wire representation."""
     if mode == "messages":
         return serialize_messages_tuple(obj)
-    if mode == "values":
-        # ``values`` snapshots stream the full state to the frontend, so they
-        # must drop base64 image payloads the same way the REST endpoints do.
-        return serialize_channel_values_for_api(obj) if isinstance(obj, dict) else serialize_lc_object(obj)
-    return serialize_lc_object(obj)
+    if mode == "values" and isinstance(obj, dict):
+        return serialize_channel_values_for_api(obj)
+    return public_stream_payload(mode, serialize_lc_object(obj))

@@ -93,4 +93,4 @@ async def test_history_head_carries_exactly_the_contract_keys(monkeypatch):
 
     head, older = (entry.model_dump(mode="json")["values"] for entry in entries)
     assert set(head) == set(_CONTRACT["history_head_keys"])
-    assert set(older) == {"title", "thread_data"}
+    assert set(older) == {"title"}

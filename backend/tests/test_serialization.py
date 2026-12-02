@@ -500,3 +500,37 @@ def test_serialize_values_mode_strips_base64_from_hidden_messages():
     assert len(result["messages"]) == 1
     assert "data:image/png;base64" not in json.dumps(result)
     assert result["messages"][0]["content"] == [{"type": "text", "text": "context"}]
+
+
+def test_public_stream_projects_only_graph_state_channels():
+    from copy import deepcopy
+
+    from deerflow.runtime.serialization import serialize
+
+    public = {"extension": {"thread_data": "user field"}, "title": "visible"}
+    state = {**public, "thread_data": {"workspace_path": "private-work", "uploads_path": "private-in", "outputs_path": "private-out"}}
+    start = {"id": "t", "input": state}
+    task = {"id": "t", "result": state}
+    visible_task = {**task, "result": public}
+    tool_input = {"__type": "tool_call_with_context", "tool_call": {"args": {"thread_data": "user field"}}, "state": state}
+    writes = {"model": [state, state]}
+    visible_writes = {"model": [public, public]}
+    checkpoint = {"values": state, "tasks": [task], "metadata": {"writes": writes}}
+    visible_checkpoint = {"values": public, "tasks": [visible_task], "metadata": {"writes": visible_writes}}
+    cases = [
+        ("values", state, public),
+        ("updates", {"model": state, "__interrupt__": [public]}, {"model": public, "__interrupt__": [public]}),
+        ("updates", writes, visible_writes),
+        ("tasks", start, {**start, "input": public}),
+        ("tasks", {"input": tool_input}, {"input": {**tool_input, "state": public}}),
+        ("tasks", task, visible_task),
+        ("checkpoints", checkpoint, visible_checkpoint),
+        ("debug", {"type": "checkpoint", "payload": checkpoint}, {"type": "checkpoint", "payload": visible_checkpoint}),
+        ("debug", {"type": "task", "payload": start}, {"type": "task", "payload": {**start, "input": public}}),
+        ("debug", {"type": "task_result", "payload": task}, {"type": "task_result", "payload": visible_task}),
+        ("custom", {"thread_data": "user field"}, {"thread_data": "user field"}),
+    ]
+    for mode, chunk, expected in cases:
+        original = deepcopy(chunk)
+        assert serialize(chunk, mode=mode) == expected, mode
+        assert chunk == original

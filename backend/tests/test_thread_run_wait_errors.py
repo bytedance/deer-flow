@@ -11,7 +11,7 @@ from _router_auth_helpers import make_authed_test_app
 from langgraph_sdk.client import LangGraphClient
 from support.run_start import reporting_reuse
 
-from app.gateway.routers import thread_runs
+from app.gateway.routers import runs, thread_runs
 from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
@@ -40,10 +40,11 @@ async def wait_client(monkeypatch):
 
     monkeypatch.setattr(thread_runs, "start_run", start_run)
 
-    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(start_run))
-    monkeypatch.setattr(thread_runs, "abuild_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {})))
     app = make_authed_test_app()
-    app.include_router(thread_runs.router)
+    for routes in (thread_runs, runs):
+        monkeypatch.setattr(routes, "start_run_reporting_reuse", reporting_reuse(start_run))
+        monkeypatch.setattr(routes, "abuild_checkpoint_state_accessor", AsyncMock(return_value=(accessor, {})))
+        app.include_router(routes.router)
     app.state.stream_bridge = bridge
     app.state.run_manager = SimpleNamespace(get=AsyncMock(return_value=record))
 
@@ -90,6 +91,15 @@ async def test_successful_wait_preserves_checkpoint_and_reused_status_contract(w
     else:
         assert response["messages"][0]["content"] == "Current answer."
         state.accessor.aget.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["thread-1", None], ids=["thread", "stateless"])
+async def test_wait_projects_public_state(wait_client, thread_id):
+    wait_client.snapshot.values = {"thread_data": {"workspace_path": "private-work"}, "title": "visible"}
+    result = await wait_client.client.runs.wait(thread_id, "lead_agent", input={"messages": []})
+    assert result == {"title": "visible"}
+    assert "thread_data" in wait_client.snapshot.values
 
 
 _STEP_LIMIT_ERROR = "The run stopped at its step limit (recursion_limit=6) before finishing. Send a message to continue."
