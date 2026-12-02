@@ -43,7 +43,7 @@ Point the chart at the published images:
 ```yaml
 image:
   registry: ghcr.io/<owner>     # owner prefix; images are <owner>/deer-flow-<name>
-  tag: "<version>"              # match the release tag (sans leading `v`)
+  tag: "v<version>"             # full Git release tag, e.g. v2.2.0
   pullSecrets:
     - { name: regcred }         # only if the GHCR package is private
 ```
