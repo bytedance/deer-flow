@@ -179,10 +179,10 @@ The provisioner is configured via environment variables (set in [docker-compose-
 | `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container |
 | `SANDBOX_SERVICE_TYPE` | `NodePort` | Service type for sandbox access. Use `ClusterIP` when backend and provisioner run inside the same Kubernetes cluster |
 | `NODE_HOST` | `host.docker.internal` | Hostname that backend containers use to reach host NodePorts; ignored when `SANDBOX_SERVICE_TYPE=ClusterIP` |
-| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`). Must use `https://` unless `K8S_API_SERVER_INSECURE=1` |
+| `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`). Must use `https://` |
 | `K8S_API_SERVER_CA_FILE` | (from kubeconfig) | CA bundle used to verify the API server certificate when `K8S_API_SERVER` overrides the address |
-| `K8S_API_SERVER_TLS_SERVER_NAME` | original kubeconfig host | Certificate name to match after the address rewrite; set it when the certificate does not cover the original kubeconfig host |
-| `K8S_API_SERVER_INSECURE` | empty (verification on) | Set to `1` to disable TLS verification for a trusted local cluster. Logs a warning and allows a non-https URL |
+| `K8S_API_SERVER_TLS_SERVER_NAME` | kubeconfig `tls-server-name`, else the original kubeconfig host | Certificate name to match after the address rewrite; set it when the certificate does not cover the original kubeconfig host |
+| `K8S_API_SERVER_INSECURE` | empty (verification on) | Set to `1` to disable TLS verification for a trusted local cluster. Logs a warning; the URL must still use `https://` |
 
 For the sandbox CPU, memory and ephemeral storage environment variables and their
 defaults, see [Kubernetes sandbox Pod resources](../../docs/guide/sandbox.md#kubernetes-sandbox-pod-resources).
@@ -324,13 +324,31 @@ services:
       - ./ca.pem:/certs/ca.pem:ro
 ```
 
-If the kubeconfig address is `0.0.0.0` or `::`, it cannot appear in a certificate,
-so set `K8S_API_SERVER_TLS_SERVER_NAME` to the name in the API server certificate.
+If the kubeconfig address is a wildcard bind address such as `0.0.0.0` or `::`, it
+is kept as the name to verify against, because a privately issued certificate can
+list it as an IP SAN. When the certificate lists other names instead, the match
+fails and the provisioner logs which address it verified; set
+`K8S_API_SERVER_TLS_SERVER_NAME` to a name the certificate does list.
+
+`K8S_API_SERVER_CA_FILE` replaces the CA the client trusts. It is applied while
+the kubeconfig is loaded, so it takes effect even when the kubeconfig's own
+`certificate-authority` path does not resolve inside the container, and it
+replaces an embedded `certificate-authority-data` bundle as well. The
+substitution is private to that load: the mounted kubeconfig file is never
+rewritten. The CA file itself must exist inside the container, so mount it; the
+variable has no effect without `K8S_API_SERVER`, and a missing file is tolerated
+under `K8S_API_SERVER_INSECURE` because verification is off there.
+
+The name to verify against is normalized the way the client normalizes it:
+internationalized names are IDNA-encoded, and trailing dots are stripped. A
+kubeconfig addressing `api.example.com.` therefore still matches a certificate
+issued for `api.example.com`.
 
 Only for a trusted local cluster, where you accept the risk of a man-in-the-middle
 between the container and the API server, set `K8S_API_SERVER_INSECURE=1`. It
-disables verification, logs a warning, and is the only way to use a non-`https`
-address.
+disables verification and logs a warning. The address must still use `https`:
+turning off certificate verification does not require sending the credential in
+cleartext, and a self-signed local cluster serves TLS anyway.
 
 ## Prerequisites
 
@@ -519,6 +537,18 @@ address (for example it was issued for a DNS name while the kubeconfig uses
    ```
 3. Only for a trusted local cluster, fall back to `K8S_API_SERVER_INSECURE=1`.
    This disables verification and logs a warning.
+
+### Issue: "File does not exist" for a certificate authority when starting
+
+**Cause**: The kubeconfig references `certificate-authority` by a host file path
+that is not mounted into the provisioner container, and no override supplies a
+readable bundle.
+
+**Solution**: Mount a CA bundle and point `K8S_API_SERVER_CA_FILE` at it. The
+override is applied while the kubeconfig loads, so it replaces the unreadable
+path. Without an override, mount the referenced file at a path that resolves
+inside the container, or switch the kubeconfig to embedded
+`certificate-authority-data`.
 
 ### Issue: "Unprocessable Entity" when creating Pod
 
