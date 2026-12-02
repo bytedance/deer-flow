@@ -692,6 +692,21 @@ helm template deer-flow deploy/helm/deer-flow -n deer-flow -f my-values.yaml | \
 
 ## Upgrading an existing GitOps deployment
 
+### Preserve the bundled PostgreSQL password
+
+If the chart manages the bundled PostgreSQL Secret, an older release may have
+generated a password even when you set `postgresql.auth.password`. Before the
+first sync, verify that the installed Secret's `postgres-password` can
+authenticate to the existing database. Supply the working password as
+`postgresql.auth.password` through your GitOps secret mechanism. Quote the
+value in YAML to preserve its string type and keep it set for subsequent syncs.
+
+The chart now uses that explicit value for the Gateway connection string.
+Changing it alone leaves the database role's password on the existing volume
+untouched. Leaving it empty generates a fresh password on each offline render.
+
+### Preserve StatefulSet volume claim templates
+
 If your controller syncs `helm template` output, the chart's `lookup` cannot
 read the installed StatefulSets. Kubernetes rejects changes to their
 `volumeClaimTemplates`, including removal of the old `helm.sh/chart` label.
