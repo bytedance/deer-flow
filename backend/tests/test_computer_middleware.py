@@ -505,8 +505,8 @@ async def test_observation_escapes_computer_observation_wrapper_tags_and_skips_n
     injected_text = _text_blocks(out.messages[-1])[0]
     assert injected_text.count("<computer_observation ") == 1
     assert injected_text.count("</computer_observation>") == 1
-    assert "&lt;/computer_observation>" in injected_text
-    assert "&lt;COMPUTER_OBSERVATION" in injected_text
+    assert "&lt;/computer_observation&gt;" in injected_text
+    assert '&lt;COMPUTER_OBSERVATION snapshot_id="fake"&gt;' in injected_text
 
     # Non-interactive run skips transient observation injection completely
     ni_out = mw.wrap_model_call(
