@@ -66,7 +66,7 @@ def _event(
     return {
         "webhookEvent": kind,
         "issue": {"id": "10001", "fields": {"project": {"key": project}}},
-        "comment": {"id": "20002", "author": {"accountId": author}, **comment_extra},
+        "comment": {"id": "20002", "author": {"accountId": author}, "body": _doc(_mention()), **comment_extra},
     }
 
 
@@ -240,9 +240,10 @@ async def _wait_for_jira_worker(app):
 @pytest.mark.asyncio
 async def test_signed_bot_mention_posts_one_summary_to_same_issue_even_on_redelivery(integration_app):
     app, jira, summarize = integration_app
+    request = _signed_request(_event(body="Please summarize, [~accountid:example-bot]."))
     async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
-        first = await client.post(WEBHOOK_PATH, **_signed_request(_event(body="legacy Jira webhook body")))
-        duplicate = await client.post(WEBHOOK_PATH, **_signed_request(_event(body="legacy Jira webhook body")))
+        first = await client.post(WEBHOOK_PATH, **request)
+        duplicate = await client.post(WEBHOOK_PATH, **request)
         await _wait_for_jira_worker(app)
 
     assert (first.status_code, first.json()) == (202, {"queued": True})
@@ -408,10 +409,25 @@ async def test_unsupported_or_restricted_webhooks_never_contact_jira(integration
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("original_body", ["Thanks", "Thanks [~accountid:example-bot-other]", None], ids=["ordinary", "different-account", "missing-body"])
+async def test_jira_comment_created_ignores_a_mention_added_after_creation(integration_app, original_body):
+    app, jira, summarize = integration_app
+    # Jira already has the edited comment when the original delivery arrives.
+    jira.comment_body = _doc({"type": "text", "text": "Thanks "}, _mention())
+    async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
+        response = await client.post(WEBHOOK_PATH, **_signed_request(_event(body=original_body)))
+        await _wait_for_jira_worker(app)
+
+    assert (response.status_code, response.json()) == (200, {"queued": False})
+    assert jira.requests == []
+    summarize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("settings", "expected_paths"),
     [
-        ({"comment_body": _doc({"type": "text", "text": "@DeerFlow"})}, [ISSUE_PATH, COMMENT_PATH]),
+        ({"comment_body": _doc({"type": "text", "text": "[~accountid:example-bot]"})}, [ISSUE_PATH, COMMENT_PATH]),
         ({"comment_body": _doc(_mention("someone-else"))}, [ISSUE_PATH, COMMENT_PATH]),
         ({"canonical_visibility": {"type": "role", "value": "Admins"}}, [ISSUE_PATH, COMMENT_PATH]),
         ({"public_issue": False}, [ISSUE_PATH]),
@@ -433,7 +449,7 @@ async def test_canonical_jira_scope_and_typed_mention_are_required(integration_a
     for name, value in settings.items():
         setattr(jira, name, value)
     async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
-        response = await client.post(WEBHOOK_PATH, **_signed_request(_event()))
+        response = await client.post(WEBHOOK_PATH, **_signed_request(_event(body="[~accountid:example-bot]")))
         await _wait_for_jira_worker(app)
     assert response.status_code == 202
     assert jira.requests == [("GET", path) for path in expected_paths]
@@ -583,8 +599,22 @@ async def test_project_type_fallback_uses_id_from_canonical_issue_and_summarizes
             ),
             "Owner: @Ada. Blocked by https://jira.example.test/browse/DEMO-12",
         ),
+        (
+            _doc(
+                {"type": "text", "text": "Cutover date: "},
+                {"type": "date", "attrs": {"timestamp": "1767225600000"}},
+                {"type": "date", "attrs": {"timestamp": "not-a-timestamp"}},
+                {"type": "date", "attrs": {"timestamp": "999999999999999"}},
+                {"type": "text", "text": "."},
+            ),
+            "Cutover date: 2026-01-01.",
+        ),
+        (
+            _doc({"type": "text", "text": "x" * 5992}, {"type": "date", "attrs": {"timestamp": "1767225600000"}}),
+            "x" * 5992 + "2026-01-",
+        ),
     ],
-    ids=["inline-and-block-separators", "length-budget", "inline-status-label", "status-label-length-budget", "mention-and-inline-card"],
+    ids=["inline-and-block-separators", "length-budget", "inline-status-label", "status-label-length-budget", "mention-and-inline-card", "inline-date", "date-length-budget"],
 )
 async def test_adf_description_keeps_inline_text_and_breaks_within_budget(integration_app, description, expected):
     app, jira, summarize = integration_app

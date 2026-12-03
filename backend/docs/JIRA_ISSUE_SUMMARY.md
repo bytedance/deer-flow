@@ -62,9 +62,11 @@ projects, and the bot's own comments.
    issue. To disable the integration, disable the plugin and restart the
    Gateway. No webhook route is mounted for an uninstalled or disabled extension.
 
-The worker re-reads the canonical issue and comment before calling the model.
-Jira mentions, status labels and inline card URLs remain plain text in the
-summary input. The extension does not fetch any card URL.
+The bot mention must be present when the comment is created. Adding the mention
+in a later edit is ignored. The worker re-reads the canonical issue and comment
+before calling the model. Jira mentions, status labels, inline card URLs and
+date-picker dates remain plain text in the summary input. Dates use the
+`YYYY-MM-DD` format in UTC. The extension does not fetch any card URL.
 Issue text is sent to your configured model provider, so use a project whose
 data you are permitted to share with that provider. Jira credentials are
 used only by the Gateway. The webhook requires a valid HMAC-SHA256 signature

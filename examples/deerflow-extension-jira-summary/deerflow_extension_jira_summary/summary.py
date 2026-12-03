@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -100,7 +101,11 @@ def parse_jira_event(payload: dict[str, Any], config: JiraIssueSummaryConfig) ->
     if not isinstance(author, str) or author == config.bot_account_id or author not in config.allowed_account_ids or _restricted_comment(comment):
         return None
     body = comment.get("body")
-    if _object(body).get("type") == "doc" and not _mentions(body, config.bot_account_id):
+    # Check the creation snapshot before the worker reads the editable comment.
+    if isinstance(body, str):
+        if f"[~accountid:{config.bot_account_id}]" not in body:
+            return None
+    elif _object(body).get("type") != "doc" or not _mentions(body, config.bot_account_id):
         return None
     issue_id, comment_id = issue.get("id"), comment.get("id")
     if not isinstance(issue_id, str) or not isinstance(comment_id, str) or not _NUMERIC_ID.fullmatch(issue_id) or not _NUMERIC_ID.fullmatch(comment_id):
@@ -125,6 +130,17 @@ def _mentions(body: Any, account_id: str) -> bool:
     return any(node.get("type") == "mention" and _object(node.get("attrs")).get("id") == account_id for node in _adf_nodes(body))
 
 
+def _adf_date_text(timestamp: Any) -> str:
+    # ADF stores epoch milliseconds as a string. Datetime's range fits in 15 digits.
+    if not isinstance(timestamp, str) or not re.fullmatch(r"-?[0-9]{1,15}", timestamp):
+        return ""
+    try:
+        instant = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=int(timestamp))
+    except OverflowError:
+        return ""
+    return instant.date().isoformat()
+
+
 def _description(body: Any) -> str:
     if isinstance(body, str):
         return body[:_MAX_DESCRIPTION_CHARS]
@@ -146,6 +162,8 @@ def _description(body: Any) -> str:
             value = _text(_object(node.get("attrs")).get("text"), remaining)
         elif node_type == "inlineCard":
             value = _text(_object(node.get("attrs")).get("url"), remaining)
+        elif node_type == "date":
+            value = _adf_date_text(_object(node.get("attrs")).get("timestamp"))[:remaining]
         else:
             continue
         if not value:
