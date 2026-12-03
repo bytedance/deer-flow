@@ -177,6 +177,34 @@ def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
 _TRUSTED = object()
 
 
+def current_parent_sandbox_skills(
+    recorded: object,
+    *,
+    thread_id: str,
+    user_id: str,
+    app_config: AppConfig,
+) -> tuple[str, ...] | None:
+    """Return the submitting lead's skill view if the thread still shows it.
+
+    The lead records its view at submission. Items run later, after other lead
+    runs may have rebuilt the thread projection, so the recorded view counts
+    only while the projection holds exactly those skills.
+    """
+    if not isinstance(recorded, list) or not all(isinstance(name, str) for name in recorded):
+        return None
+    from deerflow.sandbox.skill_view import projected_skill_names
+    from deerflow.skills.projection import get_thread_skill_projection_paths
+    from deerflow.skills.storage import get_or_new_user_skill_storage
+
+    storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
+    projection = get_thread_skill_projection_paths(storage, thread_id)
+    if not projection.public.parent.is_dir():
+        return None
+    if projected_skill_names(projection, app_config=app_config) != set(recorded):
+        return None
+    return tuple(sorted(recorded))
+
+
 class SubagentBatchService:
     """Lease, execute, and recover durable native-subagent batch items."""
 
@@ -605,6 +633,15 @@ class SubagentBatchService:
                 executor_kwargs["agent_mcp_authority"] = restore_agent_authority(batch["user_id"], spec["mcp_agent_auth"])
             if THREAD_INCARNATION_CONTEXT_KEY in spec:
                 executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] = spec[THREAD_INCARNATION_CONTEXT_KEY]
+            parent_sandbox_skills = await run_assembly(
+                current_parent_sandbox_skills,
+                spec.get("parent_sandbox_skills"),
+                thread_id=batch["thread_id"],
+                user_id=batch["user_id"],
+                app_config=app_config,
+            )
+            if parent_sandbox_skills is not None:
+                executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
             executor = SubagentExecutor(
                 config=config,
                 tools=tools,

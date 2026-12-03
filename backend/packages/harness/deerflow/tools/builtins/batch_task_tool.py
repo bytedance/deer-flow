@@ -28,6 +28,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
     BatchItemInput,
@@ -277,6 +278,11 @@ async def batch_task(
     }
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
+    # The lead's skill view of the thread sandbox, so items with the same
+    # skills can share it. The worker checks it against the projection.
+    shared_skill_view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    if isinstance(shared_skill_view, tuple):
+        execution_spec["parent_sandbox_skills"] = list(shared_skill_view)
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:
         execution_spec["knowledge_scope"] = execution_scope(context[KNOWLEDGE_SCOPE_RUNTIME_KEY])
     from deerflow.mcp.agent_auth import export_agent_authority, runtime_agent_authority

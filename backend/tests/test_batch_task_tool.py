@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -625,3 +626,44 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
     assert _message(command).status == "success"
     request = submitter.submit.await_args.args[0]
     assert request.execution_spec["subagent_config"]["skills"] == expected_skills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shared_view", "expected"),
+    [
+        (("my-skill",), ["my-skill"]),
+        ((), []),
+        (None, _MISSING),
+        (["my-skill"], _MISSING),
+    ],
+)
+async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, expected) -> None:
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+
+    submitter = AsyncMock()
+    submitter.submit.return_value = {"id": "subagent-batch-1", "status": "queued", "total_items": 1}
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(name="general-purpose", description="General purpose"),
+    )
+
+    runtime = _runtime(call_id="call-view")
+    if shared_view is not None:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Shared view",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id="call-view",
+    )
+
+    assert _message(command).status == "success"
+    spec = submitter.submit.await_args.args[0].execution_spec
+    assert spec.get("parent_sandbox_skills", _MISSING) == expected
+    json.dumps(spec)

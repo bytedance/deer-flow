@@ -1264,7 +1264,8 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
-        # Durable workers and standalone executors have no live parent view.
+        # Standalone executors have no parent view; durable batch workers pass
+        # the submitting lead's view while the thread projection still matches.
         # A restricted view can share the parent sandbox only when both
         # assembled policies select exactly the same skill files.
         if (self.config.skills is not None or skill_authorization is not None) and self._available_skill_names != self._parent_sandbox_skills:

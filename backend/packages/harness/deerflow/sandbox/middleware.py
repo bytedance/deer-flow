@@ -38,7 +38,7 @@ from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView, projected_skill_names
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
@@ -144,18 +144,11 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             return projection, None
         if not self._available_skills:
             return projection, ()
-        from deerflow.skills.parser import parse_skill_file
         from deerflow.skills.projection import SkillProjectionPaths
-        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 
         if not isinstance(projection, SkillProjectionPaths):
             return projection, tuple(sorted(self._available_skills))
-        view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=self._app_config)
-        projected_names: set[str] = set()
-        for category, category_root, skill_file in view_storage._iter_skill_files():
-            parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
-            if parsed is not None:
-                projected_names.add(parsed.name)
+        projected_names = projected_skill_names(projection, app_config=self._app_config)
         return projection, tuple(sorted(self._available_skills & projected_names))
 
     def _defer_isolated_view(self, state: SandboxMiddlewareState, runtime: Runtime, scope: SkillSandboxScope) -> dict | None:

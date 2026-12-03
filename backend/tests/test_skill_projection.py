@@ -1455,3 +1455,122 @@ def test_distinct_projection_paths_can_hold_locks_in_parallel(tmp_path, projecti
         first.result(timeout=10)
         second.result(timeout=10)
     assert not projection_locks
+
+
+@pytest.mark.anyio
+async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches(projection_env, monkeypatch) -> None:
+    import importlib
+    import sys
+
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from deerflow import subagents
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+    from deerflow.sandbox.middleware import SandboxMiddleware
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+    from deerflow.sandbox.tools import read_file_tool
+    from deerflow.subagents.batch_service import current_parent_sandbox_skills
+    from deerflow.subagents.config import SubagentConfig
+
+    monkeypatch.setattr(subagents, "executor", None, raising=False)
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+
+    class ReadModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    class RemoteWorkspaceProvider(LocalSandboxProvider):
+        # Like remote providers, it cannot give a subagent a separate skill view.
+        uses_thread_data_mounts = False
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="test-model", use="langchain_openai:ChatOpenAI", model="test-model")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False),
+    )
+    app_config.authorization.enabled = False
+    app_config.skills.path = str(projection_env.skills_root)
+    _write_skill(projection_env.skills_root / "public", "my-skill")
+    _write_skill(projection_env.skills_root / "public", "other-skill")
+
+    thread_id, user_id = "thread-batch", "alice"
+    projection_env.paths.ensure_thread_dirs(thread_id, user_id=user_id)
+    (projection_env.paths.sandbox_work_dir(thread_id, user_id=user_id) / "handoff.txt").write_text("shared workspace contents", encoding="utf-8")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.agents.middlewares.thread_data_middleware.get_paths", lambda: projection_env.paths)
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: projection_env.storage)
+    set_sandbox_provider(RemoteWorkspaceProvider())
+
+    def make_model(**_kwargs):
+        return ReadModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "/mnt/user-data/workspace/handoff.txt"}, "id": "handoff"}]),
+                AIMessage(content="Done"),
+            ]
+        )
+
+    async def run(agent, state, *, is_subagent):
+        context = {"thread_id": thread_id, "user_id": user_id, "is_subagent": is_subagent}
+        result = await agent.ainvoke(state, config={"recursion_limit": 100}, context=context)
+        read = next(message for message in result["messages"] if isinstance(message, ToolMessage))
+        return read, context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+
+    async def lead(available_skills):
+        middlewares = build_middlewares({"configurable": {"subagent_enabled": True}}, model_name=None, available_skills=available_skills, app_config=app_config, user_id=user_id)
+        agent = create_agent(
+            model=make_model(),
+            tools=[read_file_tool],
+            middleware=[m for m in middlewares if isinstance(m, (ThreadDataMiddleware, SandboxMiddleware, ToolErrorHandlingMiddleware))],
+        )
+        return await run(agent, {"messages": [HumanMessage(content="Read the handoff.")]}, is_subagent=False)
+
+    async def batch_item(recorded_view):
+        # What the durable worker builds: no sandbox state, only the checked view.
+        parent_skills = current_parent_sandbox_skills(recorded_view, thread_id=thread_id, user_id=user_id, app_config=app_config)
+        executor = executor_module.SubagentExecutor(
+            config=SubagentConfig(name="worker", description="Read the handoff.", model="test-model", skills=["my-skill"]),
+            tools=[read_file_tool],
+            app_config=app_config,
+            thread_id=thread_id,
+            user_id=user_id,
+            parent_sandbox_skills=parent_skills,
+        )
+        state, tools, deferred = await executor._build_initial_state("Read the handoff.")
+        read, _ = await run(await executor._create_agent(tools=tools, deferred_setup=deferred), state, is_subagent=True)
+        return parent_skills, read
+
+    monkeypatch.setattr(executor_module, "create_chat_model", make_model)
+    try:
+        lead_read, lead_view = await lead({"my-skill"})
+        assert lead_read.status == "success"
+        assert lead_view == ("my-skill",)
+
+        parent_skills, read = await batch_item(list(lead_view))
+        assert parent_skills == ("my-skill",)
+        assert read.status == "success"
+        assert read.content == "shared workspace contents"
+
+        # Without a recorded view the item needs its own skill view, which this provider cannot give.
+        parent_skills, read = await batch_item(None)
+        assert parent_skills is None
+        assert read.status == "error"
+        assert "cannot share the thread workspace" in str(read.content)
+
+        # A later lead run rebuilt the projection with more skills: the recorded view is stale.
+        await lead({"my-skill", "other-skill"})
+        parent_skills, read = await batch_item(list(lead_view))
+        assert parent_skills is None
+        assert read.status == "error"
+    finally:
+        reset_sandbox_provider()

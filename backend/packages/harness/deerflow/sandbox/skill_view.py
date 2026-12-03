@@ -25,6 +25,20 @@ DEFERRED_SKILL_VIEW_KEY = "__deferred_sandbox_skill_view"
 SHARED_THREAD_SKILL_VIEW_KEY = "__shared_thread_skill_view"
 
 
+def projected_skill_names(projection: SkillProjectionPaths, *, app_config: Any | None = None) -> set[str]:
+    """Return the names of the skills materialized in a thread's skill projection."""
+    from deerflow.skills.parser import parse_skill_file
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+
+    view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=app_config)
+    names: set[str] = set()
+    for category, category_root, skill_file in view_storage._iter_skill_files():
+        parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
+        if parsed is not None:
+            names.add(parsed.name)
+    return names
+
+
 class DeferredSkillView:
     """Share preparation across one agent execution's parallel tool calls."""
 

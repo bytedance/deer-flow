@@ -1325,3 +1325,73 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
         },
     }
     assert service_module._usage([], "model-a") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked_view", [("my-skill",), None])
+async def test_execute_item_passes_the_checked_lead_skill_view(monkeypatch, checked_view) -> None:
+    result = SimpleNamespace(status=FakeStatus.RUNNING, result=None, error=None, stop_reason=None, token_usage_records=None)
+    execution_spec = {**_request().execution_spec, "parent_sandbox_skills": ["my-skill"]}
+
+    class Repository:
+        finalized = None
+
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {"id": "batch-1", "thread_id": "thread-1", "user_id": "user-1", "run_id": "run-1", "execution_spec": execution_spec},
+                }
+            ]
+
+        async def mark_item_running(self, *_args, **_kwargs):
+            result.status = FakeStatus.COMPLETED
+            result.result = "done"
+            return True
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            return {"valid": True, "cancel_requested": False}
+
+        async def finalize_item(self, *_args, **kwargs):
+            self.finalized = kwargs
+            return True
+
+    checks = []
+    executor_kwargs = {}
+
+    def check(recorded, **kwargs):
+        checks.append((recorded, kwargs))
+        return checked_view
+
+    class Executor:
+        def __init__(self, **kwargs) -> None:
+            executor_kwargs.update(kwargs)
+
+        def execute_async(self, _prompt, task_id=None):
+            return "execution-1"
+
+    app_config = SimpleNamespace()
+    repository = Repository()
+    monkeypatch.setattr(service_module, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr(service_module, "current_parent_sandbox_skills", check)
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        execution_capacity=SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1)),
+    )
+
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.gather(*list(service._executions.values()))
+
+    assert repository.finalized["succeeded"] is True
+    assert checks == [(["my-skill"], {"thread_id": "thread-1", "user_id": "user-1", "app_config": app_config})]
+    assert executor_kwargs.get("parent_sandbox_skills") == checked_view
