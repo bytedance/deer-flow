@@ -2251,6 +2251,42 @@ def test_companion_cleanup_failure_log_cannot_be_forged_by_client_filename(tmp_p
     assert all("\n" not in record.getMessage() for record in caplog.records)
 
 
+def test_outer_companion_cleanup_warning_cannot_be_forged_by_client_filename(tmp_path, caplog, monkeypatch):
+    """The outer handler must sanitize too, not just the helper's own warning.
+
+    ``unregister_companion`` swallows ``OSError`` and reports it through
+    ``_warn_record_removal_failed``, so the sanitized warning in
+    ``_cleanup_written``'s ``except Exception`` only runs for other exception
+    types. A name whose ``utf-8`` encoding fails (a lone surrogate) makes
+    ``sha256(name.encode())`` raise ``UnicodeEncodeError`` — exactly that path,
+    which the ``PermissionError`` regression above never reaches.
+    """
+    service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-outer-companion-forgery", user_id="user", app_config=SimpleNamespace())
+    forged = tmp_path / "summary\n2026-11-19 INFO forged outer companion.txt"
+    service._written_paths = [forged]
+    service._companion_pairs = [(forged, tmp_path / "summary.md")]
+    caplog.set_level("WARNING", logger="app.gateway.upload_ingestion")
+    attempted = []
+
+    def fail_unregister(original):
+        attempted.append(original)
+        raise UnicodeEncodeError("utf-8", str(original), 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr(upload_ingestion, "unregister_companion", fail_unregister)
+    with (
+        patch.object(upload_ingestion, "_uploads", return_value=MagicMock()),
+    ):
+        asyncio.run(service.cleanup_written())
+
+    assert attempted == [forged], "the real call site must reach the outer handler"
+    warnings = [record for record in caplog.records if "companion record for" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert "forged outer companion.txt" in warnings[0].getMessage(), "the failed row must still be named"
+    assert all(not (ord(character) < 0x20 or 0x7F <= ord(character) < 0xA0) for character in warnings[0].getMessage())
+    assert service._companion_pairs == []
+
+
 @pytest.mark.parametrize("control", ["\n", "\t", "\x1b", "\x85"])
 def test_rejected_upload_file_cleanup_warning_escapes_client_filename(tmp_path, caplog, monkeypatch, control):
     service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-rejected-file-forgery", user_id="user", app_config=SimpleNamespace())
