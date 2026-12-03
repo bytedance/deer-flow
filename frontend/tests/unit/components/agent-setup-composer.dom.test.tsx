@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import type { FormEvent } from "react";
 
 import {
@@ -57,7 +63,8 @@ describe("agent-setup composer", () => {
       { text: "Please adjust the agent", files: [] },
       expect.anything(),
     );
-    expect(textarea.value).toBe("Please adjust the agent");  });
+    expect(textarea.value).toBe("Please adjust the agent");
+  });
 
   it("clears the text once the send is accepted", async () => {
     const onSubmit = rs.fn(async () => undefined);
