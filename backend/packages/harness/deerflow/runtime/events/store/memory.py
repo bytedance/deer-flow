@@ -169,7 +169,7 @@ class MemoryRunEventStore(RunEventStore):
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
     ):
-        if limit == 0 or event_types == []:
+        if limit == 0 or (event_types is not None and not event_types):
             return []
         run_events = self._events_by_run.get(thread_id, {}).get(run_id, [])
         start = 0 if after_seq is None else bisect.bisect_right(run_events, after_seq, key=lambda e: e["seq"])

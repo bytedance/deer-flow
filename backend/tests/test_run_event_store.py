@@ -393,6 +393,17 @@ class TestListEvents:
         assert events[0]["event_type"] == "llm_end"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("event_types", [[], (), set()], ids=["list", "tuple", "set"])
+    async def test_empty_event_types_skips_run_records(self, store, monkeypatch, event_types):
+        await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
+        records = _TrackedRunRecords(store._events_by_run["t1"]["r1"])
+        monkeypatch.setitem(store._events_by_run["t1"], "r1", records)
+
+        assert await store.list_events("t1", "r1", event_types=event_types, after_seq=0) == []
+        assert records.accessed_indices == []
+        assert records.slice_lengths == []
+
+    @pytest.mark.anyio
     async def test_only_returns_specified_run(self, store):
         await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
         await store.put(thread_id="t1", run_id="r2", event_type="llm_end", category="trace")
@@ -446,7 +457,6 @@ class TestListEvents:
         tail = await store.list_events("t1", "r1", **filters, after_seq=first[-1]["seq"], limit=2)
         assert [event["seq"] for event in tail] == [9]
         assert await store.list_events("t1", "r1", **filters, after_seq=10) == []
-        assert await store.list_events("t1", "r1", event_types=[]) == []
         assert await store.list_events("t1", "r1", task_id="missing") == []
 
         first[0]["content"]["parts"].append("changed")
