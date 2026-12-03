@@ -27,6 +27,12 @@ rewriting the *request view* at the model boundary:
   cannot fetch (anything outside ``http``/``https``/``data``) becomes the same
   placeholder — local images are meant to reach the model through the
   ``view_image`` tool, not as unresolvable URLs.
+- a ``ToolMessage`` whose content is an empty list becomes one text block: the
+  JSON of its ``structured_content`` artifact when there is one, otherwise a
+  short note that the tool returned no content. An MCP tool that returns
+  nothing (a FastMCP tool returning ``None``) produces ``content=[]``, which
+  serializes as ``"content": []``; Chat Completions requires at least one text
+  part, so the empty result would get every later turn of the thread rejected.
 
 Configured text-only models also receive text placeholders for standard, legacy,
 and native OpenAI Responses image blocks. Original messages retain their image
@@ -76,6 +82,7 @@ application.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, override
@@ -85,7 +92,7 @@ from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AnyMessage, ToolMessage
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
@@ -182,6 +189,27 @@ def _sanitize_block(block: Any, model: Any, supports_vision: bool) -> Any:
     return block
 
 
+_EMPTY_TOOL_RESULT_TEXT = "[The tool completed without returning any content.]"
+
+
+def _empty_tool_result_text(message: ToolMessage) -> str:
+    """Text for a tool result that has no content blocks.
+
+    An empty content list is serialized as ``"content": []``; Chat Completions
+    accepts a tool message only as a string or a non-empty array of text parts,
+    so the request (and every later request replaying it) is rejected. Use the
+    structured result when the tool returned one (MCP ``structuredContent``
+    over sse/http keeps the adapter conversion, which has no text fallback).
+    """
+    artifact = message.artifact if isinstance(message.artifact, dict) else {}
+    if "structured_content" in artifact:
+        try:
+            return neutralize_untrusted_tags(json.dumps(artifact["structured_content"], ensure_ascii=False))
+        except (TypeError, ValueError, RecursionError):
+            pass
+    return _EMPTY_TOOL_RESULT_TEXT
+
+
 def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool) -> AnyMessage:
     """Return *message* unchanged, or a copy with incompatible blocks replaced.
 
@@ -191,6 +219,8 @@ def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool) ->
     content = message.content
     if not isinstance(content, list):
         return message
+    if not content and isinstance(message, ToolMessage):
+        return message.model_copy(update={"content": [{"type": "text", "text": _empty_tool_result_text(message)}]})
     patched = [_sanitize_block(block, model, supports_vision) for block in content]
     if all(new is old for new, old in zip(patched, content, strict=True)):
         return message

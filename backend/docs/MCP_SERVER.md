@@ -36,6 +36,17 @@ string values follow the same `/mnt/user-data/...` translation as text results.
 The tool artifact retains the original JSON. Existing content blocks take
 precedence over the fallback, and errors follow the usual error handling.
 
+## Tool results without content
+
+A successful tool result with no content blocks, such as an MCP tool that
+returns `None`, is stored as an empty list. The model request gets one text
+block instead: the JSON of the result's `structuredContent` when the server
+sent one (over any transport), otherwise a note that the tool returned no
+content. OpenAI Chat Completions rejects a tool message with an empty content
+array, so without this every later turn of the thread would fail. The stored
+tool message keeps the empty list, and threads that already hold one recover on
+their next turn.
+
 ## Stdio Working Directory
 
 Set `cwd` when a stdio server needs to resolve its entrypoint or data files
