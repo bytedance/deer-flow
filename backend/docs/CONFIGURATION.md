@@ -1915,6 +1915,9 @@ Install the optional SDK before selecting this provider:
 pip install "deerflow-harness[opensandbox]"
 ```
 
+For the Docker image, build it with `--build-arg UV_EXTRAS=opensandbox`; the
+version then comes from `backend/uv.lock`.
+
 The provider creates a sandbox per effective user/thread scope and parks it in
 an in-process warm pool after each turn. The same scope can reclaim it after a
 health check; another user or thread cannot. Create-time readiness and
@@ -1961,6 +1964,9 @@ Install the optional SDK before selecting this provider:
 ```bash
 pip install "deerflow-harness[boxd]"
 ```
+
+For the Docker image, build it with `--build-arg UV_EXTRAS=boxd`; the
+version then comes from `backend/uv.lock`.
 
 Each `(user_id, thread_id)` scope gets its own Ubuntu machine, created with
 `isolated: true`, so it joins no private network and holds no boxd

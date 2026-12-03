@@ -12,6 +12,9 @@ Install the optional SDK, then select the provider:
 pip install "deerflow-harness[opensandbox]"
 ```
 
+For the Docker image, build it with `--build-arg UV_EXTRAS=opensandbox`; the
+version then comes from `backend/uv.lock`.
+
 ```yaml
 sandbox:
   use: deerflow.community.opensandbox:OpenSandboxProvider

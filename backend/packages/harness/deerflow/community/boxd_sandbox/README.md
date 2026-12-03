@@ -16,6 +16,9 @@ pip install "deerflow-harness[boxd]"
 export BOXD_API_KEY=...   # an API key from the boxd console
 ```
 
+For the Docker image, build it with `--build-arg UV_EXTRAS=boxd`; the
+version then comes from `backend/uv.lock`.
+
 ```yaml
 sandbox:
   use: deerflow.community.boxd_sandbox:BoxdSandboxProvider
