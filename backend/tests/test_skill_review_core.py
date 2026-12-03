@@ -657,10 +657,25 @@ def test_archive_reader_rejects_traversal_and_records_symlinks(tmp_path):
     assert symlink["target"] == "../outside"
 
 
+def _has_stdlib_lzma() -> bool:
+    try:
+        import lzma
+    except ImportError:
+        return False
+    return hasattr(lzma, "LZMAError")
+
+
 @pytest.mark.parametrize(
     ("compression", "payload_delta"),
-    [(zipfile.ZIP_DEFLATED, 1), (zipfile.ZIP_LZMA, 16)],
-    ids=["deflate", "lzma"],
+    [
+        pytest.param(zipfile.ZIP_DEFLATED, 1, id="deflate"),
+        pytest.param(
+            zipfile.ZIP_LZMA,
+            16,
+            id="lzma",
+            marks=pytest.mark.skipif(not _has_stdlib_lzma(), reason="requires stdlib lzma codec"),
+        ),
+    ],
 )
 def test_archive_reader_records_a_corrupt_compressed_member(tmp_path, compression, payload_delta):
     """A damaged member is a reader error, not a traceback out of the review CLI."""
