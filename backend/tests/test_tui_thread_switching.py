@@ -26,6 +26,9 @@ class _ControlledClient:
     def list_threads(self, **kwargs):
         return {"thread_list": [{"thread_id": "thread-b", "title": "Other thread"}, {"thread_id": "thread-a", "title": "Original thread"}]}
 
+    def find_thread_id(self, ref):
+        return next((row["thread_id"] for row in self.list_threads()["thread_list"] if ref in (row["thread_id"], row["title"])), None)
+
     def stream(self, message, *, thread_id=None, **kwargs):
         self.calls.append((message, thread_id))
         yield StreamEvent(type="messages-tuple", data={"type": "ai", "content": "before ", "id": "answer"})

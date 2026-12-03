@@ -64,8 +64,8 @@ class _GraphClient:
     def list_skills(self, **kwargs):
         return {"skills": []}
 
-    def list_threads(self, **kwargs):
-        return {"thread_list": []}
+    def find_thread_id(self, ref):
+        return None
 
     def messages(self, thread_id: str) -> list:
         return self.graph.get_state({"configurable": {"thread_id": thread_id}}).values.get("messages", [])

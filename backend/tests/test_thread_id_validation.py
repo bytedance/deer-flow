@@ -117,7 +117,7 @@ def test_tui_resume_literal_ref_validated() -> None:
     from deerflow.tui.session import Session
 
     session = Session.__new__(Session)
-    session.client = type("StubClient", (), {"list_threads": lambda self, limit: {"thread_list": []}})()
+    session.client = type("StubClient", (), {"find_thread_id": lambda self, ref: None})()
 
     assert session.resolve_ref("valid-id_1") == "valid-id_1"
     with pytest.raises(ValueError, match="not a valid thread id"):

@@ -2639,6 +2639,27 @@ class TestThreadQueries:
         # --continue resumes the thread written most recently, even by a goal write.
         assert session.resolve_thread(LaunchPlan(mode="tui", continue_recent=True)) == "t-old"
 
+    def test_explicit_resume_searches_titles_outside_the_recent_list(self, client, saver):
+        from langgraph.checkpoint.base import empty_checkpoint
+
+        from deerflow.tui.session import Session
+
+        client._checkpointer = saver
+        for thread_id, title in [("t-old", "Roadmap"), ("t-notes", "Weekly notes"), ("shadow", "t-old")]:
+            checkpoint = empty_checkpoint()
+            checkpoint["channel_values"] = {"title": title}
+            checkpoint["channel_versions"] = {"title": 1}
+            saver.put({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}, checkpoint, {"step": -1}, {"title": 1})
+        for i in range(100):
+            put_thread(saver, f"new-{i}", ["2026-01-01T00:00:00Z"], title="Shared title")
+
+        session = Session(client=client)
+        assert session.resolve_ref("Roadmap") == "t-old"
+        assert session.resolve_ref("Weekly notes") == "t-notes"
+        assert session.resolve_ref("t-old") == "t-old"
+        assert session.resolve_ref("Shared title #0") == "new-99"
+        assert len(session.recent_threads()) == 20
+
     def test_list_threads_fallback_checkpointer(self, client):
         mock_checkpointer = MagicMock()
         mock_checkpointer.list.return_value = []

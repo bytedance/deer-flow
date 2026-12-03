@@ -26,8 +26,8 @@ class _Client:
     def list_skills(self, **kwargs):
         return {"skills": []}
 
-    def list_threads(self, **kwargs):
-        return {"thread_list": [{"thread_id": "thread-a", "title": "A"}, {"thread_id": "thread-b", "title": "B"}]}
+    def find_thread_id(self, ref):
+        return ref if ref in {"thread-a", "thread-b"} else None
 
     def stream(self, message, *, thread_id=None, **kwargs):
         self.calls.append((message, thread_id))

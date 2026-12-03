@@ -786,6 +786,25 @@ class DeerFlowClient:
             pass
         return {"goal": None}
 
+    def find_thread_id(self, ref: str) -> str | None:
+        """Find an existing root thread by ID or exact current title, newest-created title match first."""
+        from deerflow.runtime.checkpointer.thread_spans import list_thread_spans
+
+        checkpointer = self._get_thread_checkpointer()
+        try:
+            validate_thread_id(ref)
+        except ValueError:
+            pass  # A title can contain spaces or other characters that an ID cannot.
+        else:
+            if checkpointer.get_tuple({"configurable": {"thread_id": ref, "checkpoint_ns": ""}}) is not None:
+                return ref
+
+        for span in list_thread_spans(checkpointer, order_by="first"):
+            latest = checkpointer.get_tuple({"configurable": {"thread_id": span.thread_id, "checkpoint_ns": "", "checkpoint_id": span.latest_checkpoint_id}})
+            if latest is not None and latest.checkpoint.get("channel_values", {}).get("title") == ref:
+                return span.thread_id
+        return None
+
     def list_threads(self, limit: int = 10, *, sort_by: Literal["created_at", "updated_at"] = "created_at") -> dict:
         """List the recent N threads.
 
