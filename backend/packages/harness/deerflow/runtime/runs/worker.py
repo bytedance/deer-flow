@@ -2322,6 +2322,7 @@ async def run_agent(
                 # A rollback that arrives during receipt I/O makes this the first
                 # restore. One failed attempt must not commit "Rolled back by user"
                 # over a checkpoint that still holds the abandoned turn.
+                nonlocal terminal_error_frame
                 if cancellation_finished or record.ownership_lost:
                     return
                 restore_checkpoint = not checkpoint_rollback_completed and not checkpoint_resume_rejected
@@ -2330,6 +2331,20 @@ async def run_agent(
                     await _finish_cancellation("rollback", restore_checkpoint=not checkpoint_rollback_completed)
                 if record.abort_action == "rollback" and not cancellation_finished and not checkpoint_rollback_completed and not record.ownership_lost and not checkpoint_resume_rejected:
                     await run_manager.set_status(run_id, RunStatus.error, error=_CHECKPOINT_RESTORE_FAILED_ERROR, persist=False)
+                    # The durable error is not visible to a streaming client until
+                    # the matching frame is published after the terminal commit.
+                    terminal_error_frame = {"message": _CHECKPOINT_RESTORE_FAILED_ERROR, "name": _RUN_ERROR_NAME}
+
+            async def _use_restored_rollback_result() -> None:
+                # Edit compensation can restore the checkpoint after both
+                # cancellation attempts failed. The committed error has to
+                # describe that later success, not the stale failure.
+                nonlocal terminal_error_frame
+                if record.ownership_lost or not checkpoint_rollback_completed or record.error != _CHECKPOINT_RESTORE_FAILED_ERROR:
+                    return
+                await run_manager.set_status(run_id, RunStatus.error, error="Rolled back by user", persist=False)
+                if terminal_error_frame is not None and terminal_error_frame.get("message") == _CHECKPOINT_RESTORE_FAILED_ERROR:
+                    terminal_error_frame = None
 
             try:
                 if input_control is not None:
@@ -2463,6 +2478,7 @@ async def run_agent(
                             # interrupted) before committing any terminal status.
                             await _finish_late_cancellation()
                             await _compensate_edit_replay()
+                            await _use_restored_rollback_result()
                             await run_manager.persist_current_status(run_id)
                         else:
                             # Receipt or cleanup can turn a staged success into an error
@@ -2473,6 +2489,7 @@ async def run_agent(
                             if cancel_action is not None:
                                 await _finish_late_cancellation()
                                 await _compensate_edit_replay()
+                                await _use_restored_rollback_result()
                                 await run_manager.persist_current_status(run_id)
                     except Exception:
                         logger.warning("Failed to persist terminal status for run %s after delivery receipt attempts", run_id, exc_info=True)
@@ -2480,6 +2497,7 @@ async def run_agent(
                 # after that can delete a peer turn that was admitted in the gap.
                 if not record.terminal_status_persisted:
                     await _compensate_edit_replay()
+                    await _use_restored_rollback_result()
                 if record.status == RunStatus.waiting_for_input and not record.ownership_lost:
                     # A full metadata snapshot also carries the status. Write it
                     # only after the explicit terminal transition above, otherwise

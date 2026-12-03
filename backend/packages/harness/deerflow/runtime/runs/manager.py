@@ -1853,6 +1853,11 @@ class RunManager:
                 type(exc).__name__,
             )
             await self._fence_unconfirmed_terminal(record, allow_local_rollback=True)
+            # A lost CAS response is not a rejected rollback. A same-worker
+            # replacement may already hold the interrupted ACK, and that cleanup
+            # still has to restore the checkpoint.
+            if self._confirmed_local_rollback_replacement(record):
+                return "rollback"
             return None
         if result.finalized is True:
             return None
