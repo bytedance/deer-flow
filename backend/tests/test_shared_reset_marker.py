@@ -14,6 +14,7 @@ from __future__ import annotations
 import errno
 import io
 import json
+import multiprocessing
 import os
 import subprocess
 from pathlib import Path
@@ -215,6 +216,96 @@ def test_separate_hard_link_entries_have_independent_markers(tmp_path: Path, fir
     assert json.loads(second.read_text(encoding="utf-8")) == {}
     payload, _ = marker.read(first)
     assert payload is not None and payload.generation == generation
+
+
+def _publish_scoped_reset(config, suffix, user, ready, resume):
+    import deerflow.config.extensions_config as extensions
+
+    write = extensions.atomic_write_extensions_config
+
+    def write_marker(path, data, **kwargs):
+        # The publisher has already read previous_generation at this point.
+        if ready is not None:
+            ready.set()
+            if not resume.wait(30):
+                raise TimeoutError("peer did not release reset publication")
+        return write(path, data, **kwargs)
+
+    extensions.atomic_write_extensions_config = write_marker
+    SharedResetMarker(suffix).publish(config, user_id=user)
+
+
+@pytest.mark.parametrize("suffix", ["skills-cache-reset", "mcp-cache-reset"])
+def test_concurrent_scoped_resets_for_hard_links_with_different_folds(tmp_path, monkeypatch, suffix):
+    from deerflow.agents.lead_agent import prompt
+    from deerflow.config.app_config import AppConfig
+    from deerflow.utils.file_lock import advisory_lock_path
+
+    first, second = (tmp_path / name for name in ("ı.json", "I.JSON"))
+    first.write_text("{}", encoding="utf-8")
+    if second.exists():
+        pytest.skip("volume aliases the two names")
+    try:
+        second.hardlink_to(first)
+    except OSError:
+        pytest.skip("volume does not support hard links")
+    assert first.samefile(second)
+    assert advisory_lock_path(first) != advisory_lock_path(second)
+    marker = SharedResetMarker(suffix)
+    alice, bob = (_tracker(marker, path, _Clock(), poll_interval_seconds=0) for path in (first, second))
+    assert alice.poll() is None and bob.poll() is None
+
+    if suffix == "skills-cache-reset":
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(second))
+        skills = tmp_path / "skills"
+        skill = skills / "public" / "fixture" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+
+        def edit_skill(description):
+            skill.write_text(f"---\nname: fixture\ndescription: {description}\n---\n", encoding="utf-8")
+
+        config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "skills": {"path": str(skills)}})
+        monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", _tracker(marker, second, _Clock(), poll_interval_seconds=0))
+        edit_skill("before")
+        assert [s.description for s in prompt.get_enabled_skills_for_config(config, user_id="bob")] == ["before"]
+        edit_skill("after")
+        assert [s.description for s in prompt.get_enabled_skills_for_config(config, user_id="bob")] == ["before"]
+
+    ctx = multiprocessing.get_context("spawn")
+    ready, resume = ctx.Event(), ctx.Event()
+    writer_a = ctx.Process(target=_publish_scoped_reset, args=(first, suffix, "alice", ready, resume))
+    writer_b = ctx.Process(target=_publish_scoped_reset, args=(second, suffix, "bob", None, None))
+    writer_a.start()
+    try:
+        assert ready.wait(30), "Alice did not reach marker publication"
+        writer_b.start()
+        writer_b.join(15)
+        assert writer_b.exitcode == 0, "Bob must be able to publish while Alice is paused"
+    finally:
+        resume.set()
+        for writer in (writer_a, writer_b):
+            if writer.pid is not None:
+                writer.join(15)
+                if writer.is_alive():
+                    writer.terminate()
+                    writer.join(5)
+    assert writer_a.exitcode == 0
+
+    if suffix == "skills-cache-reset":
+        try:
+            assert [s.description for s in prompt.get_enabled_skills_for_config(config, user_id="bob")] == ["after"]
+        finally:
+            prompt.invalidate_user_skill_cache("bob")
+    alice_change, bob_change = alice.poll(), bob.poll()
+    assert alice_change is not None and alice_change.user_ids == frozenset({"alice"})
+    assert bob_change is not None and bob_change.user_ids == frozenset({"bob"})
+    assert marker.path_for(first) != marker.path_for(second)
+    first_state, second_state = (marker.read(path)[0] for path in (first, second))
+    assert first_state.generation == alice_change.generation and second_state.generation == bob_change.generation
+    atomic_write_extensions_config(first, {"skills": {"fixture": {"enabled": False}}})
+    assert not first.samefile(second) and json.loads(second.read_text(encoding="utf-8")) == {}
+    assert marker.read(first)[0] == first_state and marker.read(second)[0] == second_state
 
 
 def _require_distinct_backing_names(tmp_path: Path, first_name: str, second_name: str) -> None:

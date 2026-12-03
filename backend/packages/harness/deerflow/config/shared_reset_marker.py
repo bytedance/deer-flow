@@ -89,12 +89,13 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _entry_rank(requested: str, entry: str) -> tuple[bool, bool, bool, bool]:
+def _entry_rank(requested: str, entry: str) -> tuple[bool, ...]:
     return (
         normalize("NFC", requested) != normalize("NFC", entry),
         requested.lower() != entry.lower(),
         normalize("NFC", requested.lower()) != normalize("NFC", entry.lower()),
         requested.casefold() != entry.casefold(),
+        normalize("NFC", requested.upper()) != normalize("NFC", entry.upper()),
     )
 
 
@@ -110,13 +111,11 @@ def _marker_config_name(target: Path) -> str:
             # The configured spelling may differ from the enumerated one. Match
             # normalization first, so two differently cased hard links stay
             # independent even if both lookups return the same inode.
-            matches = sorted(
-                (entry for entry in names if normalized_filename(target.with_name(entry)) == folded),
-                key=lambda entry: (_entry_rank(name, entry), entry),
-            )
+            target_stat = target.stat()
+            matches = sorted(names, key=lambda entry: (_entry_rank(name, entry), entry))
             for entry in matches:
                 try:
-                    if target.samefile(target.with_name(entry)):
+                    if os.path.samestat(target_stat, target.with_name(entry).stat()):
                         name = entry
                         break
                 except FileNotFoundError:
@@ -125,17 +124,16 @@ def _marker_config_name(target: Path) -> str:
         physical = target.with_name(name)
         folded = normalized_filename(physical)
         spellings = (folded, folded.upper(), name.casefold(), name.casefold().upper(), name.lower(), normalize("NFC", name))
-        competitors = [entry for entry in names if entry != name and normalized_filename(target.with_name(entry)) == folded]
+        competitors = names - {name}
         # Derive candidates from the case fold so a replacement can change the
         # stored spelling without changing the marker. Prefer a shorter alias
         # when that keeps the legacy marker writable.
         for spelling in sorted(dict.fromkeys(spellings), key=path_component_length):
             if spelling == name:
                 return name
-            if spelling in {"", ".", ".."}:
-                continue
-            preferred_rank = _entry_rank(spelling, name)
-            if any(_entry_rank(spelling, entry) <= preferred_rank for entry in competitors):
+            # A separately listed name is its own directory entry, even
+            # when its inode and one of our Unicode spellings both match.
+            if spelling in competitors or spelling in {"", ".", ".."}:
                 continue
             alias = physical.with_name(spelling)
             try:
@@ -145,7 +143,19 @@ def _marker_config_name(target: Path) -> str:
                     if os.fspath(alias.resolve(strict=True)) == os.fspath(physical):
                         return spelling
                 elif physical.samefile(alias):
-                    return spelling
+                    # On POSIX the alias may look up another stored name.
+                    # Consider hard links across every spelling rule used
+                    # above, including uppercase matches with different folds.
+                    preferred_rank = _entry_rank(spelling, name)
+                    for entry in competitors:
+                        if _entry_rank(spelling, entry) <= preferred_rank:
+                            try:
+                                if physical.samefile(target.with_name(entry)):
+                                    break
+                            except FileNotFoundError:
+                                continue
+                    else:
+                        return spelling
             except OSError:
                 continue
     except OSError:

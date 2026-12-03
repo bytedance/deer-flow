@@ -92,6 +92,11 @@ config singleton on that file, even after a working-directory change. Later edit
 to the file are still detected. Call `reload_app_config()` without a path to resume
 ambient config discovery, or `reset_app_config()` to clear the cached selection.
 
+If the extensions config link changes during `update_mcp_config()` or
+`update_skill()`, the call can report a conflict after saving to the previous
+destination. The client invalidates its cached graph so the next turn can use
+the current destination. Check the active configuration before retrying.
+
 For database-backed run events, deleting a run preserves its thread's sequence watermark. Thread deletion removes that watermark once no events remain, allowing a recreated thread to restart at sequence 1. Owner-scoped deletion preserves the watermark when another owner's events remain.
 
 Single-process JSONL event storage also retains the thread sequence watermark
