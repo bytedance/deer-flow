@@ -94,15 +94,20 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     (route) => route.fulfill({ json: run() }),
   );
   // Every rejoin loses its connection. The first attempt holds its stream
-  // open long enough for the stop affordance to be observable: once a join
-  // reports an error the composer shows the error state instead, even while
-  // the run stays active.
+  // open until the stop affordance has been observed: a failed join flips the
+  // composer from stop to error (the stream error outranks the still-active
+  // run), and page.goto() can return after that flip on a slow load, so the
+  // assertion must release the failure instead of racing a timer.
+  let releaseFirstJoin: (() => void) | undefined;
+  const firstJoinHeld = new Promise<void>((resolve) => {
+    releaseFirstJoin = () => resolve();
+  });
   await page.route(
     new RegExp(`/api/langgraph/threads/${MOCK_THREAD_ID}/runs/${runId}/stream`),
     async (route) => {
       joins += 1;
       if (joins === 1) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await firstJoinHeld;
       }
       if (joins === 3) historyReadsAtLastJoin = historyReads;
       return route.abort("connectionrefused");
@@ -134,6 +139,7 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
   await expect(
     page.getByRole("button", { name: "Stop current task" }),
   ).toBeVisible();
+  releaseFirstJoin?.();
   await expect.poll(() => joins, { timeout: 15_000 }).toBe(3);
   // The last failure has reloaded history. Only then does the run end, so no
   // reload that the failure itself triggers can pick up the answer.

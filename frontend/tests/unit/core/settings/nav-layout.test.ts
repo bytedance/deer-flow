@@ -2,9 +2,11 @@ import { expect, test } from "@rstest/core";
 
 import {
   DEFAULT_NAV_LAYOUT,
+  encodeNavLayoutCookie,
   mergeNavLayout,
   moveNavItem,
   parseNavLayout,
+  parseNavLayoutCookie,
   reconcileCommittedOrder,
   resolveNavLayout,
   type NavGateContext,
@@ -421,4 +423,27 @@ test("keeps the committed order when the saved layout has not changed", () => {
   expect(reconcileCommittedOrder({ committed, saved, holding: false })).toEqual(
     { state: committed, applied: false },
   );
+});
+
+test("round-trips a saved layout through the cookie value", () => {
+  const layout = {
+    version: 1 as const,
+    primary: ["chats", "search"],
+    more: ["usage"],
+  };
+
+  expect(parseNavLayoutCookie(encodeNavLayoutCookie(layout))).toEqual(layout);
+});
+
+test("tolerates a missing or malformed nav layout cookie", () => {
+  expect(parseNavLayoutCookie(undefined)).toBeUndefined();
+  expect(parseNavLayoutCookie("")).toBeUndefined();
+  expect(parseNavLayoutCookie("%7Bnot-json")).toBeUndefined();
+  // A layout written by a future version falls back to the shipped menu
+  // instead of failing the workspace render.
+  expect(
+    parseNavLayoutCookie(
+      encodeURIComponent(JSON.stringify({ version: 2, primary: [], more: [] })),
+    ),
+  ).toEqual(DEFAULT_NAV_LAYOUT);
 });

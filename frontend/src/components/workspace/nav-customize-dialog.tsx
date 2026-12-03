@@ -5,12 +5,14 @@ import {
   DndContext,
   KeyboardSensor,
   PointerSensor,
+  useDndContext,
   useDroppable,
   useSensor,
   useSensors,
   type Announcements,
   type ClientRect,
   type Collision,
+  type CollisionDescriptor,
   type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
@@ -148,7 +150,8 @@ function visibleGroupRect(
 // row so the native preview shifts the siblings, and a cross-group drop keeps
 // the group target, which appends; an empty group has no row to name and also
 // keeps the group. Keyboard drags carry no pointer coordinates; they keep the
-// full closestCenter so the arrow keys can still cross groups.
+// full closestCenter so the arrow keys can still cross groups, but a row that
+// ties with its enclosing group wins so the arrow key's slot is saved.
 //
 // A gap hit carries `gapIndex` in the collision data: the slot the pointer's
 // height implies, already excluding the dragged row. The row id alone cannot
@@ -162,9 +165,34 @@ function visibleGroupRect(
 // the following row and then jumping back on drop.
 export type NavCollision = Collision & { data?: { gapIndex?: number } };
 
+// Keyboard drags have no pointer, so dnd-kit's closestCenter picks the
+// droppable whose center is nearest the lifted row. A group with an odd row
+// count has the same center as its middle row, so the row and its enclosing
+// group tie and the group can sort first; dropping on the group appends,
+// which moves the row one slot past where the keyboard put it. Prefer the row
+// on a tie. A group that is strictly nearest (below the last row) or has no
+// rows to tie with (an emptied list) keeps the group target, so those
+// keyboard drops still append.
+function closestCenterPreferTiedRow(
+  args: Parameters<CollisionDetection>[0],
+): Collision[] {
+  const collisions = closestCenter(args);
+  const first = collisions[0] as CollisionDescriptor | undefined;
+  if (!first) return collisions;
+  const groupId = String(first.id);
+  if (groupId !== "primary" && groupId !== "more") return collisions;
+  const tiedRow = collisions.find((collision) => {
+    const candidate = collision as CollisionDescriptor;
+    const group = candidate.data.droppableContainer.data.current?.group;
+    return group === groupId && candidate.data.value <= first.data.value + 0.5;
+  });
+  if (!tiedRow) return collisions;
+  return [tiedRow, ...collisions.filter((collision) => collision !== tiedRow)];
+}
+
 export const groupBoundedCollision: CollisionDetection = (args) => {
   const pointer = args.pointerCoordinates;
-  if (!pointer) return closestCenter(args);
+  if (!pointer) return closestCenterPreferTiedRow(args);
   const group = (["primary", "more"] as const).find((id) => {
     const rect = args.droppableRects.get(id);
     if (!rect) return false;
@@ -449,6 +477,37 @@ function GroupList({
   );
 }
 
+// The dialog fades and zooms in for 200ms. dnd-kit measures the droppables
+// when a drag starts, and a CSS transform does not notify its resize
+// observer, so a drag begun during the open animation keeps the mid-animation
+// rects and a release can be judged against the wrong group bounds. Re-measure
+// once the open animation finishes so the rest of that drag compares against
+// the settled layout.
+function MeasureDroppablesAfterOpenAnimation({
+  contentRef,
+}: {
+  contentRef: RefObject<HTMLDivElement | null>;
+}) {
+  // Keep the context object together: destructuring the method and calling it
+  // later would detach it from the store it belongs to.
+  const dnd = useDndContext();
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    const handleAnimationEnd = (event: AnimationEvent) => {
+      if (event.target !== content) return;
+      dnd.measureDroppableContainers(
+        Array.from(dnd.droppableContainers.keys()),
+      );
+    };
+    content.addEventListener("animationend", handleAnimationEnd);
+    return () => {
+      content.removeEventListener("animationend", handleAnimationEnd);
+    };
+  }, [contentRef, dnd]);
+  return null;
+}
+
 function CustomizeDialogBody({
   onCloseAutoFocus,
 }: {
@@ -705,77 +764,89 @@ function CustomizeDialogBody({
     );
   };
 
+  const contentRef = useRef<HTMLDivElement>(null);
+
   return (
     <DialogContent
-      className="max-h-[80vh] overflow-y-auto sm:max-w-md"
+      ref={contentRef}
+      className="flex max-h-[80vh] flex-col sm:max-w-md"
       onCloseAutoFocus={onCloseAutoFocus}
     >
-      <DialogHeader>
+      <DialogHeader className="shrink-0">
         <DialogTitle>{t.sidebar.customize}</DialogTitle>
         <DialogDescription>{t.sidebar.customizeDescription}</DialogDescription>
       </DialogHeader>
-      <DndContext
-        sensors={sensors}
-        collisionDetection={groupBoundedCollision}
-        accessibility={dragAccessibility}
-        onDragStart={handleDragStart}
-        onDragOver={handleDragOver}
-        onDragEnd={handleDragEnd}
-        onDragCancel={handleDragCancel}
+      {/* The scrollport is the list body, not the dialog, so the shared close
+          button stays put while the rows scroll. */}
+      <div
+        className="min-h-0 flex-1 overflow-y-auto"
+        data-slot="customize-scroll"
       >
-        <div className="flex flex-col gap-4">
-          <section>
-            <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
-              {t.sidebar.menuGroup}
-            </h3>
-            <GroupList
-              group="primary"
-              ids={primaryIds}
-              indicatorAtEnd={
-                dropTarget?.group === "primary" &&
-                dropTarget.index >= primaryIds.length
-              }
-            >
-              {lockedRows.map((item) => (
-                <LockedRow key={item.key} item={item} />
-              ))}
-              {primaryIds.map((key, index) =>
-                renderRow(
-                  key,
-                  "primary",
-                  dropTarget?.group === "primary" && dropTarget.index === index,
-                ),
-              )}
-            </GroupList>
-          </section>
-          <section>
-            <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
-              {t.sidebar.moreGroup}
-            </h3>
-            <GroupList
-              group="more"
-              ids={moreIds}
-              indicatorAtEnd={
-                dropTarget?.group === "more" &&
-                dropTarget.index >= moreIds.length
-              }
-            >
-              {moreIds.map((key, index) =>
-                renderRow(
-                  key,
-                  "more",
-                  dropTarget?.group === "more" && dropTarget.index === index,
-                ),
-              )}
-              {moreIds.length === 0 && (
-                <li className="text-muted-foreground rounded-md border border-dashed px-3 py-4 text-center text-xs">
-                  {t.sidebar.emptyMoreGroup}
-                </li>
-              )}
-            </GroupList>
-          </section>
-        </div>
-      </DndContext>
+        <DndContext
+          sensors={sensors}
+          collisionDetection={groupBoundedCollision}
+          accessibility={dragAccessibility}
+          onDragStart={handleDragStart}
+          onDragOver={handleDragOver}
+          onDragEnd={handleDragEnd}
+          onDragCancel={handleDragCancel}
+        >
+          <MeasureDroppablesAfterOpenAnimation contentRef={contentRef} />
+          <div className="flex flex-col gap-4">
+            <section>
+              <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
+                {t.sidebar.menuGroup}
+              </h3>
+              <GroupList
+                group="primary"
+                ids={primaryIds}
+                indicatorAtEnd={
+                  dropTarget?.group === "primary" &&
+                  dropTarget.index >= primaryIds.length
+                }
+              >
+                {lockedRows.map((item) => (
+                  <LockedRow key={item.key} item={item} />
+                ))}
+                {primaryIds.map((key, index) =>
+                  renderRow(
+                    key,
+                    "primary",
+                    dropTarget?.group === "primary" &&
+                      dropTarget.index === index,
+                  ),
+                )}
+              </GroupList>
+            </section>
+            <section>
+              <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
+                {t.sidebar.moreGroup}
+              </h3>
+              <GroupList
+                group="more"
+                ids={moreIds}
+                indicatorAtEnd={
+                  dropTarget?.group === "more" &&
+                  dropTarget.index >= moreIds.length
+                }
+              >
+                {moreIds.map((key, index) =>
+                  renderRow(
+                    key,
+                    "more",
+                    dropTarget?.group === "more" && dropTarget.index === index,
+                  ),
+                )}
+                {moreIds.length === 0 && (
+                  <li className="text-muted-foreground rounded-md border border-dashed px-3 py-4 text-center text-xs">
+                    {t.sidebar.emptyMoreGroup}
+                  </li>
+                )}
+              </GroupList>
+            </section>
+          </div>
+        </DndContext>
+      </div>
     </DialogContent>
   );
 }

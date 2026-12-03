@@ -43,6 +43,15 @@ const customizeDialog = (page: Page) =>
     .getByRole("dialog")
     .filter({ has: page.getByRole("heading", { name: "Customize menu" }) });
 
+const customizeScroll = (dialog: Locator) =>
+  dialog.locator('[data-slot="customize-scroll"]');
+
+async function scrollCustomizeDialogToEnd(dialog: Locator) {
+  await customizeScroll(dialog).evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+}
+
 async function openCustomizeDialog(page: Page) {
   await sidebar(page)
     .getByRole("button", { name: "More", exact: true })
@@ -104,15 +113,13 @@ test.describe("sidebar customization", () => {
     await expect(navButtons(page).first()).toContainText("Search");
 
     const dialog = await openCustomizeDialog(page);
-    // Seven rows overflow the dialog's 80vh cap at this viewport, so it
+    // Seven rows overflow the dialog's 80vh list body at this viewport, so it
     // scrolls. Releasing near its bottom edge makes dnd-kit auto-scroll the
     // content, which slides the empty More group up out from under a pointer
     // measured before the drag, and the release counts as outside both groups.
     // Scroll to the end first, as a user does to reach More, so the drop
     // target keeps its position.
-    await dialog.evaluate((element) => {
-      element.scrollTop = element.scrollHeight;
-    });
+    await scrollCustomizeDialogToEnd(dialog);
     await dragByHandle(
       page,
       dialog.getByRole("button", { name: "Reorder Token usage" }),
@@ -349,7 +356,7 @@ test.describe("sidebar customization", () => {
     );
   });
 
-  test("moves an entry into the menu at the first position", async ({
+  test("moves an entry into the menu before the hovered row", async ({
     page,
   }) => {
     await seedLayout(page, LAYOUTS.usageInMore);
@@ -410,6 +417,76 @@ test.describe("sidebar customization", () => {
     await expect(page.getByRole("menuitem").nth(1)).toContainText(
       "Token usage",
     );
+  });
+
+  test("drops a keyboard-moved row at the tied row, not at More's end", async ({
+    page,
+  }) => {
+    // Three rows in More put the group's center on the middle row (Chats), so
+    // closestCenter ties the row with the group. One ArrowDown must save the
+    // slot between Chats and Agents instead of appending after Agents. Seed
+    // only when the key is absent: this test reloads, and the init script
+    // runs again on the reload where it must keep the saved layout.
+    await page.addInitScript(
+      ([key, value]) => {
+        if (localStorage.getItem(key) === null) {
+          localStorage.setItem(key, JSON.stringify({ navLayout: value }));
+        }
+      },
+      [
+        LOCAL_SETTINGS_KEY,
+        {
+          version: 1,
+          primary: ["scheduled-tasks", "usage", "capabilities"],
+          more: ["search", "chats", "agents"],
+        },
+      ] as const,
+    );
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).last()).toContainText("More");
+
+    const dialog = await openCustomizeDialog(page);
+    const moreRows = dialog
+      .locator('[data-group="more"]')
+      .getByRole("listitem");
+    await expect(moreRows).toHaveText(["Search", "Chats", "Agents"]);
+
+    const handle = dialog.getByRole("button", { name: "Reorder Search" });
+    await handle.focus();
+    // Each key press starts a new dnd-kit state. Wait for its live-region
+    // announcement before the next key so the arrow key is not swallowed
+    // while the drag is still activating.
+    const announcement = (text: string) =>
+      page.locator('[aria-live], [role="status"]').filter({ hasText: text });
+    await page.keyboard.press("Space");
+    await expect(announcement("Picked up Search.").first()).toBeAttached();
+    // The keyboard sensor attaches its navigation listener in a macrotask
+    // after activation; an ArrowDown sent before that is dropped. The
+    // announcement renders first, so wait one timer turn before the arrow.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await page.keyboard.press("ArrowDown");
+    await expect(
+      announcement("Moved Search over Chats.").first(),
+    ).toBeAttached();
+    await page.keyboard.press("Space");
+    await expect(
+      announcement("Dropped Search in the More group.").first(),
+    ).toBeAttached();
+    await expect(moreRows).toHaveText(["Chats", "Search", "Agents"]);
+
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+    await page.reload();
+    await expect(navButtons(page).last()).toContainText("More");
+
+    // The reload proves the saved slot, not just the open dialog's state.
+    await sidebar(page)
+      .getByRole("button", { name: "More", exact: true })
+      .click();
+    await expect(page.getByRole("menuitem").nth(0)).toContainText("Chats");
+    await expect(page.getByRole("menuitem").nth(1)).toContainText("Search");
+    await expect(page.getByRole("menuitem").nth(2)).toContainText("Agents");
   });
 
   test("leaves the layout unchanged when a keyboard drag is cancelled", async ({
@@ -503,9 +580,7 @@ test.describe("sidebar customization", () => {
 
     const dialog = await openCustomizeDialog(page);
     // Scroll to the end so the menu group's rect extends above the dialog.
-    await dialog.evaluate((element) => {
-      element.scrollTop = element.scrollHeight;
-    });
+    await scrollCustomizeDialogToEnd(dialog);
     const handle = dialog.getByRole("button", {
       name: "Reorder Capability Center",
     });
@@ -546,6 +621,28 @@ test.describe("sidebar customization", () => {
       "Capability Center",
       "More",
     ]);
+  });
+
+  test("keeps the close button reachable while the list scrolls", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1000, height: 520 });
+    mockLangGraphAPI(page, { threads: [] });
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+
+    const dialog = await openCustomizeDialog(page);
+    await scrollCustomizeDialogToEnd(dialog);
+    expect(
+      await customizeScroll(dialog).evaluate((element) => element.scrollTop),
+    ).toBeGreaterThan(0);
+
+    // The close button is a child of the dialog, not of the scrolling list
+    // body, so it stays inside the viewport after the rows scroll under it.
+    const close = dialog.getByRole("button", { name: "Close" });
+    await expect(close).toBeInViewport();
+    await close.click();
+    await expect(customizeDialog(page)).toHaveCount(0);
   });
 
   test("drops onto the row under the pointer, not the enclosing group", async ({

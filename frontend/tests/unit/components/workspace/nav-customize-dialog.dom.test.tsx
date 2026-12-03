@@ -1,4 +1,3 @@
-import { closestCenter, type DroppableContainer } from "@dnd-kit/core";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import {
   cleanup,
@@ -50,17 +49,18 @@ rs.mock("@/core/settings/hooks", () => ({
 }));
 
 import {
-  buildDragAccessibility,
-  collisionGapIndex,
   groupBoundedCollision,
-  mergeDescriptionIds,
   NavCustomizeDialog,
-  navDragLabel,
 } from "@/components/workspace/nav-customize-dialog";
 import type { Translations } from "@/core/i18n";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { zhCN } from "@/core/i18n/locales/zh-CN";
-import { moveNavItem } from "@/core/settings/nav-layout";
+
+import {
+  type CollisionArgs,
+  droppable,
+  rect,
+} from "./nav-customize-dialog.collision-helpers";
 
 const runsReader = { permissions: ["runs:read"] };
 
@@ -226,13 +226,11 @@ test("greys out a feature-disabled entry and explains it", () => {
     }),
   ).toBeTruthy();
   // The grip stays keyboard-draggable while the feature is disabled, so its
-  // description lists dnd-kit's keyboard instructions next to the reason.
-  // The move button has no drag instructions and keeps only the reason.
-  // The grip stays keyboard-draggable while the feature is disabled, so its
   // description keeps the disabled reason. The merge with dnd-kit's own
-  // instruction id is covered by `mergeDescriptionIds` below; the test runner
-  // loads `@dnd-kit/sortable` against its own copy of `@dnd-kit/core`, so the
-  // instruction id is empty here while the browser gets both.
+  // instruction id is covered by `mergeDescriptionIds` in the node suite; the
+  // test runner loads `@dnd-kit/sortable` against its own copy of
+  // `@dnd-kit/core`, so the instruction id is empty here while the browser
+  // gets both.
   const gripDescriptions = (
     screen
       .getByRole("button", {
@@ -259,16 +257,6 @@ test("greys out a feature-disabled entry and explains it", () => {
   ).toBe("agents-dialog-disabled-reason");
 });
 
-test("merges dnd-kit instructions with the disabled reason", () => {
-  expect(
-    mergeDescriptionIds("DndDescribedBy-0", "agents-dialog-disabled-reason"),
-  ).toBe("DndDescribedBy-0 agents-dialog-disabled-reason");
-  expect(mergeDescriptionIds("", "agents-dialog-disabled-reason")).toBe(
-    "agents-dialog-disabled-reason",
-  );
-  expect(mergeDescriptionIds(undefined, undefined)).toBeUndefined();
-});
-
 test("renders the drag instructions in the current locale", () => {
   mocks.translations.value = zhCN;
   renderDialog();
@@ -282,63 +270,6 @@ test("renders the drag instructions in the current locale", () => {
       })
       .getAttribute("aria-roledescription"),
   ).toBe(zhCN.sidebar.dragRoleDescription);
-});
-
-test("maps drag ids to the labels the dialog shows", () => {
-  expect(navDragLabel(zhCN, "search")).toBe(zhCN.workspaceSearch.open);
-  expect(navDragLabel(zhCN, "primary")).toBe(zhCN.sidebar.menuGroup);
-  expect(navDragLabel(zhCN, "more")).toBe(zhCN.sidebar.moreGroup);
-  expect(navDragLabel(zhCN, "unknown-entry")).toBe("unknown-entry");
-});
-
-test("announces entries and groups by the labels the dialog shows", () => {
-  const { announcements, screenReaderInstructions } =
-    buildDragAccessibility(zhCN);
-  type Active = Parameters<typeof announcements.onDragStart>[0]["active"];
-  type Over = NonNullable<
-    Parameters<typeof announcements.onDragEnd>[0]["over"]
-  >;
-  const search = { id: "search" } as unknown as Active & Over;
-  const menu = { id: "primary" } as unknown as Over;
-  const moreRow = {
-    id: "usage",
-    data: { current: { group: "more" } },
-  } as unknown as Over;
-  const searchLabel = zhCN.workspaceSearch.open;
-
-  expect(screenReaderInstructions.draggable).toBe(
-    zhCN.sidebar.dragInstructions,
-  );
-  expect(announcements.onDragStart({ active: search })).toBe(
-    zhCN.sidebar.dragAnnounceStart(searchLabel),
-  );
-  expect(announcements.onDragOver({ active: search, over: menu })).toBe(
-    zhCN.sidebar.dragAnnounceOver(searchLabel, zhCN.sidebar.menuGroup),
-  );
-  // Until the row leaves its slot dnd-kit reports it as `over` itself.
-  expect(
-    announcements.onDragOver({ active: search, over: search }),
-  ).toBeUndefined();
-  expect(announcements.onDragOver({ active: search, over: null })).toBe(
-    zhCN.sidebar.dragAnnounceOver(searchLabel, null),
-  );
-  expect(announcements.onDragEnd({ active: search, over: search })).toBe(
-    zhCN.sidebar.dragAnnounceEndInPlace(searchLabel),
-  );
-  // A row target names its group, not the neighbouring row the collision
-  // picked for the preview.
-  expect(announcements.onDragEnd({ active: search, over: moreRow })).toBe(
-    zhCN.sidebar.dragAnnounceEnd(searchLabel, zhCN.sidebar.moreGroup),
-  );
-  expect(announcements.onDragEnd({ active: search, over: menu })).toBe(
-    zhCN.sidebar.dragAnnounceEnd(searchLabel, zhCN.sidebar.menuGroup),
-  );
-  expect(announcements.onDragEnd({ active: search, over: null })).toBe(
-    zhCN.sidebar.dragAnnounceEnd(searchLabel, null),
-  );
-  expect(announcements.onDragCancel({ active: search, over: null })).toBe(
-    zhCN.sidebar.dragAnnounceCancel(searchLabel),
-  );
 });
 
 test("adds a gated entry when the gate resolves after the dialog opens", () => {
@@ -375,80 +306,6 @@ test("keeps a hidden entry in the saved layout when moving another row", () => {
   });
 });
 
-type CollisionArgs = Parameters<typeof groupBoundedCollision>[0];
-
-function rect(left: number, top: number, width: number, height: number) {
-  return {
-    left,
-    top,
-    width,
-    height,
-    right: left + width,
-    bottom: top + height,
-  };
-}
-
-function droppable(id: string, group?: "primary" | "more") {
-  return {
-    id,
-    data: { current: group ? { group } : {} },
-  } as unknown as DroppableContainer;
-}
-
-// Groups sit one above the other; "chats" is a row in the menu group and
-// "usage" a row in More. The rows are 300px wide, so x = 330 is outside both.
-function collisionArgs(
-  pointerCoordinates: { x: number; y: number } | null,
-): CollisionArgs {
-  return {
-    active: { id: "chats" },
-    collisionRect: rect(0, 340, 300, 40),
-    droppableRects: new Map([
-      ["primary", rect(0, 100, 300, 200)],
-      ["more", rect(0, 340, 300, 120)],
-      ["chats", rect(0, 100, 300, 40)],
-      ["usage", rect(0, 340, 300, 40)],
-    ]),
-    droppableContainers: [
-      droppable("primary"),
-      droppable("more"),
-      droppable("chats", "primary"),
-      droppable("usage", "more"),
-    ],
-    pointerCoordinates,
-  } as unknown as CollisionArgs;
-}
-
-// More holds two rows from the reviewer's probe: usage 104-144 and agents
-// 150-190. The collision rect tracks the pointer (center y 142), so its
-// distance to the More center (150) is 8 and to the usage center (124) is 18:
-// closestCenter alone would pick the group.
-function twoRowCollisionArgs(pointerCoordinates: { x: number; y: number }) {
-  return {
-    active: { id: "chats" },
-    collisionRect: rect(0, 122, 300, 40),
-    droppableRects: new Map([
-      ["primary", rect(0, 0, 300, 80)],
-      ["more", rect(0, 100, 300, 100)],
-      ["chats", rect(0, 0, 300, 40)],
-      ["usage", rect(0, 104, 300, 40)],
-      ["agents", rect(0, 150, 300, 40)],
-    ]),
-    droppableContainers: [
-      droppable("primary"),
-      droppable("more"),
-      droppable("chats", "primary"),
-      droppable("usage", "more"),
-      droppable("agents", "more"),
-    ],
-    pointerCoordinates,
-  } as unknown as CollisionArgs;
-}
-
-test("cancels a pointer release outside both groups", () => {
-  expect(groupBoundedCollision(collisionArgs({ x: 330, y: 360 }))).toEqual([]);
-});
-
 test("cancels a pointer release above a scrolled dialog's clipped group", () => {
   // The dialog's scrollport starts at y = 52, but the scrolled menu group's
   // measured rect starts at y = -21. The pointer at y = 37 is inside the
@@ -472,237 +329,33 @@ test("cancels a pointer release above a scrolled dialog's clipped group", () => 
   scrollport.appendChild(groupNode);
   document.body.appendChild(scrollport);
 
-  const args = {
-    active: { id: "capabilities" },
-    collisionRect: rect(0, 17, 300, 40),
-    droppableRects: new Map([
-      ["primary", rect(0, -21, 300, 320)],
-      ["more", rect(0, 320, 300, 120)],
-    ]),
-    droppableContainers: [
-      {
-        id: "primary",
-        node: { current: groupNode },
-        data: { current: {} },
-      },
-      droppable("more"),
-    ],
-    pointerCoordinates: { x: 150, y: 37 },
-  } as unknown as CollisionArgs;
-
-  expect(groupBoundedCollision(args)).toEqual([]);
-
-  // A pointer inside the visible scrollport still targets the group.
-  args.pointerCoordinates = { x: 150, y: 60 };
-  expect(groupBoundedCollision(args).map((c) => c.id)).toEqual(["primary"]);
-});
-
-test("keeps keyboard drags on closestCenter", () => {
-  const args = collisionArgs(null);
-  expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual(
-    closestCenter(args).map((collision) => collision.id),
-  );
-});
-
-test("targets the row under the pointer", () => {
-  const ids = groupBoundedCollision(collisionArgs({ x: 150, y: 120 })).map(
-    (collision) => collision.id,
-  );
-
-  expect(ids).toEqual(["chats"]);
-});
-
-test("prefers the row under the pointer over its enclosing group", () => {
-  const ids = groupBoundedCollision(
-    twoRowCollisionArgs({ x: 150, y: 142 }),
-  ).map((collision) => collision.id);
-
-  expect(ids).toEqual(["usage"]);
-});
-
-test("inserts above the first row when the pointer is in the top padding", () => {
-  // Inside the More group (starts at 100) but above the first row (104).
-  const ids = groupBoundedCollision(
-    twoRowCollisionArgs({ x: 150, y: 101 }),
-  ).map((collision) => collision.id);
-
-  expect(ids).toEqual(["usage"]);
-});
-
-test("appends a cross-group bottom-padding drop through the group", () => {
-  // Below the last row's midpoint but still inside the More group. The
-  // dragged row lives in the menu, so there is no native preview to align;
-  // the group target appends and carries no slot.
-  const collisions = groupBoundedCollision(
-    twoRowCollisionArgs({ x: 150, y: 195 }),
-  );
-
-  expect(collisions.map((collision) => collision.id)).toEqual(["more"]);
-  expect(collisionGapIndex(collisions)).toBeUndefined();
-});
-
-test("targets an empty group", () => {
-  const args = collisionArgs({ x: 150, y: 360 });
-  args.droppableContainers = args.droppableContainers.filter(
-    (container) => container.id !== "usage",
-  );
-
-  expect(groupBoundedCollision(args).map((collision) => collision.id)).toEqual([
-    "more",
-  ]);
-});
-
-// The shipped menu order: search, chats, agents, scheduled-tasks, usage,
-// capabilities. Rows are 40px tall with a 6px gap, so the gap between Chats
-// (44-84) and Agents (90-130) sits at 84-90.
-function menuCollisionArgs(
-  activeId: string,
-  pointerCoordinates: { x: number; y: number },
-) {
-  const keys = [
-    "search",
-    "chats",
-    "agents",
-    "scheduled-tasks",
-    "usage",
-    "capabilities",
-  ];
-  return {
-    active: { id: activeId },
-    collisionRect: rect(0, pointerCoordinates.y - 20, 300, 40),
-    droppableRects: new Map([
-      ["primary", rect(0, 0, 300, 280)],
-      ["more", rect(0, 300, 300, 60)],
-      ...keys.map((key, index) => [key, rect(0, index * 46, 300, 40)] as const),
-    ]),
-    droppableContainers: [
-      droppable("primary"),
-      droppable("more"),
-      ...keys.map((key) => droppable(key, "primary")),
-    ],
-    pointerCoordinates,
-  } as unknown as CollisionArgs;
-}
-
-test("keeps a downward same-group gap drop where the pointer was released", () => {
-  // Search dragged into the gap between Chats and Agents: the collision
-  // targets the preceding row (chats) so dnd-kit's sortable preview inserts
-  // there, and the gap slot excludes Search, which moveNavItem removes
-  // before inserting.
-  const collisions = groupBoundedCollision(
-    menuCollisionArgs("search", { x: 150, y: 87 }),
-  );
-  expect(collisions.map((collision) => collision.id)).toEqual(["chats"]);
-
-  const index = collisionGapIndex(collisions);
-  expect(index).toBe(1);
-  const next = moveNavItem(
-    {
-      version: 1,
-      primary: [
-        "search",
-        "chats",
-        "agents",
-        "scheduled-tasks",
-        "usage",
-        "capabilities",
+  try {
+    const args = {
+      active: { id: "capabilities" },
+      collisionRect: rect(0, 17, 300, 40),
+      droppableRects: new Map([
+        ["primary", rect(0, -21, 300, 320)],
+        ["more", rect(0, 320, 300, 120)],
+      ]),
+      droppableContainers: [
+        {
+          id: "primary",
+          node: { current: groupNode },
+          data: { current: {} },
+        },
+        droppable("more"),
       ],
-      more: [],
-    },
-    "search",
-    "primary",
-    index,
-  );
-  expect(next.primary).toEqual([
-    "chats",
-    "search",
-    "agents",
-    "scheduled-tasks",
-    "usage",
-    "capabilities",
-  ]);
-});
+      pointerCoordinates: { x: 150, y: 37 },
+    } as unknown as CollisionArgs;
 
-test("keeps an upward same-group gap drop before the following row", () => {
-  // Agents dragged into the gap between Search and Chats: the dragged row
-  // sits below the gap, so removing it does not shift the slot.
-  const collisions = groupBoundedCollision(
-    menuCollisionArgs("agents", { x: 150, y: 42 }),
-  );
-  expect(collisions.map((collision) => collision.id)).toEqual(["chats"]);
-  expect(collisionGapIndex(collisions)).toBe(1);
-});
+    expect(groupBoundedCollision(args)).toEqual([]);
 
-test("previews a same-group bottom-padding drop on the last row", () => {
-  // Search dragged past the last row's midpoint but still inside the menu
-  // group. Naming the group would leave dnd-kit without a sortable index, so
-  // the rows would not shift; the last row is the target and the saved slot
-  // stays the end.
-  const collisions = groupBoundedCollision(
-    menuCollisionArgs("search", { x: 150, y: 275 }),
-  );
-  expect(collisions.map((collision) => collision.id)).toEqual(["capabilities"]);
-  expect(collisionGapIndex(collisions)).toBe(5);
-
-  const next = moveNavItem(
-    {
-      version: 1,
-      primary: [
-        "search",
-        "chats",
-        "agents",
-        "scheduled-tasks",
-        "usage",
-        "capabilities",
-      ],
-      more: [],
-    },
-    "search",
-    "primary",
-    collisionGapIndex(collisions),
-  );
-  expect(next.primary).toEqual([
-    "chats",
-    "agents",
-    "scheduled-tasks",
-    "usage",
-    "capabilities",
-    "search",
-  ]);
-});
-
-test("carries no gap slot for a drop directly on a row", () => {
-  const collisions = groupBoundedCollision(
-    menuCollisionArgs("search", { x: 150, y: 110 }),
-  );
-  expect(collisions.map((collision) => collision.id)).toEqual(["agents"]);
-  expect(collisionGapIndex(collisions)).toBeUndefined();
-});
-
-test("resolves a cross-group gap slot excluding the dragged row", () => {
-  // Chats (menu) dragged into the gap between usage (304-344) and
-  // capabilities (350-390) inside More.
-  const args = {
-    active: { id: "chats" },
-    collisionRect: rect(0, 327, 300, 40),
-    droppableRects: new Map([
-      ["primary", rect(0, 0, 300, 140)],
-      ["more", rect(0, 300, 300, 100)],
-      ["chats", rect(0, 44, 300, 40)],
-      ["usage", rect(0, 304, 300, 40)],
-      ["capabilities", rect(0, 350, 300, 40)],
-    ]),
-    droppableContainers: [
-      droppable("primary"),
-      droppable("more"),
-      droppable("chats", "primary"),
-      droppable("usage", "more"),
-      droppable("capabilities", "more"),
-    ],
-    pointerCoordinates: { x: 150, y: 347 },
-  } as unknown as CollisionArgs;
-
-  const collisions = groupBoundedCollision(args);
-  expect(collisions.map((collision) => collision.id)).toEqual(["capabilities"]);
-  expect(collisionGapIndex(collisions)).toBe(1);
+    // A pointer inside the visible scrollport still targets the group.
+    args.pointerCoordinates = { x: 150, y: 60 };
+    expect(groupBoundedCollision(args).map((c) => c.id)).toEqual(["primary"]);
+  } finally {
+    // The document is shared by every test in this file, so the synthetic
+    // scrollport must not survive into the next one.
+    scrollport.remove();
+  }
 });

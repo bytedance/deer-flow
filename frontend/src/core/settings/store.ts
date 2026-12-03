@@ -9,6 +9,7 @@ import {
   getThreadModelName,
   safeLocalStorage,
   saveLocalSettings,
+  saveNavLayoutCookie,
   saveThreadModelName,
   type LocalSettings,
 } from "./local";
@@ -161,6 +162,7 @@ function handleStorage(event: StorageEvent) {
 
   if (event.key === null) {
     baseSettings = readSharedSettings();
+    saveNavLayoutCookie(baseSettings.navLayout);
     threadModelNames.clear();
     threadEfforts.clear();
     emitChange();
@@ -169,6 +171,7 @@ function handleStorage(event: StorageEvent) {
 
   if (event.key === LOCAL_SETTINGS_KEY) {
     baseSettings = readSharedSettings();
+    saveNavLayoutCookie(baseSettings.navLayout);
     emitChange();
     return;
   }
@@ -190,6 +193,9 @@ function handleStorage(event: StorageEvent) {
 export function subscribe(listener: Listener): () => void {
   ensureBaseSettingsLoaded();
   ensureStorageListenerRegistered();
+  // Write the cookie on first mount so a layout saved before the cookie
+  // existed still reaches the server on the next load.
+  saveNavLayoutCookie(baseSettings.navLayout);
   listeners.add(listener);
 
   return () => {

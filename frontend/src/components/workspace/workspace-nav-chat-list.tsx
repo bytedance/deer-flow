@@ -29,8 +29,8 @@ import {
 import { useNavGateContext } from "@/components/workspace/nav-gate";
 import { useI18n } from "@/core/i18n/hooks";
 import { OPEN_SEARCH_EVENT } from "@/core/search/api";
-import { useLocalSettings } from "@/core/settings/hooks";
-import { resolveNavLayout } from "@/core/settings/nav-layout";
+import { useNavLayout } from "@/core/settings/hooks";
+import { resolveNavLayout, type NavLayout } from "@/core/settings/nav-layout";
 
 import { NAV_ITEMS, type NavItemDefinition } from "./nav-registry";
 
@@ -207,20 +207,21 @@ function MoreNavItem({
   );
 }
 
-export function WorkspaceNavChatList() {
+export function WorkspaceNavChatList({
+  initialNavLayout,
+}: {
+  /** The layout the workspace layout read from the cookie, if any. */
+  initialNavLayout?: NavLayout;
+} = {}) {
   const { t } = useI18n();
   const pathname = usePathname();
   const gate = useNavGateContext();
   const { setOpenMobile } = useSidebar();
-  const [settings] = useLocalSettings();
+  const navLayout = useNavLayout(initialNavLayout);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
 
-  const { primary, more } = resolveNavLayout(
-    NAV_ITEMS,
-    settings.navLayout,
-    gate,
-  );
+  const { primary, more } = resolveNavLayout(NAV_ITEMS, navLayout, gate);
   const currentInMore = more.some(
     (item) => item.target.kind === "link" && item.target.matches(pathname),
   );

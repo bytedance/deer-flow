@@ -4,7 +4,9 @@ import type { TokenUsageInlineMode } from "../messages/usage-model";
 import type { AgentThreadContext } from "../threads";
 
 import {
+  NAV_LAYOUT_COOKIE,
   createDefaultNavLayout,
+  encodeNavLayoutCookie,
   parseNavLayout,
   type NavLayout,
 } from "./nav-layout";
@@ -183,4 +185,26 @@ export function saveLocalSettings(settings: LocalSettings) {
     return;
   }
   safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+  saveNavLayoutCookie(settings.navLayout);
+}
+
+let lastNavLayoutCookie: string | undefined;
+
+/**
+ * Mirrors the layout into the cookie the workspace layout reads on the server.
+ * The write is skipped while the value is unchanged so unrelated settings
+ * saves (model, token usage) do not touch the cookie jar.
+ */
+export function saveNavLayoutCookie(layout: NavLayout) {
+  // Node tests stub `window` without a document, and the server never calls
+  // this; only the browser can write cookies.
+  if (!isBrowser() || typeof document === "undefined") {
+    return;
+  }
+  const value = encodeNavLayoutCookie(layout);
+  if (value === lastNavLayoutCookie) {
+    return;
+  }
+  lastNavLayoutCookie = value;
+  document.cookie = `${NAV_LAYOUT_COOKIE}=${value}; path=/; max-age=31536000; samesite=lax`;
 }

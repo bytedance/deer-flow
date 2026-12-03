@@ -112,6 +112,29 @@ export function parseNavLayout(value: unknown): NavLayout {
 }
 
 /**
+ * Cookie mirroring the saved layout. localStorage is invisible to the server,
+ * so the workspace layout reads this cookie and renders the stored order in
+ * the server HTML instead of flashing the shipped order until hydration.
+ */
+export const NAV_LAYOUT_COOKIE = "nav_layout";
+
+export function encodeNavLayoutCookie(layout: NavLayout): string {
+  return encodeURIComponent(JSON.stringify(layout));
+}
+
+/** Missing or malformed values fall back to the default menu, like storage. */
+export function parseNavLayoutCookie(
+  value: string | undefined,
+): NavLayout | undefined {
+  if (!value) return undefined;
+  try {
+    return parseNavLayout(JSON.parse(decodeURIComponent(value)));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Moves `key` within or across the two groups. `index` is applied after the
  * key is removed from its previous group, so callers can pass the target
  * item's index directly. Out-of-range indices append.

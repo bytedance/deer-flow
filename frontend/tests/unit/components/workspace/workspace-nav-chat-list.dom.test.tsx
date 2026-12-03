@@ -53,7 +53,7 @@ rs.mock("@/components/workspace/nav-gate", () => ({
   }),
 }));
 rs.mock("@/core/settings/hooks", () => ({
-  useLocalSettings: () => [mocks.settings.value, rs.fn()],
+  useNavLayout: () => mocks.settings.value.navLayout,
 }));
 
 import { SidebarProvider, useSidebar } from "@/components/ui/sidebar";
