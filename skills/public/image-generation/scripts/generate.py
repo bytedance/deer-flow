@@ -380,6 +380,22 @@ def _minimax_prompt(raw: str) -> str:
     return text
 
 
+def _post_minimax_h3(url: str, **kwargs) -> requests.Response:
+    """POST to MiniMax H3, keeping the HTTP status and per-image error on failure."""
+    try:
+        return _post_image(url, **kwargs)
+    except requests.HTTPError as exc:
+        response = exc.response
+        if response is None:
+            raise
+        try:
+            error = response.json()["data"][0]["error"]
+            detail = f"{error['code']}: {error['message']}"
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise exc from None
+        raise Exception(f"MiniMax HTTP {response.status_code}, error {detail}") from exc
+
+
 def _generate_image_minimax(
     prompt: str, reference_images: list[str], output_file: str, aspect_ratio: str
 ) -> str:
@@ -439,7 +455,7 @@ def _generate_image_minimax(
         path = "/v1/images/edits"
     else:
         path = "/v1/images/generations"
-    response = _post_image(
+    response = _post_minimax_h3(
         f"{_minimax_host()}{path}",
         headers=headers,
         json=body,

@@ -230,6 +230,38 @@ def test_minimax_raises_on_base_resp_error(monkeypatch, tmp_path):
     assert "1004" in str(e.value)
 
 
+@pytest.mark.parametrize("with_reference", [False, True], ids=["generation", "edits"])
+def test_minimax_h3_http_error_keeps_status_and_error_detail(
+    monkeypatch, tmp_path, with_reference
+):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    resp = img.requests.Response()
+    resp.status_code = 500
+    resp._content = (
+        b'{"data": [{"error": {"code": "1027", "message": "image failed"}}]}'
+    )
+    monkeypatch.setattr(img.requests, "post", lambda *a, **kw: resp)
+    ref = tmp_path / "ref.jpg"
+    ref.write_bytes(b"\xff\xd8ref")
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text("x", encoding="utf-8")
+    refs = [str(ref)] if with_reference else []
+    with pytest.raises(Exception, match="HTTP 500.*1027.*image failed"):
+        img.generate_image(str(prompt_file), refs, str(tmp_path / "o.jpg"), "1:1")
+
+
+def test_minimax_h3_http_error_without_json_detail_is_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    resp = img.requests.Response()
+    resp.status_code = 500
+    resp._content = b"upstream down"
+    monkeypatch.setattr(img.requests, "post", lambda *a, **kw: resp)
+    prompt_file = tmp_path / "p.json"
+    prompt_file.write_text("x", encoding="utf-8")
+    with pytest.raises(img.requests.HTTPError, match="500"):
+        img.generate_image(str(prompt_file), [], str(tmp_path / "o.jpg"), "1:1")
+
+
 def test_minimax_extracts_json_prompt_field(monkeypatch, tmp_path):
     monkeypatch.setenv("MINIMAX_API_KEY", "m")
     captured = {}
