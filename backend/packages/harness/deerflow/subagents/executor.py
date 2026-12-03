@@ -1840,6 +1840,34 @@ class SubagentExecutor:
                             self.is_internal = principal.is_internal
                             self.authz_attributes = normalize_authz_attributes(principal.attributes)
                             self._skill_authorization = None
+                            admitted_context = {
+                                "user_id": principal.user_id,
+                                "user_role": principal.role,
+                                "oauth_provider": principal.oauth_provider,
+                                "oauth_id": principal.oauth_id,
+                                "channel_user_id": principal.channel_user_id,
+                                "is_internal": principal.is_internal,
+                                "authz_attributes": self.authz_attributes,
+                            }
+                            from deerflow.models.selection import (
+                                authorize_resolved_subagent_model_async,
+                                authorize_subagent_model_async,
+                            )
+
+                            authz_app_config = self._resolved_app_config or self.app_config
+                            if self.model_name is not None:
+                                await authorize_subagent_model_async(
+                                    self.model_name,
+                                    context=admitted_context,
+                                    app_config=authz_app_config,
+                                )
+                            else:
+                                await authorize_resolved_subagent_model_async(
+                                    self.config,
+                                    self.parent_model,
+                                    context=admitted_context,
+                                    app_config=authz_app_config,
+                                )
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                             return result

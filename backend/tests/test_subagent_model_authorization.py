@@ -300,3 +300,71 @@ async def test_authorize_subagent_model_async_supports_loop_affine_provider(monk
     with pytest.raises(ValueError, match="not available for your role"):
         await authorize_subagent_model_async("pro-opus", context={"user_role": "viewer"}, app_config=app_config)
     assert observed_loops == [running_loop, running_loop]
+
+
+async def test_executor_rechecks_model_authorization_after_capacity_admission(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+    from deerflow.subagents.capacity import SubagentExecutionCapacity
+
+    # conftest installs an executor stub; load the real executor module.
+    exec_path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_subagent_model_authz_executor", exec_path)
+    executor_module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, executor_module)
+    spec.loader.exec_module(executor_module)
+
+    calls: list = []
+    monkeypatch.setattr(
+        "deerflow.authz.runtime.resolve_authorization_provider",
+        lambda _a: _policy_provider({"admin": {"pro-opus"}, "viewer": {"cheap-model"}}, calls),
+    )
+
+    capacity = SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1))
+    current_role = "admin"
+
+    async def resolve_live_principal():
+        return Principal(user_id="alice", role=current_role)
+
+    executor = executor_module.SubagentExecutor(
+        config=_subagent("pro-opus"),
+        tools=[],
+        app_config=_app_config(),
+        parent_model="pro-opus",
+        thread_id="thread-1",
+        user_id="alice",
+        user_role="admin",
+        execution_capacity=capacity,
+        principal_resolver=resolve_live_principal,
+    )
+    monkeypatch.setattr(
+        executor,
+        "_aexecute_admitted",
+        AsyncMock(side_effect=AssertionError("task must not start after post-admission model deny")),
+    )
+
+    task = None
+    try:
+        async with capacity.slot():
+            task = asyncio.create_task(executor._aexecute("Analyze"))
+            async with asyncio.timeout(5):
+                while capacity.snapshot().queued != 1:
+                    await asyncio.sleep(0)
+            assert calls == []
+            # Role is downgraded while waiting for a capacity slot.
+            current_role = "viewer"
+        result = await asyncio.wait_for(task, 10)
+        assert result.status == executor_module.SubagentStatus.FAILED
+        assert result.started_at is None
+        assert "not available for your role" in (result.error or "")
+        assert calls == [("viewer", "model", "use", "pro-opus")]
+        assert capacity.snapshot().running == 0
+        assert capacity.snapshot().queued == 0
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executor_module._shutdown_isolated_subagent_loop()
