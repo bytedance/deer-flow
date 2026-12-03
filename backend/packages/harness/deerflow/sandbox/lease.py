@@ -88,18 +88,18 @@ async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any,
 
 
 def can_reuse_cached_sandbox(provider: SandboxProvider, sandbox_id: str) -> bool:
-    """Validate a previously scope-checked client for providers with a reuse probe."""
-    check = getattr(provider, "check_cached_sandbox", None)
-    return check is None or check(sandbox_id) is not False
+    """Validate a scope-checked client when the provider declares a reuse probe."""
+    check = getattr(type(provider), "check_cached_sandbox", None)
+    return check is None or check(provider, sandbox_id) is not False
 
 
 async def can_reuse_cached_sandbox_async(provider: SandboxProvider, sandbox_id: str) -> bool:
     """Drain the optional reuse probe before cancellation releases the outer holder."""
-    check_async = getattr(provider, "check_cached_sandbox_async", None)
+    check_async = getattr(type(provider), "check_cached_sandbox_async", None)
     if check_async is not None:
-        return await check_async(sandbox_id) is not False
-    check = getattr(provider, "check_cached_sandbox", None)
-    return check is None or await run_sync_lifecycle_operation(check, sandbox_id) is not False
+        return await check_async(provider, sandbox_id) is not False
+    check = getattr(type(provider), "check_cached_sandbox", None)
+    return check is None or await run_sync_lifecycle_operation(check, provider, sandbox_id) is not False
 
 
 @dataclass(slots=True)
