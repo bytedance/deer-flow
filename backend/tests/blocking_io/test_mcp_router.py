@@ -182,7 +182,7 @@ async def test_update_mcp_configuration_drains_write_across_cancellation(tmp_pat
     finish_started = threading.Event()
     finish_release = threading.Event()
 
-    def fake_prepare(config, *, config_path):
+    def fake_prepare(config, *, config_path, config_signature):
         prepared.append(config)
         return len(prepared)
 

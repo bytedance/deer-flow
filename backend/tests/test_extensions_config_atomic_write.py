@@ -8,6 +8,8 @@ import logging
 import multiprocessing
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,38 @@ def test_non_ascii_config_keeps_its_legacy_windows_sidecar(tmp_path: Path) -> No
 
     with extensions_config_file_lock(config_path):
         assert set(tmp_path.iterdir()) == {config_path, legacy_sidecar}
+
+
+def test_config_lock_coordinates_with_a_legacy_decomposed_sidecar(tmp_path: Path) -> None:
+    from deerflow.utils.file_lock import exclusive_file_lock
+
+    config = tmp_path / "E\N{COMBINING ACUTE ACCENT}xtensions.json"
+    config.write_text("{}", encoding="utf-8")
+    legacy = config.with_name(f".{config.name}.lock")
+    with extensions_config_file_lock(config):
+        program = """
+import os, sys
+with open(sys.argv[1], 'a+b') as locked:
+    locked.seek(0)
+    if os.name == 'nt':
+        import msvcrt
+        acquire = lambda: msvcrt.locking(locked.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        acquire = lambda: fcntl.flock(locked.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        acquire()
+    except OSError as exc:
+        import errno
+        assert exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK), exc
+        print('contended')
+    else:
+        print('entered')
+"""
+        result = subprocess.run([sys.executable, "-c", program, str(legacy)], check=True, capture_output=True, text=True, timeout=15)
+        assert result.stdout.strip() == "contended"
+    with exclusive_file_lock(legacy):
+        assert config.read_text(encoding="utf-8") == "{}"
 
 
 def test_locked_atomic_write_uses_the_same_sidecar_for_config_and_symlink(tmp_path: Path) -> None:

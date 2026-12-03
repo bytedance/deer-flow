@@ -174,6 +174,7 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
+    mcp_personal_owner: str | None = None,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -310,7 +311,7 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools()
+                    personal_tools, personal_config = get_user_mcp_tools() if mcp_personal_owner is None else get_user_mcp_tools(owner=mcp_personal_owner)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.

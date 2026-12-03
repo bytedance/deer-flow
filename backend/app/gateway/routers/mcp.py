@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import errno
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from deerflow.config.extensions_config import (
     reload_extensions_config,
     validate_raw_extensions_config,
 )
+from deerflow.config.file_signature import read_config_with_signature
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
 from deerflow.mcp.cache import (
     McpReconciliationPending,
@@ -1249,14 +1251,24 @@ def _commit_mcp_config_write(
     candidate = validate_raw_extensions_config(raw_data)
     if os.fspath(configured_path.resolve()) != os.fspath(target):
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
-    atomic_write_extensions_config(target, raw_data)
+    try:
+        atomic_write_extensions_config(target, raw_data, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno != errno.ESTALE:
+            raise
+        raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.") from exc
     if os.fspath(configured_path.resolve()) != os.fspath(target):
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
-    # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
-    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
     try:
+        _, signature = read_config_with_signature(target)
         reload_extensions_config()
-        return prepare_mcp_reconciliation(candidate, config_path=configured_path)
+        if os.fspath(configured_path.resolve()) != os.fspath(target):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+        # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
+        forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+        return prepare_mcp_reconciliation(candidate, config_path=configured_path, config_signature=signature)
+    except HTTPException:
+        raise
     except Exception as exc:
         # The file is already committed. Detach local state under the cache
         # condition here; the worker's outer drained wrapper closes the pool

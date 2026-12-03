@@ -12,8 +12,10 @@ sharing one marker file.
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
+import subprocess
 from pathlib import Path
 from unicodedata import normalize
 
@@ -102,13 +104,31 @@ def test_publish_writes_an_atomic_json_marker(config_path: Path) -> None:
     assert payload["previous_generation"] is None
     assert payload["user_id"] == "alice"
     assert payload["published_at"]
-    assert not list(config_path.parent.glob(f".{marker_path.name}.*.tmp"))
+    assert not list(config_path.parent.glob(".extensions-config.*.tmp"))
+
+
+def test_publish_does_not_follow_a_new_symlink_at_the_locked_destination(tmp_path, config_path):
+    live = tmp_path / "live.json"
+    live.write_bytes(config_path.read_bytes())
+    staged = tmp_path / "staged.json"
+    symlink_or_skip(staged, live)
+
+    class RotateAfterLock(SharedResetMarker):
+        def publish_locked(self, target, *, user_id=None):
+            staged.replace(target)
+            return super().publish_locked(target, user_id=user_id)
+
+    marker = RotateAfterLock("mcp-cache-reset")
+    with pytest.raises(OSError) as failure:
+        marker.publish(config_path)
+    assert failure.value.errno == errno.ESTALE
+    assert marker.read(live) == (None, None)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires a byte-based component limit")
 def test_writable_legacy_marker_remains_shared_during_upgrade_and_rollback(tmp_path: Path) -> None:
     class LegacyMarker(SharedResetMarker):
-        def path_for(self, config_path: Path) -> Path:
+        def _path_for_target(self, config_path: Path) -> Path:
             return config_path.with_name(f".{config_path.name}.{self.suffix}.json")
 
     config = tmp_path / ("é" * 77 + ".json")
@@ -194,6 +214,182 @@ def test_separate_hard_link_entries_have_independent_markers(tmp_path: Path, fir
     assert json.loads(second.read_text(encoding="utf-8")) == {}
     payload, _ = marker.read(first)
     assert payload is not None and payload.generation == generation
+
+
+def _alias_volume(tmp_path, monkeypatch, *, decomposition=False, folding=False, strict_decomposition=False, preserve_case=False):
+    """Map a single directory's lookups onto real files and directory entries."""
+    root = tmp_path.resolve()
+    limit = os.pathconf(root, "PC_NAME_MAX")
+
+    def backing_path(path):
+        if isinstance(path, int):
+            return path
+        candidate = Path(os.fsdecode(path))
+        if candidate.parent != root:
+            return path
+        name = folding(candidate.name) if folding else candidate.name
+        if preserve_case:
+            return next((root / entry for entry in os.listdir(root) if folding(entry) == name), candidate)
+        if decomposition:
+            decomposed = normalize("NFD", name)
+            if strict_decomposition and len(os.fsencode(decomposed)) > limit:
+                raise OSError(errno.ENAMETOOLONG, "decomposed name exceeds limit", path)
+            name = decomposed if len(os.fsencode(decomposed)) <= limit else normalize("NFC", name)
+        return root / name
+
+    def lookup(operation):
+        def mapped(path, *args, **kwargs):
+            return operation(backing_path(path), *args, **kwargs)
+
+        return mapped
+
+    real_replace = os.replace
+
+    def replace(src, dst):
+        # Keep the temporary file and atomic kernel rename on the real volume.
+        destination = backing_path(dst)
+        real_replace(backing_path(src), destination)
+        if preserve_case and Path(dst) != destination:
+            # Some casefold volumes store the replacement's requested spelling.
+            real_replace(destination, dst)
+
+    for name in ("stat", "lstat", "open"):
+        monkeypatch.setattr(os, name, lookup(getattr(os, name)))
+    monkeypatch.setattr(io, "open", lookup(io.open))
+    monkeypatch.setattr(os, "replace", replace)
+    real_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        # The kernel name transform leaves the configured spelling visible.
+        if path.parent == root:
+            return path
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    return root
+
+
+@pytest.mark.skipif(os.name == "nt", reason="byte-limited POSIX lookup shim")
+@pytest.mark.parametrize("count", [70, 77, 115])
+@pytest.mark.parametrize("folding", [None, str.casefold])
+@pytest.mark.parametrize("suffix", ["mcp-cache-reset", "skills-cache-reset"])
+def test_normalization_aliases_share_publications(tmp_path, monkeypatch, count, folding, suffix):
+    root = _alias_volume(tmp_path, monkeypatch, decomposition=True, folding=folding)
+    first = root / ("É" * count + ".json")
+    second = root / normalize("NFD", first.name.lower() if folding else first.name)
+    first.write_text("{}", encoding="utf-8")
+    assert first.samefile(second)
+    assert os.path.samestat(first.stat(), second.stat())
+    assert any(normalize("NFC", name) == normalize("NFC", second.name) for name in os.listdir(root))
+    assert first.with_name(first.name.lower()).exists() == bool(folding)
+
+    marker = SharedResetMarker(suffix)
+    a, b = (_tracker(marker, path, _Clock(), poll_interval_seconds=0) for path in (first, second))
+    assert a.poll() is None and b.poll() is None
+    for writer, reader, tracker, identity in ((first, second, b, "alice"), (second, first, a, "bob")):
+        generation = marker.publish(writer, user_id=identity)
+        payload, signature = marker.read(reader)
+        assert signature is not None and payload is not None and payload.generation == generation
+        change = tracker.poll()
+        assert change is not None and change.generation == generation
+    assert marker.path_for(first).samefile(marker.path_for(second))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="byte-limited POSIX lookup shim")
+def test_normalization_aliases_hash_when_the_filesystem_rejects_the_legacy_name(tmp_path, monkeypatch):
+    root = _alias_volume(tmp_path, monkeypatch, decomposition=True, strict_decomposition=True)
+    first = root / ("É" * 77 + ".json")
+    second = first.with_name(normalize("NFD", first.name))
+    first.write_text("{}", encoding="utf-8")
+    assert first.samefile(second)
+    marker = SharedResetMarker("mcp-cache-reset")
+    b = _tracker(marker, second, _Clock(), poll_interval_seconds=0)
+    assert b.poll() is None
+    generation = marker.publish(first)
+    assert b.poll() == SharedResetChange(user_ids=None, generation=generation)
+    assert marker.path_for(first) == marker.path_for(second)
+    assert marker.path_for(first).name.startswith(".reset-")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="case-sensitive POSIX backing directory")
+def test_case_alias_with_distinct_full_fold_hard_link_keeps_its_marker(tmp_path, monkeypatch):
+    first, second, alias = (tmp_path / name for name in ("straße.json", "strasse.json", "STRAẞE.json"))
+    first.write_text("{}", encoding="utf-8")
+    second.hardlink_to(first)
+    _alias_volume(tmp_path, monkeypatch, folding=str.lower)
+    assert first.samefile(alias) and first.samefile(second)
+    marker = SharedResetMarker("mcp-cache-reset")
+    b = _tracker(marker, first, _Clock(), poll_interval_seconds=0)
+    assert b.poll() is None
+    generation = marker.publish(alias)
+    atomic_write_extensions_config(first, {"skills": {}})
+    assert not first.samefile(second)
+    assert b.poll() == SharedResetChange(user_ids=None, generation=generation)
+    assert marker.read(second) == (None, None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="byte-limited case-sensitive backing directory")
+def test_casefold_rename_keeps_pending_marker_across_the_length_boundary(tmp_path, monkeypatch):
+    root = _alias_volume(tmp_path, monkeypatch, folding=str.casefold, preserve_case=True)
+    first = root / ("Ⱥ" * 82 + ".json")
+    alias = first.with_name(first.name.casefold())
+    first.write_text("{}", encoding="utf-8")
+    assert first.samefile(alias) and first.name in os.listdir(root)
+    marker = SharedResetMarker("mcp-cache-reset")
+    reader = _tracker(marker, alias, _Clock(), poll_interval_seconds=0)
+    assert reader.poll() is None
+    generation = marker.publish(first)
+    atomic_write_extensions_config(alias, {"skills": {}})
+    assert first.samefile(alias) and alias.name in os.listdir(root) and first.name not in os.listdir(root)
+    assert reader.poll() == SharedResetChange(user_ids=None, generation=generation)
+    assert marker.read(first)[0].generation == generation
+
+
+@pytest.mark.skipif(os.name == "nt", reason="case-sensitive POSIX hard links")
+def test_nfd_hard_link_entries_keep_pending_reset_after_atomic_replace(tmp_path, monkeypatch):
+    first, second = (tmp_path / name for name in ("Configé.json", "configé.json"))
+    stored_first, stored_second = (tmp_path / normalize("NFD", p.name) for p in (first, second))
+    stored_first.write_text("{}", encoding="utf-8")
+    stored_second.hardlink_to(stored_first)
+    with monkeypatch.context() as patch:
+        _alias_volume(tmp_path, patch, decomposition=True)
+        assert first.samefile(second) and os.path.samestat(first.stat(), second.stat())
+        assert set(os.listdir(tmp_path)) == {stored_first.name, stored_second.name}
+        marker = SharedResetMarker("mcp-cache-reset")
+        a, b = (_tracker(marker, path, _Clock(), poll_interval_seconds=0) for path in (first, second))
+        assert a.poll() is None and b.poll() is None
+        paths = (marker.path_for(first), marker.path_for(second))
+        generation = marker.publish(first)
+        atomic_write_extensions_config(first, {"skills": {}})
+        assert not first.samefile(second)
+        assert a.poll() == SharedResetChange(user_ids=None, generation=generation)
+        assert b.poll() is None
+        assert (marker.path_for(first), marker.path_for(second)) == paths
+        assert paths[0] != paths[1]
+        assert marker.read(second) == (None, None)
+        peer = marker.publish(second)
+        assert b.poll() == SharedResetChange(user_ids=None, generation=peer)
+        assert a.poll() is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Win32 name resolution")
+def test_win32_case_alias_of_normalization_distinct_hard_link_is_independent(tmp_path):
+    first = tmp_path / "E\N{COMBINING ACUTE ACCENT}xtensions.json"
+    other = tmp_path / "ÉXTENSIONS.JSON"
+    first.write_text("{}", encoding="utf-8")
+    assert not other.exists()
+    os.link(first, other)
+    assert first.samefile(other) and os.path.samestat(first.stat(), other.stat())
+    assert other.with_name("Éxtensions.json").resolve(strict=True).name == other.name
+    marker = SharedResetMarker("mcp-cache-reset")
+    a, b = (_tracker(marker, path, _Clock(), poll_interval_seconds=0) for path in (first, other))
+    assert a.poll() is None and b.poll() is None
+    generation = marker.publish(first)
+    atomic_write_extensions_config(first, {"skills": {}})
+    assert not first.samefile(other)
+    assert a.poll() == SharedResetChange(user_ids=None, generation=generation)
+    assert b.poll() is None
+    assert marker.read(other) == (None, None)
 
 
 def test_long_case_aliases_share_a_marker_if_they_share_a_file(tmp_path: Path) -> None:
@@ -383,6 +579,43 @@ def test_config_path_switch_after_adoption_is_a_global_reset(tmp_path: Path, con
     clock.advance(1.0)
 
     assert tracker.poll() == SharedResetChange(user_ids=None, generation=None)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires a case-sensitive NTFS directory")
+def test_switch_between_case_distinct_ntfs_targets_retires_cache(tmp_path):
+    result = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(tmp_path), "enable"], capture_output=True, check=False)
+    if result.returncode:
+        pytest.skip("cannot enable case-sensitive names on this NTFS directory")
+
+    first = tmp_path / "Config.json"
+    second = tmp_path / "config.json"
+    first.write_text("{}", encoding="utf-8")
+    second.write_bytes(first.read_bytes())
+    assert not first.samefile(second)
+    configured = first
+    marker = SharedResetMarker("skills-cache-reset")
+    tracker = SharedResetMarkerTracker(marker, resolve_config_path=lambda: configured, poll_interval_seconds=0)
+    assert tracker.poll() is None
+    configured = second
+    assert tracker.poll() == SharedResetChange(user_ids=None, generation=None)
+
+
+def test_symlink_rotation_before_poll_retires_the_previous_config_cache(tmp_path, config_path):
+    link = tmp_path / "current.json"
+    symlink_or_skip(link, config_path)
+    replacement = tmp_path / "new.json"
+    replacement.write_bytes(config_path.read_bytes())
+    marker = SharedResetMarker("skills-cache-reset")
+    observer = _tracker(marker, link, _Clock(), poll_interval_seconds=0)
+    assert observer.poll() is None
+
+    marker.publish(link)
+    staged_link = tmp_path / "staged.json"
+    symlink_or_skip(staged_link, replacement)
+    staged_link.replace(link)
+    assert marker.read(link) == (None, None)
+    assert observer.poll() == SharedResetChange(user_ids=None, generation=None)
+    assert observer.poll() is None
 
 
 def test_reset_forgets_the_observed_state(config_path: Path) -> None:

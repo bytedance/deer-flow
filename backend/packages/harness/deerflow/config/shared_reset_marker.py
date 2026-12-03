@@ -32,6 +32,7 @@ only see the last" (which must widen to a full reset).
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from unicodedata import normalize
 
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
 from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
@@ -87,6 +89,70 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _entry_rank(requested: str, entry: str) -> tuple[bool, bool, bool, bool]:
+    return (
+        normalize("NFC", requested) != normalize("NFC", entry),
+        requested.lower() != entry.lower(),
+        normalize("NFC", requested.lower()) != normalize("NFC", entry.lower()),
+        requested.casefold() != entry.casefold(),
+    )
+
+
+def _marker_config_name(target: Path) -> str:
+    """Choose a spelling of the directory entry before measuring the marker."""
+    name = target.name
+    try:
+        names = set(os.listdir(target.parent))
+        folded = normalized_filename(target)
+        if name in names and name.isascii() and name == folded:
+            return name
+        if name not in names:
+            # The configured spelling may differ from the enumerated one. Match
+            # normalization first, so two differently cased hard links stay
+            # independent even if both lookups return the same inode.
+            matches = sorted(
+                (entry for entry in names if normalized_filename(target.with_name(entry)) == folded),
+                key=lambda entry: (_entry_rank(name, entry), entry),
+            )
+            for entry in matches:
+                try:
+                    if target.samefile(target.with_name(entry)):
+                        name = entry
+                        break
+                except FileNotFoundError:
+                    continue
+
+        physical = target.with_name(name)
+        folded = normalized_filename(physical)
+        spellings = (folded, folded.upper(), name.casefold(), name.casefold().upper(), name.lower(), normalize("NFC", name))
+        competitors = [entry for entry in names if entry != name and normalized_filename(target.with_name(entry)) == folded]
+        # Derive candidates from the case fold so a replacement can change the
+        # stored spelling without changing the marker. Prefer a shorter alias
+        # when that keeps the legacy marker writable.
+        for spelling in sorted(dict.fromkeys(spellings), key=path_component_length):
+            if spelling == name:
+                return name
+            if spelling in {"", ".", ".."}:
+                continue
+            preferred_rank = _entry_rank(spelling, name)
+            if any(_entry_rank(spelling, entry) <= preferred_rank for entry in competitors):
+                continue
+            alias = physical.with_name(spelling)
+            try:
+                if os.name == "nt":
+                    # Win32 exposes the stored entry spelling, including when
+                    # two normalization variants share an inode as hard links.
+                    if os.fspath(alias.resolve(strict=True)) == os.fspath(physical):
+                        return spelling
+                elif physical.samefile(alias):
+                    return spelling
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return name
+
+
 @dataclass(frozen=True)
 class SharedResetChange:
     """One marker change observed by :class:`SharedResetMarkerTracker`.
@@ -115,33 +181,42 @@ class SharedResetMarker:
 
     def path_for(self, config_path: Path) -> Path:
         """Return the bounded marker path beside the config destination."""
-        target = Path(config_path).resolve()
-        name = target.name
-        folded = normalized_filename(target)
-        if folded not in {name, "", ".", ".."}:
-            try:
-                target_stat = target.stat()
-                same_file = os.path.samestat(target_stat, target.with_name(folded).stat())
-                # Hard links can share an inode but keep independent marker
-                # state, since config writes replace one directory entry.
-                if same_file and (target_stat.st_nlink <= 1 or not {name, folded}.issubset(os.listdir(target.parent))):
-                    name = folded
-            except OSError:
-                pass
+        return self._path_for_target(Path(config_path).resolve())
+
+    def _path_for_target(self, target: Path) -> Path:
+        name = _marker_config_name(target)
         marker = f".{name}.{self._suffix}.json"
         limit = path_component_limit(target.parent)
-        # Older processes use this spelling. A long decomposed spelling alone
-        # does not make the legacy marker unwritable on this volume.
-        if path_component_length(marker) > limit:
-            marker = f".reset-{sha256(os.fsencode(marker)).hexdigest()}"[:limit]
-        return target.with_name(marker)
+        if path_component_length(marker) <= limit:
+            legacy_path = target.with_name(marker)
+            # Keep a writable legacy spelling. Some volumes decompose names
+            # before applying the limit, so ask the filesystem in that case.
+            if path_component_length(normalize("NFD", marker)) <= limit:
+                return legacy_path
+            try:
+                legacy_path.stat()
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return legacy_path
+                if exc.errno != errno.ENAMETOOLONG:
+                    raise
+            else:
+                return legacy_path
+        return target.with_name(f".reset-{sha256(os.fsencode(marker)).hexdigest()}"[:limit])
 
     def current_signature(self, config_path: Path | None) -> ConfigSignature | None:
         """Return the marker's current signature, or ``None`` without a config or marker."""
+        state = self.current_state(config_path)
+        return state[1] if state is not None else None
+
+    def current_state(self, config_path: Path | None) -> tuple[str, ConfigSignature | None] | None:
+        """Read the marker path and signature from the same resolved lookup."""
         if config_path is None:
             return None
         try:
-            return get_config_signature(self.path_for(config_path))
+            path = self.path_for(config_path)
+            # WindowsPath equality folds case even on case-sensitive volumes.
+            return os.fspath(path), get_config_signature(path)
         except OSError:
             return None
 
@@ -154,7 +229,13 @@ class SharedResetMarker:
         payload so the reader widens to a full reset.
         """
         try:
-            marker_path = self.path_for(config_path)
+            return self._read_path(self.path_for(config_path))
+        except OSError:
+            return None, None
+
+    @staticmethod
+    def _read_path(marker_path: Path) -> tuple[SharedResetMarkerPayload | None, ConfigSignature | None]:
+        try:
             data, signature = read_config_with_signature(marker_path)
         except OSError:
             return None, None
@@ -188,7 +269,10 @@ class SharedResetMarker:
         """
         from deerflow.config.extensions_config import atomic_write_extensions_config
 
-        previous, _signature = self.read(config_path)
+        if config_path.is_symlink():
+            raise OSError(errno.ESTALE, "Locked config destination became a symlink", config_path)
+        marker_path = self._path_for_target(config_path)
+        previous, _signature = self._read_path(marker_path)
         generation = uuid.uuid4().hex
         payload: dict[str, object] = {
             "version": MARKER_VERSION,
@@ -198,7 +282,7 @@ class SharedResetMarker:
         }
         if user_id:
             payload["user_id"] = user_id
-        atomic_write_extensions_config(self.path_for(config_path), payload)
+        atomic_write_extensions_config(marker_path, payload, follow_symlinks=False)
         return generation
 
 
@@ -262,7 +346,7 @@ class SharedResetMarkerTracker:
         with self._lock:
             self._observed = False
             self._last_poll_at: float | None = None
-            self._last_config_path: Path | None = None
+            self._last_marker_path: str | None = None
             self._last_signature: ConfigSignature | None = None
             self._last_generation: str | None = None
             self._own_generations: list[str] = []
@@ -295,35 +379,39 @@ class SharedResetMarkerTracker:
             self._last_poll_at = now
 
             config_path = self._resolve_config_path()
-            if config_path is None:
-                payload, signature = None, None
-            else:
-                payload, signature = self._marker.read(config_path)
+            marker_path = None
+            if config_path is not None:
+                try:
+                    marker_path = self._marker.path_for(config_path)
+                except OSError:
+                    pass
+            payload, signature = self._marker._read_path(marker_path) if marker_path is not None else (None, None)
+            marker_name = os.fspath(marker_path) if marker_path is not None else None
 
             if not self._observed:
                 self._observed = True
-                self._record(config_path, payload, signature)
+                self._record(marker_name, payload, signature)
                 return None
 
-            if config_path == self._last_config_path and signature == self._last_signature:
+            if marker_name == self._last_marker_path and signature == self._last_signature:
                 return None
 
-            change = self._classify(config_path, payload)
-            self._record(config_path, payload, signature)
+            change = self._classify(marker_name, payload)
+            self._record(marker_name, payload, signature)
             return change
         finally:
             self._lock.release()
 
-    def _record(self, config_path: Path | None, payload: SharedResetMarkerPayload | None, signature: ConfigSignature | None) -> None:
-        self._last_config_path = config_path
+    def _record(self, marker_path: str | None, payload: SharedResetMarkerPayload | None, signature: ConfigSignature | None) -> None:
+        self._last_marker_path = marker_path
         self._last_signature = signature
         self._last_generation = payload.generation if payload is not None else None
 
-    def _classify(self, config_path: Path | None, payload: SharedResetMarkerPayload | None) -> SharedResetChange | None:
+    def _classify(self, marker_path: str | None, payload: SharedResetMarkerPayload | None) -> SharedResetChange | None:
         generation = payload.generation if payload is not None else None
         # A config-path switch, a deleted marker or an unreadable one carry no
         # scope information: retire everything.
-        if config_path != self._last_config_path or payload is None or generation is None:
+        if marker_path != self._last_marker_path or payload is None or generation is None:
             return SharedResetChange(user_ids=None, generation=generation)
 
         single_publication = payload.previous_generation == self._last_generation

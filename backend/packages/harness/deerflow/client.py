@@ -54,6 +54,7 @@ from deerflow.config.extensions_config import (
     set_raw_skill_enabled,
     validate_raw_extensions_config,
 )
+from deerflow.config.file_signature import read_config_with_signature
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
@@ -308,8 +309,8 @@ class DeerFlowClient:
 
     @staticmethod
     def _atomic_write_json(path: Path, data: dict) -> None:
-        """Write JSON to *path* atomically (temp file + replace)."""
-        atomic_write_extensions_config(path, data)
+        """Replace the locked JSON destination atomically."""
+        atomic_write_extensions_config(path, data, follow_symlinks=False)
 
     @classmethod
     def _write_skill_enabled_state(cls, config_path: Path, name: str, enabled: bool) -> None:
@@ -1567,8 +1568,11 @@ class DeerFlowClient:
             if os.fspath(config_path.resolve()) != os.fspath(target):
                 raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
             try:
+                _, signature = read_config_with_signature(target)
                 reloaded = reload_extensions_config()
-                pending = prepare_mcp_reconciliation(candidate, config_path=config_path)
+                if os.fspath(config_path.resolve()) != os.fspath(target):
+                    raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                pending = prepare_mcp_reconciliation(candidate, config_path=config_path, config_signature=signature)
             except Exception as exc:
                 # The file is already committed, so detach local state under the
                 # cache condition here and finish teardown after the locks are

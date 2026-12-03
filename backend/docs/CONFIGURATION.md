@@ -162,11 +162,11 @@ the Gateway logs one warning per such revision.
 
 Shared file-backed configuration writes use a lock file next to the config.
 Lock names use Unicode normalization, case folding and removal of Unicode
-default-ignorable characters before checking the volume's filename limit. If
-an upgrade or rollback changes the lock name for a custom filename, pause
-writes to that file until every Gateway and embedded client uses the same
-version. This can occur with mixed-case or non-ASCII names on case-sensitive
-volumes, or when the old spelling crossed the length limit.
+default-ignorable characters before checking the volume's filename limit.
+Extensions configuration writers also acquire their writable legacy sidecar
+when it is a separate file. During a mixed-version rollout, use the same
+configured filename spelling for all versions, or pause writes until all
+Gateways and embedded clients have upgraded.
 
 MCP and skills cache resets use a separate marker beside the config. On
 volumes that accept the composed Unicode legacy marker name, its decomposed
@@ -174,12 +174,17 @@ length alone does not change the marker. If an upgrade or rollback changes
 the marker name for a custom config, switch all Gateway readers and writers
 together to keep cache resets visible across replicas. Separately named
 hard-linked configs use independent markers because a write can replace
-either directory entry.
+either directory entry. A poller that sees a different symlink destination
+rebuilds its cache even if neither destination has a marker yet.
+
+`mcpServers.<server>.capability.id` is a literal installation ID. Catalog
+discovery, managed subagent validation and runtime selection use the same ID.
+Use environment references in connection settings that require them.
 
 Pause runtime writes before repointing a symlinked extensions configuration.
 A writer that has already entered its file lock uses the pinned destination
 for the rest of the transaction. The deployment MCP API returns HTTP 409
-when it detects a destination change during publication. Retry the request
+when it detects a destination change during publication or reload. Retry the request
 against the newly selected file.
 
 ### Recursion Limits

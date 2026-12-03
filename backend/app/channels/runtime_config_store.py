@@ -31,12 +31,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.channels.credential_staging import cleanup_stale_credential_staging, credential_staging_prefix
-from deerflow.utils.file_lock import advisory_lock_path, retry_until_locked
+from deerflow.utils.file_lock import advisory_lock_path, initialize_windows_lock_byte, legacy_advisory_lock_path, retry_until_locked
 
 if TYPE_CHECKING:
     from deerflow.config.credentials_key import CredentialsCipher
@@ -54,6 +54,13 @@ RUNTIME_CHANNEL_DISABLED_FLAG = "_runtime_disabled"
 
 # About ten seconds at the shared helper's 0.2-second retry cadence.
 _LOCK_WAIT_WARNING_ATTEMPTS = 50
+
+
+def _cleanup_runtime_config_staging(configured: Path, target: Path) -> None:
+    cleanup_stale_credential_staging(target)
+    if os.fspath(configured.absolute()) != os.fspath(target):
+        # Older writers staged beside the configured entry before replacing it.
+        cleanup_stale_credential_staging(configured)
 
 
 class ChannelRuntimeConfigEncryptionUnavailable(RuntimeError):
@@ -90,17 +97,22 @@ def _runtime_config_file_lock(path: Path) -> Iterator[None]:
     caller passes the resolved path used for the entire mutation.
     """
     lock_path = advisory_lock_path(path)
+    with ExitStack() as locks:
+        locks.enter_context(_runtime_config_sidecar_lock(lock_path))
+        if (legacy := legacy_advisory_lock_path(path, lock_path)) is not None:
+            locks.enter_context(_runtime_config_sidecar_lock(legacy))
+        yield
+
+
+@contextmanager
+def _runtime_config_sidecar_lock(lock_path: Path) -> Iterator[None]:
     with open(lock_path, "a+b") as lock_file:
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         else:  # pragma: no cover - Windows fallback
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"\0")
-                lock_file.flush()
+            initialize_windows_lock_byte(lock_file.fileno())
             # LK_LOCK gives up after roughly ten seconds. Share the
             # contention-only retry policy, retaining an indefinite wait.
-            lock_file.seek(0)
             retries = 0
 
             def wait_for_lock(delay: float) -> None:
@@ -143,13 +155,18 @@ class ChannelRuntimeConfigStore:
         self._path = (Path(path) if path is not None else default_runtime_config_path()).absolute()
         target = self._path.resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        cleanup_stale_credential_staging(target)
-        self._data = self._load(target, fallback={})
+        _cleanup_runtime_config_staging(self._path, target)
+        self._data = self._load(target, fallback={}, allow_malformed_providers=True)
         self._data_path = target
         self._lock = threading.Lock()
 
     @staticmethod
-    def _load(path: Path, *, fallback: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    def _load(
+        path: Path,
+        *,
+        fallback: dict[str, dict[str, Any]] | None,
+        allow_malformed_providers: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -164,7 +181,10 @@ class ChannelRuntimeConfigStore:
             else:
                 logger.warning("Corrupt channel runtime config store at %s, starting fresh", path)
             return {name: dict(config) for name, config in fallback.items()}
-        return {name: dict(value) for name, value in raw.items() if isinstance(value, dict)}
+        configs = {name: value for name, value in raw.items() if isinstance(value, dict)}
+        if len(configs) != len(raw) and not allow_malformed_providers:
+            raise ValueError("Channel runtime config provider entries must be JSON objects")
+        return configs
 
     def _update_provider(self, provider: str, config: dict[str, Any] | None) -> bool:
         """Apply one provider change to the destination still backing the configured path."""
@@ -320,9 +340,13 @@ class SqlChannelRuntimeConfigStore:
         """
         from deerflow.persistence.channel_runtime_configs import CHANNEL_RUNTIME_CONFIG_PROVIDER_LENGTH, StoredChannelRuntimeConfig
 
-        path = self._legacy_path
-        if path is None:
+        if self._legacy_path is None:
             return 0
+        # Import and remove the same file the JSON store wrote. Keep the
+        # configured symlink so it can be used again after a rollback.
+        path = self._legacy_path.resolve()
+        # Sweep orphaned credential copies even after the JSON was imported.
+        _cleanup_runtime_config_staging(self._legacy_path, path)
         entries = _read_legacy_file(path)
         if entries is None:
             return 0
@@ -385,9 +409,6 @@ class SqlChannelRuntimeConfigStore:
 
 def _read_legacy_file(path: Path) -> dict[str, Any] | None:
     """Parse ``runtime-config.json``; ``None`` when it is missing, unreadable or not an object (kept in place)."""
-    # Also runs after migration removed the legacy file: a crash-orphaned
-    # credential copy must not survive merely because the store now uses SQL.
-    cleanup_stale_credential_staging(path)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:

@@ -624,12 +624,27 @@ class ExtensionsConfig(BaseModel):
         try:
             data, signature = read_config_with_signature(resolved_path)
             config_data = json.loads(data.decode("utf-8-sig"))
-            config_data = cls.resolve_env_variables(config_data)
+            config_data = cls._resolve_config_env(config_data)
             return cls.model_validate(config_data), signature
         except json.JSONDecodeError as e:
             raise ValueError(f"Extensions config file at {resolved_path} is not valid JSON: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Failed to load extensions config from {resolved_path}: {e}") from e
+
+    @classmethod
+    def _resolve_config_env(cls, config: Any) -> Any:
+        resolved = cls.resolve_env_variables(config)
+        if isinstance(config, dict):
+            for key in ("mcpServers", "mcp_servers"):
+                servers = config.get(key)
+                if not isinstance(servers, dict):
+                    continue
+                for name, server in servers.items():
+                    capability = server.get("capability") if isinstance(server, dict) else None
+                    if isinstance(capability, dict) and "id" in capability:
+                        # Catalog discovery and saved selections use this literal ID.
+                        resolved[key][name]["capability"]["id"] = capability["id"]
+        return resolved
 
     @classmethod
     def resolve_env_variables(cls, config: Any) -> Any:
@@ -783,7 +798,7 @@ def _log_non_atomic_fallback(target_path: Path) -> None:
     )
 
 
-def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
+def atomic_write_extensions_config(path: Path, data: dict[str, Any], *, follow_symlinks: bool = True) -> None:
     """Write extensions config without exposing a truncated or partial file.
 
     Falls back to a non-atomic in-place overwrite when the destination is a
@@ -794,9 +809,15 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
     compose stack (MCP enable/disable, ``PUT``/``PATCH /api/mcp/config``,
     skill updates), contradicting the documented promise that the file is
     editable at runtime through the API.
+
+    Callers that hold the lock for a resolved destination pass
+    ``follow_symlinks=False`` to prevent redirecting publication to a peer's file.
     """
-    path = Path(path)
-    target_path = path.resolve(strict=False) if path.is_symlink() else path
+    target_path = Path(path)
+    if target_path.is_symlink():
+        if not follow_symlinks:
+            raise OSError(errno.ESTALE, "Extensions config destination became a symlink", target_path)
+        target_path = target_path.resolve(strict=False)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     existing_mode: int | None = None
@@ -827,6 +848,8 @@ def atomic_write_extensions_config(path: Path, data: dict[str, Any]) -> None:
         except OSError as exc:
             if exc.errno != errno.EBUSY:
                 raise
+            if not follow_symlinks and target_path.is_symlink():
+                raise OSError(errno.ESTALE, "Extensions config destination became a symlink", target_path) from exc
             _log_non_atomic_fallback(target_path)
             _overwrite_in_place(target_path, temporary_path)
         _fsync_directory_best_effort(target_path.parent)
@@ -868,7 +891,7 @@ def validate_raw_extensions_config(raw_data: dict[str, Any]) -> ExtensionsConfig
     Resolution works on a copy, so *raw_data* keeps its placeholders and can be
     written as-is once this returns.
     """
-    return ExtensionsConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw_data))
+    return ExtensionsConfig.model_validate(ExtensionsConfig._resolve_config_env(raw_data))
 
 
 def set_raw_skill_enabled(raw_data: dict[str, Any], skill_name: str, enabled: bool) -> None:
@@ -1029,7 +1052,8 @@ def extensions_config_file_lock(path: Path) -> Iterator[Path]:
     """Yield the resolved destination covered by the cross-process lock."""
     while True:
         target = path.resolve()
-        with advisory_file_lock(target):
+        legacy_target = target if path.is_symlink() else path.absolute()
+        with advisory_file_lock(target, legacy_target=legacy_target):
             if os.fspath(path.resolve()) == os.fspath(target):
                 yield target
                 return

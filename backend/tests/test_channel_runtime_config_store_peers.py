@@ -239,6 +239,36 @@ def test_mutation_after_symlink_rotation_keeps_unreadable_new_destination(tmp_pa
     assert ChannelRuntimeConfigStore(path).load_all() == {"slack": SLACK}
 
 
+@pytest.mark.parametrize("operation", ["save", "disconnect", "remove"])
+@pytest.mark.parametrize("rotate", [False, True])
+def test_malformed_provider_entry_rejects_all_mutations(tmp_path, operation, rotate):
+    path = _path(tmp_path)
+    old = path.with_name("old.json") if rotate else path
+    ChannelRuntimeConfigStore(old).set_provider_config("slack", SLACK)
+    if rotate:
+        symlink_or_skip(path, old)
+    store = ChannelRuntimeConfigStore(path)
+    target = path.with_name("new.json") if rotate else path
+    raw = b'{"slack": {"enabled": true}, "telegram": []}\n'
+    target.write_bytes(raw)
+    if rotate:
+        _rotate_link(path, target)
+
+    with pytest.raises(ValueError, match="provider entries"):
+        if operation == "save":
+            store.set_provider_config("wecom", {"enabled": True})
+        elif operation == "disconnect":
+            store.set_provider_disconnected("slack")
+        else:
+            store.remove_provider_config("slack")
+
+    assert target.read_bytes() == raw
+    assert store.load_all() == {"slack": SLACK}
+    target.write_text(json.dumps({"slack": SLACK}), encoding="utf-8")
+    store.set_provider_config("telegram", TELEGRAM)
+    assert store.load_all() == {"slack": SLACK, "telegram": TELEGRAM}
+
+
 @pytest.mark.parametrize(
     "link_parent",
     [False, pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace a directory symlink with os.replace"))],

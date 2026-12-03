@@ -2,7 +2,9 @@
 
 import errno
 import os
+from contextlib import nullcontext
 
+from deerflow.persistence.managed_subagents import file as managed_file
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
 
 
@@ -31,8 +33,10 @@ def update_file_mcp_plugins(home, name, first_read, release_lock, pause_after_re
     FileManagedSubagentStore().update_with(name, update)
 
 
-def update_file_description(home, name, first_read, progress):
+def update_file_description(home, name, first_read, progress, lock_enabled=True):
     os.environ["DEER_FLOW_HOME"] = home
+    if not lock_enabled:
+        managed_file.advisory_file_lock = nullcontext
 
     # Observe a real rejected nonblocking attempt on the descriptor chosen
     # by the store, then let production acquire the lock as usual.

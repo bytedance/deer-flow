@@ -50,16 +50,17 @@ def file_store(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("name", "pause_after_replace", "hold_past_legacy_timeout"),
+    ("name", "pause_after_replace", "hold_past_legacy_timeout", "lock_enabled"),
     [
-        ("researcher", False, False),
-        ("researcher", True, False),
-        ("a" * 249 + "b", False, False),
-        pytest.param("researcher", False, True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows CRT lock timeout")),
+        ("researcher", False, False, True),
+        ("researcher", True, False, True),
+        ("a" * 249 + "b", False, False, True),
+        ("researcher", False, False, False),
+        pytest.param("researcher", False, True, True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows CRT lock timeout")),
     ],
-    ids=["read-modify-write", "symlink-publication", "long-name", "windows-long-contention"],
+    ids=["read-modify-write", "symlink-publication", "long-name", "unlocked-control", "windows-long-contention"],
 )
-def test_file_partial_updates_are_serialized_across_processes(file_store, tmp_path, name, pause_after_replace, hold_past_legacy_timeout):
+def test_file_partial_updates_are_serialized_across_processes(file_store, tmp_path, name, pause_after_replace, hold_past_legacy_timeout, lock_enabled):
     original = _definition(name).model_copy(update={"description": "Original"})
     file_store.create(original)
     path = get_paths().managed_subagent_file(original.name)
@@ -72,7 +73,7 @@ def test_file_partial_updates_are_serialized_across_processes(file_store, tmp_pa
     first_read, release_lock = ctx.Event(), ctx.Event()
     progress, sender = ctx.Pipe(duplex=False)
     first = ctx.Process(target=update_file_mcp_plugins, args=(str(tmp_path), name, first_read, release_lock, pause_after_replace))
-    second = ctx.Process(target=update_file_description, args=(str(tmp_path), name.upper() if os.name == "nt" else name, first_read, sender))
+    second = ctx.Process(target=update_file_description, args=(str(tmp_path), name.upper() if os.name == "nt" else name, first_read, sender, lock_enabled))
     try:
         second.start()
         sender.close()
@@ -91,13 +92,14 @@ def test_file_partial_updates_are_serialized_across_processes(file_store, tmp_pa
             process.join(60)
             assert process.exitcode == 0, f"{process.name} failed (exit code {process.exitcode})"
 
-        expected = original.model_copy(update={"mcp_plugins": ["deployment-id"], "description": "Updated by second writer"})
+        expected_description = "Updated by second writer" if lock_enabled else original.description
+        expected = original.model_copy(update={"mcp_plugins": ["deployment-id"], "description": expected_description})
         persisted = ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8"))
         assert persisted.description == expected.description
         assert persisted.mcp_plugins == expected.mcp_plugins
         assert file_store.get(original.name) == expected
         assert file_store.list() == [expected]
-        assert observed == "contended"
+        assert observed == ("contended" if lock_enabled else "updated")
     finally:
         release_lock.set()
         sender.close()

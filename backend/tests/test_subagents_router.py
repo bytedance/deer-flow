@@ -350,12 +350,14 @@ async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
 
 
 async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, monkeypatch):
-    from deerflow.capabilities.runtime import installation_id
+    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+    from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.subagents_config import SubagentOverrideConfig
 
     path = tmp_path / "extensions_config.json"
     servers = {
         "legacy": {"enabled": True, "command": "fixture"},
+        "declared": {"enabled": True, "command": "fixture", "capability": {"id": "$TEST_MCP_INSTALLATION_ID"}},
         "disabled": {"enabled": False, "command": "fixture", "capability": {"id": "disabled-id", "plugin_id": "manifest-id"}},
         "first": {"enabled": True, "command": "fixture", "capability": {"id": "ambiguous-id"}},
         "second": {"enabled": False, "command": "fixture", "capability": {"id": "ambiguous-id"}},
@@ -376,6 +378,7 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
         "user_oauth": {**servers["browser"]["user_oauth"], "enabled": "$TEST_BROWSER_OAUTH_ENABLED"},
     }
     monkeypatch.setenv("TEST_BROWSER_OAUTH_ENABLED", "false")
+    monkeypatch.setenv("TEST_MCP_INSTALLATION_ID", "ordinary-fixture-id")
     path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     set_app_config(
@@ -409,12 +412,15 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
             ({}, None),
             ({"mcp_plugins": None}, None),
             ({"mcp_plugins": []}, []),
+            ({"mcp_plugins": ["$TEST_MCP_INSTALLATION_ID"]}, ["$TEST_MCP_INSTALLATION_ID"]),
             ({"mcp_plugins": [stable_id, stable_id]}, [stable_id, stable_id]),
             ({"mcp_plugins": [stable_id, "disabled-id"]}, [stable_id, "disabled-id"]),
         ):
             response = await client.post(root, json={**body, **fields})
             assert response.status_code == 201, response.text
             assert response.json()["mcp_plugins"] == selection
+            if selection == ["$TEST_MCP_INSTALLATION_ID"]:
+                assert selected_mcp_server_names(selection, ExtensionsConfig.from_file(str(path))) == {"declared"}
             if selection != [stable_id, "disabled-id"]:
                 assert (await client.delete(f"{root}/planner")).status_code == 204
 

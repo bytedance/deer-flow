@@ -73,7 +73,7 @@ _TRACKED_GLOBALS = (
     "_cache_generation",
     "_mcp_config_snapshot",
     "_initialized_without_config",
-    "_cache_reset_marker_signature",
+    "_cache_reset_marker_state",
     "_applied_mcp_revision",
     "_server_tool_cache",
 )
@@ -122,7 +122,7 @@ def reconciler():
         "_config_signature",
         "_mcp_config_snapshot",
         "_initialized_without_config",
-        "_cache_reset_marker_signature",
+        "_cache_reset_marker_state",
         "_applied_mcp_revision",
     ):
         if hasattr(cache_module, name):
@@ -1900,14 +1900,14 @@ async def test_shared_reset_during_discovery_fences_the_selective_commit(reconci
     # The stale claim neither revived the retired pool nor swallowed the reset.
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
-    assert cache_module._cache_reset_marker_signature is None
+    assert cache_module._cache_reset_marker_state is None
     assert cache_module._applied_mcp_revision is None
     assert cache_module._cache_initialized is False
 
     # A fresh initialization adopts the *new* marker generation.
     _install_discovery(monkeypatch)
     assert [tool.name for tool in await asyncio.wait_for(cache_module.initialize_mcp_tools(), 5)] == ["A"]
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -1944,7 +1944,7 @@ async def test_shared_reset_published_before_a_claim_is_not_swallowed(reconciler
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
     await _wait_until(lambda: log["exited"].get("cmd-B1") == 1)
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -2023,7 +2023,7 @@ async def test_shared_reset_retires_a_durable_only_deployment_session(reconciler
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
     await _wait_until(lambda: log["exited"].get("cmd-A1") == 1)
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
     assert cache_module._cache_initialized is True
 
 
@@ -2061,7 +2061,7 @@ async def test_shared_reset_with_only_personal_state_is_adopted_without_a_reset(
     assert pool._bindings[("personal", "A")] is personal_binding
     assert _entry(pool, "A", domain="personal")[0] is personal_session
     assert log["exited"] == {}
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -2285,7 +2285,7 @@ async def test_rejected_revision_still_tears_down_the_pool_a_shared_reset_retire
     assert replacement is not pool
     assert pool._retired is True
     assert cache_module._initializing_generation is None
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
     # The retired pool's owner observes exactly one close signal.
     await _wait_until(

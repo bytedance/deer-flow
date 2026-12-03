@@ -582,6 +582,7 @@ class SubagentBatchService:
                 model_name=effective_model,
                 subagent_enabled=False,
                 include_upload_tool=False,
+                mcp_personal_owner=batch["user_id"],
                 app_config=app_config,
                 extensions=self._extensions,
             )

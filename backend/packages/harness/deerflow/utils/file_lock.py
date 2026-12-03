@@ -7,7 +7,7 @@ import os
 import stat
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from unicodedata import normalize
@@ -15,6 +15,17 @@ from unicodedata import normalize
 from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
 
 LOCK_RETRY_INTERVAL_SECONDS = 0.2
+
+
+def initialize_windows_lock_byte(fd: int) -> None:
+    """Seed a legacy-compatible sidecar even if a peer seeds and locks it first."""
+    if os.fstat(fd).st_size == 0:
+        try:
+            os.write(fd, b"\0")
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or os.fstat(fd).st_size == 0:
+                raise
+    os.lseek(fd, 0, os.SEEK_SET)
 
 
 @contextmanager
@@ -28,16 +39,8 @@ def exclusive_file_lock(path: Path, *, mode: int = 0o600, initialize_windows_byt
         if os.name == "nt":
             import msvcrt
 
-            if initialize_windows_byte and os.fstat(fd).st_size == 0:
-                # Legacy writers seed empty files before locking. Seed while the
-                # byte is still unlocked so they can wait on the same sidecar.
-                try:
-                    os.write(fd, b"\0")
-                except OSError as error:
-                    # A peer may have seeded and locked it since our fstat.
-                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or os.fstat(fd).st_size == 0:
-                        raise
-                os.lseek(fd, 0, os.SEEK_SET)
+            if initialize_windows_byte:
+                initialize_windows_lock_byte(fd)
             retry_until_locked(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1))
         else:
             import fcntl
@@ -99,12 +102,33 @@ def advisory_lock_path(path: Path) -> Path:
     return target_path.with_name(lock_name)
 
 
+def legacy_advisory_lock_path(target: Path, acquired_lock: Path) -> Path | None:
+    """Find a separate, writable-length legacy sidecar after acquiring the current lock."""
+    legacy = target.with_name(f".{target.name}.lock")
+    if os.fspath(legacy) == os.fspath(acquired_lock):
+        return None
+    if path_component_length(legacy.name) > path_component_limit(legacy.parent):
+        return None
+    try:
+        return None if legacy.samefile(acquired_lock) else legacy
+    except FileNotFoundError:
+        return legacy
+    except OSError as exc:
+        # A volume can reject a sidecar after normalizing the component.
+        if exc.errno == errno.ENAMETOOLONG:
+            return None
+        raise
+
+
 @contextmanager
-def advisory_file_lock(path: Path) -> Iterator[None]:
+def advisory_file_lock(path: Path, *, legacy_target: Path | None = None) -> Iterator[None]:
     """Lock the directory entry that the caller will mutate or replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = advisory_lock_path(path)
     # Keep the lock file across replacement, deletion and recreation. Unlinking
     # it would let a new writer lock a different inode while peers still wait.
-    with exclusive_file_lock(lock_path, mode=0o666, initialize_windows_byte=True):
+    with ExitStack() as locks:
+        locks.enter_context(exclusive_file_lock(lock_path, mode=0o666, initialize_windows_byte=True))
+        if legacy_target is not None and (legacy_lock := legacy_advisory_lock_path(legacy_target, lock_path)) is not None:
+            locks.enter_context(exclusive_file_lock(legacy_lock, mode=0o666, initialize_windows_byte=True))
         yield

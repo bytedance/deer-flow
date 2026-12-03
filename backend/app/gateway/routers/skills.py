@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import tempfile
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import suppress
@@ -1035,7 +1036,9 @@ def _write_extensions_skill_state(
             set_raw_skill_enabled(raw_config, skill_name, enabled)
 
             validate_raw_extensions_config(raw_config)
-            atomic_write_extensions_config(target, raw_config)
+            atomic_write_extensions_config(target, raw_config, follow_symlinks=False)
+            if os.fspath(config_path.resolve()) != os.fspath(target):
+                raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
 
             logger.info(f"Skills configuration updated and saved to: {config_path}")
             reload_extensions_config()

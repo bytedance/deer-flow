@@ -225,6 +225,63 @@ def test_replicas_importing_the_same_file_neither_duplicate_nor_fail(session_fac
     assert _store(session_factory, cipher=cipher).versions() == {"slack": 1}
 
 
+def test_import_removes_the_plaintext_target_of_a_symlink(session_factory, tmp_path):
+    from support.symlinks import symlink_or_skip
+
+    from app.channels.runtime_config_store import ChannelRuntimeConfigStore
+
+    configured = tmp_path / "runtime-config.json"
+    target = tmp_path / "current.json"
+    symlink_or_skip(configured, target)
+    config = {"enabled": True, "bot_token": "fixture-token"}
+    ChannelRuntimeConfigStore(configured).set_provider_config("telegram", config)
+    assert target.is_file()
+
+    store = _store(session_factory, cipher=_cipher(), legacy_path=configured)
+    assert store.import_legacy_json() == 1
+    assert store.get_provider_config("telegram") == config
+    assert configured.is_symlink()
+    assert not target.exists()
+    assert store.import_legacy_json() == 0
+
+
+@pytest.mark.parametrize("import_to_sql", [False, True], ids=["json-startup", "sql-import"])
+def test_symlinked_legacy_store_cleans_both_credential_staging_locations(session_factory, tmp_path, import_to_sql):
+    import os
+    import time
+
+    from support.symlinks import symlink_or_skip
+
+    from app.channels.credential_staging import credential_staging_prefix
+    from app.channels.runtime_config_store import ChannelRuntimeConfigStore
+
+    configured = tmp_path / "runtime-config.json"
+    target = tmp_path / "active" / "current.json"
+    target.parent.mkdir()
+    _write_legacy(target, {"telegram": {"enabled": True, "bot_token": "fixture-token"}})
+    symlink_or_skip(configured, target)
+    expected_removed = []
+    expected_preserved = []
+    stale = time.time() - 48 * 60 * 60
+    for path in (configured, target):
+        prefix = credential_staging_prefix(path)
+        orphan = path.with_name(f"{prefix}orphan.tmp")
+        orphan.write_bytes(path.read_bytes())
+        os.utime(orphan, (stale, stale))
+        expected_removed.append(orphan)
+        fresh = path.with_name(f"{prefix}fresh.tmp")
+        fresh.write_bytes(path.read_bytes())
+        expected_preserved.append(fresh)
+
+    if import_to_sql:
+        assert _store(session_factory, cipher=_cipher(), legacy_path=configured).import_legacy_json() == 1
+    else:
+        assert ChannelRuntimeConfigStore(configured).get_provider_config("telegram")["bot_token"] == "fixture-token"
+
+    assert all(path.is_file() for path in expected_preserved)
+    assert not any(path.exists() for path in expected_removed)
+
+
 def test_a_corrupt_legacy_file_is_kept(session_factory, tmp_path):
     legacy = tmp_path / "runtime-config.json"
     legacy.write_text("{not json", encoding="utf-8")

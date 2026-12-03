@@ -771,7 +771,9 @@ cannot decrypt read as not configured. The first start after the upgrade
 imports an existing `{DEER_FLOW_HOME}/channels/runtime-config.json` (a
 provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
-bots. With `database.backend: memory` that file (mode `0600`, saves under an
+bots. For a symlinked config, the import removes the plaintext destination
+and preserves the configured symlink. Startup sweeps stale credential staging
+files beside both the symlink and its destination. With `database.backend: memory` that file (mode `0600`, saves under an
 advisory sidecar lock) remains the store; use it only where the DeerFlow data
 directory is already trusted as secret storage. For a symlinked runtime config,
 keep its destination directory writable. An update checks the destination
@@ -779,6 +781,8 @@ after acquiring its sidecar lock and again before acknowledging the operation.
 If the link changed, the update reloads the live file under its own lock and
 applies the provider change there. A newly selected file that is unreadable
 or invalid is preserved and the update fails.
+Every provider entry must be a JSON object. A malformed entry prevents saves,
+disconnects and removals until the file is repaired.
 
 Stop older JSON store writers before upgrading or rolling back a symlinked
 runtime config. An older writer replaces the symlink itself on save. Other

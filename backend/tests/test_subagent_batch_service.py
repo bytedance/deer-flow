@@ -1329,7 +1329,8 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents):
+@pytest.mark.parametrize("personal", [False, True], ids=["deployment", "personal-owner"])
+async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, personal):
     import json
     import sys
     from collections import Counter
@@ -1346,6 +1347,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     from deerflow.config.database_config import DatabaseConfig
     from deerflow.config.subagents_config import SubagentOverrideConfig
     from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
     from deerflow.persistence.subagent_batches import SubagentBatchRepository
     from deerflow.tools.builtins.batch_task_tool import BatchTaskItem, bind_batch_tools
@@ -1367,8 +1369,9 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         newline="\n",
     )
     extensions = tmp_path / "extensions_config.json"
+    connection = {"enabled": True, "command": sys.executable, "args": [str(server), str(calls)]}
     extensions.write_text(
-        json.dumps({"mcpServers": {"fixture": {"enabled": True, "command": sys.executable, "args": [str(server), str(calls)]}}}),
+        json.dumps({"mcpServers": {} if personal else {"fixture": connection}}),
         encoding="utf-8",
     )
     working_config = tmp_path / "config.yaml"
@@ -1381,12 +1384,26 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(working_config))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     app_config = AppConfig.from_file(str(working_config))
+    echo_name = "fixture_echo"
+    if personal:
+        for owner, output in (("user-1", calls), ("default", tmp_path / "other-owner-calls.txt")):
+            path = user_mcp_config_path(owner)
+            path.parent.mkdir(parents=True)
+            definition = {**connection, "args": [str(server), str(output)], "capability": {"id": installation_id("fixture", {})}}
+            path.write_text(json.dumps({"mcpServers": {"fixture": definition}}), encoding="utf-8")
+            if owner == "user-1":
+                echo_name = personal_server_name(owner, "fixture", definition) + "_echo"
+
+        async def allow_fixture_owner(owner):
+            return owner in {"user-1", "default"}
+
+        monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_fixture_owner)
 
     class OfflineEchoModel(FakeToolCallingModel):
         _has_echo: bool = PrivateAttr(default=False)
 
         def bind_tools(self, tools, **kwargs):
-            self._has_echo = any(getattr(tool, "name", None) == "fixture_echo" for tool in tools)
+            self._has_echo = any(getattr(tool, "name", None) == echo_name for tool in tools)
             return self
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -1399,7 +1416,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             elif self._has_echo:
                 prompt = next(message.content for message in messages if isinstance(message, HumanMessage))
                 token = next(line.removeprefix("MCP echo: ") for line in prompt.splitlines() if line.startswith("MCP echo: "))
-                answer = AIMessage(content="", tool_calls=[{"name": "fixture_echo", "args": {"text": token}, "id": "echo-call", "type": "tool_call"}])
+                answer = AIMessage(content="", tool_calls=[{"name": echo_name, "args": {"text": token}, "id": "echo-call", "type": "tool_call"}])
             else:
                 answer = AIMessage(content="No MCP tool")
             return ChatResult(generations=[ChatGeneration(message=answer)])
@@ -1465,6 +1482,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             assert (item["status"], item["attempt"], item["result"], item["error"]) == ("succeeded", 2, expected, None)
             assert batch["status"] == "completed"
         assert Counter(calls.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
+        assert not (tmp_path / "other-owner-calls.txt").exists()
     finally:
         await service.stop()
         await asyncio.to_thread(reset_mcp_tools_cache)
