@@ -110,7 +110,7 @@ from deerflow.runtime.secret_context import (
 from deerflow.runtime.stream_modes import normalize_stream_modes
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
-from deerflow.scheduler.runtime import scheduler_tools_enabled
+from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
 from deerflow.scheduler.schedules import validate_timezone
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, ensure_trace_id
@@ -2555,6 +2555,7 @@ async def start_run(
     require_existing_thread: bool = False,
     evidence_origin: str | None = None,
     scheduled_task_runtime: Mapping[str, Any] | None = None,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     agent_factory_override: Callable | None = None,
     input_message_idempotency_key: str | None = None,
 ) -> RunRecord:
@@ -2570,6 +2571,7 @@ async def start_run(
         require_existing_thread=require_existing_thread,
         evidence_origin=evidence_origin,
         scheduled_task_runtime=scheduled_task_runtime,
+        scheduled_launch_claim=scheduled_launch_claim,
         agent_factory_override=agent_factory_override,
         input_message_idempotency_key=input_message_idempotency_key,
     )
@@ -2585,6 +2587,7 @@ async def start_run_reporting_reuse(
     require_existing_thread: bool = False,
     evidence_origin: str | None = None,
     scheduled_task_runtime: Mapping[str, Any] | None = None,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     agent_factory_override: Callable | None = None,
     input_message_idempotency_key: str | None = None,
 ) -> RunStart:
@@ -2619,7 +2622,7 @@ async def start_run_reporting_reuse(
     # multitask_strategy="reject" and are unaffected. Requests without a
     # stamped auth context (internal/test compositions) skip the gate.
     require_cancel_permission_if(request, body.multitask_strategy != "reject")
-    if scheduled_task_runtime is not None and getattr(request.state, "auth_source", None) != AUTH_SOURCE_INTERNAL:
+    if (scheduled_task_runtime is not None or scheduled_launch_claim is not None) and getattr(request.state, "auth_source", None) != AUTH_SOURCE_INTERNAL:
         raise HTTPException(status_code=403, detail="Scheduled runtime authority requires an internal launcher")
     if (agent_factory_override is not None or input_message_idempotency_key is not None) and not getattr(request.state, "coordination_execution_id", None):
         raise HTTPException(status_code=403, detail="Coordinator factory requires a managed execution")
@@ -3327,6 +3330,7 @@ async def start_run_reporting_reuse(
                             # Bootstrap and unresolved legacy identities stay read-only.
                             evidence_agent_id=(None if scope_runtime_config.get("is_bootstrap") else (_DEFAULT_ASSISTANT_ID if scope_assistant_id == _DEFAULT_ASSISTANT_ID else getattr(agent_config, "name", None))),
                             run_id=admission_run_id,
+                            **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
                             **({"execution_fence": request.state.extension_execution_fence} if getattr(request.state, "extension_execution_fence", None) is not None else {}),
                         )
                     except RunIdempotencyUnsupported as exc:
@@ -3487,6 +3491,7 @@ async def launch_scheduled_thread_run(
     origin: dict[str, Any] | None = None,
     title: str | None = None,
     subagent_enabled: bool = False,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
 ) -> dict[str, Any]:
     """Start one scheduled occurrence as an internal run.
 
@@ -3573,6 +3578,7 @@ async def launch_scheduled_thread_run(
                 idempotency_key=idempotency_key,
                 evidence_origin="scheduled",
                 scheduled_task_runtime=scheduled_task_runtime,
+                **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
             )
         except HTTPException as exc:
             if isinstance(exc.detail, dict) and exc.detail.get("code") == "approval_pending":
