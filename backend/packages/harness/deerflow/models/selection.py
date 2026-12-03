@@ -90,6 +90,15 @@ def resolve_model_control(text: str, models: list[Any], *, model_name: str | Non
     return result
 
 
+class ModelAuthorizationUnavailableError(ValueError):
+    """Raised when model authorization fails closed due to a provider or config outage.
+
+    Subclasses ``ValueError`` so callers handling model-selection rejections stay
+    compatible while durable batch workers can distinguish transient outages
+    (requeue as admission failure) from permanent policy denials (terminal).
+    """
+
+
 def authorize_selected_model(model_name: str, *, context: Any, app_config: Any) -> None:
     """Check an explicit choice without the lead agent's default substitution.
 
@@ -115,7 +124,7 @@ def authorize_selected_model(model_name: str, *, context: Any, app_config: Any) 
             raise TypeError("Invalid authorization result")
     except Exception:
         if authz.fail_closed:
-            raise ValueError("Model authorization is unavailable.") from None
+            raise ModelAuthorizationUnavailableError("Model authorization is unavailable.") from None
         return
     if not decision.allow:
         raise ValueError("The selected model is not available for your role.")
@@ -140,7 +149,7 @@ def _resolve_authorization_app_config(app_config: Any | None) -> Any | None:
         loaded = peek_loaded_app_config()
         authz = getattr(loaded, "authorization", None)
         if authz is not None and getattr(authz, "enabled", None) is True:
-            raise ValueError("Model authorization is unavailable.") from None
+            raise ModelAuthorizationUnavailableError("Model authorization is unavailable.") from None
         return None
 
 
@@ -171,7 +180,8 @@ async def authorize_subagent_model_async(model_name: str, *, context: Any, app_c
 
     try:
         if getattr(authz, "provider", None) is None:
-            provider = await run_assembly(resolve_authorization_provider, authz)
+            # No module to import; preserve missing-provider validation without a worker hop.
+            provider = resolve_authorization_provider(authz)
         else:
             spec = await run_assembly(resolve_authorization_provider_spec, authz)
             provider = construct_authorization_provider(spec, authz)
@@ -188,7 +198,7 @@ async def authorize_subagent_model_async(model_name: str, *, context: Any, app_c
             raise TypeError("Invalid authorization result")
     except Exception:
         if authz.fail_closed:
-            raise ValueError("Model authorization is unavailable.") from None
+            raise ModelAuthorizationUnavailableError("Model authorization is unavailable.") from None
         return
     if not decision.allow:
         raise ValueError("The selected model is not available for your role.")

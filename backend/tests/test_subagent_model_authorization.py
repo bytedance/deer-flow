@@ -302,20 +302,25 @@ async def test_authorize_subagent_model_async_supports_loop_affine_provider(monk
     assert observed_loops == [running_loop, running_loop]
 
 
-async def test_executor_rechecks_model_authorization_after_capacity_admission(monkeypatch):
+def _load_real_executor_module(monkeypatch, module_name: str):
     import importlib.util
     import sys
     from pathlib import Path
 
-    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
-    from deerflow.subagents.capacity import SubagentExecutionCapacity
-
     # conftest installs an executor stub; load the real executor module.
     exec_path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
-    spec = importlib.util.spec_from_file_location("_subagent_model_authz_executor", exec_path)
+    spec = importlib.util.spec_from_file_location(module_name, exec_path)
     executor_module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, executor_module)
     spec.loader.exec_module(executor_module)
+    return executor_module
+
+
+async def test_executor_rechecks_model_authorization_after_capacity_admission(monkeypatch):
+    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+    from deerflow.subagents.capacity import SubagentExecutionCapacity
+
+    executor_module = _load_real_executor_module(monkeypatch, "_subagent_model_authz_executor")
 
     calls: list = []
     monkeypatch.setattr(
@@ -359,6 +364,7 @@ async def test_executor_rechecks_model_authorization_after_capacity_admission(mo
         result = await asyncio.wait_for(task, 10)
         assert result.status == executor_module.SubagentStatus.FAILED
         assert result.started_at is None
+        assert result.admission_failure is False
         assert "not available for your role" in (result.error or "")
         assert calls == [("viewer", "model", "use", "pro-opus")]
         assert capacity.snapshot().running == 0
@@ -368,3 +374,101 @@ async def test_executor_rechecks_model_authorization_after_capacity_admission(mo
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         executor_module._shutdown_isolated_subagent_loop()
+
+
+async def test_executor_marks_transient_model_authz_outage_as_admission_failure(monkeypatch):
+    from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+    from deerflow.subagents.capacity import SubagentExecutionCapacity
+
+    executor_module = _load_real_executor_module(monkeypatch, "_subagent_model_authz_outage_executor")
+
+    monkeypatch.setattr(
+        "deerflow.authz.runtime.resolve_authorization_provider",
+        lambda _a: (_ for _ in ()).throw(RuntimeError("policy backend down")),
+    )
+
+    async def resolve_live_principal():
+        return Principal(user_id="alice", role="admin")
+
+    executor = executor_module.SubagentExecutor(
+        config=_subagent("pro-opus"),
+        tools=[],
+        app_config=_app_config(fail_closed=True),
+        parent_model="pro-opus",
+        thread_id="thread-1",
+        user_id="alice",
+        user_role="admin",
+        execution_capacity=SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1)),
+        principal_resolver=resolve_live_principal,
+    )
+    monkeypatch.setattr(
+        executor,
+        "_aexecute_admitted",
+        AsyncMock(side_effect=AssertionError("task must not start when authz is unavailable")),
+    )
+    try:
+        result = await executor._aexecute("Analyze")
+        assert result.status == executor_module.SubagentStatus.FAILED
+        assert result.started_at is None
+        assert result.admission_failure is True
+        assert "Model authorization is unavailable." in (result.error or "")
+    finally:
+        executor_module._shutdown_isolated_subagent_loop()
+
+
+async def test_batch_service_requeues_item_on_transient_model_authz_outage(monkeypatch):
+    monkeypatch.setattr(
+        "deerflow.authz.runtime.resolve_authorization_provider",
+        lambda _a: (_ for _ in ()).throw(RuntimeError("policy backend down")),
+    )
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kw: (_ for _ in ()).throw(AssertionError("tools must not assemble")))
+
+    requeue_calls: list[dict] = []
+    finalize_calls: list[dict] = []
+
+    async def requeue_item_after_admission_failure(item_id, **kwargs):
+        requeue_calls.append({"item_id": item_id, **kwargs})
+
+    async def finalize_item(item_id, **kwargs):
+        finalize_calls.append({"item_id": item_id, **kwargs})
+
+    async def renew_item_lease(_item_id, **_kwargs):
+        return {"valid": True, "cancel_requested": False}
+
+    async def resolve_live_principal(_batch):
+        return Principal(user_id="alice", role="admin")
+
+    service = batch_service_module.SubagentBatchService(
+        repository=SimpleNamespace(
+            requeue_item_after_admission_failure=requeue_item_after_admission_failure,
+            finalize_item=finalize_item,
+            renew_item_lease=renew_item_lease,
+        ),
+        config=SimpleNamespace(lease_seconds=10.0, poll_interval_seconds=1.0, max_result_chars=1000, result_preview_max_chars=200),
+        runtime_config=SimpleNamespace(),
+        app_config=_app_config(fail_closed=True),
+        execution_capacity=None,
+        resolve_principal=resolve_live_principal,
+    )
+    item = {
+        "id": "item-outage-1",
+        "item_key": "k1",
+        "prompt": "Analyze",
+        "batch": {
+            "id": "batch-1",
+            "thread_id": "thread-1",
+            "user_id": "alice",
+            "run_id": "run-1",
+            "execution_spec": {
+                "parent_model": "pro-opus",
+                "user_role": "admin",
+                "subagent_config": {"name": "general-purpose", "description": "Helper", "system_prompt": "Base", "model": "inherit", "max_turns": 5, "timeout_seconds": 10},
+            },
+        },
+    }
+
+    await service._execute_item(item, lease_owner="worker-1")
+    assert finalize_calls == []
+    assert len(requeue_calls) == 1
+    assert requeue_calls[0]["item_id"] == "item-outage-1"
+    assert "Model authorization is unavailable." in (requeue_calls[0]["error"] or "")
