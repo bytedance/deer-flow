@@ -42,6 +42,7 @@ from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.journal import _should_persist_human_input_message
+from deerflow.tracing.sanitization import is_computer_observation_model_call
 
 
 @pytest.fixture(autouse=True)
@@ -237,6 +238,44 @@ async def test_observation_strips_own_messages_without_mutating_others():
     assert out.messages[2] is tool_msg
     assert stale_own not in out.messages
     assert read_provenance(out.messages[3]).content_kind == ContentKind.MIDDLEWARE_INJECTION
+
+
+@pytest.mark.asyncio
+async def test_observation_model_call_is_marked_for_tracers_only_when_injected():
+    _, _, session = await _start_session()
+    session.record(
+        StoredObservation(
+            snapshot_id="obs_mark",
+            tool_call_id="tc_1",
+            kind="window",
+            text="[0] OK",
+            truncated=False,
+            frame=None,
+            window_id=1,
+            backend_ref="s1",
+            epoch=0,
+            created_at=1.0,
+        )
+    )
+    mw = ComputerObservationMiddleware(supports_vision=True)
+    ai_msg = AIMessage(content="", tool_calls=[{"name": "computer_observe", "args": {}, "id": "tc_1", "type": "tool_call"}])
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_mark"}', tool_call_id="tc_1", name="computer_observe")
+    seen: list[tuple[int, bool]] = []
+
+    def _record(request):
+        seen.append((len(request.messages), is_computer_observation_model_call()))
+        return request
+
+    async def _arecord(request):
+        return _record(request)
+
+    mw.wrap_model_call(_FakeModelRequest([HumanMessage(content="hi")], runtime=_runtime()), _record)
+    mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg], runtime=_runtime()), _record)
+    await mw.awrap_model_call(_FakeModelRequest([ai_msg, tool_msg], runtime=_runtime()), _arecord)
+    await mw.awrap_model_call(_FakeModelRequest([HumanMessage(content="hi")], runtime=_runtime()), _arecord)
+
+    assert seen == [(1, False), (3, True), (3, True), (1, False)]
+    assert is_computer_observation_model_call() is False
 
 
 @pytest.mark.asyncio

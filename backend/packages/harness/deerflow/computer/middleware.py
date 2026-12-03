@@ -39,6 +39,7 @@ from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.policy import llm_type_of
 from deerflow.computer.session import get_computer_session_manager, session_key_from_context
+from deerflow.tracing.sanitization import computer_observation_model_call
 
 if TYPE_CHECKING:
     from deerflow.config.pii_redaction_config import PiiRedactionConfig
@@ -307,7 +308,11 @@ class ComputerObservationMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        return handler(self._augment_request(request))
+        augmented = self._augment_request(request)
+        if not self._carries_observation(augmented):
+            return handler(augmented)
+        with computer_observation_model_call():
+            return handler(augmented)
 
     @override
     async def awrap_model_call(
@@ -315,7 +320,16 @@ class ComputerObservationMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        return await handler(self._augment_request(request))
+        augmented = self._augment_request(request)
+        if not self._carries_observation(augmented):
+            return await handler(augmented)
+        with computer_observation_model_call():
+            return await handler(augmented)
+
+    @classmethod
+    def _carries_observation(cls, request: ModelRequest) -> bool:
+        messages = getattr(request, "messages", None)
+        return isinstance(messages, list) and any(cls._is_own_message(msg) for msg in messages)
 
 
 class ComputerTakeoverMiddleware(AgentMiddleware):

@@ -129,6 +129,7 @@ In Phase 1, `computer_request_takeover` pauses the run by emitting a structured 
 
 - Accessibility text, window titles, application names, raw screenshot bytes, and upstream snapshot IDs stay strictly in process-local session memory. They are never returned in `ToolMessage` content or artifacts, never written to checkpoints, run journals, outputs, or share snapshots.
 - `ComputerObservationMiddleware` injects only the current turn's observation text and up to `observation.max_frames` (1 or 2) transient PNG screenshots as a hidden (`hide_from_ui: true`) `HumanMessage` inside the model request.
+- Tracing never records that injected message. The LangSmith and Langfuse callbacks drop it from model inputs. Monocle records `message.content` inside the model client, so DeerFlow records no Monocle span for a model call that carries an observation; other model calls are still traced. If the installed `monocle_apptrace` version cannot be guarded, Monocle setup fails while `computer_use.enabled` is true.
 - Models without `supports_vision: true` and Codex Responses models (`_llm_type == "codex-responses"`) never capture or receive image blocks; `computer_observe` reports `screenshot: "unavailable_model"`.
 - Because `computer_type` arguments are recorded in the tool call (and therefore in checkpoints and approval cards), never type passwords, passkeys, or secrets with `computer_type`; call `computer_request_takeover` instead.
 

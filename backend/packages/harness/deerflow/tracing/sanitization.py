@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -14,6 +16,27 @@ from langchain_core.messages import BaseMessage
 _SANITIZED_CALLBACK_CLASSES: WeakKeyDictionary[type[Any], weakref.ref[type[Any]]] = WeakKeyDictionary()
 _SANITIZED_CALLBACK_LOCK = threading.Lock()
 _MARKER_KEY: str | None = None
+_COMPUTER_OBSERVATION_MODEL_CALL: ContextVar[bool] = ContextVar("deerflow_computer_observation_model_call", default=False)
+
+
+@contextmanager
+def computer_observation_model_call() -> Iterator[None]:
+    """Mark the enclosed model call as carrying a transient computer observation.
+
+    Tracers that cannot filter messages by ``additional_kwargs`` (Monocle records
+    ``message.content`` from inside ``BaseChatModel.invoke`` and the provider SDK)
+    skip spans while this marker is set.
+    """
+    token = _COMPUTER_OBSERVATION_MODEL_CALL.set(True)
+    try:
+        yield
+    finally:
+        _COMPUTER_OBSERVATION_MODEL_CALL.reset(token)
+
+
+def is_computer_observation_model_call() -> bool:
+    """Return True inside :func:`computer_observation_model_call`."""
+    return _COMPUTER_OBSERVATION_MODEL_CALL.get()
 
 
 def _get_computer_observation_marker_key() -> str:
