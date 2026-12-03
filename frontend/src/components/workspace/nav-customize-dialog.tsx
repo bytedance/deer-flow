@@ -771,6 +771,13 @@ function CustomizeDialogBody({
       ref={contentRef}
       className="flex max-h-[80vh] flex-col sm:max-w-md"
       onCloseAutoFocus={onCloseAutoFocus}
+      onEscapeKeyDown={(event) => {
+        // Radix dismisses on Escape during the document capture phase, before
+        // dnd-kit's keyboard sensor sees the key. While a drag is active, let
+        // the sensor cancel the drag and keep the editor open; the next
+        // Escape, with no drag in progress, dismisses the dialog.
+        if (dragStartRef.current) event.preventDefault();
+      }}
     >
       <DialogHeader className="shrink-0">
         <DialogTitle>{t.sidebar.customize}</DialogTitle>

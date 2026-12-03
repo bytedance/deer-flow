@@ -502,11 +502,26 @@ test.describe("sidebar customization", () => {
     const handle = dialog.getByRole("button", {
       name: "Reorder Token usage",
     });
+    const announcement = (text: string) =>
+      page.locator('[aria-live], [role="status"]').filter({ hasText: text });
     await handle.focus();
     await page.keyboard.press("Space");
+    await expect(announcement("Picked up Token usage.").first()).toBeAttached();
+    // The keyboard sensor attaches its navigation listener in a macrotask
+    // after activation, so wait one timer turn before sending keys.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Escape");
 
+    // Escape cancels the drag and must leave the editor open; otherwise the
+    // user has to reopen it to continue editing.
+    await expect(
+      announcement("Dragging Token usage was cancelled.").first(),
+    ).toBeAttached();
+    await expect(customizeDialog(page)).toHaveCount(1);
+    await expect(handle).toBeVisible();
+    // With no drag in progress, Escape dismisses the dialog as usual.
+    await page.keyboard.press("Escape");
     await expect(customizeDialog(page)).toHaveCount(0);
     expect(await navLabels(page)).not.toContain("Token usage");
     const stored = await page.evaluate(
