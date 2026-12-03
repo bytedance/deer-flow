@@ -149,7 +149,9 @@ def test_cli_rejects_export_over_an_input(input_sources, tmp_path, path_kind):
         except (OSError, NotImplementedError) as exc:
             pytest.skip(f"{path_kind} unavailable: {exc}")
 
-    completed = run_cached_export(tmp_path, sources, "SELECT amount * 2 AS doubled FROM first", output)
+    completed = run_cached_export(
+        tmp_path, sources, "SELECT amount * 2 AS doubled FROM first", output
+    )
 
     assert [source.read_bytes() for source in sources] == original
     assert completed.returncode == 2
@@ -167,7 +169,9 @@ def test_cli_still_overwrites_a_separate_result(input_sources, tmp_path):
     output = tmp_path / "result.csv"
     output.write_text("previous result\n", encoding="utf-8")
 
-    completed = run_cached_export(tmp_path, sources, "SELECT amount * 2 AS doubled FROM first", output)
+    completed = run_cached_export(
+        tmp_path, sources, "SELECT amount * 2 AS doubled FROM first", output
+    )
 
     assert completed.returncode == 0, completed.stderr
     assert "Cache hit!" in completed.stderr

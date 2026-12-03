@@ -17,12 +17,19 @@ from deerflow.persistence.scheduled_task_runs.projection import account_launch, 
 from deerflow.persistence.scheduled_tasks.model import ACTIVE_RUN_STATUSES, LIVE_TASK_STATUSES, ONCE_TASK_STATUS_BY_RUN_STATUS, TERMINAL_RUN_STATUSES, TERMINAL_TASK_STATUSES, ScheduledTaskRow
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher, RecoveryTerminalTarget
 from deerflow.scheduler.host_notes import RUN_ERROR_END_REACHED, RUN_ERROR_INTERRUPTED
+from deerflow.scheduler.schedules import canonical_once_run_at
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.time import coerce_iso
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_DURABLE_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
+
+
+def _canonical_schedule_spec(schedule_type: str, spec: dict[str, Any]) -> dict[str, Any]:
+    if schedule_type == "once" and isinstance(spec, dict) and "run_at" in spec:
+        return {**spec, "run_at": canonical_once_run_at(spec["run_at"])}
+    return spec
 
 
 class ScheduledTaskQuotaExceeded(ValueError):
@@ -53,6 +60,10 @@ class ActiveScheduledTaskMutationConflict(Exception):
     def __init__(self, status: str) -> None:
         self.status = status
         super().__init__(f"scheduled task has an active {status} occurrence")
+
+
+class ScheduledTaskChanged(ValueError):
+    """The schedule or limits used to validate a task edit have changed."""
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int = 0) -> bool:
@@ -105,6 +116,8 @@ class ScheduledTaskRepository:
     @staticmethod
     def _row_to_dict(row: ScheduledTaskRow) -> dict[str, Any]:
         data = row.to_dict(exclude={"last_occurrence_seq", "unmet_streak_after_seq"})
+        data["subagent_enabled"] = row.subagent_enabled is True
+        data["schedule_spec"] = _canonical_schedule_spec(row.schedule_type, row.schedule_spec)
         for key in _TIMESTAMP_KEYS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -155,6 +168,7 @@ class ScheduledTaskRepository:
         standing_notes: list[str] | None = None,
         stop_condition: str | None = None,
         notification_group_connection_id: str | None = None,
+        subagent_enabled: bool = False,
     ) -> dict[str, Any]:
         if goal_objective is not None:
             normalize_goal_objective(goal_objective)
@@ -178,10 +192,11 @@ class ScheduledTaskRepository:
             standing_notes=list(standing_notes) if standing_notes is not None else None,
             context_mode=context_mode,
             assistant_id=assistant_id,
+            subagent_enabled=subagent_enabled,
             title=title,
             prompt=prompt,
             schedule_type=schedule_type,
-            schedule_spec=schedule_spec,
+            schedule_spec=_canonical_schedule_spec(schedule_type, schedule_spec),
             timezone=timezone,
             next_run_at=next_run_at,
             created_at=now,
@@ -362,6 +377,7 @@ class ScheduledTaskRepository:
         user_id: str,
         updates: dict[str, Any],
         require_mutable: bool = False,
+        expected_schedule: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if updates.get("goal_objective") is not None:
             normalize_goal_objective(updates["goal_objective"])
@@ -377,7 +393,8 @@ class ScheduledTaskRepository:
                     quota_transition = True
             definition_changed = bool({"context_mode", "goal_objective", "prompt", "stop_condition"} & updates.keys())
             reactivation_requested = updates.get("status") == "enabled"
-            row = await self._lock_task(session, task_id) if require_mutable or quota_transition or definition_changed or reactivation_requested else await session.get(ScheduledTaskRow, task_id)
+            lock_required = require_mutable or expected_schedule is not None or quota_transition or definition_changed or reactivation_requested
+            row = await self._lock_task(session, task_id) if lock_required else await session.get(ScheduledTaskRow, task_id)
             if row is None or row.user_id != user_id:
                 return None
             reactivating = reactivation_requested and row.status != "enabled"
@@ -406,8 +423,16 @@ class ScheduledTaskRepository:
                 if active_status is not None:
                     await session.rollback()
                     raise ActiveScheduledTaskMutationConflict(active_status)
+            if expected_schedule is not None:
+                # PATCH and resume validate the cadence, next occurrence and limits before taking this lock.
+                # Compare the same canonical values returned by get(), including legacy once schedules.
+                current = self._row_to_dict(row)
+                if any(current[key] != expected_schedule[key] for key in ("schedule_type", "schedule_spec", "timezone", "status", "next_run_at", "end_at", "max_runs")):
+                    raise ScheduledTaskChanged("Scheduled task changed during validation. Refresh and try again.")
             for key, value in updates.items():
                 if hasattr(row, key):
+                    if key == "schedule_spec":
+                        value = _canonical_schedule_spec(updates.get("schedule_type", row.schedule_type), value)
                     # Callers pass timestamps back in the serialized form
                     # ``_row_to_dict`` returned (the PATCH route reuses an
                     # interval task's ``next_run_at`` unchanged); bind datetimes.

@@ -456,6 +456,40 @@ def test_lead_runtime_middlewares_pass_agent_skills_to_sandbox(
         "available_skills": {"allowed-skill"},
         "owns_agent_skill_projection": True,
         "skill_storage": None,
+        "isolate_skill_files": False,
+        "app_config": app_config,
+    }
+
+
+def test_subagent_runtime_middlewares_pass_isolated_skill_policy_to_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        sys.modules,
+        "deerflow.agents.middlewares.input_sanitization_middleware",
+        _module(
+            "deerflow.agents.middlewares.input_sanitization_middleware",
+            InputSanitizationMiddleware=object,
+            neutralize_untrusted_tags=lambda value: value,
+        ),
+    )
+    app_config = _make_app_config()
+    _stub_runtime_middleware_imports(monkeypatch)
+
+    middlewares = build_subagent_runtime_middlewares(
+        app_config=app_config,
+        available_skills={"specialist-skill"},
+        isolate_skill_files=True,
+    )
+
+    sandbox_middleware = next(middleware for middleware in middlewares if getattr(middleware, "kwargs", {}).get("isolate_skill_files"))
+    assert sandbox_middleware.kwargs == {
+        "lazy_init": True,
+        "available_skills": {"specialist-skill"},
+        "owns_agent_skill_projection": False,
+        "skill_storage": None,
+        "isolate_skill_files": True,
+        "app_config": app_config,
     }
 
 
@@ -486,6 +520,8 @@ def test_lead_runtime_middlewares_can_delegate_skill_projection_ownership(
         "available_skills": {"bootstrap"},
         "owns_agent_skill_projection": False,
         "skill_storage": None,
+        "isolate_skill_files": False,
+        "app_config": app_config,
     }
 
 
