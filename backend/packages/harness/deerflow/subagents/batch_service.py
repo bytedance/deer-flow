@@ -597,6 +597,12 @@ class SubagentBatchService:
                 )
                 return
             executor_kwargs = {}
+            # The batch recorded the lead's shared skill view at submission, so
+            # an item whose explicit skills match it can reuse the thread
+            # sandbox even though this worker never saw the live lead.
+            parent_sandbox_skills = spec.get("parent_sandbox_skills")
+            if isinstance(parent_sandbox_skills, list) and all(isinstance(name, str) for name in parent_sandbox_skills):
+                executor_kwargs["parent_sandbox_skills"] = tuple(parent_sandbox_skills)
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
             if "mcp_agent_auth" in spec:

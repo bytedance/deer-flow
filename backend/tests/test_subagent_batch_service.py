@@ -304,10 +304,22 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
         (_MISSING, False),
     ],
 )
+@pytest.mark.parametrize(
+    ("parent_skill_view", "expected_skills"),
+    [
+        (["safe-skill"], ("safe-skill",)),
+        ([], ()),
+        ("safe-skill", None),
+        (["safe-skill", 7], None),
+    ],
+    ids=["recorded", "recorded-empty", "malformed-scalar", "malformed-item"],
+)
 async def test_execute_item_marks_real_running_then_persists_terminal_result(
     monkeypatch,
     thread_incarnation,
     expected_present,
+    parent_skill_view,
+    expected_skills,
 ) -> None:
     result = SimpleNamespace(
         status=FakeStatus.RUNNING,
@@ -318,6 +330,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     )
 
     execution_spec = dict(_request().execution_spec)
+    execution_spec["parent_sandbox_skills"] = parent_skill_view
     if thread_incarnation is not _MISSING:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = thread_incarnation
 
@@ -397,6 +410,10 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert (THREAD_INCARNATION_CONTEXT_KEY in executor_kwargs) is expected_present
     if expected_present:
         assert executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] is thread_incarnation
+    if expected_skills is None:
+        assert "parent_sandbox_skills" not in executor_kwargs
+    else:
+        assert executor_kwargs["parent_sandbox_skills"] == expected_skills
 
 
 @pytest.mark.asyncio

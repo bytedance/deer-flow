@@ -28,6 +28,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
     BatchItemInput,
@@ -275,6 +276,12 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    # A durable item runs in its own worker, where the lead's process-local view
+    # is gone. Record the shared view so an item whose explicit skill list
+    # matches it can reuse the thread sandbox instead of being isolated.
+    parent_sandbox_skills = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    if isinstance(parent_sandbox_skills, tuple):
+        execution_spec["parent_sandbox_skills"] = list(parent_sandbox_skills)
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:

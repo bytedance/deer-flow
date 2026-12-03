@@ -64,6 +64,10 @@ make test-blocking-io
   rebuild them from the child's prose or from a fresh provider read.
 - **Durable MCP task tools never expose the remote handle.** Cancellation records
   the request and returns; the background service owns the remote call.
+- **A durable batch records the lead's shared skill view at submission.** The
+  worker never sees the live lead, so an item whose `skills` list matches the
+  lead's would otherwise be isolated; a malformed record is dropped, which keeps
+  the item isolated.
 
 ## Text, paths and URLs
 
