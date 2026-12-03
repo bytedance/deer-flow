@@ -18,7 +18,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
     cache = [shared_tool]
     owners = []
 
-    async def discover(_config, user_id, selected):
+    async def discover(_config, user_id, selected, discovery_status=None):
         owners.append((user_id, selected))
         tool = StructuredTool.from_function(lambda: user_id, name="private_tool", description="Private tool")
         tag_mcp_tool(tool, server_name="shared", transport="stdio")
