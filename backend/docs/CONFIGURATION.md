@@ -161,11 +161,20 @@ until a complete revision lands, including when it disappears during a reload;
 the Gateway logs one warning per such revision.
 
 Shared file-backed configuration writes use a lock file next to the config.
-Lock names use Unicode normalization and case folding before checking the
-volume's filename limit. If a custom filename uses a different lock name
-after this change, pause writes to that file until every Gateway and embedded
-client has been upgraded. This can occur with mixed-case or non-ASCII names
-on case-sensitive volumes, or when the old spelling crossed the length limit.
+Lock names use Unicode normalization, case folding and removal of Unicode
+default-ignorable characters before checking the volume's filename limit. If
+an upgrade or rollback changes the lock name for a custom filename, pause
+writes to that file until every Gateway and embedded client uses the same
+version. This can occur with mixed-case or non-ASCII names on case-sensitive
+volumes, or when the old spelling crossed the length limit.
+
+MCP and skills cache resets use a separate marker beside the config. On
+volumes that accept the composed Unicode legacy marker name, its decomposed
+length alone does not change the marker. If an upgrade or rollback changes
+the marker name for a custom config, switch all Gateway readers and writers
+together to keep cache resets visible across replicas. Separately named
+hard-linked configs use independent markers because a write can replace
+either directory entry.
 
 Pause runtime writes before repointing a symlinked extensions configuration.
 A writer that has already entered its file lock uses the pinned destination

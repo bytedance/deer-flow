@@ -126,6 +126,19 @@ def test_case_and_normalization_aliases_choose_the_same_lock(tmp_path, first, se
     assert advisory_lock_path(tmp_path / first).name == advisory_lock_path(tmp_path / second).name
 
 
+@pytest.mark.skipif(os.name == "nt", reason="ext4 casefold uses UTF-8 filename lengths")
+@pytest.mark.parametrize(
+    ("repetitions", "ignorable"),
+    [(82, "\N{SOFT HYPHEN}"), (81, "\N{VARIATION SELECTOR-17}")],
+    ids=["both-hashed", "alias-crosses-length-limit"],
+)
+def test_casefold_ignorable_aliases_choose_the_same_lock(tmp_path, repetitions, ignorable):
+    target = tmp_path / ("é" * repetitions + ".json")
+    alias = target.with_name(ignorable + target.name)
+
+    assert advisory_lock_path(target) == advisory_lock_path(alias)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX NAME_MAX override")
 def test_sidecar_respects_small_component_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "pathconf", lambda directory, key: 14)

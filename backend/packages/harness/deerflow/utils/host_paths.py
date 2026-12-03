@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from unicodedata import normalize
+
+# Unicode 12.1 Default_Ignorable_Code_Point, used by ext4's UTF-8 casefold.
+# https://www.unicode.org/Public/12.1.0/ucd/DerivedCoreProperties.txt
+_DEFAULT_IGNORABLE_CODE_POINTS = re.compile(
+    r"[\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff"
+    r"\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    r"\U000e0000-\U000e0fff]"
+)
 
 
 def path_component_length(name: str) -> int:
@@ -39,6 +49,7 @@ def normalized_filename(path: Path) -> str:
     if os.name == "nt" and not str(path).startswith(("\\\\?\\", "\\\\.\\")):
         # Ordinary Win32 paths ignore a trailing period or space.
         name = name.rstrip(" .")
+    name = _DEFAULT_IGNORABLE_CODE_POINTS.sub("", name)
     return normalize("NFC", normalize("NFD", name).casefold())
 
 

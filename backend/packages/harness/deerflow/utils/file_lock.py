@@ -86,6 +86,9 @@ def retry_until_locked(
 def advisory_lock_path(path: Path) -> Path:
     """Return a bounded sidecar name shared by case and normalization aliases."""
     target_path = Path(path).absolute()
+    # Some casefold volumes ignore characters such as soft hyphens. Use the
+    # same identity for the length decision and the digest so an alias cannot
+    # select a different namespace. Extra contention on other volumes is safe.
     name = normalized_filename(target_path)
     lock_name = f".{name}.lock"
     limit = path_component_limit(target_path.parent)

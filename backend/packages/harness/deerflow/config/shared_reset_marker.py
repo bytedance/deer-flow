@@ -43,7 +43,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from unicodedata import normalize
 
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
 from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
@@ -119,17 +118,21 @@ class SharedResetMarker:
         target = Path(config_path).resolve()
         name = target.name
         folded = normalized_filename(target)
-        if folded != name:
-            # Unlike an advisory lock, this marker conveys state. Fold an alias
-            # only when the volume confirms that both spellings name this file.
+        if folded not in {name, "", ".", ".."}:
             try:
-                if target.samefile(target.with_name(folded)):
+                target_stat = target.stat()
+                same_file = os.path.samestat(target_stat, target.with_name(folded).stat())
+                # Hard links can share an inode but keep independent marker
+                # state, since config writes replace one directory entry.
+                if same_file and (target_stat.st_nlink <= 1 or not {name, folded}.issubset(os.listdir(target.parent))):
                     name = folded
             except OSError:
                 pass
         marker = f".{name}.{self._suffix}.json"
         limit = path_component_limit(target.parent)
-        if max(path_component_length(marker), path_component_length(normalize("NFD", marker))) > limit:
+        # Older processes use this spelling. A long decomposed spelling alone
+        # does not make the legacy marker unwritable on this volume.
+        if path_component_length(marker) > limit:
             marker = f".reset-{sha256(os.fsencode(marker)).hexdigest()}"[:limit]
         return target.with_name(marker)
 

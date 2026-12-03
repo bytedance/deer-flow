@@ -11,15 +11,17 @@ sharing one marker file.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
+from unicodedata import normalize
 
 import pytest
 from support.symlinks import symlink_or_skip
 
 import deerflow.config.shared_reset_marker as shared_reset_marker_module
-from deerflow.config.extensions_config import ExtensionsConfig
+from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config
 from deerflow.config.file_signature import get_config_signature
 from deerflow.config.shared_reset_marker import (
     SharedResetChange,
@@ -103,6 +105,39 @@ def test_publish_writes_an_atomic_json_marker(config_path: Path) -> None:
     assert not list(config_path.parent.glob(f".{marker_path.name}.*.tmp"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires a byte-based component limit")
+def test_writable_legacy_marker_remains_shared_during_upgrade_and_rollback(tmp_path: Path) -> None:
+    class LegacyMarker(SharedResetMarker):
+        def path_for(self, config_path: Path) -> Path:
+            return config_path.with_name(f".{config_path.name}.{self.suffix}.json")
+
+    config = tmp_path / ("é" * 77 + ".json")
+    config.write_text("{}", encoding="utf-8")
+    legacy = LegacyMarker("mcp-cache-reset")
+    current = SharedResetMarker("mcp-cache-reset")
+    legacy_path = legacy.path_for(config)
+    if not path_component_length(legacy_path.name) <= path_component_limit(tmp_path) < path_component_length(normalize("NFD", legacy_path.name)):
+        pytest.skip("requires a writable legacy name whose decomposed spelling exceeds the limit")
+    try:
+        legacy_path.touch()
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        pytest.skip("volume rejects the legacy marker spelling")
+
+    clock = _Clock()
+    legacy_reader = _tracker(legacy, config, clock, poll_interval_seconds=0)
+    current_reader = _tracker(current, config, clock, poll_interval_seconds=0)
+    assert legacy_reader.poll() is None
+    assert current_reader.poll() is None
+    upgrade = current.publish(config, user_id="alice")
+    assert legacy_reader.poll() == SharedResetChange(user_ids=frozenset({"alice"}), generation=upgrade)
+    assert current_reader.poll() == SharedResetChange(user_ids=frozenset({"alice"}), generation=upgrade)
+    rollback = legacy.publish(config, user_id="bob")
+    assert current_reader.poll() == SharedResetChange(user_ids=frozenset({"bob"}), generation=rollback)
+    assert config.read_text(encoding="utf-8") == "{}"
+
+
 def test_publish_supports_a_config_at_the_component_limit(tmp_path: Path) -> None:
     limit = path_component_limit(tmp_path)
     config = tmp_path / ("a" * (limit - len(".json")) + ".json")
@@ -134,6 +169,31 @@ def test_distinct_case_variants_have_independent_markers(tmp_path: Path) -> None
     for path, generation in ((first, first_generation), (second, second_generation)):
         payload, _ = marker.read(path)
         assert payload is not None and payload.generation == generation
+
+
+@pytest.mark.parametrize("first_name", ["Config.json", "Con\u00adfig.json"])
+def test_separate_hard_link_entries_have_independent_markers(tmp_path: Path, first_name: str) -> None:
+    first = tmp_path / first_name
+    second = tmp_path / "config.json"
+    first.write_text("{}", encoding="utf-8")
+    if second.exists():
+        pytest.skip("volume aliases the two names")
+    try:
+        second.hardlink_to(first)
+    except OSError:
+        pytest.skip("volume does not support hard links")
+
+    marker = SharedResetMarker("mcp-cache-reset")
+    generation = marker.publish(first)
+    assert marker.read(second) == (None, None)
+
+    # Atomic replacement updates one directory entry, causing the two configs
+    # to diverge. The first entry still sees its original marker afterwards.
+    atomic_write_extensions_config(first, {"skills": {}})
+    assert not first.samefile(second)
+    assert json.loads(second.read_text(encoding="utf-8")) == {}
+    payload, _ = marker.read(first)
+    assert payload is not None and payload.generation == generation
 
 
 def test_long_case_aliases_share_a_marker_if_they_share_a_file(tmp_path: Path) -> None:
