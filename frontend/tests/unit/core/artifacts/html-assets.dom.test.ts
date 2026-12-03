@@ -194,6 +194,29 @@ test("preserves external bases and escaped external CSS references", async () =>
   expect(result.content).toContain("a\\)b.png");
 });
 
+test.each([
+  ["assets/", url.replace("report.html", "assets/")],
+  ["", url],
+  ["http://[", url],
+])(
+  "resolves a report's base href %j against its artifact URL",
+  async (href, expectedBase) => {
+    request.mockResolvedValue(new Response("image"));
+    const result = await prepareHtmlPreview(
+      `<base href="${href}"><img src="image.png">`,
+      url,
+    );
+    const parsed = new DOMParser().parseFromString(result.content, "text/html");
+    expect(parsed.querySelector("base[href]")?.getAttribute("href")).toBe(
+      expectedBase,
+    );
+    expect(request).toHaveBeenCalledWith(
+      new URL("image.png", expectedBase).href,
+      expect.anything(),
+    );
+  },
+);
+
 test("supports responsive pictures, SVG fragments and CSS escaped filenames", async () => {
   request.mockImplementation(async () => new Response("image"));
   const result = await prepareHtmlPreview(

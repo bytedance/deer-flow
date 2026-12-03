@@ -276,10 +276,15 @@ export async function prepareHtmlPreview(
 
   try {
     const document = new DOMParser().parseFromString(content, "text/html");
-    const base = new URL(
-      document.querySelector("base[href]")?.getAttribute("href") ?? source.href,
-      source.href,
-    ).href;
+    const baseElement = document.querySelector("base[href]");
+    let base = source.href;
+    if (baseElement) {
+      try {
+        base = new URL(baseElement.getAttribute("href")!, source.href).href;
+      } catch {
+        // An invalid base falls back to the document URL in the browser.
+      }
+    }
     for (const element of document.querySelectorAll(
       "[src], [srcset], [poster], link[href], style, [style]",
     )) {
@@ -341,6 +346,9 @@ export async function prepareHtmlPreview(
           ),
         );
     }
+    // The opaque preview has no artifact URL of its own. Preserve the report's
+    // base after inlining assets to avoid starting duplicate stylesheet loads.
+    baseElement?.setAttribute("href", base);
     signal?.throwIfAborted();
     return {
       content: appendHtmlPreviewBaseHref(
