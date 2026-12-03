@@ -6,11 +6,14 @@ Writers are serialized across threads/processes; readers see atomic snapshots.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -25,7 +28,7 @@ from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
 from deerflow.config.runtime_paths import runtime_home
 from deerflow.config.secret_file import read_or_create_secret_file
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
-from deerflow.utils.file_lock import advisory_file_lock
+from deerflow.utils.file_lock import advisory_file_lock, advisory_lock_path, exclusive_file_lock, legacy_advisory_lock_path
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -193,8 +196,25 @@ class ManagedModelStore:
             # Never include provider secrets or decrypted validation inputs.
             raise ValueError("Cannot read managed models; check the catalog and encryption key") from None
 
+    @contextmanager
+    def _catalog_write_lock(self) -> Iterator[None]:
+        with advisory_file_lock(self.path), ExitStack() as locks:
+            if self.path.is_symlink():
+                # Older writers lock beside the symlink target before replacing
+                # the directory entry. Keep their lock until our save completes.
+                legacy_lock = legacy_advisory_lock_path(self.path.resolve(), advisory_lock_path(self.path))
+                if legacy_lock is not None:
+                    try:
+                        locks.enter_context(exclusive_file_lock(legacy_lock, mode=0o666, initialize_windows_byte=True))
+                    except OSError as exc:
+                        # A read-only target directory can prevent either writer
+                        # from creating a missing legacy sidecar.
+                        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS) or legacy_lock.exists():
+                            raise
+            yield
+
     def save(self, config: ManagedModel, *, expected_revision: str | None, reserved_names: set[str] | None = None, deduplicate: bool = False, expected_source: tuple[str, str] | None = None) -> ManagedModel:
-        with _lock, advisory_file_lock(self.path):
+        with _lock, self._catalog_write_lock():
             records = self.list()
             if expected_source is not None and not any((item.name, item.revision) == expected_source for item in records):
                 raise FileExistsError("Connection changed; reload before importing")

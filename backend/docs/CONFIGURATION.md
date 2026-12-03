@@ -578,6 +578,9 @@ directory on persistent storage, including the matched `catalog.enc` and `key`.
 Take a consistent backup while writes are paused (or through a filesystem
 snapshot); restore the pair together with restrictive filesystem permissions.
 Share the same directory across workers/replicas that need the same catalog.
+When a restored catalog starts as a symlink, the first save replaces that
+directory entry. During a rolling upgrade, writers coordinate with the legacy
+lock beside the target while the symlink is present.
 The existing thread/process locks, atomic writes and Fernet encryption remain;
 SQL does not replicate these files. Anyone able to read both files can decrypt
 the credentials. A missing/wrong key or corrupt catalog fails closed; restore a

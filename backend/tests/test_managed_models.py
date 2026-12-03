@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +60,43 @@ def test_save_replaces_catalog_symlink_in_a_writable_directory(store, tmp_path):
         assert target.read_bytes() == original
     finally:
         external.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises POSIX legacy sidecar contention")
+def test_save_waits_for_legacy_writer_on_symlink_target(store, tmp_path, monkeypatch):
+    import fcntl
+
+    original = store.save(profile(), expected_revision=None)
+    target = tmp_path / store.path.name
+    store.path.rename(target)
+    symlink_or_skip(store.path, target)
+    legacy_sidecar = target.with_name(f".{target.name}.lock")
+    real_flock = fcntl.flock
+    peer_progress = threading.Event()
+    peer_contended = threading.Event()
+
+    def observe_contention(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return real_flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                peer_contended.set()
+                peer_progress.set()
+        return real_flock(fd, operation)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with legacy_sidecar.open("a+b") as legacy:
+            real_flock(legacy.fileno(), fcntl.LOCK_EX)
+            monkeypatch.setattr(fcntl, "flock", observe_contention)
+            pending = pool.submit(store.save, profile(enabled=False), expected_revision=original.revision)
+            pending.add_done_callback(lambda _: peer_progress.set())
+            assert peer_progress.wait(10)
+            assert peer_contended.is_set(), "Save completed before the legacy sidecar was released"
+            assert store.path.is_symlink()
+        saved = pending.result(timeout=10)
+    assert store.list() == [saved]
+    assert saved.enabled is False
+    assert not store.path.is_symlink()
 
 
 def test_snapshot_merge_yaml_precedence_and_disable(store):
