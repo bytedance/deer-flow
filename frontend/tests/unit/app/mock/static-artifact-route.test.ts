@@ -228,6 +228,22 @@ describe("static artifact mock route", () => {
     expect(parseByteRangeHeader("bytes=0-1,abc", 100)).toEqual({
       kind: "invalid",
     });
+    expect(parseByteRangeHeader("bytes=10-5", 100)).toEqual({
+      kind: "unsatisfiable",
+    });
+    expect(parseByteRangeHeader("bytes=99999999999999999999-", 100)).toEqual({
+      kind: "unsatisfiable",
+    });
+    expect(parseByteRangeHeader("bytes=0-99999999999999999999", 100)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 99,
+    });
+    expect(parseByteRangeHeader("bytes=-99999999999999999999", 100)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 99,
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

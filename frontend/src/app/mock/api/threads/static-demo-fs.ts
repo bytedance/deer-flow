@@ -261,11 +261,7 @@ function parseByteRangeSpec(spec: string, totalSize: number): ByteRangeResult {
 
   if (!startText && endText) {
     const suffixLength = Number.parseInt(endText, 10);
-    if (
-      !Number.isSafeInteger(suffixLength) ||
-      suffixLength <= 0 ||
-      totalSize <= 0
-    ) {
+    if (suffixLength <= 0 || totalSize <= 0) {
       return { kind: "unsatisfiable" };
     }
     return {
@@ -276,9 +272,6 @@ function parseByteRangeSpec(spec: string, totalSize: number): ByteRangeResult {
   }
 
   const start = Number.parseInt(startText!, 10);
-  if (!Number.isSafeInteger(start) || start < 0) {
-    return { kind: "invalid" };
-  }
   if (start >= totalSize) {
     return { kind: "unsatisfiable" };
   }
@@ -287,15 +280,11 @@ function parseByteRangeSpec(spec: string, totalSize: number): ByteRangeResult {
     return { kind: "range", start, end: totalSize - 1 };
   }
 
-  const parsedEnd = Number.parseInt(endText, 10);
-  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+  const end = Math.min(Number.parseInt(endText, 10), totalSize - 1);
+  if (end < start) {
     return { kind: "unsatisfiable" };
   }
-  return {
-    kind: "range",
-    start,
-    end: Math.min(parsedEnd, totalSize - 1),
-  };
+  return { kind: "range", start, end };
 }
 
 function createReadableBody(
