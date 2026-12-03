@@ -139,45 +139,78 @@ def _resolve_authorization_app_config(app_config: Any | None) -> Any | None:
     except FileNotFoundError:
         loaded = peek_loaded_app_config()
         authz = getattr(loaded, "authorization", None)
-        if authz is not None and authz.enabled is True:
+        if authz is not None and getattr(authz, "enabled", None) is True:
             raise ValueError("Model authorization is unavailable.") from None
         return None
 
 
-def authorize_subagent_model(model_name: str, *, context: Any, app_config: Any | None) -> None:
-    """Enforce ``model:use`` for a resolved subagent model when authorization is enabled.
+async def authorize_subagent_model_async(model_name: str, *, context: Any, app_config: Any | None) -> None:
+    """Enforce ``model:use`` for a resolved subagent model without blocking the event loop.
 
-    Run off-loop (e.g. via ``run_assembly``): config loading and policy
-    evaluation can perform blocking I/O. No-op when authorization is disabled.
+    Config loading, provider discovery, and synchronous policy checks run off
+    the event loop via ``run_assembly``. Custom providers are constructed on
+    the owning event loop (mirroring ``sandbox_authz``) so loop-affine async
+    providers work cleanly. No-op when authorization is disabled.
     """
-    resolved = _resolve_authorization_app_config(app_config)
+    from deerflow.utils.assembly_io import run_assembly
+
+    resolved = await run_assembly(_resolve_authorization_app_config, app_config) if app_config is None else app_config
     authz = getattr(resolved, "authorization", None)
-    if authz is None or authz.enabled is not True:
+    if authz is None or getattr(authz, "enabled", None) is not True:
         return
-    authorize_selected_model(model_name, context=context, app_config=resolved)
+    if resolved.get_model_config(model_name) is None:
+        raise ValueError("The selected model is not configured.")
+
+    from deerflow.authz.principal import build_principal_from_context
+    from deerflow.authz.provider import AuthzDecision, AuthzRequest
+    from deerflow.authz.runtime import (
+        construct_authorization_provider,
+        resolve_authorization_provider,
+        resolve_authorization_provider_spec,
+    )
+
+    try:
+        if getattr(authz, "provider", None) is None:
+            provider = await run_assembly(resolve_authorization_provider, authz)
+        else:
+            spec = await run_assembly(resolve_authorization_provider_spec, authz)
+            provider = construct_authorization_provider(spec, authz)
+        if provider is None:
+            raise RuntimeError("Authorization provider unavailable")
+        principal = build_principal_from_context(context, default_role=authz.default_role)
+        request = AuthzRequest(principal=principal, resource="model", action="use", target=model_name)
+        aauthorize = getattr(provider, "aauthorize", None)
+        if callable(aauthorize):
+            decision = await aauthorize(request)
+        else:
+            decision = await run_assembly(provider.authorize, request)
+        if not isinstance(decision, AuthzDecision):
+            raise TypeError("Invalid authorization result")
+    except Exception:
+        if authz.fail_closed:
+            raise ValueError("Model authorization is unavailable.") from None
+        return
+    if not decision.allow:
+        raise ValueError("The selected model is not available for your role.")
 
 
-def authorize_resolved_subagent_model(
+async def authorize_resolved_subagent_model_async(
     config: Any,
     parent_model: str | None,
     *,
     context: Any,
     app_config: Any | None,
 ) -> None:
-    """Resolve and authorize a subagent's effective model when authorization is enabled.
-
-    Run off-loop (e.g. via ``run_assembly``): config loading, default-model
-    lookup, and policy evaluation can perform blocking I/O. No-op when
-    authorization is disabled.
-    """
-    resolved = _resolve_authorization_app_config(app_config)
-    authz = getattr(resolved, "authorization", None)
-    if authz is None or authz.enabled is not True:
-        return
+    """Resolve and authorize a subagent's effective model without blocking the event loop."""
     from deerflow.subagents.config import resolve_subagent_model_name
+    from deerflow.utils.assembly_io import run_assembly
 
+    resolved = await run_assembly(_resolve_authorization_app_config, app_config) if app_config is None else app_config
+    authz = getattr(resolved, "authorization", None)
+    if authz is None or getattr(authz, "enabled", None) is not True:
+        return
     effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved)
-    authorize_selected_model(effective_model, context=context, app_config=resolved)
+    await authorize_subagent_model_async(effective_model, context=context, app_config=resolved)
 
 
 def bind_selected_task_model(tools: list[Any], model_name: str) -> list[Any]:

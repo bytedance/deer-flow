@@ -30,7 +30,7 @@ from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     runtime_thread_incarnation,
 )
-from deerflow.models.selection import authorize_selected_model, authorize_subagent_model
+from deerflow.models.selection import authorize_selected_model, authorize_subagent_model_async
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
@@ -1111,9 +1111,9 @@ async def task_tool(
         # loop (issue #5172).
         resolved_app_config = await run_assembly(get_app_config)
     effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config)
-    if selected_model is None:
+    if selected_model is None and (config.model != "inherit" or parent_model is None):
         try:
-            await run_assembly(authorize_subagent_model, effective_model, context=parent_context, app_config=resolved_app_config)
+            await authorize_subagent_model_async(effective_model, context=parent_context, app_config=resolved_app_config)
         except ValueError as exc:
             return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
 

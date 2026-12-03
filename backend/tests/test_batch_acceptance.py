@@ -383,11 +383,12 @@ async def test_caller_sandbox_deny_applies_to_every_file_spelling(env, monkeypat
     from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
 
     env.service._app_config = SimpleNamespace(
+        get_model_config=lambda _name: SimpleNamespace(name="model-a"),
         authorization=AuthorizationConfig(
             enabled=True,
             default_role="member",
             provider=AuthorizationProviderConfig(use="deerflow.authz.rbac:RbacAuthorizationProvider", config={"roles": {"member": {"sandbox": {"allow": False}}}}),
-        )
+        ),
     )
     # Embedded callers can have a different policy from the process global.
     monkeypatch.setattr("deerflow.sandbox.tools.safe_app_config", lambda: None)
@@ -462,10 +463,16 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
             constructed_on.append(self.loop)
 
         def authorize(self, request):
+            # model:use is now enforced before batch item execution; allow it so
+            # this test exercises sandbox acceptance verdicts under allow/deny.
+            if request.resource == "model":
+                return AuthzDecision(allow=True)
             return AuthzDecision(allow=allow)
 
         async def aauthorize(self, request):
             assert asyncio.get_running_loop() is self.loop
+            if request.resource == "model":
+                return AuthzDecision(allow=True)
             return AuthzDecision(allow=allow)
 
         def filter_resources(self, principal, resource_type, candidates):
@@ -481,7 +488,7 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
     skills_root = tmp_path / "skills"
     skills_root.mkdir()
     config = AppConfig(
-        models=[ModelConfig(name="gpt-4", model="gpt-4", use="langchain_openai:ChatOpenAI")],
+        models=[ModelConfig(name="gpt-4", model="gpt-4", use="langchain_openai:ChatOpenAI"), ModelConfig(name="model-a", model="model-a", use="langchain_openai:ChatOpenAI")],
         sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
         skills=SkillsConfig(path=str(skills_root)),
         authorization=AuthorizationConfig(

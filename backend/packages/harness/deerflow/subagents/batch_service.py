@@ -18,7 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
-from deerflow.models.selection import authorize_subagent_model
+from deerflow.models.selection import authorize_subagent_model_async
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
@@ -583,8 +583,7 @@ class SubagentBatchService:
                 "is_internal": principal.is_internal if principal is not None else spec.get("is_internal") is True,
                 "authz_attributes": principal.attributes if principal is not None else spec.get("authz_attributes"),
             }
-            await run_assembly(
-                authorize_subagent_model,
+            await authorize_subagent_model_async(
                 effective_model,
                 context=authz_context,
                 app_config=app_config,

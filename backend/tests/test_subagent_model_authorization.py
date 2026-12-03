@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from enum import Enum
 from types import SimpleNamespace
@@ -257,3 +258,45 @@ async def test_batch_service_enforces_live_principal_model_authorization(monkeyp
     assert len(finalize_calls) == 1
     assert finalize_calls[0]["succeeded"] is False
     assert "not available for your role" in (finalize_calls[0]["error"] or "")
+
+
+async def test_authorize_subagent_model_async_supports_loop_affine_provider(monkeypatch):
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+    from deerflow.models.selection import authorize_subagent_model_async
+
+    running_loop = asyncio.get_running_loop()
+    observed_loops: list[asyncio.AbstractEventLoop] = []
+
+    class _LoopAffineModelProvider:
+        name = "loop_affine_model"
+
+        def __init__(self, **_kwargs):
+            self.loop = asyncio.get_running_loop()
+            observed_loops.append(self.loop)
+
+        def authorize(self, _request):
+            raise AssertionError("async path should await aauthorize")
+
+        async def aauthorize(self, request):
+            assert asyncio.get_running_loop() is self.loop
+            return AuthzDecision(allow=request.target == "cheap-model")
+
+        def filter_resources(self, _principal, _resource_type, candidates):
+            return list(candidates)
+
+    monkeypatch.setattr("deerflow.authz.runtime.resolve_variable", lambda _path, expected_type=None: _LoopAffineModelProvider)
+    app_config = SimpleNamespace(
+        get_model_config=lambda name: SimpleNamespace(name=name) if name in {"cheap-model", "pro-opus"} else None,
+        authorization=AuthorizationConfig(
+            enabled=True,
+            fail_closed=True,
+            default_role="viewer",
+            provider=AuthorizationProviderConfig(use="custom.module:LoopAffineModelProvider"),
+        ),
+    )
+
+    await authorize_subagent_model_async("cheap-model", context={"user_role": "viewer"}, app_config=app_config)
+    with pytest.raises(ValueError, match="not available for your role"):
+        await authorize_subagent_model_async("pro-opus", context={"user_role": "viewer"}, app_config=app_config)
+    assert observed_loops == [running_loop, running_loop]
