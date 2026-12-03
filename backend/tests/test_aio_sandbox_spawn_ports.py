@@ -1,6 +1,8 @@
 """Port reservations follow whether a local sandbox may have been started."""
 
 import errno
+import json
+import logging
 import subprocess
 from types import SimpleNamespace
 
@@ -170,22 +172,217 @@ def test_uncertain_run_timeout_keeps_port_reserved(monkeypatch, runtime):
 
 
 @pytest.mark.parametrize("runtime", ["docker", "container"])
-def test_run_timeout_redacts_environment_values(monkeypatch, runtime):
+def test_run_timeout_propagates_short_command_and_logs_redacted_details(monkeypatch, caplog, runtime):
     secret = "super-secret-api-key"
+    host_path = "/host/private/skills"
     backend, allocator = make_backend(monkeypatch, runtime, environment={"API_KEY": secret})
+
+    def timed_out(cmd, **kwargs):
+        assert cmd[:2] == [runtime, "run"]
+        assert any(host_path in arg for arg in cmd)
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with caplog.at_level(logging.ERROR, logger=local_backend.logger.name):
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            backend.create("thread", "sandbox", extra_mounts=[(host_path, "/mnt/skills", True)])
+
+    # The run worker persists and publishes str(exc), so the propagated
+    # exception must not carry argv values a user may not see.
+    message = str(caught.value)
+    assert caught.value.cmd == [runtime, "run"]
+    for exposed in (message, repr(caught.value)):
+        assert secret not in exposed
+        assert host_path not in exposed
+    log_output = "\n".join(record.getMessage() for record in caplog.records)
+    assert "API_KEY=<redacted>" in log_output
+    assert host_path in log_output
+    assert secret not in log_output
+    assert_port_reserved(allocator)
+
+
+@pytest.mark.parametrize("runtime", ["docker", "container"])
+def test_timeout_registering_port_releases_after_confirmed_absent_teardown(monkeypatch, runtime):
+    backend, allocator = make_backend(monkeypatch, runtime)
 
     def timed_out(cmd, **kwargs):
         assert cmd[:2] == [runtime, "run"]
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
-    with pytest.raises(subprocess.TimeoutExpired) as caught:
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
+    assert_port_reserved(allocator)
+
+    # Restricted resource cleanup is unrelated to an open-mode port-only
+    # reservation; confirmed absence is the release gate under test.
+    monkeypatch.setattr(backend, "_cleanup_restricted_resources", lambda *args, **kwargs: None)
+    backend.complete_absent_teardown("sandbox")
+
+    assert "sandbox" not in backend._unknown_cleanup_ports
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
+
+
+@pytest.mark.parametrize("runtime", ["docker", "container"])
+def test_retry_after_timeout_reuses_port_once_runtime_confirms_absence(monkeypatch, runtime):
+    backend, allocator = make_backend(monkeypatch, runtime)
+    container_name = "offline-sandbox-sandbox"
+    commands = []
+
+    def timed_out(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+    assert_port_reserved(allocator)
+
+    def runtime_run(cmd, **kwargs):
+        commands.append(cmd)
+        if cmd[:2] == [runtime, "inspect"]:
+            return SimpleNamespace(stdout="[]", stderr=f"Error: No such container: {container_name}", returncode=1)
+        assert cmd[:2] == [runtime, "run"]
+        return SimpleNamespace(stdout="started-container\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    info = backend.create("thread", "sandbox")
+
+    assert info.container_id == "started-container"
+    assert published_port(commands[-1]) == BASE_PORT
+    assert_port_reserved(allocator)
+
+
+def test_retry_removes_owned_created_container_before_starting(monkeypatch):
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    events = []
+    leftover = {
+        "Id": "leftover-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:00.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "NetworkSettings": {"Networks": {}},
+    }
+
+    def timed_out(cmd, **kwargs):
+        events.append(("timeout", published_port(cmd)))
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+    assert_port_reserved(allocator)
+
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([leftover]), stderr="", returncode=0)
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            events.append(("remove", cmd[-1]))
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        assert cmd[:2] == ["docker", "run"]
+        events.append(("run", published_port(cmd)))
+        return SimpleNamespace(stdout="started-container\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    info = backend.create("thread", "sandbox")
+
+    assert info.container_id == "started-container"
+    assert events == [("timeout", BASE_PORT), ("remove", container_name), ("run", BASE_PORT)]
+    assert_port_reserved(allocator)
+
+
+def test_retry_keeps_a_created_container_it_cannot_prove_it_owns(monkeypatch):
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    leftover = {
+        "Id": "foreign-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:00.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {"Labels": {}},
+        "NetworkSettings": {"Networks": {}},
+    }
+    removed = []
+
+    def timed_out(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
         backend.create("thread", "sandbox")
 
-    message = str(caught.value)
-    assert secret not in message
-    assert secret not in repr(caught.value)
-    assert "API_KEY=<redacted>" in message
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([leftover]), stderr="", returncode=0)
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            removed.append(cmd[-1])
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    backend._reconcile_uncertain_open_start("sandbox")
+
+    assert removed == []
+    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
+    assert_port_reserved(allocator)
+
+
+def test_retry_keeps_port_when_uncertain_start_cannot_be_inspected(monkeypatch):
+    backend, allocator = make_backend(monkeypatch, "docker")
+
+    def timed_out(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+
+    def unreachable(cmd, **kwargs):
+        raise OSError("daemon unreachable")
+
+    monkeypatch.setattr(local_backend.subprocess, "run", unreachable)
+    backend._reconcile_uncertain_open_start("sandbox")
+
+    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
+    assert_port_reserved(allocator)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "oserror"])
+def test_retry_keeps_port_when_leftover_removal_is_uncertain(monkeypatch, failure):
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    leftover = {
+        "Id": "leftover-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:00.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "NetworkSettings": {"Networks": {}},
+    }
+
+    def timed_out(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+    assert_port_reserved(allocator)
+
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([leftover]), stderr="", returncode=0)
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout=15)
+            raise OSError("cannot remove the leftover container")
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    backend._reconcile_uncertain_open_start("sandbox")
+
+    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
     assert_port_reserved(allocator)
 
 
