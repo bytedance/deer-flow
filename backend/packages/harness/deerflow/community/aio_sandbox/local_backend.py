@@ -629,6 +629,14 @@ class LocalContainerBackend(SandboxBackend):
     # daemon itself is wedged rather than truncating a slow-but-progressing stop.
     _STOP_TIMEOUT_SECONDS = 120.0
 
+    # Wall clock for a single `start`. `docker run -d` / `container run -d`
+    # returns once the container has started, but it also performs the first
+    # image pull. The sandbox image is larger than the proxy sidecar image, so
+    # this budget is deliberately above the proxy pull timeout. The bound only
+    # stops a wedged CLI from blocking sandbox creation forever; the port stays
+    # reserved because the outcome is unknown, per the module's port rule.
+    _START_TIMEOUT_SECONDS = 600.0
+
     def __init__(
         self,
         *,
@@ -994,6 +1002,9 @@ class LocalContainerBackend(SandboxBackend):
 
         Raises:
             RuntimeError: If the container fails to start.
+            subprocess.TimeoutExpired: If the runtime CLI does not return within
+                the start timeout. The port stays reserved because the container
+                may have been created.
         """
         del user_id, provision_lark_cli_runtime, provision_lark_cli_broker
         container_name = f"{self._container_prefix}-{sandbox_id}"
@@ -1305,8 +1316,9 @@ class LocalContainerBackend(SandboxBackend):
             "-c",
             f"while [ ! -f {_NETWORK_PROXY_CONTAINER_SCRIPT} ]; do sleep 0.05; done; exec python {_NETWORK_PROXY_CONTAINER_SCRIPT} serve",
         ]
-        # First use may pull the sidecar image. Match the sandbox create path's
-        # tolerance for an image download instead of killing Docker mid-pull.
+        # First use may pull the sidecar image. The proxy image is typically
+        # smaller than the sandbox image, so this shorter budget is still
+        # generous for its download and avoids killing Docker mid-pull.
         if proxy_state is not None:
             proxy_state.proxy_may_exist = True
         try:
@@ -2050,6 +2062,9 @@ class LocalContainerBackend(SandboxBackend):
 
         Raises:
             RuntimeError: If container fails to start.
+            subprocess.TimeoutExpired: If the runtime CLI does not start the
+                container within the start timeout. The port reservation is
+                left in place.
         """
         cmd = [self._runtime, "run"]
 
@@ -2261,6 +2276,7 @@ class LocalContainerBackend(SandboxBackend):
                 encoding="utf-8",
                 errors="replace",
                 check=True,
+                timeout=self._START_TIMEOUT_SECONDS,
             )
         except (FileNotFoundError, PermissionError):
             if release_port_on_spawn_failure:
@@ -2269,6 +2285,20 @@ class LocalContainerBackend(SandboxBackend):
         except subprocess.CalledProcessError as e:
             logger.error(f"Failed to start container using {self._runtime}: {e.stderr}")
             raise RuntimeError(f"Failed to start sandbox container: {e.stderr}")
+        except subprocess.TimeoutExpired as exc:
+            # The CLI may have created the container before it wedged, so keep
+            # the port reservation and re-raise. Redact the argv first: this
+            # exception becomes the run error message that is logged, persisted
+            # and published to clients.
+            logger.error(
+                "Timed out after %ss starting container using %s: %s",
+                self._START_TIMEOUT_SECONDS,
+                self._runtime,
+                log_cmd,
+            )
+            exc.cmd = _redact_container_command_for_log(cmd)
+            exc.args = (exc.cmd, exc.timeout)
+            raise
 
         container_id = result.stdout.strip()
         logger.info(f"Started container {container_name} (ID: {container_id}) using {self._runtime}")

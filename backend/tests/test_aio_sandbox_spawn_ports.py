@@ -12,7 +12,7 @@ from deerflow.utils import network
 BASE_PORT = 38080
 
 
-def make_backend(monkeypatch, runtime="docker", *, restricted=False):
+def make_backend(monkeypatch, runtime="docker", *, restricted=False, environment=None):
     allocator = network.PortAllocator()
     # Exercise real allocation/release bookkeeping without binding host sockets.
     monkeypatch.setattr(
@@ -41,7 +41,7 @@ def make_backend(monkeypatch, runtime="docker", *, restricted=False):
         base_port=BASE_PORT,
         container_prefix="offline-sandbox",
         config_mounts=[],
-        environment={},
+        environment=environment or {},
         network_config={"mode": "allowlist" if restricted else "open"},
     )
     return backend, allocator
@@ -159,12 +159,33 @@ def test_uncertain_run_timeout_keeps_port_reserved(monkeypatch, runtime):
 
     def timed_out(cmd, **kwargs):
         assert cmd[:2] == [runtime, "run"]
+        assert kwargs.get("timeout") == local_backend.LocalContainerBackend._START_TIMEOUT_SECONDS, kwargs
         raise subprocess.TimeoutExpired(cmd, timeout=1)
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
     with pytest.raises(subprocess.TimeoutExpired):
         backend.create("thread", "sandbox")
 
+    assert_port_reserved(allocator)
+
+
+@pytest.mark.parametrize("runtime", ["docker", "container"])
+def test_run_timeout_redacts_environment_values(monkeypatch, runtime):
+    secret = "super-secret-api-key"
+    backend, allocator = make_backend(monkeypatch, runtime, environment={"API_KEY": secret})
+
+    def timed_out(cmd, **kwargs):
+        assert cmd[:2] == [runtime, "run"]
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        backend.create("thread", "sandbox")
+
+    message = str(caught.value)
+    assert secret not in message
+    assert secret not in repr(caught.value)
+    assert "API_KEY=<redacted>" in message
     assert_port_reserved(allocator)
 
 
