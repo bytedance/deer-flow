@@ -751,9 +751,11 @@ def build_middlewares(
         middlewares.append(TokenBudgetMiddleware.from_config(token_budget_config))
 
     # https://docs.langchain.com/oss/python/langchain/middleware/custom#execution-order
-    # Backfill only completed child usage before budget enforcement. Keep
-    # current-step attribution after the guards that can change tool calls.
-    if token_budget_config.enabled and resolved_app_config.token_usage.enabled:
+    # Backfill completed child usage before budget enforcement and before a
+    # steer replan can separate the child ToolMessage from its dispatch.
+    # Current-step attribution stays on TokenUsageMiddleware, outside the
+    # guards that can still change tool calls.
+    if resolved_app_config.token_usage.enabled and (token_budget_config.enabled or has_run_input_control):
         middlewares.append(CompletedSubagentUsageMiddleware())
 
     # Downgrade persisted URL-sourced file/image blocks (pre-fix MCP

@@ -1016,6 +1016,118 @@ async def test_build_middlewares_places_run_input_replan_before_downstream_after
 
 
 @pytest.mark.asyncio
+async def test_default_usage_backfills_completed_subagent_before_steer_replan(tmp_path, monkeypatch):
+    """Usage tracking is on and the token budget is off by default.
+
+    A steer during the model call after a finished child must still charge
+    that child's tokens. Replanning otherwise skips TokenUsageMiddleware, and
+    the inserted steer separates the tool result from the next attribution pass.
+    """
+    from deerflow_extension_api import ExtensionData
+    from pydantic import ConfigDict
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.token_usage_middleware import CompletedSubagentUsageMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions.registry import LoadedExtensions
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+    inputs, saver, control = await _run_controller()
+    child_usage = {"input_tokens": 300, "output_tokens": 100, "total_tokens": 400}
+
+    @tool
+    async def task(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+        """Return a finished child with its own token usage."""
+        return _task_result(tool_call_id, 400)
+
+    @tool
+    async def follow_up() -> str:
+        """A planned action that steering must cancel."""
+        return "should not run"
+
+    class SteerAfterChildModel(BaseChatModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        step: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "steer-after-child"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            current_step = self.step
+            self.step += 1
+            if current_step == 0:
+                message = AIMessage(
+                    id="dispatch",
+                    content="",
+                    tool_calls=[{"name": "task", "args": {}, "id": "child"}],
+                    usage_metadata={"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+                )
+            elif current_step == 1:
+                await inputs.submit("update", "Continue with a different request", "steer")
+                message = AIMessage(
+                    id="obsolete",
+                    content="",
+                    tool_calls=[{"name": "follow_up", "args": {}, "id": "next"}],
+                    usage_metadata={"input_tokens": 12, "output_tokens": 1, "total_tokens": 13},
+                )
+            else:
+                message = AIMessage(id="final", content="New requirement applied", usage_metadata={"input_tokens": 8, "output_tokens": 2, "total_tokens": 10})
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    assert app_config.token_usage.enabled is True
+    assert app_config.token_budget.enabled is False
+    context = {INPUT_CONTEXT_KEY: control, "thread_id": "thread", "run_id": "run"}
+    stack = build_middlewares(
+        config={"context": context},
+        model_name="offline",
+        app_config=app_config,
+        extensions=LoadedExtensions(app_store=ExtensionData("test")),
+        memory_enabled=False,
+        owns_agent_skill_projection=False,
+    )
+    replan_index = next(i for i, mw in enumerate(stack) if isinstance(mw, RunInputReplanMiddleware))
+    backfill_index = next(i for i, mw in enumerate(stack) if isinstance(mw, CompletedSubagentUsageMiddleware))
+    assert replan_index < backfill_index
+    graph = create_agent(
+        SteerAfterChildModel(),
+        tools=[task, follow_up],
+        middleware=stack,
+        state_schema=ThreadState,
+        context_schema=dict,
+        checkpointer=saver,
+    )
+    try:
+        result = await asyncio.wait_for(
+            graph.ainvoke({"messages": [HumanMessage(content="Run the child")]}, {"configurable": {"thread_id": "thread"}}, context=context),
+            10,
+        )
+        dispatch = next(message for message in result["messages"] if getattr(message, "id", None) == "dispatch")
+        usage = dispatch.usage_metadata
+        assert usage["input_tokens"] == 10 + child_usage["input_tokens"]
+        assert usage["output_tokens"] == 1 + child_usage["output_tokens"]
+        assert usage["total_tokens"] == 11 + child_usage["total_tokens"]
+        obsolete = next(message for message in result["messages"] if getattr(message, "id", None) == "obsolete")
+        assert not obsolete.tool_calls
+        assert result["messages"][-1].content == "New requirement applied"
+    finally:
+        await control.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("placement", ["standard", "tool_visible"])
 async def test_late_steer_replans_after_extension_before_dispatch(tmp_path, monkeypatch, placement):
     from deerflow_extension_api import MiddlewarePlacement, Placement
