@@ -2,6 +2,9 @@ import { type ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 
+export const LANDING_CONTAINER =
+  "mx-auto w-full max-w-[1280px] min-w-0 px-4 sm:px-8 lg:px-12";
+
 export type SectionProps = {
   id?: string;
   className?: string;
@@ -41,7 +44,7 @@ export function Section({
         className,
       )}
     >
-      <div className="mx-auto w-full max-w-[1280px] min-w-0 px-4 sm:px-8 lg:px-12">
+      <div className={LANDING_CONTAINER}>
         {showHeader && (
           <header
             className={cn(
