@@ -188,6 +188,31 @@ def test_main_reuses_full_baseline_for_delta_frequencies(tmp_path: Path, capsys:
         assert row["ratio_logical_checkpoint_bytes"] == 0.2
 
 
+def test_main_warns_when_overwriting_a_successful_full_baseline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "sweep.jsonl"
+    _write_rows(
+        path,
+        [
+            _row("full", 0, 10, 1000, snapshot_frequency=10),
+            _row("full", 0, 20, 2000, snapshot_frequency=100),
+            _row("delta", 0, 5, 200, snapshot_frequency=10),
+            _row("delta", 0, 8, 200, snapshot_frequency=100),
+        ],
+    )
+
+    rc = summarize.main([str(path), "--metrics", "write_total_ms", "--json"])
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert len(captured.err.splitlines()) == 1
+    assert "Duplicate successful full baseline" in captured.err
+    assert "input #1" in captured.err
+    assert "repetition 0" in captured.err
+    output = json.loads(captured.out)
+    assert [row["full_write_total_ms"] for row in output] == [20.0, 20.0]
+    assert [row["ratio_write_total_ms"] for row in output] == [0.25, 0.4]
+
+
 def test_summarize_counts_failures_without_using_their_metrics() -> None:
     rows = [
         _row("full", 0, 10, 1000),

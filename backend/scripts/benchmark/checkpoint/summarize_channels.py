@@ -113,7 +113,15 @@ def _summarize(rows: list[dict[str, Any]], *, metrics: list[str]) -> list[dict[s
         if row.get("mode") == "full":
             workload_key = _input_workload_key(row)
             if row.get("success"):
-                full_rows[(*workload_key, row.get("repetition"))] = row
+                repetition_key = (*workload_key, row.get("repetition"))
+                if repetition_key in full_rows:
+                    print(
+                        f"Warning: Duplicate successful full baseline for input #{row.get(_INPUT_INDEX_FIELD, 0) + 1}, "
+                        f"{row.get('backend')}/{row.get('scenario')}, {row.get('update_count')} updates, "
+                        f"{row.get('payload_bytes')} payload bytes, repetition {row.get('repetition')}. Keeping the last row.",
+                        file=sys.stderr,
+                    )
+                full_rows[repetition_key] = row
             else:
                 failed_full_rows[workload_key] += 1
         else:
