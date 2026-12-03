@@ -82,6 +82,7 @@ for (const shape of [
       await expect(link).toBeVisible();
       await expect(link).toHaveAttribute("href", SOURCE_URL);
       await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      await expect(link).toHaveCSS("text-decoration-line", "underline");
       await expect(list.getByRole("link")).toHaveCount(1);
       await expect(urlText).toHaveText(SOURCE_URL);
       await expect(

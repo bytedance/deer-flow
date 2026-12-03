@@ -180,6 +180,27 @@ describe("MessageGroup", () => {
     }
   });
 
+  it.each(["snippet", "content"])(
+    "bounds the rendered summary from %s",
+    (field) => {
+      const summary = `${"s".repeat(1_100)}TAIL_ONLY`;
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Long source",
+            url: "https://example.com/long",
+            [field]: summary,
+          },
+        ]),
+      );
+
+      expect(html).toContain(`${"s".repeat(999)}…`);
+      expect(html).not.toContain("TAIL_ONLY");
+    },
+  );
+
   it("keeps source details when both summary fields are invalid", () => {
     const html = renderToolCall(
       "web_search",
@@ -245,7 +266,7 @@ describe("MessageGroup", () => {
     expect(html).not.toContain("<b>SNIPPET_ONLY</b>");
   });
 
-  it("isolates URL text and strips bidi controls without changing the href", () => {
+  it("isolates URL text and percent-encodes bidi controls without changing the href", () => {
     const rawUrl =
       "https://example.com/\u061Ca\u200Eb\u200Fc\u202Ad\u202Be\u202Cf\u202Dg\u202Eh\u2066i\u2067j\u2068k\u2069l";
     const html = renderToolCall(
@@ -258,7 +279,9 @@ describe("MessageGroup", () => {
 
     expect(html).toContain(`href="${rawUrl}"`);
     expect(html).toContain('<bdi dir="ltr"');
-    expect(html).toContain(">https://example.com/abcdefghijkl</bdi>");
+    expect(html).toContain(
+      ">https://example.com/%D8%9Ca%E2%80%8Eb%E2%80%8Fc%E2%80%AAd%E2%80%ABe%E2%80%ACf%E2%80%ADg%E2%80%AEh%E2%81%A6i%E2%81%A7j%E2%81%A8k%E2%81%A9l</bdi>",
+    );
     expect(anchorCount(html)).toBe(1);
   });
 

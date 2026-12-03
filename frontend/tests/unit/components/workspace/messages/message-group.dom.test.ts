@@ -73,8 +73,16 @@ describe("MessageGroup web search reconciliation", () => {
       ),
     ).toEqual([]);
   });
-});
 
+  it("uses the source URL as the link label for a blank title", () => {
+    const url = "https://example.com/titleless";
+    render(searchGroup([{ title: " \n ", url }]));
+
+    const link = screen.getByRole("link", { name: url });
+    expect(link.textContent).toBe(url);
+    expect(link.getAttribute("href")).toBe(url);
+  });
+});
 function searchGroup(results: unknown[]) {
   const messages: Message[] = [
     {
