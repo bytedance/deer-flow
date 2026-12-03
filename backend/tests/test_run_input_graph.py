@@ -960,6 +960,7 @@ async def test_build_middlewares_places_run_input_replan_before_downstream_after
     from deerflow.agents.lead_agent.agent import build_middlewares
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
     from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
@@ -1004,6 +1005,7 @@ async def test_build_middlewares_places_run_input_replan_before_downstream_after
         for inner_cls in (
             TokenBudgetMiddleware,
             CompletedSubagentUsageMiddleware,
+            ModelLengthFinishReasonMiddleware,
             SafetyFinishReasonMiddleware,
             RunInputMiddleware,
         ):
