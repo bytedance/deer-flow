@@ -3,6 +3,8 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.fetch_signals import coerce_max_chars, truncate_markdown
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
 
@@ -44,6 +46,14 @@ def _coerce_timeout(value: object, default: int) -> float:
     return float(default)
 
 
+def _coerce_max_chars(value: object) -> int:
+    return coerce_max_chars(value, provider_name="Crawl4AI", log=logger)
+
+
+def _truncate(markdown: str, max_chars: int) -> str:
+    return truncate_markdown(markdown, max_chars)
+
+
 def _coerce_bool(value: object, default: bool) -> bool:
     if isinstance(value, bool):
         return value
@@ -82,7 +92,7 @@ def _build_client(cfg: dict | None) -> Crawl4AiClient:
     timeout_s: float = float(DEFAULT_TIMEOUT_S)
     if cfg is not None:
         base_url = cfg.get("base_url", base_url)
-        token = cfg.get("token", token)
+        token = resolve_api_key(cfg.get("token")) or ""
         timeout_s = _coerce_timeout(cfg.get("timeout"), DEFAULT_TIMEOUT_S)
     return Crawl4AiClient(base_url=base_url, token=token, timeout_s=timeout_s)
 
@@ -134,7 +144,7 @@ async def web_fetch_tool(url: str) -> str:
         if markdown.startswith("Error:"):
             return markdown
 
-        return markdown[:4096]
+        return _truncate(markdown, _coerce_max_chars(cfg.get("max_chars") if cfg is not None else None))
 
     except Exception as e:
         logger.error(f"Error in web_fetch_tool: {e}")

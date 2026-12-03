@@ -4,8 +4,12 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+
+import { threadHistoryQueryKey } from "@/core/threads/hooks";
+import { runInputsKey } from "@/core/threads/run-inputs";
+import { threadTokenUsageQueryKey } from "@/core/threads/token-usage";
 
 import {
   controlSubagentBatch,
@@ -31,7 +35,13 @@ export function useSubagentBatches(
   threadId: string,
   options: { enabled?: boolean; polling?: boolean } = {},
 ) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const observed = useRef({
+    threadId,
+    runs: new Set<string>(),
+    usage: undefined as string | undefined,
+  });
+  const query = useQuery({
     queryKey: subagentBatchesKey(threadId),
     queryFn: () => fetchSubagentBatches(threadId),
     enabled: options.enabled !== false && Boolean(threadId),
@@ -41,6 +51,45 @@ export function useSubagentBatches(
     },
     refetchIntervalInBackground: false,
   });
+  useEffect(() => {
+    if (observed.current.threadId !== threadId) {
+      observed.current = {
+        threadId,
+        runs: new Set<string>(),
+        usage: undefined,
+      };
+    }
+    // Batch items add their tokens to the thread's usage when an attempt
+    // ends, with or without a follow-up run: refetch it when the item counts
+    // move, not only when a continuation appears.
+    const usage = query.data
+      ?.map((batch) => `${batch.id}:${JSON.stringify(batch.counts ?? null)}`)
+      .join("|");
+    if (usage !== undefined && usage !== observed.current.usage) {
+      const known = observed.current.usage !== undefined;
+      observed.current.usage = usage;
+      if (known) {
+        void queryClient.invalidateQueries({
+          queryKey: threadTokenUsageQueryKey(threadId),
+        });
+      }
+    }
+    const newRuns =
+      query.data?.flatMap((batch) =>
+        batch.continuation_run_id &&
+        !observed.current.runs.has(batch.continuation_run_id)
+          ? [batch.continuation_run_id]
+          : [],
+      ) ?? [];
+    if (!newRuns.length) return;
+    for (const runId of newRuns) observed.current.runs.add(runId);
+    void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
+    void queryClient.invalidateQueries({ queryKey: runInputsKey(threadId) });
+    void queryClient.invalidateQueries({
+      queryKey: threadHistoryQueryKey(threadId),
+    });
+  }, [query.data, queryClient, threadId]);
+  return query;
 }
 
 export function useSubagentBatchItems(

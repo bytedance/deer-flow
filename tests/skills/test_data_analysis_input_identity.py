@@ -61,22 +61,27 @@ def test_each_input_keeps_a_distinct_queryable_table(
 
 def test_cache_reopen_keeps_all_duplicate_inputs(analysis, tmp_path):
     files = [csv_file(tmp_path / str(i), "report.csv", i) for i in (1, 2)]
-    db = tmp_path / "loaded.duckdb"
-    table_map = {}
-    with duckdb.connect(str(db)) as con:
-        for file in files:
+    scope = analysis["main"].__globals__
+    scope["CACHE_DIR"] = str(tmp_path / "cache")
+
+    def load_csv(con, paths):
+        table_map = {}
+        for file in paths:
             analysis["_load_csv"](con, file, table_map)
-    # Exercise the actual JSON persistence used on a cache hit.
-    analysis["save_table_map"].__globals__["CACHE_DIR"] = str(tmp_path)
-    key = analysis["compute_files_hash"](files)
-    analysis["save_table_map"](key, table_map)
-    restored = analysis["load_table_map"](key)
-    assert restored == {"report": "report", "report_1": "report_1"}
-    with duckdb.connect(str(db), read_only=True) as con:
-        output = analysis["action_query"](
-            con, "SELECT a.value, b.value FROM report a CROSS JOIN report_1 b", restored
-        )
-        assert output.splitlines()[2].replace(" ", "") == "1|2"
+        return table_map
+
+    # Exercise the production generation manifest and read-only reopening.
+    scope["load_files"] = load_csv
+    for _ in range(2):
+        with analysis["open_analysis_cache"](files) as (con, restored):
+            assert restored == {"report": "report", "report_1": "report_1"}
+            output = analysis["action_query"](
+                con,
+                "SELECT a.value, b.value FROM report a CROSS JOIN report_1 b",
+                restored,
+            )
+            assert output.splitlines()[2].replace(" ", "") == "1|2"
+        scope["load_files"] = lambda *_: pytest.fail("published map must be reused")
 
 
 def test_cache_identity_changes_with_duplicate_input_order(analysis, tmp_path):
@@ -263,6 +268,38 @@ def test_csv_paths_are_bound_as_values(analysis, tmp_path):
         analysis["_load_csv"](con, path, table_map)
         assert table_map == {"sales'2026": "sales_2026"}
         assert con.execute("SELECT value FROM sales_2026").fetchall() == [(7,)]
+
+
+@pytest.mark.parametrize(
+    "requested, neighbor",
+    [
+        ("orders[1].csv", "orders1.csv"),
+        ("batch[1]/orders.csv", "batch1/orders.csv"),
+        pytest.param(
+            "orders*?.csv",
+            "orders12.csv",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="invalid Windows filename"
+            ),
+        ),
+        pytest.param(
+            r"west\orders[1].csv",
+            "west/orders1.csv",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="backslash is a separator"
+            ),
+        ),
+    ],
+)
+def test_csv_import_reads_only_the_named_file(analysis, tmp_path, requested, neighbor):
+    selected = tmp_path / requested
+    other = tmp_path / neighbor
+    csv_file(selected.parent, selected.name, 20)
+    csv_file(other.parent, other.name, 900)
+    with duckdb.connect() as con:
+        tables = analysis["load_files"](con, [str(selected)])
+        table = tables[selected.stem]
+        assert con.execute(f'SELECT value FROM "{table}"').fetchall() == [(20,)]
 
 
 def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):

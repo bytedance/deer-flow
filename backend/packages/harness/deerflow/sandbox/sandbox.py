@@ -42,10 +42,32 @@ def _validate_extra_env(extra_env: dict[str, str] | None) -> None:
             raise ValueError(f"extra_env key {key!r} is not a valid POSIX environment variable name (must match ^[A-Za-z_][A-Za-z0-9_]*$). This protects shell-using sandbox implementations from command injection via the key.")
 
 
+class CommandOutput(str):
+    """String-compatible command output carrying the provider's actual exit code.
+
+    Providers may return this from either command execution hook. Ordinary
+    strings remain supported for providers without structured exit information.
+    Consumers must read the exit code before masking or truncating the text.
+    """
+
+    exit_code: int
+
+    def __new__(cls, output: str, exit_code: int) -> "CommandOutput":
+        result = super().__new__(cls, output)
+        result.exit_code = exit_code
+        return result
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.exit_code
+
+
 class Sandbox(ABC):
     """Abstract base class for sandbox environments"""
 
     _id: str
+    # Explicit POSIX directory used for confined remote artifact snapshots.
+    # Custom providers remain unsupported until they declare their real root.
+    artifact_root: str | None = None
 
     #: Whether ``execute_command`` reuses one persistent shell session across
     #: calls (shell state — exports, cwd, functions — survives from one call
@@ -127,7 +149,9 @@ class Sandbox(ABC):
                 timeouts.
 
         Returns:
-            The standard or error output of the command.
+            The standard or error output of the command. Providers that know
+            the actual exit code can return :class:`CommandOutput` to preserve
+            execution status independently of the output text.
 
         Raises:
             ValueError: when an ``env`` key is not a valid env-var name.
@@ -154,6 +178,18 @@ class Sandbox(ABC):
     def release_command_scope(self, scope_id: str) -> None:
         """Forget completed execution ownership without stopping background services."""
         self._command_scopes.release(scope_id)
+
+    def resolve_access_control_path(self, path: str) -> str:
+        """Return the spelling tool-layer access checks should apply to ``path``.
+
+        Providers that back ``VIRTUAL_PATH_PREFIX`` with another directory
+        report results virtually, while the disabled-skill filter compares
+        paths against ``skills.container_path`` in the provider-internal
+        spelling. Such providers map the path back here so a result cannot
+        dodge the check by using the virtual alias. Providers that keep
+        DeerFlow's virtual paths inherit this identity mapping.
+        """
+        return path
 
     @abstractmethod
     def read_file(
