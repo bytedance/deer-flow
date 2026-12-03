@@ -573,14 +573,18 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run --no-sync pytest tests/test_managed_presets_li
 These requests may incur provider charges and do not save credentials. Keep the
 existing DeepSeek live suite for the legacy custom endpoint and tool-history path.
 
-**Backup and recovery:** keep the entire `$DEER_FLOW_HOME/managed-models/`
-directory on persistent storage, including the matched `catalog.enc` and `key`.
-Take a consistent backup while writes are paused (or through a filesystem
-snapshot); restore the pair together with restrictive filesystem permissions.
+**Backup and recovery:** keep `$DEER_FLOW_HOME/managed-models/` on persistent
+storage. Back up `catalog.enc` and `key` as a matched pair while writes are
+paused or through a filesystem snapshot. Restore the pair with restrictive
+filesystem permissions. Lock sidecars are runtime files and should be left
+out of the restore.
 Share the same directory across workers/replicas that need the same catalog.
 When a restored catalog starts as a symlink, the first save replaces that
-directory entry. During a rolling upgrade, writers coordinate with the legacy
-lock beside the target while the symlink is present.
+directory entry. If old and new Gateways share a catalog restored this way,
+pause catalog writes during the rolling upgrade. Let in-flight writes finish
+and retire the old writers before resuming catalog writes. An old writer
+already waiting on the former target can otherwise overwrite an update made
+after the symlink is replaced.
 The existing thread/process locks, atomic writes and Fernet encryption remain;
 SQL does not replicate these files. Anyone able to read both files can decrypt
 the credentials. A missing/wrong key or corrupt catalog fails closed; restore a
