@@ -5,15 +5,18 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from langchain_core.messages import AnyMessage, HumanMessage
 from langgraph.runtime import Runtime
 
-from deerflow.agents.middlewares.summarization_middleware import BeforeSummarizationHook, SummarizationEvent
 from deerflow.config.paths import get_paths
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.serialization import serialize_lc_object
 from deerflow.runtime.user_context import resolve_runtime_user_id
+
+if TYPE_CHECKING:
+    from deerflow.agents.middlewares.summarization_middleware import BeforeSummarizationHook, SummarizationEvent
 
 logger = logging.getLogger(__name__)
 

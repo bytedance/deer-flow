@@ -47,10 +47,12 @@ from app.gateway.checkpoint_mode_errors import (
 from app.gateway.checkpoint_mode_errors import (
     checkpoint_mode_http_error as _checkpoint_mode_http_error,
 )
+from app.gateway.conversation_reader import default_history_hidden_run_ids
 from app.gateway.deps import get_checkpointer, get_config, get_current_user_from_request, get_run_event_store, get_run_manager, get_run_store
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.hitl_approval import find_pending_interrupts
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
+from app.gateway.routers.thread_runs import _run_scope_user_id
 from app.gateway.services import (
     _THREAD_METADATA_SETUP_TIMEOUT_SECONDS,
     abuild_checkpoint_state_accessor,
@@ -2559,9 +2561,6 @@ async def get_message_archive(thread_id: ThreadId, request: Request) -> dict[str
             "data": _filter_visible_message_archive(messages, hidden_run_ids=set(), hidden_message_ids=set()),
             "has_more": False,
         }
-
-    from app.gateway.conversation_reader import default_history_hidden_run_ids
-    from app.gateway.routers.thread_runs import _run_scope_user_id
 
     try:
         if hasattr(request, "cookies") or getattr(getattr(request, "state", None), "user", None) is not None:

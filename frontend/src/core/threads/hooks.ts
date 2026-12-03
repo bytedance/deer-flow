@@ -828,10 +828,7 @@ export function combineArchivedAndJournalMessages(
   if (archivedMessages.length === 0) {
     return journalMessages as Message[];
   }
-  const journalIdentities = new Set(
-    journalMessages.map(messageIdentity).filter(isNonEmptyString),
-  );
-  const missingArchived = dedupeMessagesByIdentity(
+  const visibleArchived = dedupeMessagesByIdentity(
     archivedMessages.filter((message) => {
       if (supersededRunIds && supersededRunIds.size > 0) {
         const runId = getMessageRunId(message);
@@ -839,14 +836,153 @@ export function combineArchivedAndJournalMessages(
           return false;
         }
       }
-      const identity = messageIdentity(message);
-      return !identity || !journalIdentities.has(identity);
+      return true;
     }),
   );
-  if (missingArchived.length === 0) {
+  if (visibleArchived.length === 0) {
     return journalMessages as Message[];
   }
-  return [...missingArchived, ...journalMessages];
+  if (journalMessages.length === 0) {
+    return visibleArchived;
+  }
+
+  const journalIdentities = new Set(
+    journalMessages.map(messageIdentity).filter(isNonEmptyString),
+  );
+  const firstJournalIndexByIdentity = new Map<string, number>();
+  const firstJournalIndexByRunId = new Map<string, number>();
+  const lastVisibleHumanIndexByRunId = new Map<string, number>();
+  journalMessages.forEach((message, index) => {
+    const identity = messageIdentity(message);
+    if (identity && !firstJournalIndexByIdentity.has(identity)) {
+      firstJournalIndexByIdentity.set(identity, index);
+    }
+    const runId = getMessageRunId(message);
+    if (!runId) {
+      return;
+    }
+    if (!firstJournalIndexByRunId.has(runId)) {
+      firstJournalIndexByRunId.set(runId, index);
+    }
+    if (message.type === "human" && !isHiddenFromUIMessage(message)) {
+      lastVisibleHumanIndexByRunId.set(runId, index);
+    }
+  });
+
+  const beforeIndex = new Map<number, Message[]>();
+  const afterIndex = new Map<number, Message[]>();
+  const pushToBucket = (
+    bucket: Map<number, Message[]>,
+    index: number,
+    items: Message[],
+  ) => {
+    if (items.length === 0) {
+      return;
+    }
+    bucket.set(index, [...(bucket.get(index) ?? []), ...items]);
+  };
+
+  // When a long turn compacts mid-run, the active user prompt is rescued out
+  // of messages_to_summarize, so archived AI/tool steps may share no message
+  // ID with partial journal history. Use verified run_id as a secondary turn
+  // anchor while keeping earlier unattributed entries monotonically ahead.
+  const placeLeadingOrUnanchored = (
+    items: Message[],
+    fallbackBeforeIndex: number,
+  ) => {
+    const placements = new Array<{
+      bucket: Map<number, Message[]>;
+      index: number;
+      message: Message;
+    }>(items.length);
+    let ceilingIndex = fallbackBeforeIndex;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i]!;
+      const runId = getMessageRunId(item);
+      const firstRunIndex = runId
+        ? firstJournalIndexByRunId.get(runId)
+        : undefined;
+      if (runId && firstRunIndex !== undefined) {
+        const humanIndex = lastVisibleHumanIndexByRunId.get(runId);
+        if (item.type !== "human" && humanIndex !== undefined) {
+          placements[i] = {
+            bucket: afterIndex,
+            index: humanIndex,
+            message: item,
+          };
+          ceilingIndex = Math.min(ceilingIndex, humanIndex);
+        } else {
+          placements[i] = {
+            bucket: beforeIndex,
+            index: firstRunIndex,
+            message: item,
+          };
+          ceilingIndex = Math.min(ceilingIndex, firstRunIndex);
+        }
+      } else {
+        placements[i] = {
+          bucket: beforeIndex,
+          index: ceilingIndex,
+          message: item,
+        };
+      }
+    }
+    for (const placement of placements) {
+      pushToBucket(placement.bucket, placement.index, [placement.message]);
+    }
+  };
+
+  let pending: Message[] = [];
+  let lastAnchorIndex: number | undefined;
+  let hasMissingArchived = false;
+
+  for (const message of visibleArchived) {
+    const identity = messageIdentity(message);
+    const anchorIndex =
+      identity && journalIdentities.has(identity)
+        ? firstJournalIndexByIdentity.get(identity)
+        : undefined;
+    if (anchorIndex !== undefined) {
+      if (pending.length > 0) {
+        if (lastAnchorIndex === undefined) {
+          placeLeadingOrUnanchored(pending, anchorIndex);
+        } else {
+          pushToBucket(afterIndex, lastAnchorIndex, pending);
+        }
+        pending = [];
+      }
+      lastAnchorIndex = anchorIndex;
+      continue;
+    }
+    hasMissingArchived = true;
+    pending.push(message);
+  }
+
+  if (!hasMissingArchived) {
+    return journalMessages as Message[];
+  }
+
+  if (pending.length > 0) {
+    if (lastAnchorIndex === undefined) {
+      placeLeadingOrUnanchored(pending, 0);
+    } else {
+      pushToBucket(afterIndex, lastAnchorIndex, pending);
+    }
+  }
+
+  const resolved: Message[] = [];
+  for (let index = 0; index < journalMessages.length; index++) {
+    const prefix = beforeIndex.get(index);
+    if (prefix) {
+      resolved.push(...prefix);
+    }
+    resolved.push(journalMessages[index]!);
+    const suffix = afterIndex.get(index);
+    if (suffix) {
+      resolved.push(...suffix);
+    }
+  }
+  return resolved;
 }
 
 export function buildThreadMessagesPageUrl(
@@ -1616,7 +1752,10 @@ export function mergeTransientHistoryBridge(
         (capturedSeq === undefined || existingSeq < capturedSeq)
           ? existingSeq
           : capturedSeq;
-      merged[existingIndex] =
+      const existingRunId = getMessageRunId(existing);
+      const capturedRunId = getMessageRunId(captured);
+      const keptRunId = capturedRunId ?? existingRunId;
+      let nextMessage =
         keptSeq !== undefined && capturedSeq !== keptSeq
           ? ({
               ...captured,
@@ -1626,6 +1765,13 @@ export function mergeTransientHistoryBridge(
               },
             } as Message)
           : captured;
+      if (keptRunId !== undefined && capturedRunId === undefined) {
+        nextMessage = {
+          ...nextMessage,
+          run_id: keptRunId,
+        } as unknown as Message;
+      }
+      merged[existingIndex] = nextMessage;
     }
   }
   return merged;
@@ -2646,8 +2792,15 @@ export function useThreadStream({
                 dedupeMessagesByIdentity([...previous, ...archivedMessages]),
             );
           }
+          const preCompactionOrder =
+            messagesRef.current.length > 0
+              ? mergeTransientHistoryBridgeOrder(
+                  transientHistoryOrderRef.current,
+                  messagesRef.current,
+                )
+              : transientHistoryOrderRef.current;
           transientHistoryOrderRef.current = mergeTransientHistoryBridgeOrder(
-            transientHistoryOrderRef.current,
+            preCompactionOrder,
             archivedMessages,
           );
           transientHistoryBridgeRef.current = mergeTransientHistoryBridge(
@@ -2656,7 +2809,6 @@ export function useThreadStream({
           );
           transientHistoryThreadIdRef.current = currentThreadId;
         }
-        messagesRef.current = [];
         return;
       }
 

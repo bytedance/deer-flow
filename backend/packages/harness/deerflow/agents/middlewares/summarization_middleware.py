@@ -26,6 +26,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
+from deerflow.agents.middlewares.message_archive_hook import resolve_verified_message_run_ids
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
@@ -1178,8 +1179,6 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize: list[AnyMessage],
         runtime: Runtime,
     ) -> tuple[tuple[str, str], ...]:
-        from deerflow.agents.middlewares.message_archive_hook import resolve_verified_message_run_ids
-
         verified_run_ids = resolve_verified_message_run_ids(all_messages, runtime)
         if not verified_run_ids:
             return ()

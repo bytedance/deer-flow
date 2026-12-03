@@ -368,3 +368,87 @@ test("filters pending superseded runs out of archived history while keeping unjo
     ]);
   });
 });
+
+test("keeps an archive-only reply directly after its shared journaled prompt on reload", async () => {
+  const archiveDeferred = createDeferred<Response>();
+  const journalDeferred = createDeferred<Response>();
+
+  globalThis.fetch = rs.fn((input: RequestInfo | URL) => {
+    const url = requestUrl(input);
+    if (url.includes("/message-archive")) {
+      return archiveDeferred.promise;
+    }
+    if (url.includes("/messages/page")) {
+      return journalDeferred.promise;
+    }
+    return Promise.reject(new Error(`Unexpected fetch URL: ${url}`));
+  }) as typeof fetch;
+
+  const { result } = renderHook(
+    () => useThreadHistory("thread-partial-journal"),
+    { wrapper: makeWrapper() },
+  );
+
+  await act(async () => {
+    archiveDeferred.resolve(
+      jsonResponse({
+        data: [
+          { id: "prompt-1", type: "human", content: "archived prompt 1" },
+          { id: "reply-1", type: "ai", content: "archived reply 1" },
+        ],
+        has_more: false,
+      }),
+    );
+  });
+
+  await act(async () => {
+    journalDeferred.resolve(
+      jsonResponse({
+        data: [
+          {
+            seq: 1,
+            run_id: "run-1",
+            event_type: "user.input",
+            content: {
+              id: "prompt-1",
+              type: "human",
+              content: "canonical prompt 1",
+            },
+          },
+          {
+            seq: 2,
+            run_id: "run-2",
+            event_type: "user.input",
+            content: {
+              id: "prompt-2",
+              type: "human",
+              content: "canonical prompt 2",
+            },
+          },
+          {
+            seq: 3,
+            run_id: "run-2",
+            event_type: "llm.ai.response",
+            content: {
+              id: "reply-2",
+              type: "ai",
+              content: "canonical reply 2",
+            },
+          },
+        ],
+        has_more: false,
+        next_before_seq: null,
+      }),
+    );
+  });
+
+  await waitFor(() => {
+    expect(result.current.messages.map((message) => message.id)).toEqual([
+      "prompt-1",
+      "reply-1",
+      "prompt-2",
+      "reply-2",
+    ]);
+    expect(result.current.messages[0]?.content).toBe("canonical prompt 1");
+  });
+});
