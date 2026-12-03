@@ -201,6 +201,45 @@ describe("MessageGroup", () => {
     },
   );
 
+  it.each(["snippet", "content"])(
+    "trims the selected %s summary before bounding it",
+    (field) => {
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Whitespace source",
+            url: "https://example.com/whitespace",
+            [field]: `${" ".repeat(1_000)}Visible summary`,
+          },
+        ]),
+      );
+
+      expect(html).toContain(">Visible summary</div>");
+    },
+  );
+
+  it.each(["snippet", "content"])(
+    "does not split a surrogate pair when bounding %s",
+    (field) => {
+      const html = renderToolCall(
+        "web_search",
+        { query: "news" },
+        JSON.stringify([
+          {
+            title: "Unicode source",
+            url: "https://example.com/unicode",
+            [field]: `${"s".repeat(998)}🌍 end`,
+          },
+        ]),
+      );
+
+      expect(html).toContain(`${"s".repeat(998)}…</div>`);
+      expect(html).not.toContain("🌍");
+    },
+  );
+
   it("keeps source details when both summary fields are invalid", () => {
     const html = renderToolCall(
       "web_search",

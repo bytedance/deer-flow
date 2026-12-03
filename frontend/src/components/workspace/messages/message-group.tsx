@@ -66,6 +66,32 @@ import { MessageReasoning } from "./message-reasoning";
 import { ToolCallDetails } from "./tool-call-details";
 
 const MAX_SEARCH_RESULT_SUMMARY_LENGTH = 1_000;
+function normalizeSearchResultSummary(value: unknown) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const summary = value.trim();
+  return summary === "" ? null : summary;
+}
+
+function truncateSearchResultSummary(summary: string) {
+  if (summary.length <= MAX_SEARCH_RESULT_SUMMARY_LENGTH) {
+    return summary;
+  }
+
+  let end = MAX_SEARCH_RESULT_SUMMARY_LENGTH - 1;
+  const lastCodeUnit = summary.charCodeAt(end - 1);
+  const nextCodeUnit = summary.charCodeAt(end);
+  if (
+    lastCodeUnit >= 0xd800 &&
+    lastCodeUnit <= 0xdbff &&
+    nextCodeUnit >= 0xdc00 &&
+    nextCodeUnit <= 0xdfff
+  ) {
+    end -= 1;
+  }
+  return `${summary.slice(0, end)}…`;
+}
 
 interface MessageGroupProps {
   className?: string;
@@ -941,16 +967,10 @@ function ToolCall({
               );
               const displayTitle = item.title.trim() ? item.title : displayUrl;
               const summary =
-                typeof item.snippet === "string" && item.snippet.trim()
-                  ? item.snippet
-                  : typeof item.content === "string" && item.content.trim()
-                    ? item.content
-                    : null;
+                normalizeSearchResultSummary(item.snippet) ??
+                normalizeSearchResultSummary(item.content);
               const displaySnippet =
-                summary !== null &&
-                summary.length > MAX_SEARCH_RESULT_SUMMARY_LENGTH
-                  ? `${summary.slice(0, MAX_SEARCH_RESULT_SUMMARY_LENGTH - 1)}…`
-                  : summary;
+                summary === null ? null : truncateSearchResultSummary(summary);
               return (
                 <li
                   key={`${index}:${item.url}`}
