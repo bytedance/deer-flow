@@ -1549,7 +1549,7 @@ class DeerFlowClient:
             raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
 
         pending = None
-        write_attempted = False
+        invalidate_caches = False
         failed = False
         try:
             with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
@@ -1560,13 +1560,13 @@ class DeerFlowClient:
                 config_data["mcpServers"] = copy.deepcopy(mcp_servers)
                 config_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, config_data)
                 candidate = validate_raw_extensions_config(config_data)
-                if os.fspath(config_path.resolve()) != os.fspath(target):
-                    raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
-                # A bind-mount fallback can modify the live file even when
-                # the write raises. Invalidate from the first write attempt.
-                write_attempted = True
+                # The old graph can be stale as soon as the destination moves.
+                # A bind-mount fallback can also modify the file and then raise.
+                invalidate_caches = True
                 reconciling = False
                 try:
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
                     self._atomic_write_json(target, config_data)
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
@@ -1588,7 +1588,7 @@ class DeerFlowClient:
             failed = True
             raise
         finally:
-            if write_attempted:
+            if invalidate_caches:
                 # Finish outside the config locks, preserving a pending
                 # conflict or write failure if teardown also fails.
                 try:
@@ -1661,11 +1661,11 @@ class DeerFlowClient:
         from deerflow.skills.types import SkillCategory
 
         public = skill.category == SkillCategory.PUBLIC
-        write_attempted = False
+        invalidate_caches = False
         try:
             if not public and isinstance(storage, UserScopedSkillStorage):
                 # The state can be published before the projection is rebuilt.
-                write_attempted = True
+                invalidate_caches = True
                 storage.set_skill_enabled_state(name, enabled)
             else:
                 from deerflow.skills.mutations.guard import managed_global_state_write
@@ -1681,9 +1681,9 @@ class DeerFlowClient:
                     config_data = read_raw_extensions_config(target)
                     set_raw_skill_enabled(config_data, name, enabled)
                     validate_raw_extensions_config(config_data)
+                    invalidate_caches = True
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
-                    write_attempted = True
                     self._atomic_write_json(target, config_data)
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
@@ -1691,7 +1691,7 @@ class DeerFlowClient:
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
         finally:
-            if write_attempted:
+            if invalidate_caches:
                 self._invalidate_skill_cache(user_id=None if public else user_id)
                 self.reset_agent()
 

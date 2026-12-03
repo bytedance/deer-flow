@@ -89,30 +89,36 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _entry_rank(requested: str, entry: str) -> tuple[bool, ...]:
+def _entry_rank(requested: Path, entry: Path) -> tuple[bool, ...]:
+    name, stored = requested.name, entry.name
     return (
-        normalize("NFC", requested) != normalize("NFC", entry),
-        requested.lower() != entry.lower(),
-        normalize("NFC", requested.lower()) != normalize("NFC", entry.lower()),
-        requested.casefold() != entry.casefold(),
-        normalize("NFC", requested.upper()) != normalize("NFC", entry.upper()),
+        normalize("NFC", name) != normalize("NFC", stored),
+        name.lower() != stored.lower(),
+        normalize("NFC", name.lower()) != normalize("NFC", stored.lower()),
+        name.casefold() != stored.casefold(),
+        normalized_filename(requested) != normalized_filename(entry),
+        normalize("NFC", name.upper()) != normalize("NFC", stored.upper()),
     )
 
 
 def _marker_config_name(target: Path) -> str:
     """Choose a spelling of the directory entry before measuring the marker."""
     name = target.name
+    folded = normalized_filename(target)
+    lowercase_ascii = name.isascii() and name == folded
+    if os.name == "nt" and lowercase_ascii:
+        # The resolved Win32 path already exposes the stored spelling.
+        return name
     try:
         names = set(os.listdir(target.parent))
-        folded = normalized_filename(target)
-        if name in names and name.isascii() and name == folded:
+        if name in names and lowercase_ascii:
             return name
         if name not in names:
             # The configured spelling may differ from the enumerated one. Match
             # normalization first, so two differently cased hard links stay
             # independent even if both lookups return the same inode.
             target_stat = target.stat()
-            matches = sorted(names, key=lambda entry: (_entry_rank(name, entry), entry))
+            matches = sorted(names, key=lambda entry: (_entry_rank(target, target.with_name(entry)), entry))
             for entry in matches:
                 try:
                     if os.path.samestat(target_stat, target.with_name(entry).stat()):
@@ -146,11 +152,12 @@ def _marker_config_name(target: Path) -> str:
                     # On POSIX the alias may look up another stored name.
                     # Consider hard links across every spelling rule used
                     # above, including uppercase matches with different folds.
-                    preferred_rank = _entry_rank(spelling, name)
+                    preferred_rank = _entry_rank(alias, physical)
                     for entry in competitors:
-                        if _entry_rank(spelling, entry) <= preferred_rank:
+                        competitor = target.with_name(entry)
+                        if _entry_rank(alias, competitor) <= preferred_rank:
                             try:
-                                if physical.samefile(target.with_name(entry)):
+                                if physical.samefile(competitor):
                                     break
                             except FileNotFoundError:
                                 continue

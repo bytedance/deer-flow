@@ -1,6 +1,7 @@
 """Owner-only MCP configuration. Deployment MCP routes remain admin-only."""
 
 import asyncio
+import errno
 import logging
 import os
 from pathlib import Path
@@ -109,7 +110,14 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
             raise HTTPException(400, "Invalid personal MCP configuration") from None
         if ambiguous_installation_ids(servers):
             raise HTTPException(400, "Duplicate MCP installation IDs")
-        atomic_write_extensions_config(target, candidate, follow_symlinks=False)
+        if os.fspath(path.resolve()) != os.fspath(target):
+            raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.")
+        try:
+            atomic_write_extensions_config(target, candidate, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == errno.ESTALE:
+                raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.") from exc
+            raise
         if os.fspath(path.resolve()) != os.fspath(target):
             raise HTTPException(409, "Personal MCP config moved during the update. Retry against the current file.")
         target.chmod(0o600)

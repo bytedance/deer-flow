@@ -1207,8 +1207,10 @@ def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_
         candidate = validate_raw_extensions_config(raw_data)
     except ValidationError as exc:
         _raise_invalid_mcp_configuration(_validation_error_summary(exc), cause=exc)
-    if check_installation_ids and ambiguous_installation_ids(_raw_mcp_servers(raw_data)):
-        _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
+    if check_installation_ids:
+        legacy_ids = {name: server.legacy_installation_id for name, server in candidate.mcp_servers.items() if server.legacy_installation_id is not None}
+        if ambiguous_installation_ids(_raw_mcp_servers(raw_data), legacy_ids=legacy_ids):
+            _raise_invalid_mcp_configuration("Duplicate MCP installation IDs; remove conflicting entries or assign unique capability IDs in the deployment configuration")
     try:
         validate_mcp_task_config_snapshot(candidate)
     except McpTaskConfigurationError as exc:

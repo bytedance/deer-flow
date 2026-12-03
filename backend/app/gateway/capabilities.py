@@ -12,7 +12,7 @@ from app.gateway.deps import get_current_user_from_request, is_admin_user
 from app.gateway.routers import integrations, mcp, skills
 from deerflow.capabilities.business import connection_config
 from deerflow.capabilities.catalog import PluginManifest
-from deerflow.capabilities.runtime import ambiguous_installation_ids, installation_id
+from deerflow.capabilities.runtime import ambiguous_installation_ids, deployment_installation_aliases, installation_id
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig, McpUserOAuthConfig
 from deerflow.integrations.lark_cli import get_lark_integration_status
@@ -101,7 +101,9 @@ class MCPAdapter:
         else:
             servers = await asyncio.to_thread(mcp._load_raw_mcp_server_responses)
         result = []
-        ambiguous = ambiguous_installation_ids({name: server.model_dump() for name, server in servers.items()})
+        definitions = {name: server.model_dump() for name, server in servers.items()}
+        legacy_ids = deployment_installation_aliases(definitions) if context.scope == "deployment" else None
+        ambiguous = ambiguous_installation_ids(definitions, legacy_ids=legacy_ids)
         for name, server in servers.items():
             raw = server.model_dump()
             metadata = raw.get("capability") or {}

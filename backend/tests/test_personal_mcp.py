@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.tools import ToolException
+from support.symlinks import symlink_or_skip
 
 from app.gateway.routers import personal_mcp
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -107,6 +108,28 @@ def test_persistent_same_name_connections_are_owner_only(personal_client):
     # A fresh read from disk, not a request-local cache, retains each owner.
     assert len(load_user_mcp_config("alice").get_enabled_mcp_servers()) == 2
     assert not load_user_mcp_config("bob").get_enabled_mcp_servers()
+
+
+def test_personal_config_rotation_before_write_preserves_both_destinations(personal_client, tmp_path, monkeypatch):
+    configured = user_mcp_config_path("alice")
+    configured.parent.mkdir(parents=True)
+    retired, live, replacement = (tmp_path / name for name in ("retired.json", "live.json", "replacement"))
+    for path in (retired, live):
+        path.write_text('{"mcpServers": {}}', encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    symlink_or_skip(replacement, live)
+    check = personal_mcp.ambiguous_installation_ids
+
+    def check_then_rotate(servers):
+        result = check(servers)
+        replacement.replace(configured)
+        return result
+
+    monkeypatch.setattr(personal_mcp, "ambiguous_installation_ids", check_then_rotate)
+    result = create(personal_client, "alice")
+    assert result.status_code == 409, result.text
+    assert configured.resolve() == live.resolve()
+    assert all(json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {}} for path in (retired, live))
 
 
 @pytest.mark.parametrize("contents", ["{", "[]"])

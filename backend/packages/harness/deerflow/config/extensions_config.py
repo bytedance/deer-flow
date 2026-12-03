@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
@@ -254,6 +254,13 @@ class McpUserOAuthConfig(BaseModel):
 
 class McpServerConfig(BaseModel):
     """Configuration for a single MCP server."""
+
+    _legacy_installation_id: str | None = PrivateAttr(default=None)
+
+    @property
+    def legacy_installation_id(self) -> str | None:
+        """Return the previously expanded ID for a deployment file reference."""
+        return self._legacy_installation_id
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
     type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
@@ -624,27 +631,33 @@ class ExtensionsConfig(BaseModel):
         try:
             data, signature = read_config_with_signature(resolved_path)
             config_data = json.loads(data.decode("utf-8-sig"))
-            config_data = cls._resolve_config_env(config_data)
-            return cls.model_validate(config_data), signature
+            return cls._validate_config_with_env(config_data), signature
         except json.JSONDecodeError as e:
             raise ValueError(f"Extensions config file at {resolved_path} is not valid JSON: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Failed to load extensions config from {resolved_path}: {e}") from e
 
     @classmethod
-    def _resolve_config_env(cls, config: Any) -> Any:
+    def _validate_config_with_env(cls, config: Any) -> "ExtensionsConfig":
         resolved = cls.resolve_env_variables(config)
+        legacy_ids: dict[str, str] = {}
         if isinstance(config, dict):
-            for key in ("mcpServers", "mcp_servers"):
-                servers = config.get(key)
-                if not isinstance(servers, dict):
-                    continue
+            key = "mcpServers" if "mcpServers" in config else "mcp_servers"
+            servers = config.get(key)
+            if isinstance(servers, dict):
                 for name, server in servers.items():
                     capability = server.get("capability") if isinstance(server, dict) else None
                     if isinstance(capability, dict) and "id" in capability:
-                        # Catalog discovery and saved selections use this literal ID.
-                        resolved[key][name]["capability"]["id"] = capability["id"]
-        return resolved
+                        literal = capability["id"]
+                        if isinstance(literal, str) and literal.startswith("$"):
+                            legacy_ids[name] = resolved[key][name]["capability"]["id"]
+                        resolved[key][name]["capability"]["id"] = literal
+        parsed = cls.model_validate(resolved)
+        for name, value in legacy_ids.items():
+            # Keep compatibility values out of serialized configuration and
+            # the catalog response, which only advertises literal IDs.
+            parsed.mcp_servers[name]._legacy_installation_id = value
+        return parsed
 
     @classmethod
     def resolve_env_variables(cls, config: Any) -> Any:
@@ -891,7 +904,7 @@ def validate_raw_extensions_config(raw_data: dict[str, Any]) -> ExtensionsConfig
     Resolution works on a copy, so *raw_data* keeps its placeholders and can be
     written as-is once this returns.
     """
-    return ExtensionsConfig.model_validate(ExtensionsConfig._resolve_config_env(raw_data))
+    return ExtensionsConfig._validate_config_with_env(raw_data)
 
 
 def set_raw_skill_enabled(raw_data: dict[str, Any], skill_name: str, enabled: bool) -> None:

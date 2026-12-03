@@ -33,7 +33,7 @@ from deerflow.config.shared_reset_marker import (
     SharedResetMarkerTracker,
     resolve_shared_config_path,
 )
-from deerflow.utils.host_paths import path_component_length, path_component_limit
+from deerflow.utils.host_paths import normalized_filename, path_component_length, path_component_limit
 
 
 class _Clock:
@@ -436,6 +436,22 @@ def test_case_alias_with_distinct_full_fold_hard_link_keeps_its_marker(tmp_path,
     assert not first.samefile(second)
     assert b.poll() == SharedResetChange(user_ids=None, generation=generation)
     assert marker.read(second) == (None, None)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX lookup shim")
+def test_ignorable_alias_selects_the_matching_entry_among_hard_links(tmp_path, monkeypatch):
+    first, second, alias = (tmp_path / name for name in ("Á.json", "À.json", "A\u0301\u00ad.json"))
+    _require_distinct_backing_names(tmp_path, first.name, second.name)
+    first.write_text("{}", encoding="utf-8")
+    second.hardlink_to(first)
+    _alias_volume(tmp_path, monkeypatch, folding=lambda name: normalized_filename(Path(name)), preserve_case=True)
+    assert first.samefile(alias) and first.samefile(second)
+    marker = SharedResetMarker("skills-cache-reset")
+    tracker = _tracker(marker, first, _Clock(), poll_interval_seconds=0)
+    assert tracker.poll() is None
+    generation = marker.publish(alias)
+    assert marker.read(second) == (None, None)
+    assert tracker.poll() == SharedResetChange(None, generation)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="byte-limited case-sensitive backing directory")

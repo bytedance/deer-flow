@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -22,8 +23,10 @@ from app.gateway.deps import get_config, get_optional_user_from_request, require
 from app.gateway.path_utils import resolve_thread_virtual_path
 from app.gateway.skill_export import ExportClientDisconnected, SkillExportManifestResponse, SkillExportResponse, export_http_error, run_export_work
 from deerflow.agents.lead_agent.prompt import (
+    SKILLS_CACHE_RESET_MARKER,
     SkillCacheResetPublishError,
     clear_skills_system_prompt_cache,
+    invalidate_user_skill_cache,
     publish_skills_cache_reset,
     refresh_skills_system_prompt_cache_async,
     refresh_user_skills_system_prompt_cache_async,
@@ -1036,12 +1039,40 @@ def _write_extensions_skill_state(
             set_raw_skill_enabled(raw_config, skill_name, enabled)
 
             validate_raw_extensions_config(raw_config)
-            atomic_write_extensions_config(target, raw_config, follow_symlinks=False)
             if os.fspath(config_path.resolve()) != os.fspath(target):
                 raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+            try:
+                atomic_write_extensions_config(target, raw_config, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno == errno.ESTALE:
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.") from exc
+                raise
+
+            try:
+                if os.fspath(config_path.resolve()) != os.fspath(target):
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+                reload_extensions_config()
+                if os.fspath(config_path.resolve()) != os.fspath(target):
+                    raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+            except Exception:
+                # The write landed at the locked destination. Peers that
+                # still use it need to observe the invalidation even if our
+                # configured link now points elsewhere.
+                user_id = None if rebuild_public_projection else get_effective_user_id()
+                try:
+                    if user_id is None:
+                        clear_skills_system_prompt_cache()
+                    else:
+                        invalidate_user_skill_cache(user_id)
+                except Exception:
+                    logger.warning("Failed to clear local skills cache after update conflict", exc_info=True)
+                try:
+                    SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=user_id)
+                except Exception:
+                    logger.warning("Failed to publish skills cache reset after update conflict", exc_info=True)
+                raise
 
             logger.info(f"Skills configuration updated and saved to: {config_path}")
-            reload_extensions_config()
 
 
 @router.put(

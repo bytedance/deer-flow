@@ -47,6 +47,37 @@ def test_discovery_never_exposes_connection_secrets_and_tolerates_legacy_extras(
         assert excluded not in result.text
 
 
+def test_legacy_expanded_deployment_id_keeps_saved_bindings(capability_client, monkeypatch):
+    from deerflow.capabilities.runtime import selected_mcp_server_names
+
+    client, path = capability_client
+    monkeypatch.setenv("DEPLOYMENT_INSTALLATION_ID", "existing-selection")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["mcpServers"]["legacy"]["capability"]["id"] = "$DEPLOYMENT_INSTALLATION_ID"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    config = ExtensionsConfig.from_file(str(path))
+    assert selected_mcp_server_names(["existing-selection"], config) == {"legacy"}
+    assert selected_mcp_server_names(["$DEPLOYMENT_INSTALLATION_ID"], config) == {"legacy"}
+    discovery = client.get("/api/capabilities/installations/mcp", headers={"test-role": "user"})
+    assert discovery.json()["items"][0]["id"] == "$DEPLOYMENT_INSTALLATION_ID"
+    assert "existing-selection" not in discovery.text
+    assert "existing-selection" not in config.model_dump_json()
+
+    response = client.post(
+        "/api/mcp/config/servers",
+        json={"mcp_servers": {"other": {"type": "http", "url": "https://example.test", "capability": {"id": "existing-selection"}}}},
+    )
+    assert response.status_code == 400
+    assert json.loads(path.read_text(encoding="utf-8")) == document
+
+    document["mcpServers"]["other"] = {"enabled": False, "capability": {"id": "existing-selection"}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    config = ExtensionsConfig.from_file(str(path))
+    assert selected_mcp_server_names(["existing-selection"], config) == set()
+    assert selected_mcp_server_names(["$DEPLOYMENT_INSTALLATION_ID"], config) == {"legacy"}
+
+
 def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identity(capability_client):
     client, path = capability_client
     body = {"plugin_id": "github", "name": "team-code", "configuration": {"enabled": True, "type": "http", "url": "https://example.test/mcp", "headers": {"Authorization": "Bearer team-secret"}}}

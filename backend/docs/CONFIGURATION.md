@@ -178,8 +178,11 @@ either directory entry. A poller that sees a different symlink destination
 rebuilds its cache even if neither destination has a marker yet.
 
 `mcpServers.<server>.capability.id` is a literal installation ID. Catalog
-discovery, managed subagent validation and runtime selection use the same ID.
-Use environment references in connection settings that require them.
+discovery and new managed subagent selections use this ID. At runtime, an
+existing selection can still match the previously expanded ID for a deployment
+reference such as `$INSTALLATION_ID`. A selection that matches multiple
+installations is rejected by the runtime filter. Use stable literal IDs for
+new deployment entries.
 
 Pause runtime writes before repointing a symlinked extensions configuration.
 A writer that has already entered its file lock uses the pinned destination
