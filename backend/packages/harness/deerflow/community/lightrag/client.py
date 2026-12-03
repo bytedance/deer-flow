@@ -131,6 +131,13 @@ class LightRAGClient:
             raise LightRAGProtocolError("LightRAG returned a non-object JSON payload.")
 
         status = payload.get("status")
+        metadata = payload.get("metadata")
+        if status == "failure" and isinstance(metadata, dict) and metadata.get("failure_reason") == "no_results":
+            # Since v1.4.9.4 an empty retrieval (no keywords, no matching graph
+            # objects or chunks) comes back as a "failure" envelope tagged
+            # no_results. Nothing went wrong, so hand back an empty result
+            # instead of an error the model would report or retry.
+            return {**payload, "status": "success", "data": {}}
         if status != "success":
             if "chunks" in payload or "entities" in payload:
                 # v1.4.8 answers with a flat {entities, relationships,

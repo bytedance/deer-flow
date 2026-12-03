@@ -496,13 +496,19 @@ _KESTREL_FILLER = "Operators reviewed telemetry and staffing for the quarter. " 
 _KESTREL_CHUNK = {"content": f"{_KESTREL_FILLER}The calibration constant of the Kestrel Array is K7-4471-QX. {_KESTREL_FILLER}", "file_path": "kestrel.md", "chunk_id": CHUNK_ID}
 
 
-def _install_transport(monkeypatch: pytest.MonkeyPatch, chunks: list[dict[str, Any]], *, config: SimpleNamespace | None = None) -> list[httpx.Request]:
+def _install_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[dict[str, Any]],
+    *,
+    config: SimpleNamespace | None = None,
+    envelope: dict[str, Any] | None = None,
+) -> list[httpx.Request]:
     """Serve one /query/data payload under the real tool settings, builder and client."""
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"status": "success", "message": None, "data": _data(chunks=chunks)})
+        return httpx.Response(200, json=envelope or {"status": "success", "message": None, "data": _data(chunks=chunks)})
 
     monkeypatch.setattr(lightrag_tools, "get_app_config", lambda: config or _config())
     monkeypatch.setattr(lightrag_tools, "LightRAGClient", functools.partial(LightRAGClient, transport=httpx.MockTransport(handler)))
@@ -540,6 +546,25 @@ async def test_legacy_text_path_excerpts_long_chunks_around_the_query(monkeypatc
 
     _assert_one_query_data_request(requests, _KESTREL_QUERY)
     assert "K7-4471-QX" in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_sources", [False, True], ids=["text", "sources"])
+async def test_no_results_envelope_is_an_empty_retrieval_not_an_error(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, with_sources: bool) -> None:
+    # LightRAG (v1.4.9.4+) answers an empty retrieval with this envelope.
+    envelope = {"status": "failure", "message": "Query returned no results", "data": {}, "metadata": {"failure_reason": "no_results", "mode": "mix"}}
+    requests = _install_transport(monkeypatch, [], envelope=envelope)
+
+    with caplog.at_level(logging.WARNING, logger=lightrag_tools.__name__):
+        # The tool entrypoint for graph calls, the text-only API otherwise.
+        result = await (lightrag_tools._knowledge_search_entrypoint(_KESTREL_QUERY) if with_sources else lightrag_tools.knowledge_search(_KESTREL_QUERY))
+
+    _assert_one_query_data_request(requests, _KESTREL_QUERY)
+    if with_sources:
+        result, artifact = result
+        assert artifact["knowledge_sources"] == []
+    assert result == "No relevant content found."
+    assert caplog.records == []
 
 
 @pytest.mark.anyio

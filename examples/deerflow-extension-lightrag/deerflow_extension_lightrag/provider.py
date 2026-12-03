@@ -148,6 +148,8 @@ class LightRAGProvider:
                     payload = json.loads(raw)
         except (httpx.HTTPError, ValueError):
             raise RuntimeError("LightRAG retrieval failed") from None
+        if isinstance(payload, dict) and payload.get("status") == "failure" and isinstance(payload.get("metadata"), dict) and payload["metadata"].get("failure_reason") == "no_results":
+            return {}  # LightRAG's empty retrieval, not a failure.
         if not isinstance(payload, dict) or payload.get("status") != "success" or not isinstance(payload.get("data"), dict):
             raise RuntimeError("Invalid LightRAG retrieval response")
         return redact_strings(payload["data"], key)
