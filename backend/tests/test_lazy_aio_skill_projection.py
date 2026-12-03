@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import threading
+from collections import UserDict
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime
-from langchain_core.messages import HumanMessage
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import StructuredTool
 from langgraph.runtime import Runtime
 
 from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
@@ -18,6 +26,8 @@ from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
+from deerflow.sandbox.exceptions import SandboxRuntimeError
+from deerflow.sandbox.lease import get_sandbox_lease_manager, sandbox_lease_owner
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
@@ -220,3 +230,276 @@ async def test_lost_aio_instance_recreates_only_the_authorized_skill_view(lazy_a
         assert state["sandbox"] == {"sandbox_id": current.id}
     finally:
         await middleware.aafter_agent(state, runtime)
+
+
+def _agent_calling_tool(tool, *, num_calls=1, lazy_init=True, downstream_middleware=(), **tool_args):
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    calls = [AIMessage(content="", tool_calls=[{"name": tool.name, "args": tool_args, "id": f"call-{i}"}]) for i in range(num_calls)]
+    model = Model(responses=[*calls, AIMessage(content="done"), AIMessage(content="no tool needed")])
+    return create_agent(model, tools=[tool], middleware=[SandboxMiddleware(lazy_init=lazy_init), *downstream_middleware])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tool_fails", [False, True], ids=["success", "tool-error"])
+async def test_graph_without_context_releases_only_its_acquired_aio_client(lazy_aio_env, monkeypatch, use_async, tool_fails):
+    provider = lazy_aio_env.provider
+    acquired = []
+    release = Mock(wraps=provider.release_instance)
+    monkeypatch.setattr(provider, "release_instance", release)
+
+    def use(sandbox):
+        acquired.append(sandbox)
+        if tool_fails:
+            raise RuntimeError("error after acquiring sandbox")
+        return sandbox.id
+
+    def sandbox_id(runtime: ToolRuntime) -> str:
+        return use(ensure_sandbox_initialized(runtime))
+
+    async def sandbox_id_async(runtime: ToolRuntime) -> str:
+        return use(await ensure_sandbox_initialized_async(runtime))
+
+    tool = StructuredTool.from_function(sandbox_id, coroutine=sandbox_id_async, description="Get the sandbox ID.")
+    graph = _agent_calling_tool(tool)
+    thread_id = "ownerless-thread"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async def invoke(state):
+        if use_async:
+            return await graph.ainvoke(state, config=config)
+        return graph.invoke(state, config=config)
+
+    state = {"messages": [HumanMessage(content="Get the sandbox ID.")]}
+    if tool_fails:
+        with pytest.raises(RuntimeError, match="error after acquiring sandbox"):
+            await invoke(state)
+    else:
+        result = await invoke(state)
+        assert any(isinstance(message, ToolMessage) and message.content == acquired[0].id for message in result["messages"])
+        assert result["sandbox"] == {"sandbox_id": acquired[0].id}
+
+    (original,) = acquired
+    release.assert_called_once_with(SandboxInstanceRef(original.id, original))
+    assert original.id in provider._warm_pool
+
+    if not tool_fails:
+        # A later run can see this checkpoint while a new client is active
+        # under the same ID. Completing without a tool must leave it active.
+        current = provider.acquire_instance(thread_id)
+        assert current.sandbox_id == original.id and current.sandbox is not original
+        await invoke({"messages": [HumanMessage(content="Say hello.")], "sandbox": result["sandbox"]})
+        assert provider.get(original.id) is current.sandbox
+        release.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("lazy_init", [True, False], ids=["lazy", "eager"])
+async def test_read_only_context_supports_tool_scoped_acquisition(lazy_aio_env, use_async, lazy_init):
+    def sandbox_id(runtime: ToolRuntime[MappingProxyType]) -> str:
+        return ensure_sandbox_initialized(runtime).id
+
+    async def sandbox_id_async(runtime: ToolRuntime[MappingProxyType]) -> str:
+        return (await ensure_sandbox_initialized_async(runtime)).id
+
+    tool = StructuredTool.from_function(sandbox_id, coroutine=sandbox_id_async, description="Get the sandbox ID.")
+    graph = _agent_calling_tool(tool, lazy_init=lazy_init)
+    context = MappingProxyType({"thread_id": "read-only-thread"})
+    state = {"messages": [HumanMessage(content="Get the sandbox ID.")]}
+
+    async def invoke():
+        if use_async:
+            return await graph.ainvoke(state, context=context)
+        return graph.invoke(state, context=context)
+
+    if lazy_init:
+        result = await invoke()
+        acquired_id = result["sandbox"]["sandbox_id"]
+        assert any(isinstance(message, ToolMessage) and message.content == acquired_id for message in result["messages"])
+        assert acquired_id in lazy_aio_env.provider._warm_pool
+    else:
+        with pytest.raises(SandboxRuntimeError, match="requires a mutable run context"):
+            await invoke()
+        assert lazy_aio_env.backend.discovered == []
+        assert lazy_aio_env.backend.created == []
+
+
+def test_userdict_context_holds_one_aio_client_across_tool_calls(lazy_aio_env):
+    provider = lazy_aio_env.provider
+    manager = get_sandbox_lease_manager(provider)
+    context = UserDict({"thread_id": "mapping-thread"})
+    clients = []
+
+    def sandbox_id(runtime: ToolRuntime[UserDict]) -> str:
+        client = ensure_sandbox_initialized(runtime)
+        owner = sandbox_lease_owner(runtime.context)
+        assert owner is not None and manager.binding_for(owner) == client.id
+        clients.append(client)
+        return client.id
+
+    tool = StructuredTool.from_function(sandbox_id, description="Get the sandbox ID.")
+    graph = _agent_calling_tool(tool, num_calls=2)
+    graph.invoke({"messages": [HumanMessage(content="Check the sandbox twice.")]}, context=context)
+    first, second = clients
+    assert first is second
+    assert manager.binding_for(sandbox_lease_owner(context)) is None
+    assert first.id in provider._warm_pool
+
+
+@pytest.mark.anyio
+async def test_overlapping_ownerless_graphs_keep_the_shared_client_until_the_last_tool_finishes(lazy_aio_env):
+    provider = lazy_aio_env.provider
+    entered, finish = asyncio.Event(), asyncio.Event()
+    clients = []
+
+    async def use_sandbox(wait: bool, runtime: ToolRuntime) -> str:
+        client = await ensure_sandbox_initialized_async(runtime)
+        clients.append(client)
+        if wait:
+            entered.set()
+            await finish.wait()
+        return client.id
+
+    tool = StructuredTool.from_function(coroutine=use_sandbox, description="Use the sandbox.")
+    state = {"messages": [HumanMessage(content="Get the sandbox ID.")]}
+    config = {"configurable": {"thread_id": "shared-thread"}}
+    first = asyncio.create_task(_agent_calling_tool(tool, wait=True).ainvoke(state, config=config))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        await _agent_calling_tool(tool, wait=False).ainvoke(state, config=config)
+        first_client, second_client = clients
+        assert second_client is first_client
+        assert provider.get(first_client.id) is first_client
+        assert first_client.id not in provider._warm_pool
+    finally:
+        finish.set()
+        await asyncio.wait_for(first, timeout=10)
+    assert first_client.id in provider._warm_pool
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel_at", ["executor-before-acquire", "executor-after-acquire", "native-async"])
+async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env, monkeypatch, cancel_at):
+    provider = lazy_aio_env.provider
+    started = asyncio.Event()
+    finish_async = asyncio.Event()
+    finish_worker, worker_exited = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    events = []
+
+    def sync_tool(runtime: ToolRuntime) -> str:
+        try:
+            if cancel_at == "executor-before-acquire":
+                loop.call_soon_threadsafe(started.set)
+                assert finish_worker.wait(timeout=10)
+            client = ensure_sandbox_initialized(runtime)
+            if cancel_at == "executor-after-acquire":
+                loop.call_soon_threadsafe(started.set)
+                assert finish_worker.wait(timeout=10)
+            return client.id
+        except SandboxRuntimeError:
+            events.append("acquire rejected")
+            raise
+        finally:
+            events.append("tool exited")
+            worker_exited.set()
+
+    async def async_tool(runtime: ToolRuntime) -> str:
+        client = await ensure_sandbox_initialized_async(runtime)
+        started.set()
+        try:
+            await finish_async.wait()
+            return client.id
+        finally:
+            events.append("tool exited")
+
+    tool = StructuredTool.from_function(sync_tool, coroutine=async_tool if cancel_at == "native-async" else None, description="Hold the sandbox.")
+    manager = get_sandbox_lease_manager(provider)
+    release = manager.release_async
+
+    async def record_release(owner):
+        events.append("release")
+        await release(owner)
+
+    monkeypatch.setattr(manager, "release_async", record_release)
+    # Cancel the task executing the middleware directly so its next turn
+    # delivers cancellation while the executor thread is still held.
+    wrapping = loop.create_future()
+    awrap = SandboxMiddleware.awrap_tool_call
+
+    async def capture_tool_task(self, request, handler):
+        wrapping.set_result(asyncio.current_task())
+        return await awrap(self, request, handler)
+
+    monkeypatch.setattr(SandboxMiddleware, "awrap_tool_call", capture_tool_task)
+    graph = _agent_calling_tool(tool)
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the sandbox.")]}, config={"configurable": {"thread_id": "cancel-thread"}}))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task = wrapping.result()
+        task.cancel()
+        run.cancel()
+        if cancel_at == "executor-after-acquire":
+            await asyncio.sleep(0)
+            assert not events
+            finish_worker.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(run), timeout=10)
+        if cancel_at == "executor-before-acquire":
+            finish_worker.set()
+            assert await asyncio.to_thread(worker_exited.wait, 10)
+            assert events == ["acquire rejected", "tool exited"]
+            assert not lazy_aio_env.backend.created
+        else:
+            assert events == ["tool exited", "release"]
+            assert provider._warm_pool
+    finally:
+        finish_worker.set()
+        finish_async.set()
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prepare_sandbox", [False, True])
+async def test_cancellation_before_executor_dispatch_does_not_run_the_tool(lazy_aio_env, prepare_sandbox):
+    entered, proceed, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    called = Mock()
+    requested_tools = []
+
+    class Gate(AgentMiddleware):
+        async def awrap_tool_call(self, request, handler):
+            requested_tools.append(request.tool)
+            if prepare_sandbox:
+                await ensure_sandbox_initialized_async(request.runtime)
+            entered.set()
+            try:
+                await proceed.wait()
+            finally:
+                exited.set()
+            return await handler(request)
+
+    def sync_tool() -> str:
+        called()
+        return "executed"
+
+    tool = StructuredTool.from_function(sync_tool, description="Execute after approval.")
+    graph = _agent_calling_tool(tool, downstream_middleware=[Gate()])
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the tool.")]}, config={"configurable": {"thread_id": "preparation"}}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(run), timeout=10)
+        assert exited.is_set()
+        assert requested_tools[0] is tool
+        called.assert_not_called()
+        assert bool(lazy_aio_env.provider._warm_pool) == prepare_sandbox
+    finally:
+        proceed.set()
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, override
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool, Tool
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -33,6 +34,8 @@ from deerflow.sandbox.lease import (
     run_sync_lifecycle_operation,
     sandbox_lease_owner,
     sandbox_prewarm_cleanup_registered,
+    sandbox_tool_lease_scope,
+    sandbox_tool_lease_scope_async,
 )
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
@@ -52,6 +55,16 @@ _NETWORK_POLICY_DECISIONS = frozenset({"deny", "allow_temporary", "allow_sandbox
 
 def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
+
+
+def _tool_uses_executor(tool: BaseTool | None) -> bool:
+    """LangChain offloads these synchronous tool implementations to a thread."""
+    if not isinstance(tool, BaseTool):
+        return False
+    implementation = getattr(tool.ainvoke, "__func__", None)
+    if isinstance(tool, (StructuredTool, Tool)):
+        return tool.coroutine is None and implementation in (StructuredTool.ainvoke, Tool.ainvoke)
+    return implementation is BaseTool.ainvoke and type(tool).arun is BaseTool.arun and type(tool)._arun is BaseTool._arun
 
 
 class SandboxMiddlewareState(AgentState):
@@ -247,7 +260,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         provider = get_sandbox_provider()
         if supports_instance_recovery(provider):
             if owner_id is None:
-                return provider.acquire_instance(thread_id, user_id=user_id)
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
             return get_sandbox_lease_manager(provider).acquire_ref(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = provider.acquire(thread_id, user_id=user_id)
@@ -270,7 +283,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         provider = get_sandbox_provider()
         if supports_instance_recovery(provider):
             if owner_id is None:
-                return await provider.acquire_instance_async(thread_id, user_id=user_id)
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
             return await get_sandbox_lease_manager(provider).acquire_ref_async(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
@@ -711,16 +724,17 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
+        with sandbox_tool_lease_scope(request.runtime):
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            result = handler(request)
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
 
     @override
     async def awrap_tool_call(
@@ -728,30 +742,35 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = await handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        sandbox_id = curr_sandbox_id or prev_sandbox_id
-        if sandbox_id is None:
-            return result
-        context = getattr(request.runtime, "context", None) or {}
-        provider = get_initialized_sandbox_provider()
-        if provider is None:
-            return result
-        if provider.sandbox_network_mode() != "allowlist":
-            return result
-        if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
-            if not await provider.deny_pending_network_policy_events_async(sandbox_id):
-                logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
-            return result
-        events = await provider.consume_network_policy_events_async(sandbox_id)
-        return self._network_approval_result(request, result, sandbox_id, events)
+        async with sandbox_tool_lease_scope_async(request.runtime) as lease:
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            operation = handler(request)
+            if lease is not None and _tool_uses_executor(request.tool):
+                result = await lease.run_executor_tool(operation)
+            else:
+                result = await operation
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            sandbox_id = curr_sandbox_id or prev_sandbox_id
+            if sandbox_id is None:
+                return result
+            context = getattr(request.runtime, "context", None) or {}
+            provider = get_initialized_sandbox_provider()
+            if provider is None:
+                return result
+            if provider.sandbox_network_mode() != "allowlist":
+                return result
+            if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
+                if not await provider.deny_pending_network_policy_events_async(sandbox_id):
+                    logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
+                return result
+            events = await provider.consume_network_policy_events_async(sandbox_id)
+            return self._network_approval_result(request, result, sandbox_id, events)
 
     def _maybe_request_network_approval(
         self,

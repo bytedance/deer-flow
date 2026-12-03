@@ -113,6 +113,14 @@ again. A confirmed exit or disappearance allows AIO to reclaim or create a
 sandbox. A late release from the old client affects only that instance, even
 when the replacement has the same sandbox ID.
 
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to keep the AIO client across tool calls or to acquire it eagerly. With a
+missing or read-only context, lazy acquisition gives each tool a lease until
+its call finishes, including on error. Overlapping calls keep the client active
+until the last holder releases it. Sequential calls may return it to the warm
+pool and acquire it again. A run that only restores a sandbox ID from a
+checkpoint leaves the active client alone.
+
 On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
 `deerflow.generation` label on each launch. After a connection failure, it checks
 that the same labelled instance owns the published API port before and after the
