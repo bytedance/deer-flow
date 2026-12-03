@@ -1211,6 +1211,7 @@ async def run_agent(
     llm_error_fallback_message: str | None = None
     checkpoint_rollback_completed = False
     cancellation_finished = False
+    restored_values_published = False
     # Message ids checkpointed *before* this run started. The stream loop uses
     # this set to mask out ``deerflow_error_fallback`` markers that belong to
     # earlier runs on the same thread — without it, one stale fallback in
@@ -1328,13 +1329,13 @@ async def run_agent(
                     run_id,
                     pre_run_checkpoint_id,
                 )
+                cancellation_finished = True
             except Exception:
                 logger.warning(
                     "Run %s cancellation rollback failed",
                     run_id,
                     exc_info=True,
                 )
-            cancellation_finished = True
         else:
             from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
 
@@ -2275,10 +2276,42 @@ async def run_agent(
         async def finalize() -> None:
             nonlocal completion_hook_task
             nonlocal journal, seq_stamper, approval_runtime
-            nonlocal accessor, agent, agent_result, cancel_action, checkpoint_rollback_completed
+            nonlocal accessor, agent, agent_result, cancel_action, checkpoint_rollback_completed, restored_values_published
             nonlocal completion_data, deferred_finalization_interrupt, delivery_content, goal_completion, goal_evaluator_model
             nonlocal graph_input, pre_run_workspace_snapshot, produced_output_paths, rollback_point, runtime
             nonlocal runtime_ctx, subagent_events, task_info, task_store, terminal_error_frame
+
+            async def _compensate_edit_replay() -> None:
+                nonlocal checkpoint_rollback_completed, restored_values_published
+                # A rejected resume has not written state; compensating it through
+                # the state-only graph would itself discard the pending Sends.
+                # A native pause has not failed: restoring the pre-run checkpoint
+                # would drop the edit and strand the interrupt behind the new head.
+                if record.ownership_lost or not _is_edit_replay_run(record) or record.status in (RunStatus.success, RunStatus.waiting_for_input) or checkpoint_resume_rejected:
+                    return
+                if not record.finalizing:
+                    await run_manager.set_finalizing(run_id, True)
+                try:
+                    if not checkpoint_rollback_completed:
+                        checkpoint_rollback_completed = await _rollback_to_pre_run_checkpoint(
+                            accessor=accessor,
+                            checkpointer=checkpointer,
+                            thread_id=thread_id,
+                            run_id=run_id,
+                            rollback_point=rollback_point,
+                            snapshot_capture_failed=snapshot_capture_failed,
+                        )
+                    if checkpoint_rollback_completed and not restored_values_published:
+                        await _publish_restored_checkpoint_values(
+                            bridge=bridge,
+                            run_id=run_id,
+                            accessor=accessor,
+                            thread_id=thread_id,
+                        )
+                        restored_values_published = True
+                        logger.info("Run %s edit replay restored pre-run checkpoint %s", run_id, pre_run_checkpoint_id)
+                except Exception:
+                    logger.warning("Run %s edit replay rollback failed", run_id, exc_info=True)
 
             try:
                 if input_control is not None:
@@ -2296,33 +2329,7 @@ async def run_agent(
                         run_id,
                     )
 
-                # A rejected resume has not written state; compensating it through
-                # the state-only graph would itself discard the pending Sends.
-                # A native pause has not failed: restoring the pre-run checkpoint
-                # would drop the edit and strand the interrupt behind the new head.
-                if not record.ownership_lost and _is_edit_replay_run(record) and record.status not in (RunStatus.success, RunStatus.waiting_for_input) and not checkpoint_resume_rejected:
-                    if not record.finalizing:
-                        await run_manager.set_finalizing(run_id, True)
-                    try:
-                        if not checkpoint_rollback_completed:
-                            checkpoint_rollback_completed = await _rollback_to_pre_run_checkpoint(
-                                accessor=accessor,
-                                checkpointer=checkpointer,
-                                thread_id=thread_id,
-                                run_id=run_id,
-                                rollback_point=rollback_point,
-                                snapshot_capture_failed=snapshot_capture_failed,
-                            )
-                        if checkpoint_rollback_completed:
-                            await _publish_restored_checkpoint_values(
-                                bridge=bridge,
-                                run_id=run_id,
-                                accessor=accessor,
-                                thread_id=thread_id,
-                            )
-                            logger.info("Run %s edit replay restored pre-run checkpoint %s", run_id, pre_run_checkpoint_id)
-                    except Exception:
-                        logger.warning("Run %s edit replay rollback failed", run_id, exc_info=True)
+                await _compensate_edit_replay()
 
                 # Persist any subagent step events still buffered (#3779) — including on
                 # abort/exception paths, where the stream loop broke before its own flush.
@@ -2441,6 +2448,7 @@ async def run_agent(
                                     record.abort_action,
                                     restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
                                 )
+                            await _compensate_edit_replay()
                             await run_manager.persist_current_status(run_id)
                         else:
                             cancel_action = await run_manager.set_status_if_not_cancelled(run_id, record.status, error=record.error, stop_reason=record.stop_reason, goal_verdict=record.goal_verdict)
@@ -2449,9 +2457,11 @@ async def run_agent(
                                     cancel_action,
                                     restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
                                 )
+                                await _compensate_edit_replay()
                                 await run_manager.persist_current_status(run_id)
                     except Exception:
                         logger.warning("Failed to persist terminal status for run %s after delivery receipt attempts", run_id, exc_info=True)
+                await _compensate_edit_replay()
                 if record.status == RunStatus.waiting_for_input and not record.ownership_lost:
                     # A full metadata snapshot also carries the status. Write it
                     # only after the explicit terminal transition above, otherwise

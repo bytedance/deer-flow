@@ -781,10 +781,24 @@ class RunManager:
                 if not committed and not self._terminal_attempts.get(record.run_id) and record.terminal_status_revision == revision and not record.ownership_lost:
                     record.terminal_commit_pending = was_pending
 
-    async def _fence_unconfirmed_terminal(self, record: RunRecord) -> None:
+    def _confirmed_local_rollback_replacement(self, record: RunRecord) -> bool:
+        """Whether this worker already holds a local atomic-replacement rollback ACK."""
+        proof = record.terminal_commit_proof
+        return (
+            record.rollback_finalization_pending
+            and proof is not None
+            and proof.status == RunStatus.interrupted
+            and record.abort_event.is_set()
+            and record.abort_action == "rollback"
+            and record.owner_worker_id == self._worker_id
+            and self._runs.get(record.run_id) is record
+            and not record.ownership_lost
+        )
+
+    async def _fence_unconfirmed_terminal(self, record: RunRecord, *, allow_local_rollback: bool = False) -> None:
         deadline = self._parse_lease_deadline(record.lease_expires_at)
         remaining = max(0.0, (deadline - datetime.now(UTC)).total_seconds()) if deadline else 0.0
-        if await self._release_confirmed_terminal_barrier(record, timeout=remaining):
+        if await self._release_confirmed_terminal_barrier(record, timeout=remaining, allow_local_rollback=allow_local_rollback):
             return
         await self._mark_ownership_lost(record, reason="This worker's terminal write was rejected or could not be confirmed.", require_active=False)
 
@@ -1830,7 +1844,7 @@ class RunManager:
                 cas=True,
             )
         except asyncio.CancelledError:
-            await self._fence_unconfirmed_terminal(record)
+            await self._fence_unconfirmed_terminal(record, allow_local_rollback=True)
             raise
         except Exception as exc:
             logger.warning(
@@ -1838,7 +1852,7 @@ class RunManager:
                 run_id,
                 type(exc).__name__,
             )
-            await self._fence_unconfirmed_terminal(record)
+            await self._fence_unconfirmed_terminal(record, allow_local_rollback=True)
             return None
         if result.finalized is True:
             return None
@@ -1846,8 +1860,12 @@ class RunManager:
             record.abort_action = result.cancel_action
             record.abort_event.set()
             return result.cancel_action
-        # Rejected CAS is never retried through a weaker status/completion path.
-        await self._fence_unconfirmed_terminal(record)
+        # Rejected CAS may reflect a same-worker atomic replacement rollback that
+        # won while this CAS was in flight; honor that rollback without fencing,
+        # while still fencing unconfirmed writers.
+        await self._fence_unconfirmed_terminal(record, allow_local_rollback=True)
+        if self._confirmed_local_rollback_replacement(record):
+            return "rollback"
         return None
 
     async def set_finalizing(self, run_id: str, finalizing: bool) -> None:
@@ -3270,13 +3288,15 @@ class RunManager:
         """Whether a run keeps its active durable row until a deferred terminal commit."""
         return record.scheduled_goal_cleanup_pending or record.terminal_commit_pending or record.rollback_finalization_pending
 
-    async def _release_confirmed_terminal_barrier(self, record: RunRecord, *, timeout: float) -> bool:
+    async def _release_confirmed_terminal_barrier(self, record: RunRecord, *, timeout: float, allow_local_rollback: bool = False) -> bool:
         """Wait only for local attempts, never infer attribution from a row read."""
         deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
         while not record.ownership_lost:
             if self._has_final_terminal_ack(record):
                 record.scheduled_goal_cleanup_pending = False
                 record.terminal_commit_pending = False
+                return True
+            if allow_local_rollback and self._confirmed_local_rollback_replacement(record):
                 return True
             attempts = set(self._terminal_attempts.get(record.run_id, ()))
             remaining = deadline - asyncio.get_running_loop().time()
