@@ -827,11 +827,15 @@ export function buildThreadMessagesPageUrl(
   return normalizedBaseUrl ? url.toString() : `${url.pathname}${url.search}`;
 }
 
+/**
+ * Return history rows oldest first, including repeated identities within a run.
+ * Callers must use {@link reconcileThreadHistoryRows} or
+ * {@link buildVisibleHistoryMessages} to keep the latest visible content at
+ * the earliest visible sequence for each message.
+ */
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  // Keep repeated rows until callers have taken the earliest visible seq for
-  // position and the latest visible copy for content.
   return pages
     .slice()
     .reverse()
