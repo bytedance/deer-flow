@@ -2145,6 +2145,7 @@ def test_stored_upload_name_matches_when_dir_entries_report_no_inode(tmp_path, m
             self._scandir.close()
 
     monkeypatch.setattr(Path, "lstat", case_insensitive_lstat)
+    # uploads.os is the global os module, so this patches os.scandir process-wide for the test.
     monkeypatch.setattr(uploads.os, "scandir", WindowsScandir)
 
     assert uploads._stored_upload_name(uploads_dir, "report.txt") == "Report.txt"
