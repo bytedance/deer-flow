@@ -17,6 +17,63 @@
 3. 下一次工具确实需要沙箱时，重新校验授权与作用域。Provider 在原作用域内重连、恢复或创建实例，完成就绪检查及该后端要求的文件和技能准备后，再交付客户端。用户可能拿到相同的逻辑沙箱 ID。
 4. 如果必须创建全新的运行环境，能接续的进度取决于哪些数据已经持久化。例如本地 Docker 挂载目录中已经写完的报表仍在。云 VM 突然消失前只留在内存或尚未同步的文件，不能承诺找回。Gateway 自身重启后也走原有发现和恢复路径。
 
+### AIO Docker 调用时序
+
+命令 A 和 B 来自同一用户、线程和执行。首次调用时还没有容器，`get_sandbox_provider()` 按配置选中 AIO。图中的客户端是 harness 进程里的 `AioSandbox` 对象，容器 X 和 Y 分别代表两个 Docker 实例。
+
+```mermaid
+sequenceDiagram
+    participant T as Agent 运行时
+    participant L as 租约管理器
+    participant P as AIO Provider
+    participant C as AIO 客户端
+    participant D as Docker 后端
+    participant S as AIO 容器
+
+    T->>L: A 鉴权通过，按用户和线程获取沙箱
+    L->>P: acquire_instance_async
+    P->>D: 创建 X，挂载线程工作区
+    D->>S: 启动 X
+    P->>S: 等待 AIO 服务就绪
+    P-->>L: 返回 X 的实例引用
+    L-->>T: 绑定租约，交付 X 的客户端
+    T->>C: 执行 A
+    C->>S: 向 X 提交一次 A
+
+    alt X 健康，A 正常完成
+        S-->>C: 返回 A 的执行结果
+        C-->>T: 返回结果
+        T->>L: B 鉴权通过，再次获取沙箱
+        L->>P: 从内存核对已绑定的客户端
+        P-->>L: X 的客户端仍可用
+        L-->>T: 复用 X 的客户端
+    else X 在 A 写入工作区后退出
+        Note over C,S: 客户端等待 A 的结果时连接中断
+        C->>P: report_failure 上报 X 的引用和 SUSPECT
+        P->>P: 标记待复核，暂停发放 X 的客户端
+        C-->>T: A 结果未知，未重试
+        T->>L: B 鉴权通过，再次获取沙箱
+        L->>P: 旧客户端不可用，重新申请实例
+        P->>D: 核对所有权后检查 X
+        D-->>P: 确认 X 已消失
+        P->>D: 退役旧实例后创建 Y，挂载同一工作区
+        D->>S: 启动 Y
+        P->>S: 等待 AIO 服务就绪
+        P-->>L: 返回 Y 的实例引用，逻辑 ID 相同
+        L-->>T: 将租约绑定到 Y，交付新客户端
+    end
+
+    T->>C: 执行 B
+    C->>S: 向当前容器提交一次 B
+    S-->>C: 返回 B 的执行结果
+    C-->>T: 返回结果
+    T->>L: 本次执行结束，归还租约
+    L->>P: 最后一个持有者退出，release_instance
+    P->>P: 将健康容器放入温池，供后续复用
+```
+
+在 AIO 1.11.0 的 Docker 实测中，A 写入开始标记后容器被终止。B 首次调用即恢复成功，读到了 A 的标记。SDK 对 A 和 B 各提交一次。B 从获取沙箱到执行完成共 3.002 秒。
+
 ## 2. 检测和处理由谁决定
 
 | Provider 能确认的事实 | 本次操作 | 后续获取 |
