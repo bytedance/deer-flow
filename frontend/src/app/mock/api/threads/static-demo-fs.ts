@@ -40,6 +40,7 @@ const MIME_TYPES_BY_EXTENSION: Readonly<Record<string, string>> = {
 export type ByteRangeResult =
   | { kind: "invalid" }
   | { kind: "unsatisfiable" }
+  | { kind: "multiple" }
   | { kind: "range"; start: number; end: number };
 
 export type StaticDemoArtifactFile = {
@@ -206,11 +207,49 @@ export function parseByteRangeHeader(
   rangeHeader: string,
   totalSize: number,
 ): ByteRangeResult {
-  const match = /^bytes=([^,]+)$/i.exec(rangeHeader.trim());
+  const match = /^bytes=(.*)$/i.exec(rangeHeader.trim());
   if (!match?.[1]) {
     return { kind: "invalid" };
   }
-  const spec = match[1].trim();
+  const specs = match[1]
+    .split(",")
+    .map((spec) => spec.trim())
+    .filter(Boolean);
+  if (specs.length === 0) {
+    return { kind: "invalid" };
+  }
+
+  const ranges: { start: number; end: number }[] = [];
+  for (const spec of specs) {
+    const parsed = parseByteRangeSpec(spec, totalSize);
+    if (parsed.kind === "invalid") {
+      return parsed;
+    }
+    if (parsed.kind === "range") {
+      ranges.push({ start: parsed.start, end: parsed.end });
+    }
+  }
+  if (ranges.length === 0) {
+    return { kind: "unsatisfiable" };
+  }
+
+  ranges.sort((left, right) => left.start - right.start);
+  const merged = [ranges[0]!];
+  for (const range of ranges.slice(1)) {
+    const last = merged[merged.length - 1]!;
+    if (range.start <= last.end + 1) {
+      last.end = Math.max(last.end, range.end);
+    } else {
+      merged.push(range);
+    }
+  }
+  if (merged.length > 1) {
+    return { kind: "multiple" };
+  }
+  return { kind: "range", start: merged[0]!.start, end: merged[0]!.end };
+}
+
+function parseByteRangeSpec(spec: string, totalSize: number): ByteRangeResult {
   const rangeMatch = /^(\d*)-(\d*)$/.exec(spec);
   if (!rangeMatch) {
     return { kind: "invalid" };

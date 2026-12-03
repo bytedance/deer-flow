@@ -174,6 +174,60 @@ describe("static artifact mock route", () => {
     expect(parseByteRangeHeader("bytes=0-1048575", 0)).toEqual({
       kind: "unsatisfiable",
     });
+
+    const coalescedResponse = await GET(
+      new NextRequest(
+        `https://localhost:3000/mock/api/threads/${HTML_DEMO_THREAD_ID}/artifacts/mnt/user-data/outputs/index.html`,
+        { headers: { Range: "bytes=0-1,2-3" } },
+      ),
+      {
+        params: Promise.resolve({
+          thread_id: HTML_DEMO_THREAD_ID,
+          artifact_path: ["mnt", "user-data", "outputs", "index.html"],
+        }),
+      },
+    );
+    expect(coalescedResponse.status).toBe(206);
+    expect(coalescedResponse.headers.get("Content-Range")).toBe(
+      `bytes 0-3/${expectedBytes.byteLength}`,
+    );
+    expect(Buffer.from(await coalescedResponse.arrayBuffer())).toEqual(
+      expectedBytes.subarray(0, 4),
+    );
+
+    const disjointResponse = await GET(
+      new NextRequest(
+        `https://localhost:3000/mock/api/threads/${HTML_DEMO_THREAD_ID}/artifacts/mnt/user-data/outputs/index.html`,
+        { headers: { Range: "bytes=0-1,10-11" } },
+      ),
+      {
+        params: Promise.resolve({
+          thread_id: HTML_DEMO_THREAD_ID,
+          artifact_path: ["mnt", "user-data", "outputs", "index.html"],
+        }),
+      },
+    );
+    expect(disjointResponse.status).toBe(200);
+    expect((await disjointResponse.arrayBuffer()).byteLength).toBe(
+      expectedBytes.byteLength,
+    );
+
+    expect(parseByteRangeHeader("bytes=10-20, 0-9 ,15-30", 100)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 30,
+    });
+    expect(parseByteRangeHeader("bytes=0-1,500-", 100)).toEqual({
+      kind: "range",
+      start: 0,
+      end: 1,
+    });
+    expect(parseByteRangeHeader("bytes=500-,600-700", 100)).toEqual({
+      kind: "unsatisfiable",
+    });
+    expect(parseByteRangeHeader("bytes=0-1,abc", 100)).toEqual({
+      kind: "invalid",
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
