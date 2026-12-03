@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
 import pytest
@@ -216,6 +217,21 @@ def test_separate_hard_link_entries_have_independent_markers(tmp_path: Path, fir
     assert payload is not None and payload.generation == generation
 
 
+def _require_distinct_backing_names(tmp_path: Path, first_name: str, second_name: str) -> None:
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        probe = Path(directory)
+        first, second = probe / first_name, probe / second_name
+        with first.open("x", encoding="utf-8") as stream:
+            stream.write("first")
+        try:
+            with second.open("x", encoding="utf-8") as stream:
+                stream.write("second")
+        except FileExistsError:
+            pytest.skip("backing volume aliases names the fixture needs to keep distinct")
+        if first.samefile(second) or first.read_text(encoding="utf-8") != "first" or second.read_text(encoding="utf-8") != "second":
+            pytest.skip("backing volume does not provide independent entries for the fixture names")
+
+
 def _alias_volume(tmp_path, monkeypatch, *, decomposition=False, folding=False, strict_decomposition=False, preserve_case=False):
     """Map a single directory's lookups onto real files and directory entries."""
     root = tmp_path.resolve()
@@ -274,6 +290,8 @@ def _alias_volume(tmp_path, monkeypatch, *, decomposition=False, folding=False, 
 @pytest.mark.parametrize("folding", [None, str.casefold])
 @pytest.mark.parametrize("suffix", ["mcp-cache-reset", "skills-cache-reset"])
 def test_normalization_aliases_share_publications(tmp_path, monkeypatch, count, folding, suffix):
+    if not folding:
+        _require_distinct_backing_names(tmp_path, "É.json", "é.json")
     root = _alias_volume(tmp_path, monkeypatch, decomposition=True, folding=folding)
     first = root / ("É" * count + ".json")
     second = root / normalize("NFD", first.name.lower() if folding else first.name)
@@ -314,6 +332,7 @@ def test_normalization_aliases_hash_when_the_filesystem_rejects_the_legacy_name(
 @pytest.mark.skipif(os.name == "nt", reason="case-sensitive POSIX backing directory")
 def test_case_alias_with_distinct_full_fold_hard_link_keeps_its_marker(tmp_path, monkeypatch):
     first, second, alias = (tmp_path / name for name in ("straße.json", "strasse.json", "STRAẞE.json"))
+    _require_distinct_backing_names(tmp_path, first.name, second.name)
     first.write_text("{}", encoding="utf-8")
     second.hardlink_to(first)
     _alias_volume(tmp_path, monkeypatch, folding=str.lower)
@@ -330,6 +349,7 @@ def test_case_alias_with_distinct_full_fold_hard_link_keeps_its_marker(tmp_path,
 
 @pytest.mark.skipif(os.name == "nt", reason="byte-limited case-sensitive backing directory")
 def test_casefold_rename_keeps_pending_marker_across_the_length_boundary(tmp_path, monkeypatch):
+    _require_distinct_backing_names(tmp_path, "Ⱥ.json", "ⱥ.json")
     root = _alias_volume(tmp_path, monkeypatch, folding=str.casefold, preserve_case=True)
     first = root / ("Ⱥ" * 82 + ".json")
     alias = first.with_name(first.name.casefold())
@@ -349,6 +369,7 @@ def test_casefold_rename_keeps_pending_marker_across_the_length_boundary(tmp_pat
 def test_nfd_hard_link_entries_keep_pending_reset_after_atomic_replace(tmp_path, monkeypatch):
     first, second = (tmp_path / name for name in ("Configé.json", "configé.json"))
     stored_first, stored_second = (tmp_path / normalize("NFD", p.name) for p in (first, second))
+    _require_distinct_backing_names(tmp_path, stored_first.name, stored_second.name)
     stored_first.write_text("{}", encoding="utf-8")
     stored_second.hardlink_to(stored_first)
     with monkeypatch.context() as patch:

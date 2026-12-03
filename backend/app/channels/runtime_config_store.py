@@ -344,7 +344,12 @@ class SqlChannelRuntimeConfigStore:
             return 0
         # Import and remove the same file the JSON store wrote. Keep the
         # configured symlink so it can be used again after a rollback.
-        path = self._legacy_path.resolve()
+        try:
+            path = self._legacy_path.resolve()
+        except (OSError, RuntimeError):
+            # Python 3.12 reports a symlink loop from resolve() as RuntimeError.
+            logger.warning("Cannot resolve channel runtime config %s; skipping the import (entry kept)", self._legacy_path, exc_info=True)
+            return 0
         # Sweep orphaned credential copies even after the JSON was imported.
         _cleanup_runtime_config_staging(self._legacy_path, path)
         entries = _read_legacy_file(path)
