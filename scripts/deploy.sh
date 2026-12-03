@@ -9,6 +9,7 @@
 #   deploy.sh down               — stop and remove containers
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
+# Set DEER_FLOW_COMPOSE_POSTGRES=1 in the deployment env file to include PostgreSQL.
 #
 # Examples:
 #   deploy.sh                    # build + start
@@ -57,6 +58,7 @@ if [ -n "$ENV_FILE_SELECTOR" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ]
 fi
 export DEER_FLOW_COMPOSE_ENV_FILE="$ENV_FILE"
 DOCKER_DIR="$REPO_ROOT/docker"
+source "$REPO_ROOT/scripts/compose-dotenv.sh"
 COMPOSE_ENV_FILE_ARGS=()
 if [ -f "$ENV_FILE" ]; then
     COMPOSE_ENV_FILE_ARGS=(--env-file "$ENV_FILE")
@@ -147,18 +149,11 @@ NC='\033[0m'
 compose_dotenv_path() {
     local key="$1"
     local dollar='$'
-    local rendered=""
     local rest=""
     local char=""
     local code=""
 
-    if ! rendered="$(printf 'services:\n  probe:\n    image: scratch\n    environment:\n      DEER_FLOW_PROBE_VALUE: ${%s}\n' "$key" \
-        | docker compose "${COMPOSE_ENV_FILE_ARGS[@]}" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
-        echo -e "${RED}✗ docker compose could not resolve $key from the environment and $ENV_FILE:${NC}" >&2
-        printf '%s\n' "$rendered" >&2
-        exit 1
-    fi
-    rest="$(printf '%s\n' "$rendered" | sed -n 's/^[[:space:]]*"DEER_FLOW_PROBE_VALUE": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)"
+    rest="$(compose_dotenv_json_value "$key" "$ENV_FILE" docker compose)" || exit 1
     rest="${rest//"$dollar$dollar"/$dollar}"
 
     _DOTENV_PATH=""
@@ -204,6 +199,16 @@ compose_dotenv_path() {
     _DOTENV_PATH+="$rest"
 }
 
+if [ "$CMD" = "down" ]; then
+    # Stop the project's bundled service even if its opt-in env file is gone.
+    compose_postgres=1
+else
+    compose_postgres="$(compose_postgres_mode "$ENV_FILE" docker compose)"
+fi
+if [ "$compose_postgres" = "1" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml")
+fi
+
 resolve_runtime_path() {
     local key="$1"
     local value="${!1:-}"
@@ -234,6 +239,7 @@ if [ "$CMD" = "down" ]; then
     # mounts are unavailable. The placeholders are only for interpolation.
     export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
     export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
+    export DEER_FLOW_POSTGRES_PASSWORD=placeholder
     "${COMPOSE_CMD[@]}" down
     exit 0
 fi
@@ -579,6 +585,11 @@ echo ""
 # ── Start / Up ───────────────────────────────────────────────────────────────
 
 report_startup_failure() {
+    local log_services=(gateway)
+    if [ "$compose_postgres" = "1" ]; then
+        log_services+=(postgres)
+    fi
+
     echo -e "${RED}✗ DeerFlow services failed to become ready.${NC}" >&2
     echo '  If Docker Compose reports "unknown flag: --wait", upgrade to a version that' >&2
     echo '  supports `docker compose up --wait`.' >&2
@@ -586,8 +597,8 @@ report_startup_failure() {
     echo "  Container status:" >&2
     "${COMPOSE_CMD[@]}" ps >&2 || true
     echo "" >&2
-    echo "  Recent Gateway logs:" >&2
-    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 gateway >&2 || true
+    echo "  Recent service logs (${log_services[*]}):" >&2
+    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 "${log_services[@]}" >&2 || true
 }
 
 if [ "$CMD" = "start" ]; then

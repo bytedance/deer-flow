@@ -43,6 +43,7 @@ from deerflow.sandbox.exceptions import (
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
+    ensure_sandbox_lease_owner,
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
@@ -62,8 +63,9 @@ from deerflow.sandbox.read_file_contract import (
     READ_FILE_START_LINE_EXCEEDS,
     READ_FILE_TRUNCATION_PREFIX,
 )
+from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
+from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
 from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
@@ -77,6 +79,9 @@ logger = logging.getLogger(__name__)
 # tool body. Scope this marker to the complete composed invocation so all of
 # those entries share one live provider decision. Context variables are copied
 # into ``asyncio.to_thread`` workers, keeping the handoff task-local.
+# The async wrapper admits the operation before dispatching its sync body.
+# Pin that exact client so execution and its cancellation signal share a generation.
+_ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
 _SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
     "deerflow_sandbox_authorization_checked",
     default=False,
@@ -2250,6 +2255,63 @@ def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
     return view
 
 
+def _publish_runtime_instance(runtime: Runtime, ref: SandboxInstanceRef, *, borrowed: bool) -> Sandbox:
+    if not borrowed:
+        runtime.state["sandbox"] = {"sandbox_id": ref.sandbox_id}
+    if runtime.context is not None:
+        runtime.context["sandbox_id"] = ref.sandbox_id
+    return ref.sandbox
+
+
+def _runtime_instance_request(runtime: Runtime, thread_id: str) -> tuple[str | None, str | None, bool]:
+    state, borrowed = unwrap_sandbox(runtime.state.get("sandbox"))
+    borrowed = borrowed and not isinstance(thread_id, SkillSandboxScope)
+    return ensure_sandbox_lease_owner(runtime.context), state.get("sandbox_id") if state else None, borrowed
+
+
+def _unowned_instance_lookup(provider: SandboxProvider, sandbox_id: str | None, *, thread_id: str, user_id: str, borrowed: bool) -> SandboxInstanceRef | None:
+    """Direct callers without a mutable execution context have no cleanup owner."""
+    if sandbox_id is None:
+        return None
+    sandbox = provider.get(sandbox_id) if borrowed else provider.get_scoped(sandbox_id, thread_id=thread_id, user_id=user_id)
+    return SandboxInstanceRef(sandbox_id, sandbox) if sandbox is not None else None
+
+
+def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None:
+            ref = provider.acquire_instance(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        if sandbox_id is None:
+            ref = manager.acquire_ref(owner, thread_id, user_id=user_id)
+        else:
+            ref = manager.reuse_or_acquire_ref(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
+
+
+async def _initialize_runtime_instance_async(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None:
+            ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        if sandbox_id is None:
+            # A prewarm may have finished just before its generation was marked
+            # suspect. Re-enter the lease fast path to verify its captured client.
+            await claim_sandbox_prewarm(runtime, provider=provider)
+            ref = await manager.acquire_ref_async(owner, thread_id, user_id=user_id)
+        else:
+            ref = await manager.reuse_or_acquire_ref_async(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
+
+
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     """Ensure sandbox is initialized, acquiring lazily if needed.
 
@@ -2283,9 +2345,20 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             app_config=safe_app_config(),
         )
 
+    admitted = _ADMITTED_SANDBOX.get()
+    if admitted is not None and admitted[0] is runtime:
+        return admitted[1]
+
     view = _deferred_skill_view(runtime)
     if view is not None:
         return view.initialize(runtime)
+
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return _initialize_runtime_instance(runtime, provider, thread_id)
 
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
@@ -2295,55 +2368,38 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
             fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None:
-                            sandbox_id = provider.acquire(thread_id, user_id=user_id)
-                elif fork_restored:
-                    # Only the server-created fork wrapper may borrow a sandbox
-                    # from a different thread identity. Ordinary checkpoint ids
-                    # are resolved again from the authenticated user/thread.
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = provider.acquire(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
+                return sandbox
             # Missing thread scope or released sandbox: use the lazy path below.
 
     # Lazy acquisition: get thread_id and acquire sandbox
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     if owner_id is None:
@@ -2394,56 +2450,49 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     if view is not None:
         return await view.initialize_async(runtime)
 
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return await _initialize_runtime_instance_async(runtime, provider, thread_id)
+
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.
     sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
             fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None:
-                            sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
-                elif fork_restored:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id
+                return sandbox
 
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     sandbox_id = await claim_sandbox_prewarm(runtime, provider=provider)
@@ -2518,6 +2567,12 @@ async def _run_sync_tool_after_async_sandbox_init(
             signal_cancel = None
             if func is bash_tool.func and owner and getattr(sandbox, "supports_command_cancellation", False):
                 signal_cancel = partial(sandbox.request_command_cancel, owner)
+            if supports_instance_recovery(get_initialized_sandbox_provider()):
+                pin = _ADMITTED_SANDBOX.set((runtime, sandbox))
+                try:
+                    return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
+                finally:
+                    _ADMITTED_SANDBOX.reset(pin)
             return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
     except SandboxCapacityExceededError as e:
         # Built-in tool callbacks are named <tool name>_tool.

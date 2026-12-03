@@ -10,6 +10,7 @@ from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ class SandboxProvider(ABC):
     """Abstract base class for sandbox providers"""
 
     uses_thread_data_mounts: bool = False
+    supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
@@ -100,6 +102,22 @@ class SandboxProvider(ABC):
         of stalling the event loop.
         """
         return await asyncio.to_thread(self.acquire, thread_id, user_id=user_id)
+
+    def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation, keeping the returned client and its ID together."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation without blocking the event loop."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def report_failure(self, ref: SandboxInstanceRef, evidence: SandboxFailureEvidence) -> None:
+        """Record evidence against this exact client via an in-memory update."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def release_instance(self, ref: SandboxInstanceRef) -> None:
+        """Return this generation only. A late release cannot park a replacement."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
 
     def sync_agent_skills(
         self,

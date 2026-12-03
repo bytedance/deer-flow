@@ -196,7 +196,12 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
     monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
-    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    def assemble_tools(**kwargs):
+        captured["tools_user_id"] = kwargs.get("mcp_user_id")
+        return []
+
+    monkeypatch.setattr(tools_module, "get_available_tools", assemble_tools)
 
     lead_agent_module._make_lead_agent(
         {
@@ -213,6 +218,7 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     )
 
     assert captured == {
+        "tools_user_id": "authenticated-user",
         "agent_config_user_id": "authenticated-user",
         "skills_user_id": "authenticated-user",
         "middleware_user_id": "authenticated-user",
@@ -733,6 +739,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "app_config": app_config,
     }
     get_available_tools.assert_called_once_with(
+        mcp_user_id=ANY,
         model_name="context-model",
         groups=None,
         subagent_enabled=True,
@@ -1643,6 +1650,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
     lead_agent_module._make_lead_agent(config, app_config=app_config)
 
     get_available_tools.assert_called_once_with(
+        mcp_user_id="owner",
         model_name="agent-model",
         groups=None,
         mcp_plugins=mcp_plugins,

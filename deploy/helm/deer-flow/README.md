@@ -43,7 +43,7 @@ Point the chart at the published images:
 ```yaml
 image:
   registry: ghcr.io/<owner>     # owner prefix; images are <owner>/deer-flow-<name>
-  tag: "<version>"              # match the release tag (sans leading `v`)
+  tag: "v<version>"             # full Git release tag, e.g. v2.2.0
   pullSecrets:
     - { name: regcred }         # only if the GHCR package is private
 ```
@@ -691,6 +691,23 @@ helm template deer-flow deploy/helm/deer-flow -n deer-flow -f my-values.yaml | \
 ```
 
 ## Upgrading an existing GitOps deployment
+
+### Preserve the bundled PostgreSQL password
+
+Older releases could generate a password even when you set
+`postgresql.auth.password`. On a cluster-connected Helm upgrade, the chart
+reuses the password from its installed Secret for both `postgres-password`
+and the Gateway connection string, even if the configured value differs.
+
+An offline `helm template` render cannot read the installed Secret. Before
+the first GitOps sync, verify that the installed Secret's `postgres-password`
+can authenticate to the existing database. Supply that password as
+`postgresql.auth.password` through your GitOps secret mechanism. Quote it in
+YAML and keep it set for subsequent syncs. An empty value generates a fresh
+password on each offline render. Changing this setting alone leaves the
+database role's password on the existing volume untouched.
+
+### Preserve StatefulSet volume claim templates
 
 If your controller syncs `helm template` output, the chart's `lookup` cannot
 read the installed StatefulSets. Kubernetes rejects changes to their

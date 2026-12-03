@@ -64,6 +64,59 @@ use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
 
+## Per-user stdio credentials
+
+A shared stdio server can authenticate each DeerFlow user through a child-process
+variable configured in `user_auth.env_var`.
+
+```json
+{
+  "mcpServers": {
+    "shared-service": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["service-mcp"],
+      "user_auth": {
+        "env_var": "SERVICE_TOKEN",
+        "users": {
+          "alice": "$ALICE_SERVICE_TOKEN",
+          "bob": "$BOB_SERVICE_TOKEN"
+        },
+        "on_missing": "deny"
+      }
+    }
+  }
+}
+```
+
+Use the authenticated DeerFlow storage user ID as each `users` key. Credential
+values support whole-string `$ENV_VAR` references. The mapping requires an ASCII
+environment-variable identifier and `on_missing: "deny"`. Code-loading variables
+such as `LD_PRELOAD`, `PYTHONPATH`, `PYTHONSTARTUP`, and `NODE_OPTIONS` are rejected.
+For backward compatibility, an older stdio `user_auth` block without `env_var`
+does not enable per-user authentication and remains ignored by this feature.
+
+Selected servers are discovered with the authenticated user's credential during
+Agent assembly. Each run gets its own catalog. An empty MCP selection launches
+zero user-authenticated discovery processes. A server without a mapped credential
+is skipped while other selected servers remain available.
+
+Tool calls reload the credential configuration before acquiring a session. They
+replace every case-insensitive spelling of the mapped variable in the static
+`env`. Sessions are scoped by user, thread, incarnation, and an opaque credential
+generation. Every credential change, including a rollback to an earlier value,
+creates a fresh session. Removal or an empty resolved value
+denies subsequent calls. Changes to the underlying launch configuration require
+a new run. Thread deletion closes all credential generations, including sessions
+still initializing.
+
+Changing the authentication mode or the exact `env_var` name retires existing
+bindings and sessions. ACP delegation forwards ordinary MCP servers and omits
+user-authenticated stdio servers because delegated processes receive static
+connection settings.
+
+User-scoped stdio credentials cannot currently be combined with `task_toolsets`.
+
 ## OpenViking MCP Tools
 
 OpenViking's official server exposes a Streamable HTTP MCP endpoint at `/mcp`.
