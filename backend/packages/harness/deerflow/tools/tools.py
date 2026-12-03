@@ -302,9 +302,7 @@ def get_available_tools(
                         expected_user_servers = [
                             name
                             for name, server in extensions_config.get_discoverable_mcp_servers().items()
-                            if server.uses_user_scoped_stdio_auth
-                            and (selected is None or name in selected)
-                            and server.user_auth.users.get(discovery_user_id, "")
+                            if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(discovery_user_id, "")
                         ]
                         mcp_discovery_status["complete"] = not expected_user_servers
 

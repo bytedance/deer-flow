@@ -1738,11 +1738,7 @@ async def get_user_scoped_stdio_mcp_tools(
         if discovery_status is not None:
             discovery_status["complete"] = True
         return []
-    expected_names = [
-        name
-        for name in server_names
-        if extensions_config.mcp_servers[name].user_auth.users.get(user_id, "")
-    ]
+    expected_names = [name for name in server_names if extensions_config.mcp_servers[name].user_auth.users.get(user_id, "")]
     groups = await get_mcp_tools_by_server(
         extensions_config,
         server_names=expected_names,

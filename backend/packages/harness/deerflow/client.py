@@ -623,7 +623,9 @@ class DeerFlowClient:
         return graph, model_name
 
     @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None, mcp_discovery_status: dict[str, bool] | None = None):
+    def _get_tools(
+        *, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None, mcp_discovery_status: dict[str, bool] | None = None
+    ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
