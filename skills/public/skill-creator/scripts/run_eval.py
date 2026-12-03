@@ -19,10 +19,6 @@ from pathlib import Path
 from scripts.utils import parse_skill_md
 
 
-class EvalLaunchError(Exception):
-    """Raised when the evaluator itself cannot start (e.g. the `claude` CLI is missing)."""
-
-
 def find_project_root() -> Path:
     """Find the project root by walking up from cwd looking for .claude/.
 
@@ -186,6 +182,10 @@ def run_single_query(
     finally:
         if command_file.exists():
             command_file.unlink()
+
+
+class EvalLaunchError(Exception):
+    """Raised when the evaluator itself cannot start (e.g. the `claude` CLI is missing)."""
 
 
 def run_eval(

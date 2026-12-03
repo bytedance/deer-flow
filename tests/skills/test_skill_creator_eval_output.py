@@ -74,6 +74,14 @@ def test_missing_claude_cli_fails_eval(monkeypatch, tmp_path):
         raise FileNotFoundError(2, "No such file or directory", "claude")
 
     monkeypatch.setattr(evaluator.subprocess, "Popen", missing_claude)
+    # The monkeypatch above only applies in this process. Spawned workers
+    # (macOS/Windows) import the module fresh and look `claude` up on PATH,
+    # so also point PATH at an empty directory: every worker then takes the
+    # missing-executable branch deterministically instead of launching a
+    # developer's configured Claude CLI (or passing with an inert fake).
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
     eval_set = [{"query": "What is two plus two?", "should_trigger": False}]
     with pytest.raises(evaluator.EvalLaunchError):
         evaluator.run_eval(eval_set, "example", "description", 1, 5, tmp_path, runs_per_query=1)
