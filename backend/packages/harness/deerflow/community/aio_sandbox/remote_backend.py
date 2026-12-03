@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import re
+import time
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
@@ -314,13 +315,23 @@ class RemoteSandboxBackend(SandboxBackend):
         """Destroy a sandbox Pod + Service via the provisioner."""
         self._provisioner_destroy(info.sandbox_id)
 
-    def is_alive(self, info: SandboxInfo) -> bool:
-        """Check whether the sandbox Pod is running."""
+    def is_alive(self, info: SandboxInfo) -> bool | None:
+        """Check whether the sandbox Pod is running and its container is healthy."""
         return self._provisioner_is_alive(info.sandbox_id)
 
     def is_absent(self, sandbox_id: str) -> bool:
         """Require a Pod-presence attestation independent of Service readiness."""
         return self.inspect_runtime(sandbox_id) is None
+
+    def wait_for_pod_removal(self, sandbox_id: str, *, timeout: float = 35.0) -> bool:
+        """Wait for confirmed absence after the provisioner accepts deletion."""
+        deadline = time.monotonic() + timeout
+        while not self.is_absent(sandbox_id):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining))
+        return True
 
     def inspect_runtime(self, sandbox_id: str) -> SandboxInfo | None:
         """Inspect Pod identity even when its Service is missing or unready."""
@@ -508,8 +519,8 @@ class RemoteSandboxBackend(SandboxBackend):
         except requests.RequestException as exc:
             raise RuntimeError(f"Provisioner destroy failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
-    def _provisioner_is_alive(self, sandbox_id: str) -> bool:
-        """GET /api/sandboxes/{sandbox_id} → check Pod phase."""
+    def _provisioner_is_alive(self, sandbox_id: str) -> bool | None:
+        """Treat ambiguous Pod status as indeterminate."""
         try:
             resp = requests.get(
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
@@ -520,7 +531,8 @@ class RemoteSandboxBackend(SandboxBackend):
             raise RuntimeError(f"Provisioner health check failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
         if resp.status_code == 404:
-            return False
+            # A missing or unready Service also yields 404 on the status route.
+            return False if self.is_absent(sandbox_id) else None
         if not resp.ok:
             # The upstream body can echo request headers or proxy diagnostics,
             # and this error is logged by _check_tracked_sandbox_alive; report
@@ -528,7 +540,12 @@ class RemoteSandboxBackend(SandboxBackend):
             raise RuntimeError(f"Provisioner health check failed for {sandbox_id}: HTTP {resp.status_code}")
 
         data = resp.json()
-        return data.get("status") == "Running"
+        phase = data.get("status")
+        if phase in ("Failed", "Succeeded"):
+            return False
+        if phase != "Running":
+            return None
+        return data.get("sandbox_crash_looping") is not True
 
     def _provisioner_discover(self, sandbox_id: str) -> SandboxInfo | None:
         """GET /api/sandboxes/{sandbox_id} → discover existing sandbox."""

@@ -43,6 +43,8 @@ from deerflow.sandbox.exceptions import (
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
+    can_reuse_cached_sandbox,
+    can_reuse_cached_sandbox_async,
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
@@ -2308,7 +2310,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
                             thread_id=thread_id,
                             user_id=user_id,
                         )
-                        if scoped is None:
+                        if scoped is None or not can_reuse_cached_sandbox(provider, sandbox_id):
                             sandbox_id = provider.acquire(thread_id, user_id=user_id)
                 elif fork_restored:
                     # Only the server-created fork wrapper may borrow a sandbox
@@ -2331,7 +2333,9 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
                     )
                 if not fork_restored:
                     runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
+                sandbox = None
+                if owner_id is not None or not fork_restored or can_reuse_cached_sandbox(provider, sandbox_id):
+                    sandbox = provider.get(sandbox_id)
                 if sandbox is not None:
                     if runtime.context is not None:
                         runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
@@ -2413,7 +2417,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
                             thread_id=thread_id,
                             user_id=user_id,
                         )
-                        if scoped is None:
+                        if scoped is None or not await can_reuse_cached_sandbox_async(provider, sandbox_id):
                             sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
                 elif fork_restored:
                     sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
@@ -2433,7 +2437,9 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
                     )
                 if not fork_restored:
                     runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
+                sandbox = None
+                if owner_id is not None or not fork_restored or await can_reuse_cached_sandbox_async(provider, sandbox_id):
+                    sandbox = provider.get(sandbox_id)
                 if sandbox is not None:
                     if runtime.context is not None:
                         runtime.context["sandbox_id"] = sandbox_id

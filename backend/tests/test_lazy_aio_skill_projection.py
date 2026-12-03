@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +21,7 @@ from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
+from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_lease_manager
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async
@@ -27,6 +31,8 @@ class _RecordingContainerBackend(LocalContainerBackend):
     """Replace container I/O, retaining the provider's real mount/identity code."""
 
     def __init__(self) -> None:
+        self._network_mode = "open"
+        self.crashed: set[str] = set()
         self.created: list[tuple[str | None, str, dict]] = []
         self.discovered: list[str] = []
         self.running: dict[str, SandboxInfo] = {}
@@ -42,10 +48,11 @@ class _RecordingContainerBackend(LocalContainerBackend):
         return info
 
     def is_alive(self, info: SandboxInfo) -> bool:
-        return info.sandbox_id in self.running
+        return info.sandbox_id in self.running and info.sandbox_id not in self.crashed
 
     def destroy(self, info: SandboxInfo) -> None:
         self.running.pop(info.sandbox_id, None)
+        self.crashed.discard(info.sandbox_id)
 
     def is_absent(self, sandbox_id: str) -> bool:
         return sandbox_id not in self.running
@@ -190,3 +197,78 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
     assert (skill_mounts["/mnt/skills/public"][0] / "public-allowed/SKILL.md").is_file()
     assert not (skill_mounts["/mnt/skills/custom"][0] / "custom-allowed").exists()
     assert not (skill_mounts["/mnt/skills/integrations"][0] / "test-provider/integration-allowed").exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("bound", [False, True], ids=["scoped-cache", "lease-binding"])
+async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, monkeypatch, async_init, bound):
+    env = lazy_aio_env
+    context = {"thread_id": "thread-crashed", "user_id": "alice"}
+    if bound:
+        context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "test-owner"
+    runtime = _tool_runtime({}, context)
+    first = await ensure_sandbox_initialized_async(runtime) if async_init else ensure_sandbox_initialized(runtime)
+
+    env.backend.crashed.add(first.id)
+    loop_thread = threading.get_ident()
+    check_alive = env.backend.is_alive
+
+    def check_off_loop(info: SandboxInfo) -> bool:
+        if async_init:
+            assert threading.get_ident() != loop_thread
+        return check_alive(info)
+
+    monkeypatch.setattr(env.backend, "is_alive", check_off_loop)
+    replacement = await ensure_sandbox_initialized_async(runtime) if async_init else ensure_sandbox_initialized(runtime)
+
+    assert replacement is not first
+    assert replacement.id == first.id
+    assert len(env.backend.created) == 2
+    if bound:
+        get_sandbox_lease_manager(env.provider).release("test-owner")
+
+
+@pytest.mark.anyio
+async def test_aio_acquire_waits_for_concurrent_cached_crash_teardown(lazy_aio_env, monkeypatch):
+    env = lazy_aio_env
+    thread_id = "thread-teardown"
+    runtime = _tool_runtime({}, {"thread_id": thread_id, "user_id": "alice"})
+    first = await ensure_sandbox_initialized_async(runtime)
+    env.backend.crashed.add(first.id)
+    destroying = asyncio.Event()
+    waiting = asyncio.Event()
+    allow_destroy = threading.Event()
+    loop = asyncio.get_running_loop()
+    destroy = env.backend.destroy
+    hold_async = env.provider._acquire_serializer.hold_async
+
+    def blocked_destroy(info: SandboxInfo) -> None:
+        loop.call_soon_threadsafe(destroying.set)
+        assert allow_destroy.wait(timeout=5)
+        destroy(info)
+
+    @asynccontextmanager
+    async def mark_waiting(key):
+        waiting.set()
+        async with hold_async(key):
+            yield
+
+    with monkeypatch.context() as race:
+        race.setattr(env.backend, "destroy", blocked_destroy)
+        replacement = asyncio.create_task(ensure_sandbox_initialized_async(runtime))
+        contender = None
+        try:
+            await asyncio.wait_for(destroying.wait(), timeout=3)
+            race.setattr(env.provider._acquire_serializer, "hold_async", mark_waiting)
+            contender = asyncio.create_task(env.provider.acquire_async(thread_id, user_id="alice"))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            assert len(env.backend.discovered) == 1
+            assert not contender.done()
+        finally:
+            allow_destroy.set()
+            await asyncio.gather(*(task for task in (replacement, contender) if task is not None), return_exceptions=True)
+
+    assert replacement.result() is not first
+    assert contender.result() == replacement.result().id == first.id
+    assert len(env.backend.created) == 2

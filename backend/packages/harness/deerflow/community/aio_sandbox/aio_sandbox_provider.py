@@ -295,7 +295,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         self._idle_checker_thread: threading.Thread | None = None
         self._renewal_stop = threading.Event()
         self._renewal_thread: threading.Thread | None = None
-        self._health_check_thread: threading.Thread | None = None
         # Per-instance id used for cross-instance sandbox ownership leases (#4206).
         self._owner_id = generate_owner_id()
 
@@ -1435,11 +1434,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             return
         if thread.is_alive():
             thread.join(timeout=5)
-            
-        health_thread = getattr(self, "_health_check_thread", None)
-        if health_thread is not None and health_thread.is_alive() and health_thread is not threading.current_thread():
-            health_thread.join(timeout=5)
-            
         if thread.is_alive():
             raise RuntimeError("Sandbox lease-renewal thread is still running after stop timeout")
 
@@ -1450,58 +1444,6 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 self._renew_owned_leases()
             except Exception:
                 logger.exception("Error in sandbox ownership renewal loop")
-            try:
-                self._schedule_health_check()
-            except Exception:
-                logger.exception("Error scheduling sandbox health check")
-
-    def _schedule_health_check(self) -> None:
-        """Start at most one health scan without delaying lease renewal."""
-        if not self._config.get("auto_restart", True) or self._renewal_stop.is_set():
-            return
-        thread = getattr(self, "_health_check_thread", None)
-        if thread is not None and thread.is_alive():
-            return
-        self._health_check_thread = threading.Thread(
-            target=self._run_health_check,
-            name="sandbox-health-check",
-            daemon=True,
-        )
-        self._health_check_thread.start()
-
-    def _run_health_check(self) -> None:
-        try:
-            self._health_check_owned_sandboxes()
-        except Exception:
-            logger.exception("Error in sandbox health check loop")
-
-    def _health_check_owned_sandboxes(self) -> None:
-        """Evict cached sandboxes whose containers died since last use.
-
-        ``get()``/``get_scoped()`` are intentionally pure in-memory lookups
-        (async tool paths call them directly on the event loop), so a
-        mid-run container crash is otherwise only caught the next time
-        ``acquire``/``reclaim`` runs. A worker scheduled by the renewal loop
-        detects a crash between tool calls without delaying the next lease
-        refresh, then uses the usual ownership-fenced teardown.
-        """
-        if not self._config.get("auto_restart", True):
-            return
-
-        with self._lock:
-            tracked = list(self._sandbox_infos.items()) + [(sandbox_id, info) for sandbox_id, (info, _) in self._warm_pool.items()]
-
-        for sandbox_id, info in tracked:
-            if getattr(self, "_shutdown_called", False):
-                return
-            if self._check_tracked_sandbox_alive(sandbox_id, info) is False:
-                if getattr(self, "_shutdown_called", False):
-                    return
-                self._drop_unhealthy_sandbox(
-                    sandbox_id,
-                    "periodic health check",
-                    expected_info=info,
-                )
 
     def _renew_owned_leases(self) -> None:
         """Renew every container this instance believes it owns.
@@ -2146,13 +2088,50 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     def _check_tracked_sandbox_alive(self, sandbox_id: str, info: SandboxInfo) -> bool | None:
         """Return whether a tracked sandbox appears alive, or None if unknown."""
-        if not self._config.get("auto_restart", True):
+        auto_restart = self._config.get("auto_restart", True)
+        restricted = isinstance(self._backend, LocalContainerBackend) and self._backend.restricted_network_enabled
+        if not auto_restart and not restricted:
             return True
         try:
+            if not auto_restart:
+                return self._backend.is_alive(info, check_liveness=False)
             return self._backend.is_alive(info)
-        except Exception as e:
-            logger.warning(f"Failed to check sandbox {sandbox_id} health: {e}")
+        except Exception as exc:
+            if restricted:
+                raise SandboxPolicyReplacementDeferredError(sandbox_id, reason="has an unverified restricted network policy; retry shortly") from exc
+            logger.warning(f"Failed to check sandbox {sandbox_id} health: {exc}")
             return None
+
+    def check_cached_sandbox(self, sandbox_id: str) -> bool:
+        """Check a scope-validated client before tool reuse."""
+        with self._lock:
+            key = self._active_sandbox_identity.get(sandbox_id)
+        # Hold the acquisition serializer through destruction so a caller
+        # acquiring for this thread cannot rediscover the old container.
+        serializer = self._acquire_serializer.hold(key) if key is not None else contextlib.nullcontext()
+        with serializer:
+            return self._probe_cached_sandbox(sandbox_id, key)
+
+    async def check_cached_sandbox_async(self, sandbox_id: str) -> bool:
+        """Wait for acquisition separately from the worker that probes health."""
+        with self._lock:
+            key = self._active_sandbox_identity.get(sandbox_id)
+        serializer = self._acquire_serializer.hold_async(key) if key is not None else contextlib.nullcontext()
+        async with serializer:
+            return await run_sync_lifecycle_operation(self._probe_cached_sandbox, sandbox_id, key)
+
+    def _probe_cached_sandbox(self, sandbox_id: str, key: tuple[str, str] | None) -> bool:
+        self._raise_if_shutting_down()
+        with self._lock:
+            if self._active_sandbox_identity.get(sandbox_id) != key or self._being_torn_down_locally(sandbox_id):
+                return False
+            if sandbox_id not in self._sandboxes:
+                return False
+            info = self._sandbox_infos.get(sandbox_id)
+        if info is not None and self._check_tracked_sandbox_alive(sandbox_id, info) is False:
+            self._drop_unhealthy_sandbox(sandbox_id, "cached client failed health check", expected_info=info)
+            return False
+        return self.get(sandbox_id) is not None
 
     def _remove_tracked_sandbox(
         self,
@@ -2232,8 +2211,13 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     # no caller-side release to race a late refresh.
                     with self._held_teardown_lease(sandbox_id):
                         self._backend.destroy(info)
-                except Exception as e:
-                    logger.warning(f"Error destroying unhealthy sandbox {sandbox_id}: {e}")
+                        if isinstance(self._backend, RemoteSandboxBackend) and not self._backend.wait_for_pod_removal(sandbox_id):
+                            raise SandboxPolicyReplacementDeferredError(sandbox_id, reason="is still terminating; retry shortly")
+                except SandboxPolicyReplacementDeferredError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"Error destroying unhealthy sandbox {sandbox_id}: {exc}")
+                    raise SandboxPolicyReplacementDeferredError(sandbox_id, reason="could not be removed for replacement; retry shortly") from exc
             else:
                 logger.info("Not destroying unhealthy sandbox %s: owned by another instance", sandbox_id)
 

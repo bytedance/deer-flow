@@ -27,6 +27,32 @@ from kubernetes.client.rest import ApiException
 from support.shell import find_script_bash
 
 
+@pytest.mark.parametrize(
+    ("phase", "container", "reason", "alive"),
+    [
+        ("Running", "sandbox", "CrashLoopBackOff", False),
+        ("Running", "sandbox", "ContainerCreating", True),
+        ("Running", "sidecar", "CrashLoopBackOff", True),
+        ("Unknown", "sandbox", "CrashLoopBackOff", None),
+    ],
+)
+def test_provisioner_reports_crash_loop_for_named_sandbox_container(monkeypatch, provisioner_module, phase, container, reason, alive):
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    core = MagicMock()
+    status = SimpleNamespace(name=container, state=SimpleNamespace(waiting=SimpleNamespace(reason=reason)))
+    core.read_namespaced_pod.return_value = SimpleNamespace(
+        metadata=SimpleNamespace(uid="pod-generation"),
+        status=SimpleNamespace(phase=phase, container_statuses=[status]),
+    )
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+    monkeypatch.setattr(provisioner_module, "_sandbox_access_url", lambda _id: "http://sandbox.test")
+    provisioner_result = provisioner_module.get_sandbox("test")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: SimpleNamespace(status_code=200, ok=True, json=provisioner_result.model_dump))
+
+    assert RemoteSandboxBackend("http://provisioner.test")._provisioner_is_alive("test") is alive
+
+
 def test_presence_checks_pod_without_requiring_service_or_access_url(monkeypatch, provisioner_module):
     core = MagicMock()
     core.read_namespaced_pod.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="pod-generation"), status=SimpleNamespace(phase="Pending"))

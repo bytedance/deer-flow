@@ -6,6 +6,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -909,30 +910,51 @@ def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
     assert alive is True
 
 
-def test_provisioner_is_alive_true_only_when_status_running(monkeypatch):
+@pytest.mark.parametrize(
+    ("payload", "alive"),
+    [
+        ({"status": "Running"}, True),
+        ({"status": "Running", "sandbox_crash_looping": True}, False),
+        ({"status": "Unknown", "sandbox_crash_looping": True}, None),
+        ({"status": "Pending"}, None),
+        ({"status": "Terminating"}, None),
+        ({"status": "Failed"}, False),
+        ({"status": "Succeeded"}, False),
+    ],
+)
+def test_provisioner_distinguishes_failed_and_indeterminate_health(monkeypatch, payload, alive):
     backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload=payload))
 
-    def mock_get_running(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"status": "Running"})
-
-    monkeypatch.setattr(requests, "get", mock_get_running)
-    assert backend._provisioner_is_alive("abc123") is True
-
-    def mock_get_pending(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"status": "Pending"})
-
-    monkeypatch.setattr(requests, "get", mock_get_pending)
-    assert backend._provisioner_is_alive("abc123") is False
+    assert backend._provisioner_is_alive("abc123") is alive
 
 
-def test_provisioner_is_alive_returns_false_on_404(monkeypatch):
+@pytest.mark.parametrize("pod_exists", [False, True], ids=["pod-missing", "service-missing"])
+def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exists):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "abc123", "exists": pod_exists})
         return _StubResponse(status_code=404)
 
     monkeypatch.setattr(requests, "get", mock_get)
-    assert backend._provisioner_is_alive("abc123") is False
+    assert backend._provisioner_is_alive("abc123") is (None if pod_exists else False)
+
+
+@pytest.mark.parametrize("absent", [False, True], ids=["still-present", "removed"])
+def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, absent):
+    from deerflow.community.aio_sandbox import remote_backend
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    presence = iter((False, absent))
+    monkeypatch.setattr(backend, "is_absent", lambda _id: next(presence))
+    time_values = iter((0.0, 0.0, 0.5))
+    sleep = Mock()
+    monkeypatch.setattr(remote_backend, "time", SimpleNamespace(monotonic=lambda: next(time_values), sleep=sleep))
+
+    assert backend.wait_for_pod_removal("abc123", timeout=0.5) is absent
+    sleep.assert_called_once_with(0.5)
 
 
 def test_provisioner_is_alive_raises_on_request_exception(monkeypatch):

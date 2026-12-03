@@ -17,10 +17,6 @@ make test-blocking-io     # provider lookups run on the event loop
 A change to shell quoting, encodings or path mapping also needs a run on native
 Windows. The portable string assertions do not replace it.
 
-## AIO health polling 
-The lease thread schedules at most one separate health worker, so slow active/warm container probes never delay lease renewal.
-
-
 ## Paths
 
 - The agent sees `/mnt/user-data/{workspace,uploads,outputs}` and `/mnt/skills`.

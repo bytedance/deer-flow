@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 68
+config_version: 69
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -1923,8 +1923,8 @@ sandbox:
 #   # Optional: Prefix for container names (default: deer-flow-sandbox)
 #   # container_prefix: deer-flow-sandbox
 #
-#   # Optional: Replace crashed cached containers on the next acquire (default: true).
-#   # Set false to skip cached-container health checks.
+#   # Optional: Replace crashed cached containers before reuse (default: true).
+#   # Set false to skip liveness-based replacement.
 #   # auto_restart: true
 #
 #   # Optional: outbound network policy for locally managed Docker sandboxes.

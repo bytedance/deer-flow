@@ -22,6 +22,7 @@ from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxNotFoundError
 
 if TYPE_CHECKING:
+    from deerflow.sandbox.sandbox import Sandbox
     from deerflow.sandbox.sandbox_provider import SandboxProvider
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,21 @@ async def run_sync_lifecycle_operation[T](func: Callable[..., T], /, *args: Any,
                 exc_info=True,
             )
         raise cancellation
+
+
+def can_reuse_cached_sandbox(provider: SandboxProvider, sandbox_id: str) -> bool:
+    """Validate a previously scope-checked client for providers with a reuse probe."""
+    check = getattr(provider, "check_cached_sandbox", None)
+    return check is None or check(sandbox_id) is not False
+
+
+async def can_reuse_cached_sandbox_async(provider: SandboxProvider, sandbox_id: str) -> bool:
+    """Drain the optional reuse probe before cancellation releases the outer holder."""
+    check_async = getattr(provider, "check_cached_sandbox_async", None)
+    if check_async is not None:
+        return await check_async(sandbox_id) is not False
+    check = getattr(provider, "check_cached_sandbox", None)
+    return check is None or await run_sync_lifecycle_operation(check, sandbox_id) is not False
 
 
 @dataclass(slots=True)
@@ -327,6 +343,11 @@ class SandboxLeaseManager:
                 if observation.readers == 0:
                     del self._client_lifecycle_observations[sandbox_id]
 
+    def _lookup_cached_client(self, sandbox_id: str, key: tuple[str, str], *, allow_unscoped_borrow: bool) -> Sandbox | None:
+        if allow_unscoped_borrow:
+            return self._provider.get(sandbox_id)
+        return self._provider.get_scoped(sandbox_id, thread_id=key[1], user_id=key[0])
+
     def _bind_live_client(
         self,
         owner_id: str,
@@ -337,7 +358,7 @@ class SandboxLeaseManager:
         allow_unscoped_borrow: bool,
     ) -> tuple[_LeaseBinding | None, bool] | None:
         with self._observe_client_lifecycle(sandbox_id) as (observation, revision):
-            sandbox = self._provider.get(sandbox_id) if allow_unscoped_borrow else self._provider.get_scoped(sandbox_id, thread_id=key[1], user_id=key[0])
+            sandbox = self._lookup_cached_client(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow)
             with self._metadata_lock:
                 # A fork's different serializer cannot protect its earlier
                 # lookup from a parent finishing teardown before this bind.
@@ -533,7 +554,7 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_sandbox_id is not None:
+            if existing_sandbox_id is not None and can_reuse_cached_sandbox(self._provider, existing_sandbox_id):
                 return existing_sandbox_id
             return self._acquire_and_bind(
                 owner_id,
@@ -569,10 +590,12 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_sandbox_id is not None:
+            if existing_sandbox_id is not None and can_reuse_cached_sandbox(self._provider, existing_sandbox_id):
                 return existing_sandbox_id
 
-            binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
+            binding = None
+            if self._lookup_cached_client(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow) is not None and can_reuse_cached_sandbox(self._provider, sandbox_id):
+                binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
             if binding is not None:
                 previous, release_previous = binding
                 if release_previous and previous is not None:
@@ -603,7 +626,7 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_sandbox_id is not None:
+            if existing_sandbox_id is not None and await can_reuse_cached_sandbox_async(self._provider, existing_sandbox_id):
                 return existing_sandbox_id
             return await self._acquire_and_bind_async(
                 owner_id,
@@ -632,10 +655,12 @@ class SandboxLeaseManager:
                 key,
                 release_on_last=release_on_last,
             )
-            if existing_sandbox_id is not None:
+            if existing_sandbox_id is not None and await can_reuse_cached_sandbox_async(self._provider, existing_sandbox_id):
                 return existing_sandbox_id
 
-            binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
+            binding = None
+            if self._lookup_cached_client(sandbox_id, key, allow_unscoped_borrow=allow_unscoped_borrow) is not None and await can_reuse_cached_sandbox_async(self._provider, sandbox_id):
+                binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=allow_unscoped_borrow)
             if binding is not None:
                 previous, release_previous = binding
                 if release_previous and previous is not None:

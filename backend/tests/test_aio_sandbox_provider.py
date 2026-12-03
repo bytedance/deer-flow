@@ -3280,6 +3280,20 @@ def test_acquire_keeps_cached_sandbox_when_health_check_errors(tmp_path):
     assert provider._sandboxes["sandbox-transient"] is sandbox
 
 
+def test_unhealthy_sandbox_cleanup_failure_keeps_eviction_idempotent(tmp_path):
+    provider, sandbox, aio_mod = _make_provider_with_active_sandbox(tmp_path, "sandbox-crashed")
+    info = provider._sandbox_infos["sandbox-crashed"]
+    provider._backend.destroy.side_effect = RuntimeError("runtime unavailable")
+
+    with pytest.raises(aio_mod.SandboxPolicyReplacementDeferredError, match="could not be removed"):
+        provider._drop_unhealthy_sandbox(info.sandbox_id, "confirmed unhealthy", expected_info=info)
+    provider._drop_unhealthy_sandbox(info.sandbox_id, "another check finished", expected_info=info)
+
+    assert provider.get(info.sandbox_id) is None
+    sandbox.close.assert_called_once_with()
+    provider._backend.destroy.assert_called_once_with(info)
+
+
 def test_drop_unhealthy_sandbox_skips_recreated_entry(tmp_path):
     """A stale health-check result must not delete a newly registered sandbox."""
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
