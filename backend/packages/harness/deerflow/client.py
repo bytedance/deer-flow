@@ -312,18 +312,23 @@ class DeerFlowClient:
         """Replace the locked JSON destination atomically."""
         atomic_write_extensions_config(path, data, follow_symlinks=False)
 
-    @classmethod
-    def _write_skill_enabled_state(cls, config_path: Path, name: str, enabled: bool) -> None:
+    def _write_skill_enabled_state(self, config_path: Path, target: Path, name: str, enabled: bool) -> None:
         """Persist one skill state and reload; callers hold the extensions config locks.
 
         Works on the raw file so ``$VAR`` placeholders are never written back as
         resolved secrets.
         """
-        config_data = read_raw_extensions_config(config_path)
+        config_data = read_raw_extensions_config(target)
         set_raw_skill_enabled(config_data, name, enabled)
         validate_raw_extensions_config(config_data)
-        cls._atomic_write_json(config_path, config_data)
+        if os.fspath(config_path.resolve()) != os.fspath(target):
+            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+        self._atomic_write_json(target, config_data)
+        if os.fspath(config_path.resolve()) != os.fspath(target):
+            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
         reload_extensions_config()
+        if os.fspath(config_path.resolve()) != os.fspath(target):
+            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
 
     def _get_runnable_config(self, thread_id: str, **overrides) -> RunnableConfig:
         """Build a RunnableConfig for agent invocation."""
@@ -1635,6 +1640,8 @@ class DeerFlowClient:
             ValueError: If the skill is not found, or extensions_config.json
                 is invalid (nothing is written).
             OSError: If the config file cannot be written.
+            RuntimeError: If the shared config destination moves during the
+                update. Retry against the current file.
         """
         storage = get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config)
         skills = storage.load_skills(enabled_only=False)
@@ -1659,7 +1666,7 @@ class DeerFlowClient:
                 with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
                     # The projection lock is cross-process, but the singleton
                     # cache is not. Reload raw from disk under the config lock.
-                    self._write_skill_enabled_state(target, name, enabled)
+                    self._write_skill_enabled_state(config_path, target, name, enabled)
         else:
             # CUSTOM / LEGACY: write per-user state
             from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
@@ -1674,7 +1681,7 @@ class DeerFlowClient:
                 if config_path is None:
                     raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
                 with managed_global_state_write(storage, name), extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
-                    self._write_skill_enabled_state(target, name, enabled)
+                    self._write_skill_enabled_state(config_path, target, name, enabled)
 
         # Invalidate the prompt cache for this caller (and for all users if
         # the changed skill is PUBLIC, since PUBLIC state is shared). Mirrors

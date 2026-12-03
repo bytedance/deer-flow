@@ -34,7 +34,7 @@ from deerflow.client import DeerFlowClient, StreamEvent, _CachedAgent
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
 from deerflow.config.database_config import DatabaseConfig
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, reload_extensions_config
 from deerflow.config.paths import Paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.lease import ensure_sandbox_lease_owner, get_sandbox_lease_manager
@@ -73,6 +73,49 @@ def test_update_mcp_config_reports_a_destination_switch_during_publication(tmp_p
     assert json.loads(live.read_text(encoding="utf-8")) == original
     result = client.update_mcp_config({"sample": {**server, "enabled": False}})
     assert result["mcp_servers"]["sample"]["enabled"] is False
+
+
+@pytest.mark.parametrize("switch_at", ["publish", "reload"])
+def test_update_skill_reports_a_destination_switch(tmp_path, monkeypatch, switch_at):
+    skills_root = tmp_path / "skills"
+    skill = skills_root / "public" / "fixture-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: fixture-skill\ndescription: Fixture skill\n---\nInstructions.\n", encoding="utf-8")
+    config = tmp_path / "config.yaml"
+    config.write_text(f"sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\nskills:\n  path: {json.dumps(str(skills_root))}\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    configured = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    retired, live = (tmp_path / name for name in ("old.json", "new.json"))
+    original = {"mcpServers": {}, "skills": {"fixture-skill": {"enabled": True}, "keep": {"enabled": True}}}
+    retired.write_text(json.dumps({"mcpServers": {}, "skills": {"fixture-skill": {"enabled": True}}}), encoding="utf-8")
+    live.write_text(json.dumps(original), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    client = DeerFlowClient(config_path=str(config))
+    assert client.get_skill("fixture-skill")["enabled"] is True
+    real_publish = client._atomic_write_json
+
+    def rotate_then_publish(path, document):
+        replacement.replace(configured)
+        real_publish(path, document)
+
+    def rotate_then_reload():
+        replacement.replace(configured)
+        return reload_extensions_config()
+
+    with monkeypatch.context() as patch:
+        if switch_at == "publish":
+            patch.setattr(DeerFlowClient, "_atomic_write_json", staticmethod(rotate_then_publish))
+        else:
+            patch.setattr("deerflow.client.reload_extensions_config", rotate_then_reload)
+        with pytest.raises(RuntimeError, match="Extensions config moved"):
+            client.update_skill("fixture-skill", enabled=False)
+
+    assert json.loads(live.read_text(encoding="utf-8")) == original
+    assert client.update_skill("fixture-skill", enabled=False)["enabled"] is False
+    assert json.loads(live.read_text(encoding="utf-8"))["skills"] == {"fixture-skill": {"enabled": False}, "keep": {"enabled": True}}
 
 
 # ---------------------------------------------------------------------------
