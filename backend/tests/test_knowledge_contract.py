@@ -653,6 +653,52 @@ def test_dependent_budget_preserves_layout_after_last_relation_is_omitted():
     assert sources_from_messages([replayed]) == sources[:1]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy_layout", [False, True])
+async def test_dependent_replay_preserves_partial_omission_notice(legacy_layout):
+    from langchain.agents.middleware.types import ModelRequest
+
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.tool_output_config import ToolOutputConfig
+    from deerflow.knowledge.sources import TRUNCATION_MARKER
+
+    source = KnowledgeSource(provider="test", title="Original evidence", excerpt="Evidence that fits.")
+    content, artifact = format_result(
+        RetrievalResult(
+            hits=[
+                RetrievalHit(content=source.excerpt, source=source),
+                RetrievalHit(content="Relation that fits", depends_on=[1]),
+                RetrievalHit(content="Evidence that will be omitted: " + "x" * 600),
+            ]
+        )
+    )
+    original = ToolMessage(content=content, artifact=artifact, name="entity_relations_search", tool_call_id="relations")
+    retained_entries = content[: artifact["knowledge_result_layout"]["entries"][1]["end"]]
+
+    async def replay(message, limit):
+        request = ModelRequest(model=None, messages=[message], tools=[], state={})
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit))
+
+        async def handler(prepared):
+            return prepared.messages[0]
+
+        return await middleware.awrap_model_call(request, handler)
+
+    notice_room = len(retained_entries) + 2
+    preview = await replay(original, notice_room + 9)
+    assert preview.content == retained_entries + "\n\n" + TRUNCATION_MARKER[:9]
+    restored = ToolMessage.model_validate_json(preview.model_dump_json())
+    if legacy_layout:
+        restored.artifact["knowledge_result_layout"].pop("truncated", None)
+    replayed = await replay(restored, notice_room + 8)
+    assert replayed.content == retained_entries + "\n\n" + TRUNCATION_MARKER[:8]
+    assert sources_from_messages([replayed]) == [source]
+    without_notice = await replay(replayed, len(retained_entries))
+    assert without_notice.content == retained_entries
+    assert without_notice.artifact["knowledge_result_layout"]["truncated"] is True
+    assert tool_result_source_digest(without_notice) == tool_content_fingerprint(content)
+
+
 @pytest.mark.parametrize("attributed", [False, True])
 def test_dependent_budget_cleans_nested_citations_until_text_is_stable(attributed):
     from deerflow.agents.middlewares.tool_output_budget_middleware import _patch_tool_message

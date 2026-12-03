@@ -53,7 +53,7 @@ from deerflow.community.ragflow.sources import budget_source_artifact
 from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NAMES
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
-from deerflow.knowledge.sources import budget_dependent_result, prune_sources
+from deerflow.knowledge.sources import budget_dependent_result, has_result_layout, prune_sources
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.storage import BlobRef, BlobStoreError, get_blob_store_if_enabled
@@ -1269,9 +1269,12 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelCallResult:
         messages = getattr(request, "messages", None)
         outputs_path = _model_outputs_path(request)
-        if isinstance(messages, list) and outputs_path is not None and _has_tool_output_blob_refs(messages):
-            # A blob read and atomic host write may outlive cancellation. Drain
-            # the worker before the request boundary releases its resources.
+        if not isinstance(messages, list):
+            return await handler(request)
+        restore_blobs = outputs_path is not None and _has_tool_output_blob_refs(messages)
+        if restore_blobs or (self._config.enabled and any(isinstance(message, ToolMessage) and has_result_layout(message.artifact) and _tool_message_over_budget(message, self._config) for message in messages)):
+            # Evidence projection can be CPU-heavy. A worker restoring blobs
+            # may also write to disk, so drain it before releasing resources.
             prepared = await run_sync_lifecycle_operation(self._budget_model_request, request)
         else:
             prepared = self._budget_model_request(request)

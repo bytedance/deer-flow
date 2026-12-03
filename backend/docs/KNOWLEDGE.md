@@ -262,8 +262,10 @@ the cost of citations that become valid again. It is accepted only if the
 existing entries and their dependencies remain valid and the complete selection
 fits. Accepted positions only grow, so repeated consideration terminates.
 Projected entries keep their layout for replay even when no dependent relation
-survives. File notices retain their reserved space; truncation markers use only
-leftover space.
+survives. The layout records omissions so replay can still show a truncation
+marker when an earlier budget left room for only part of it. File notices
+retain their reserved space, and truncation markers use the leftover space.
+Oversized dependency-aware history is projected off the async event loop.
 Other results use the existing citation pruning.
 Subagents accumulate at most 100 validated sources across values frames before
 terminal publication, surviving compaction. Ordinary `task` forwards only

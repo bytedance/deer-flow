@@ -30,6 +30,7 @@ class _ResultEntry(BaseModel):
 class _ResultLayout(BaseModel):
     digest: str
     entries: list[_ResultEntry] = Field(max_length=100)
+    truncated: bool = Field(default=False, strict=True)
     # An empty notice denotes a saved file whose path did not fit the budget.
     file_notice: str | None = None
 
@@ -101,11 +102,19 @@ def _content_digest(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-def _set_result_layout(artifact: dict[str, Any], content: str, entries: list[dict[str, Any]], *, file_notice: str | None = None, preserve: bool = False) -> None:
+def has_result_layout(artifact: Any) -> bool:
+    """Check whether projection must handle the result's entry layout."""
+    return isinstance(artifact, Mapping) and _RESULT_LAYOUT_KEY in artifact
+
+
+def _set_result_layout(artifact: dict[str, Any], content: str, entries: list[dict[str, Any]], *, truncated: bool, file_notice: str | None = None, preserve: bool = False) -> None:
     if preserve or file_notice is not None or any(entry["depends_on"] for entry in entries):
-        artifact[_RESULT_LAYOUT_KEY] = {"digest": _content_digest(content), "entries": entries}
+        layout: dict[str, Any] = {"digest": _content_digest(content), "entries": entries}
+        if truncated:
+            layout["truncated"] = True
         if file_notice is not None:
-            artifact[_RESULT_LAYOUT_KEY]["file_notice"] = file_notice
+            layout["file_notice"] = file_notice
+        artifact[_RESULT_LAYOUT_KEY] = layout
 
 
 def format_result(result: RetrievalResult, *, max_chars_per_chunk: int = 800, max_total_chars: int = 8000) -> tuple[str, dict[str, Any]]:
@@ -160,7 +169,7 @@ def format_result(result: RetrievalResult, *, max_chars_per_chunk: int = 800, ma
     elif not text:
         text = truncate("No relevant content found.", budget, marker="")
     artifact = source_artifact(sources)
-    _set_result_layout(artifact, text, layout)
+    _set_result_layout(artifact, text, layout, truncated=truncated)
     return text, artifact
 
 
@@ -225,7 +234,7 @@ def _result_trial(candidate: _ResultCandidate, selected: list[_ResultCandidate],
 
 def budget_dependent_result(content: str, artifact: Any, max_chars: int, *, file_notice: str = "", max_total_chars: int | None = None) -> tuple[str, dict[str, Any]] | None:
     """Project whole retrieval entries and their evidence into a later budget."""
-    if not isinstance(artifact, Mapping) or _RESULT_LAYOUT_KEY not in artifact:
+    if not has_result_layout(artifact):
         return None
     updated = {key: value for key, value in artifact.items() if key != _RESULT_LAYOUT_KEY}
     try:
@@ -234,8 +243,8 @@ def budget_dependent_result(content: str, artifact: Any, max_chars: int, *, file
         layout = None
     if layout is not None and layout.digest != _content_digest(content):
         layout = None
+    tail = content[layout.entries[-1].end if layout.entries else 0 :] if layout is not None else ""
     if not file_notice and layout is not None:
-        tail = content[layout.entries[-1].end if layout.entries else 0 :]
         if layout.file_notice and tail.endswith(layout.file_notice):
             file_notice = layout.file_notice
         elif layout.file_notice is None:
@@ -243,6 +252,10 @@ def budget_dependent_result(content: str, artifact: Any, max_chars: int, *, file
             _, prefix, notice = tail.partition("[Full output saved to /mnt/user-data/outputs/")
             if prefix and notice.endswith(". Use read_file to inspect it.]"):
                 file_notice = prefix + notice
+    # Legacy layouts lack the omission flag. Only inspect the generated tail,
+    # where an older projection may have had room for just part of the marker.
+    legacy_marker = tail.removesuffix(file_notice).strip()
+    had_marker = bool(legacy_marker) and TRUNCATION_MARKER.startswith(legacy_marker)
     file_backed = bool(file_notice) or (layout is not None and layout.file_notice is not None)
     total_chars = max_chars if max_total_chars is None else max_total_chars
     omitted_notice = file_backed and (not file_notice or len(file_notice) > total_chars)
@@ -315,14 +328,15 @@ def budget_dependent_result(content: str, artifact: Any, max_chars: int, *, file
         candidates = pending
 
     separator = "\n\n" if text else ""
-    if omitted_notice or layout is None or len(retained_layout) < len(layout.entries) or content.endswith(TRUNCATION_MARKER):
+    truncated = omitted_notice or layout is None or layout.truncated or len(retained_layout) < len(layout.entries) or had_marker
+    if truncated:
         remaining = max_chars - len(text) - len(separator)
         if remaining > 0:
             text += separator + TRUNCATION_MARKER[:remaining]
     if file_notice:
         text = f"{text}\n\n{file_notice}" if text else file_notice
     updated.update(source_artifact(retained_sources.values()))
-    _set_result_layout(updated, text, retained_layout, file_notice=file_notice if file_backed else None, preserve=bool(retained_layout))
+    _set_result_layout(updated, text, retained_layout, truncated=truncated, file_notice=file_notice if file_backed else None, preserve=layout is not None)
     return text, updated
 
 
