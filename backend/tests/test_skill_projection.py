@@ -129,19 +129,22 @@ def test_category_reconcile_handles_long_thread_parent(tmp_path: Path, monkeypat
     from deerflow.utils.host_paths import extended_length_path
 
     source = tmp_path / "source" / "lesson"
-    lesson = source / "scripts" / "lesson.txt"
+    lesson = source / "scripts" / "projected-lesson-output.txt"
     lesson.parent.mkdir(parents=True)
     lesson.write_text("projected through a long thread path\n", encoding="utf-8")
 
     parent = tmp_path
     index = 0
-    while len(str(parent / "public")) < 244:
+    # Keep every ordinary parent and directory below the legacy Win32 limits.
+    # The strict staging wrapper supplies the red/green discrimination, while
+    # the long filename verifies that reconciliation itself uses extended paths.
+    while len(str(parent / "public")) < 224:
         parent = parent / f"thread-{index:02d}"
         extended_length_path(parent).mkdir()
         index += 1
 
     root = parent / "public"
-    root.mkdir()
+    extended_length_path(root).mkdir()
     real_temporary_directory = projection.tempfile.TemporaryDirectory
 
     def strict_temporary_directory(*args, **kwargs):
@@ -152,7 +155,17 @@ def test_category_reconcile_handles_long_thread_parent(tmp_path: Path, monkeypat
             raise error
         return real_temporary_directory(*args, **kwargs)
 
+    real_tree_entries = projection._tree_entries
+
+    def strict_tree_entries(tree_root: Path):
+        if not str(tree_root).startswith("\\\\?\\"):
+            error = OSError(206, "The filename or extension is too long")
+            error.winerror = 206
+            raise error
+        return real_tree_entries(tree_root)
+
     monkeypatch.setattr(projection.tempfile, "TemporaryDirectory", strict_temporary_directory)
+    monkeypatch.setattr(projection, "_tree_entries", strict_tree_entries)
 
     skill = Skill(
         name="lesson",
@@ -167,7 +180,7 @@ def test_category_reconcile_handles_long_thread_parent(tmp_path: Path, monkeypat
 
     _replace_category(root, {Path("lesson"): skill}, set())
 
-    projected = extended_length_path(root / "lesson" / "scripts" / "lesson.txt")
+    projected = extended_length_path(root / "lesson" / "scripts" / "projected-lesson-output.txt")
     assert projected.read_text(encoding="utf-8") == "projected through a long thread path\n"
 
 

@@ -293,6 +293,8 @@ def _remove_projection_relative(root: Path, relative_path: Path) -> None:
 
 
 def _sync_staged_category(root: Path, staging: Path) -> None:
+    root = extended_length_path(root)
+    staging = extended_length_path(staging)
     desired = _tree_entries(staging)
     live = _tree_entries(root)
 
@@ -320,7 +322,7 @@ def _replace_category(
     enforce_symlink_boundary: bool = False,
 ) -> None:
     """Reconcile entries beneath a stable category root without blanking it."""
-    root.mkdir(parents=True, exist_ok=True)
+    extended_length_path(root).mkdir(parents=True, exist_ok=True)
     staging_parent = extended_length_path(root.parent)
     with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=staging_parent) as staging_dir:
         staging = Path(staging_dir)
