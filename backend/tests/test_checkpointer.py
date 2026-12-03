@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from packaging.requirements import Requirement
 
 import deerflow.config.app_config as app_config_module
 from deerflow.config.checkpointer_config import (
@@ -219,6 +220,21 @@ class TestHarnessPackaging:
 
         optional_dependencies = data["project"]["optional-dependencies"]
         assert optional_dependencies["postgres"] == ["deerflow-harness[postgres]"]
+
+    def test_pyproject_declares_requests_dependency(self):
+        """The harness imports requests directly, so it must require it directly.
+
+        ``deerflow.community.aio_sandbox.backend`` and ``remote_backend`` both
+        import ``requests`` at module scope. Leaving it to arrive transitively
+        makes the harness break as soon as the package that happens to pull it
+        in changes its own dependencies.
+        """
+        pyproject_path = Path(__file__).resolve().parents[1] / "packages" / "harness" / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text())
+
+        requirements = {Requirement(dependency).name: Requirement(dependency) for dependency in data["project"]["dependencies"]}
+        assert "requests" in requirements, "requests must be a direct harness dependency"
+        assert requirements["requests"].specifier.contains("2.28.0"), "the declared lower bound must admit the version the sandbox backend is tested against"
 
     def test_postgres_missing_dependency_messages_recommend_package_extra(self):
         assert "deerflow-harness[postgres]" in POSTGRES_INSTALL
