@@ -212,6 +212,7 @@ class DeerFlowTUI(App):
         self.plan = plan
         self.state = initial_state()
         self._conv_thread_id: str | None = None
+        self._pending_resume: object | None = None
         self._model = ""
         self._skill_names: list[str] = []
         self._skills = 0
@@ -482,6 +483,7 @@ class DeerFlowTUI(App):
             if self._streaming:
                 self._dispatch_still_working()
                 return
+            self._pending_resume = None
             self._conv_thread_id = None
             self.state = initial_state()
             self._dispatch(SystemMessage("Started a new thread."))
@@ -544,6 +546,7 @@ class DeerFlowTUI(App):
         if self._streaming:
             self._dispatch_still_working()
             return
+        self._pending_resume = None
         try:
             threads = self.session.recent_threads(limit=20)
         except Exception:  # noqa: BLE001
@@ -574,12 +577,35 @@ class DeerFlowTUI(App):
         if not ref:
             self._open_thread_switcher()
             return
+
+        request = self._pending_resume = object()
+        source_thread = self._conv_thread_id
+
+        def finish(result: str | ValueError) -> None:
+            if self._pending_resume is not request:
+                return
+            self._pending_resume = None
+            if self._streaming or self._quit_pending or self._conv_thread_id != source_thread:
+                return
+            if isinstance(result, ValueError):
+                self._dispatch(SystemMessage(str(result), tone="error"))
+            else:
+                self._switch_to_thread(result)
+
+        def lookup() -> None:
+            try:
+                thread_id = self.session.resolve_ref(ref)
+            except ValueError as exc:
+                self.call_later(finish, exc)
+            else:
+                self.call_later(finish, thread_id)
+
+        # A slow, read-only scan can be abandoned when the user quits.
         try:
-            thread_id = self.session.resolve_ref(ref)
-        except ValueError as exc:
-            self._dispatch(SystemMessage(str(exc), tone="error"))
-            return
-        self._switch_to_thread(thread_id)
+            Thread(target=lookup, name="deerflow-tui-resume", daemon=True).start()
+        except RuntimeError:
+            self._pending_resume = None
+            self._dispatch(SystemMessage("Could not start the thread lookup. Please try again.", tone="error"))
 
     def _switch_to_thread(self, thread_id: str) -> None:
         if self._streaming:
@@ -710,6 +736,7 @@ class DeerFlowTUI(App):
         if self._conv_thread_id is None:
             self._conv_thread_id = str(uuid.uuid4())
         run = _Run(self._conv_thread_id)
+        self._pending_resume = None
         self._run = run
         self._streaming = True
         self._dispatch(UserSubmitted(text))

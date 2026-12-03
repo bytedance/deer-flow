@@ -119,6 +119,8 @@ show thread titles and model names exactly as written, square brackets included.
 
 `/resume <id-or-title>` checks for an exact ID first, then searches current titles
 across all saved threads. If titles repeat, the newest-created match wins.
+You can keep typing during the search. Starting a run, creating a new thread,
+opening the thread picker, or submitting another resume request supersedes the pending lookup.
 `/resume` without an argument opens the recent-thread picker. During an active run, `/resume`, `/threads`, and `/switch`
 ask you to wait instead of switching away from in-flight output. An invalid
 `/resume` reference displays an error and leaves the current conversation intact.
