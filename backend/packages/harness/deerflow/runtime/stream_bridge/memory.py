@@ -166,6 +166,11 @@ class MemoryStreamBridge(StreamBridge):
         heartbeat_interval: float | None = None,
     ) -> AsyncIterator[StreamItem]:
         heartbeat_interval = self._resolve_heartbeat_interval(heartbeat_interval)
+        # A reconnect to a missing generation has no history to replay.
+        # Leave the registry untouched so a later producer can start fresh.
+        if not self._closing and last_event_id is not None and run_id not in self._streams and self._parse_event_seq(last_event_id) is not None:
+            yield StreamGap(last_event_id, None, None)
+            return
         stream = self._get_or_create_stream(run_id)
         async with stream.condition:
             if self._closing and not stream.retired:
