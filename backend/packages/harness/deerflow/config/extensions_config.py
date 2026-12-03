@@ -642,14 +642,16 @@ class ExtensionsConfig(BaseModel):
         resolved = cls.resolve_env_variables(config)
         legacy_ids: dict[str, str] = {}
         if isinstance(config, dict):
-            key = "mcpServers" if "mcpServers" in config else "mcp_servers"
-            servers = config.get(key)
-            if isinstance(servers, dict):
+            active_key = "mcpServers" if "mcpServers" in config else "mcp_servers"
+            for key in ("mcpServers", "mcp_servers"):
+                servers = config.get(key)
+                if not isinstance(servers, dict):
+                    continue
                 for name, server in servers.items():
                     capability = server.get("capability") if isinstance(server, dict) else None
                     if isinstance(capability, dict) and "id" in capability:
                         literal = capability["id"]
-                        if isinstance(literal, str) and literal.startswith("$"):
+                        if key == active_key and isinstance(literal, str) and literal.startswith("$"):
                             legacy_ids[name] = resolved[key][name]["capability"]["id"]
                         resolved[key][name]["capability"]["id"] = literal
         parsed = cls.model_validate(resolved)

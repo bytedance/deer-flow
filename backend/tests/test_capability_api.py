@@ -52,8 +52,10 @@ def test_legacy_expanded_deployment_id_keeps_saved_bindings(capability_client, m
 
     client, path = capability_client
     monkeypatch.setenv("DEPLOYMENT_INSTALLATION_ID", "existing-selection")
+    monkeypatch.setenv("IGNORED_INSTALLATION_ID", "ignored-installation-value")
     document = json.loads(path.read_text(encoding="utf-8"))
     document["mcpServers"]["legacy"]["capability"]["id"] = "$DEPLOYMENT_INSTALLATION_ID"
+    document["mcp_servers"] = {"ignored": {"capability": {"id": "$IGNORED_INSTALLATION_ID"}}}
     path.write_text(json.dumps(document), encoding="utf-8")
 
     config = ExtensionsConfig.from_file(str(path))
@@ -63,6 +65,7 @@ def test_legacy_expanded_deployment_id_keeps_saved_bindings(capability_client, m
     assert discovery.json()["items"][0]["id"] == "$DEPLOYMENT_INSTALLATION_ID"
     assert "existing-selection" not in discovery.text
     assert "existing-selection" not in config.model_dump_json()
+    assert "ignored-installation-value" not in config.model_dump_json()
 
     response = client.post(
         "/api/mcp/config/servers",
