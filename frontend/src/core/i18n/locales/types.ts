@@ -804,6 +804,31 @@ export interface Translations {
     memorySaveFirst: string;
     memoryLoadFailed: string;
     memoryActionFailed: string;
+    ruleTracking: {
+      track: string;
+      tracked: string;
+      history: string;
+      pending: string;
+      pendingHint: string;
+      current: string;
+      quote: string;
+      effectiveDate: string;
+      retirementDate: string;
+      replacement: string;
+      replacementHint: string;
+      replace: string;
+      withdraw: string;
+      ignore: string;
+      more: string;
+      unavailable: string;
+      active: string;
+      superseded: string;
+      withdrawn: string;
+      delete: string;
+      deleteLabel: (content: string | null) => string;
+      deleteTitle: string;
+      deleteDescription: string;
+    };
   };
 
   // Trash view (Projects Phase 2)

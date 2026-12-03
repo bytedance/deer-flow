@@ -56,7 +56,10 @@ type Entry = {
 
 /** One composer, one authenticated thread. Successful uploads survive a failed send. */
 export class AttachmentUploadSession {
-  private entries = new Map<File | string, Entry>();
+  // The draft owns its Files. A live session must not keep discarded files alive.
+  private fileEntries = new WeakMap<File, Entry>();
+  private urlEntries = new Map<string, Entry>();
+  private inFlight = new Set<Entry>();
   private listeners = new Set<() => void>();
   private version = 0;
   private active = true;
@@ -74,14 +77,20 @@ export class AttachmentUploadSession {
     this.version++;
     this.listeners.forEach((listener) => listener());
   }
-  private key(part: PromptInputFilePart) {
-    return part.file ?? part.url;
+  private getEntry(part: PromptInputFilePart) {
+    return part.file
+      ? this.fileEntries.get(part.file)
+      : this.urlEntries.get(part.url);
+  }
+  private setEntry(part: PromptInputFilePart, entry: Entry) {
+    if (part.file) this.fileEntries.set(part.file, entry);
+    else this.urlEntries.set(part.url, entry);
   }
   status(part: PromptInputFilePart): AttachmentUploadStatus {
-    return this.entries.get(this.key(part))?.status ?? "pending";
+    return this.getEntry(part)?.status ?? "pending";
   }
   error(part: PromptInputFilePart): string | undefined {
-    return failureMessage(this.entries.get(this.key(part))?.cause);
+    return failureMessage(this.getEntry(part)?.cause);
   }
   activate() {
     this.active = true;
@@ -89,7 +98,7 @@ export class AttachmentUploadSession {
   deactivate() {
     this.cancellations++;
     this.active = false;
-    for (const entry of this.entries.values()) {
+    for (const entry of this.inFlight) {
       entry.controller?.abort();
       if (entry.status === "uploading") entry.status = "cancelled";
     }
@@ -97,10 +106,8 @@ export class AttachmentUploadSession {
   }
   cancel(part: PromptInputFilePart) {
     this.cancellations++;
-    const key = this.key(part);
-    const entry = this.entries.get(key) ?? { status: "pending" };
-    entry.controller?.abort();
-    this.entries.set(key, { status: "cancelled" });
+    this.getEntry(part)?.controller?.abort();
+    this.setEntry(part, { status: "cancelled" });
     this.emit();
   }
   async retry(part: PromptInputFilePart) {
@@ -108,13 +115,13 @@ export class AttachmentUploadSession {
     await this.start(part);
   }
   private start(part: PromptInputFilePart): Promise<void> {
-    const key = this.key(part),
-      current = this.entries.get(key);
+    const current = this.getEntry(part);
     if (current?.status === "uploaded") return Promise.resolve();
     if (current?.status === "uploading") return current.promise!;
     const controller = new AbortController();
     const entry: Entry = { status: "uploading", controller };
-    this.entries.set(key, entry);
+    this.setEntry(part, entry);
+    this.inFlight.add(entry);
     entry.promise = (async () => {
       try {
         if (!this.active || !this.threadId)
@@ -128,7 +135,7 @@ export class AttachmentUploadSession {
           controller.signal,
         );
         controller.signal.throwIfAborted();
-        if (!this.active || this.entries.get(key) !== entry) return;
+        if (!this.active || this.getEntry(part) !== entry) return;
         const result = response.files[0];
         if (
           !result ||
@@ -139,11 +146,12 @@ export class AttachmentUploadSession {
         entry.result = result;
         entry.status = "uploaded";
       } catch (error) {
-        if (this.entries.get(key) === entry) {
+        if (this.getEntry(part) === entry) {
           entry.status = controller.signal.aborted ? "cancelled" : "failed";
           if (entry.status === "failed") entry.cause = error;
         }
       } finally {
+        this.inFlight.delete(entry);
         entry.controller = undefined;
         this.emit();
       }
@@ -162,9 +170,8 @@ export class AttachmentUploadSession {
     const cancellations = this.cancellations;
     // Three workers bound memory and requests. A cancelled queued item stays cancelled this attempt.
     const queue = parts.map((part) => {
-      const key = this.key(part);
       if (["failed", "cancelled"].includes(this.status(part)))
-        this.entries.set(key, { status: "pending" });
+        this.setEntry(part, { status: "pending" });
       return part;
     });
     this.emit();
@@ -182,7 +189,7 @@ export class AttachmentUploadSession {
       parts.some((part) => this.status(part) !== "uploaded")
     ) {
       const failures = parts.flatMap((part) => {
-        const entry = this.entries.get(this.key(part));
+        const entry = this.getEntry(part);
         return entry?.status === "failed" ? [{ part, cause: entry.cause }] : [];
       });
       throw new AttachmentUploadError(
@@ -190,6 +197,6 @@ export class AttachmentUploadSession {
         failures,
       );
     }
-    return parts.map((part) => this.entries.get(this.key(part))!.result!);
+    return parts.map((part) => this.getEntry(part)!.result!);
   }
 }
