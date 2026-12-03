@@ -60,7 +60,7 @@ class FakeAioSandbox:
         if "UPLOAD_OK" in command:
             return "" if self.fail_upload_script else "UPLOAD_OK\n"
         if "find /mnt/user-data/outputs" in command:
-            return "\n".join(sorted(self.remote_outputs.keys()))
+            return "\n".join(self.remote_outputs)
         return ""
 
     def update_file(self, path: str, content: bytes) -> None:

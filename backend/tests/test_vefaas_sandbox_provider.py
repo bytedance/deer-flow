@@ -959,9 +959,12 @@ class TestVeFaaSSandboxProviderLifecycle:
             names = names[::-1] if reverse else names
             remote.remote_outputs.update({f"/mnt/user-data/outputs/{name}": f"content {index}".encode() for index, name in enumerate(names)})
             remote.remote_outputs["/mnt/user-data/outputs/safe.txt"] = b"unambiguous report"
+            preflight = MagicMock(wraps=provider._ambiguous_output_paths)
+            monkeypatch.setattr(provider, "_ambiguous_output_paths", preflight)
 
             provider.release(sandbox_id)
 
+            preflight.assert_called_once_with(list(remote.remote_outputs))
             outputs = get_paths().sandbox_outputs_dir("alias-thread", user_id="alias-user")
             assert sorted(path.relative_to(outputs).as_posix() for path in outputs.rglob("*") if path.is_file()) == ["safe.txt"]
             assert (outputs / "safe.txt").read_bytes() == b"unambiguous report"
