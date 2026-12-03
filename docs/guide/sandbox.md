@@ -125,8 +125,10 @@ preserves the remote resource. Examples include an unreachable Docker daemon,
 a Pod in transition, and a missing Kubernetes Service for a Pod that still
 exists. An older provisioner or container runtime that cannot attest which
 generation is present can also require operator inspection. Recovery happens
-on demand. A command whose response was lost may already have taken effect:
-check its outputs before submitting it again. Files in persistent thread mounts
+on demand. If the response to a submitted shell or Bash command is lost, or
+the server returns HTTP 2xx with an unreadable receipt, AIO reports the outcome
+as unknown and retires that session without resubmitting the command. Check the
+command's outputs before running it again. Files in persistent thread mounts
 remain available after a container replacement. Process memory and files held
 only inside the old container are lost.
 

@@ -281,6 +281,53 @@ def test_command_with_unusable_receipt_is_not_repeated(sdk_client, response):
     assert not reports
 
 
+@pytest.mark.parametrize("plane", ["shell", "bash"])
+@pytest.mark.parametrize("status", [200, 204, 403])
+def test_command_with_non_json_response_preserves_submission_boundary(sdk_client, plane, status):
+    submissions, reports = [], []
+    session_key = "id" if plane == "shell" else "session_id"
+    env = {"X": "1"} if plane == "bash" else None
+
+    def handle(request):
+        route = request.method, request.url.path
+        if route == ("POST", f"/v1/{plane}/sessions/create"):
+            return httpx.Response(200, json={"success": True, "data": None})
+        if plane == "bash" and submissions and route == ("POST", f"/v1/bash/sessions/{submissions[-1]['session_id']}/close"):
+            return httpx.Response(200, json={"success": True})
+        if route != ("POST", f"/v1/{plane}/exec"):
+            pytest.fail(f"Unexpected request: {route}")
+        payload = json.loads(request.content)
+        submissions.append(payload)
+        if len(submissions) == 1:
+            if status == 204:
+                return httpx.Response(204)
+            return httpx.Response(status, text="plain text response")
+        data = {"command": payload["command"], "session_id": payload.get(session_key, "default"), "status": "completed", "exit_code": 0}
+        if plane == "shell":
+            data["output"] = "second finished"
+        else:
+            data.update(command_id="second", stdout="second finished")
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    sandbox = sdk_client(handle, lambda *args: reports.append(args))
+    result = sandbox.execute_command("printf first", env=env)
+    assert len(submissions) == 1
+    if status < 300:
+        assert "outcome is unknown and was not retried" in result
+        assert sandbox.requires_container_recycle
+    else:
+        assert "plain text response" in result
+        assert not sandbox.requires_container_recycle
+
+    assert sandbox.execute_command("printf second", env=env) == "second finished"
+    assert [payload["command"].splitlines()[-1] for payload in submissions] == ["printf first", "printf second"]
+    if plane == "bash" or status < 300:
+        assert submissions[1][session_key] and submissions[1][session_key] != submissions[0].get(session_key)
+    else:
+        assert session_key not in submissions[0] and session_key not in submissions[1]
+    assert not reports
+
+
 def test_failure_observer_error_preserves_original_result(sdk_client):
     from deerflow.sandbox.recovery import SandboxFailureEvidence
 

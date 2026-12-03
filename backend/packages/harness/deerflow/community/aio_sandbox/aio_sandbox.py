@@ -576,7 +576,10 @@ class AioSandbox(Sandbox):
             response = endpoint(**kwargs)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
             raise _CommandFailure("Error: Could not connect to the sandbox; command was not submitted.") from error
-        except ValidationError as error:
+        except (ApiError, ValidationError) as error:
+            # Fern wraps JSON decode failures in ApiError with the response status.
+            if isinstance(error, ApiError) and error.status_code not in range(200, 300):
+                raise
             self._command_cleanup_failed = True
             raise _UnknownCommandOutcome("Error: Sandbox returned an invalid command receipt; command outcome is unknown and was not retried.") from error
         if getattr(response, "success", None) is False or getattr(response, "data", None) is None:
