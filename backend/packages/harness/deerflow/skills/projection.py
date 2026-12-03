@@ -22,6 +22,7 @@ from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.types import SKILL_MD_FILE, Skill, SkillCategory
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_lock import retry_until_locked
+from deerflow.utils.host_paths import extended_length_path
 
 if TYPE_CHECKING:
     from deerflow.skills.storage.skill_storage import SkillStorage
@@ -320,7 +321,8 @@ def _replace_category(
 ) -> None:
     """Reconcile entries beneath a stable category root without blanking it."""
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=root.parent) as staging_dir:
+    staging_parent = extended_length_path(root.parent)
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=staging_parent) as staging_dir:
         staging = Path(staging_dir)
         for relative_path, skill in desired.items():
             nested_roots = {boundary.relative_to(relative_path) for boundary in skill_boundaries if boundary != relative_path and boundary.is_relative_to(relative_path)}
