@@ -11,6 +11,10 @@ This section accumulates work toward the **2.3.0** milestone
 ([2.3.0](https://github.com/bytedance/deer-flow/milestone/4)).
 
 ### Added
+
+- **community:** New NestDaddy `web_search` provider. Results come from NestDaddy's
+  own search index, with fresh news articles blended in for current topics, and
+  carry a snippet, a source URL and a publish date when one is known.
 - **sandbox:** OpenSandbox accepts `overflow_policy: reject`, turning `replicas` into a
   process-local hard cap. The default `wait` keeps the legacy soft cap, which can exceed a
   namespace ResourceQuota because multi-process discovery is not implemented; with `reject` the
