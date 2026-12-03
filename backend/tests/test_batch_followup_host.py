@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -196,8 +197,15 @@ async def test_followup_waits_for_committed_source_success(batch_host, monkeypat
         await state.run_manager.set_status_if_not_cancelled(source.run_id, outcome)
         return await start_run(*args, **kwargs)
 
-    monkeypatch.setattr(services, "start_run", commit_before_admission)
-    await state.subagent_batch_service._continue_batch(batch, "continuation-worker")
+    with monkeypatch.context() as staged:
+        staged.setattr(services, "start_run", commit_before_admission)
+        run_view = AsyncMock(wraps=state.run_manager.get)
+        source_store = AsyncMock(wraps=state.run_store.get)
+        staged.setattr(state.run_manager, "get", run_view)
+        staged.setattr(state.run_store, "get", source_store)
+        await state.subagent_batch_service._continue_batch(batch, "continuation-worker")
+        run_view.assert_not_awaited()
+        source_store.assert_awaited_once_with(source.run_id, user_id=owner)
 
     premature_run_id = await repo.continuation_run_id(batch["id"], user_id=owner)
     if premature_run_id is not None:
@@ -207,7 +215,6 @@ async def test_followup_waits_for_committed_source_success(batch_host, monkeypat
     assert (await repo.get_batch(batch["id"], user_id=owner))["continuation_status"] == "pending"
     assert (await state.run_store.get(source.run_id, user_id=owner))["status"] == "pending"
 
-    monkeypatch.setattr(services, "start_run", start_run)
     await state.run_manager.set_status_if_not_cancelled(source.run_id, outcome)
     (retry,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="retry", lease_seconds=120)
     await state.subagent_batch_service._continue_batch(retry, "retry")
@@ -267,9 +274,14 @@ async def test_source_error_stops_admitted_followup_with_lost_reply(batch_host, 
 
 
 @pytest.mark.asyncio
-async def test_revoked_original_account_cannot_launch_followup(batch_host):
+@pytest.mark.parametrize("revoked", ["session", "runs:read"])
+async def test_revoked_original_authority_cannot_launch_followup(batch_host, monkeypatch, revoked):
     controller, batch, repo, _, state, request = batch_host
-    state.agent_runs_host.load_user.return_value = request.state.user.model_copy(update={"token_version": request.state.user.token_version + 1})
+    if revoked == "session":
+        state.agent_runs_host.load_user.return_value = request.state.user.model_copy(update={"token_version": request.state.user.token_version + 1})
+    else:
+        permissions = [permission for permission in request.state.auth.permissions if permission != revoked]
+        monkeypatch.setattr("app.gateway.extension_agent_runs.resolve_route_permissions", AsyncMock(return_value=permissions))
     assert await controller.dispatch(batch) == {"status": "suppressed"}
     assert await repo.continuation_run_id(batch["id"], user_id=batch["user_id"]) is None
 

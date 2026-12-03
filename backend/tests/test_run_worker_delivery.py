@@ -1102,7 +1102,7 @@ async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, 
         config={},
     )
 
-    assert len(cleanup_attempts) == {"sandbox_cleanup": 2, "provider_fallback": 0}.get(failure, 1)
+    assert len(cleanup_attempts) == (2 if failure == "sandbox_cleanup" else 1)
     row = await run_store.get(record.run_id)
     assert row["status"] == "error"
     assert row["stop_reason"] == stop_reason
