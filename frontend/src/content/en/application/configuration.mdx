@@ -48,21 +48,14 @@ models:
   <Tabs.Tab>
 ```yaml
 models:
-  - name: claude-3-5-sonnet
+  - name: claude-sonnet-5-5
     use: langchain_anthropic:ChatAnthropic
-    model: claude-3-5-sonnet-20241022
+    model: claude-sonnet-5-5
     api_key: $ANTHROPIC_API_KEY
     default_request_timeout: 600.0
     max_retries: 2
     max_tokens: 8192
     supports_vision: true
-    supports_thinking: true
-    when_thinking_enabled:
-      thinking:
-        type: enabled
-    when_thinking_disabled:
-      thinking:
-        type: disabled
 ```
   </Tabs.Tab>
   <Tabs.Tab>
@@ -135,12 +128,14 @@ For Docker deployments, `localhost` refers to the DeerFlow container. Use a host
 </Callout>
   </Tabs.Tab>
   <Tabs.Tab>
+Run `make setup` and choose **Google Gemini** to use the native SDK. Press Enter at the model prompt for `gemini-3.8-flash`, or enter a different Gemini model ID.
+
 ```yaml
 models:
-  - name: gemini-2.5-pro
+  - name: gemini-3.8-flash
     use: langchain_google_genai:ChatGoogleGenerativeAI
-    model: gemini-2.5-pro
-    gemini_api_key: $GEMINI_API_KEY
+    model: gemini-3.8-flash
+    api_key: $GEMINI_API_KEY
     timeout: 600.0
     max_retries: 2
     max_tokens: 8192
@@ -149,16 +144,49 @@ models:
   </Tabs.Tab>
 </Tabs>
 
+#### Reasoning capabilities
+
+`supports_thinking` and `supports_reasoning_effort` only say whether a knob exists. When a provider's contract differs from DeerFlow's generic assumptions — thinking that cannot be turned off, or an effort vocabulary other than `minimal/low/medium/high` — declare a mapping-valued `reasoning` block instead. The two booleans are then derived from it, the chat UI offers only the values the model accepts, and every model call (chat, summarization, title generation, subagents) follows the same policy. Existing Ollama `reasoning: true` / `false` values, and the `low` / `medium` / `high` level strings gpt-oss style models take, remain native ChatOllama settings and do not opt into this contract.
+
+```yaml
+models:
+  - name: glm-5.3-flash
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: glm-5.3-flash
+    api_base: https://api.z.ai/api/paas/v4
+    api_key: $ZAI_API_KEY
+    supports_vision: true
+    reasoning:
+      thinking: required            # unsupported | optional | required
+      dialect: openai_extra_body    # auto | openai_extra_body | anthropic | vllm_chat_template | ollama | none
+      history: clear                # preserve | clear
+      effort:
+        values: [low, high, max]    # the provider's own vocabulary
+        default: high               # used when the caller does not choose
+        aliases:                    # DeerFlow generic value -> provider value
+          minimal: low
+          medium: high
+    extra_body:
+      tool_stream: true
+```
+
+- `thinking: required` keeps thinking on even when a background caller asks for it off; set `on_disable_request: reject` to fail such calls instead.
+- Effort values outside `values` map through `aliases` or fall back to `default`; they never reach the provider. Effort values written into the profile or into `when_thinking_enabled` / `when_thinking_disabled` are validated against `values` at startup for the same reason.
+- When changing `effort.path`, remove old `reasoning_effort` keys from the profile and thinking templates. A declared contract rejects these conflicting keys at startup. The chat UI also drops a remembered provider-specific effort when switching to a legacy model that does not advertise it.
+- `default` also applies to callers that never choose an effort — summarization, title generation, and subagents — so pick a level you are happy to pay for on every background call (`high` above, with `max` left selectable in the composer).
+- `dialect: auto` (the default) infers the on/off payload from `when_thinking_enabled`, so existing profiles can add `reasoning` without rewriting their templates. Profiles without a `reasoning` block behave exactly as before.
+- `when_thinking_enabled` and `when_thinking_disabled` are deep-merged into the profile's settings: a template can add or override keys, never remove them, so the profile's other `extra_body` keys (for example `tool_stream`) survive both toggles. Put enable-only keys such as `extra_body.thinking.budget_tokens` in `when_thinking_enabled`, not in the profile's base `extra_body` — a disable template cannot clear them, and Anthropic-style APIs reject them beside `type: disabled`.
+- Contradictory profiles (for example `required` together with `when_thinking_disabled`) fail at startup.
+
 ### Sandbox
 
 Choose the execution environment for agent file and command operations:
 
-<Tabs items={["Local (default)", "Docker container", "K8s Provisioner"]}>
+<Tabs items={["Local (default)", "Docker container", "BytePlus veFaaS", "K8s Provisioner"]}>
   <Tabs.Tab>
 ```yaml
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
-  allow_host_bash: false  # set true only for trusted single-user workflows
 ```
   </Tabs.Tab>
   <Tabs.Tab>
@@ -170,7 +198,25 @@ sandbox:
   idle_timeout: 600
 ```
 
-Install: `cd backend && uv add 'deerflow-harness[aio-sandbox]'`
+Install: `agent-sandbox` is already a core dependency of `deerflow-harness`, so no extra install step is needed.
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+sandbox:
+  use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+  vefaas:
+    region: ap-southeast-1
+    endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
+    function_id: $BYTEPLUS_VEFAAS_SANDBOX_APP_ID
+    sandbox_base_url: $BYTEPLUS_VEFAAS_SANDBOX_BASE_URL
+    access_key_env: BYTEPLUS_ACCESS_KEY_ID
+    secret_key_env: BYTEPLUS_SECRET_ACCESS_KEY
+  replicas: 3
+  idle_timeout: 600
+```
+
+Serverless cloud sandboxes on [BytePlus veFaaS](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) with optional speculative prewarm, pause/resume, snapshots, image precaching, and TOS mounts. See the [Sandbox guide](/docs/harness/sandbox) for all options.
 
   </Tabs.Tab>
   <Tabs.Tab>
@@ -189,24 +235,46 @@ Configure which tools the agent has access to. The defaults use DuckDuckGo (no A
 ```yaml
 tools:
   # Web search (choose one)
-  - use: deerflow.community.ddg_search.tools:web_search_tool # default, no key required
-  # - use: deerflow.community.tavily.tools:web_search_tool
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool # default, no key required
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.tavily.tools:web_search_tool
   #   api_key: $TAVILY_API_KEY
 
   # Web fetch (choose one)
-  - use: deerflow.community.jina_ai.tools:web_fetch_tool
+  - name: web_fetch
+    group: web
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
 
   # Image search
-  - use: deerflow.community.image_search.tools:image_search_tool
+  - name: image_search
+    group: web
+    use: deerflow.community.image_search.tools:image_search_tool
 
   # File operations
-  - use: deerflow.sandbox.tools:ls_tool
-  - use: deerflow.sandbox.tools:read_file_tool
-  - use: deerflow.sandbox.tools:glob_tool
-  - use: deerflow.sandbox.tools:grep_tool
-  - use: deerflow.sandbox.tools:write_file_tool
-  - use: deerflow.sandbox.tools:str_replace_tool
-  - use: deerflow.sandbox.tools:bash_tool
+  - name: ls
+    group: file:read
+    use: deerflow.sandbox.tools:ls_tool
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+  - name: glob
+    group: file:read
+    use: deerflow.sandbox.tools:glob_tool
+  - name: grep
+    group: file:read
+    use: deerflow.sandbox.tools:grep_tool
+  - name: write_file
+    group: file:write
+    use: deerflow.sandbox.tools:write_file_tool
+  - name: str_replace
+    group: file:write
+    use: deerflow.sandbox.tools:str_replace_tool
+  - name: bash
+    group: bash
+    use: deerflow.sandbox.tools:bash_tool
 ```
 
 ### Database backend
@@ -265,10 +333,12 @@ memory:
 ```
 
 The optional `openviking` backend connects to an independent OpenViking server
-through `langchain-openviking` and currently supports one DeerFlow user in
-`mode: middleware`. Its private configuration uses `base_url`,
-`owner_user_id`, `api_key_env`, `failure_policy`, and `retrieval` with an
-ordinary OpenViking USER API key instead of the DeerMem fields shown above. See
+through `langchain-openviking` in `mode: middleware` instead of using the
+DeerMem fields shown above. It supports single-user deployments
+(`owner_user_id` + `api_key_env`) as well as fail-closed multi-user and
+multi-tenant isolation using per-user OpenViking USER API keys via
+`user_credentials` or `credential_provider` (with optional `tenant_id` and
+`client_pool`), alongside `base_url`, `failure_policy`, and `retrieval`. See
 `docs/OPENVIKING.md` in the repository for the complete configuration and
 Docker startup sequence.
 
@@ -276,12 +346,13 @@ Docker startup sequence.
 
 Set these before running `pnpm build` or starting the frontend in production:
 
-| Variable              | Required                   | Description                                                      |
-| --------------------- | -------------------------- | ---------------------------------------------------------------- |
-| `BETTER_AUTH_SECRET`  | **Required** in production | Secret for session signing. Use `openssl rand -base64 32`.       |
-| `BETTER_AUTH_URL`     | Recommended                | Public-facing base URL (e.g., `https://your-domain.com`)         |
-| `SKIP_ENV_VALIDATION` | Optional                   | Set to `1` to skip env validation during build (not recommended) |
-| `NEXT_PUBLIC_API_URL` | Optional                   | Override the API base URL for the frontend                       |
+| Variable                         | Required                   | Description                                                       |
+| -------------------------------- | -------------------------- | ----------------------------------------------------------------- |
+| `BETTER_AUTH_SECRET`             | **Required** in production | Secret for session signing. Use `openssl rand -base64 32`.        |
+| `BETTER_AUTH_URL`                | Recommended                | Public-facing base URL (e.g., `https://your-domain.com`)          |
+| `SKIP_ENV_VALIDATION`            | Optional                   | Set to `1` to skip env validation during build (not recommended)  |
+| `NEXT_PUBLIC_BACKEND_BASE_URL`   | Optional                   | Override the Gateway base URL used for REST and SSR calls         |
+| `NEXT_PUBLIC_LANGGRAPH_BASE_URL` | Optional                   | Override the LangGraph API base URL (defaults to `<backend>/api`) |
 
 In development, set these in a `.env` file at the repo root:
 

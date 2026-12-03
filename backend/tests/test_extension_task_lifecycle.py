@@ -144,6 +144,66 @@ async def test_budget_exhaustion_mid_hook_logs_a_warning_not_a_traceback(caplog)
 
 
 @pytest.mark.asyncio
+async def test_budget_exhaustion_is_classified_without_a_clock_recheck(monkeypatch, caplog):
+    # ``BaseEventLoop._run_once`` runs a scheduled timeout up to one
+    # ``clock_resolution`` *early* (it compares each handle's ``_when`` against
+    # ``now + clock_resolution``), so on a coarse clock the budget can expire
+    # while ``loop.time()`` still sits strictly before ``deadline`` — the
+    # Windows behaviour in #6453. Freezing the clock the handler reads makes
+    # that race deterministic on every platform; the timeout itself still
+    # schedules against the real loop, exactly as it does in production.
+    class _FrozenClockLoop:
+        """Loop proxy whose ``time()`` never advances."""
+
+        def __init__(self, loop, frozen_at):
+            self._loop = loop
+            self._frozen_at = frozen_at
+
+        def time(self):
+            return self._frozen_at
+
+        def __getattr__(self, name):
+            return getattr(self._loop, name)
+
+    class _AsyncioWithFrozenLoop:
+        """The ``asyncio`` module, but reporting a frozen running loop."""
+
+        def __init__(self, module, loop):
+            self._module = module
+            self._loop = loop
+
+        def get_running_loop(self):
+            return self._loop
+
+        def __getattr__(self, name):
+            return getattr(self._module, name)
+
+    class _Hang:
+        async def on_task_stop(self, app_store, task_store, info, outcome):
+            await asyncio.sleep(10)
+
+    real_loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        "deerflow.extensions.notify.asyncio",
+        _AsyncioWithFrozenLoop(asyncio, _FrozenClockLoop(real_loop, real_loop.time())),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.extensions.notify"):
+        await notify_task_stop(
+            _extensions(_Hang()),
+            ExtensionData("task-1"),
+            _info(),
+            TaskOutcome.COMPLETED,
+            timeout=0.02,
+        )
+
+    records = [record for record in caplog.records if record.name == "deerflow.extensions.notify"]
+    assert [record.levelno for record in records] == [logging.WARNING]
+    assert "timed out" in records[0].getMessage()
+    assert records[0].exc_info is None
+
+
+@pytest.mark.asyncio
 async def test_contributor_timeout_error_before_budget_is_a_hook_failure(caplog):
     # A TimeoutError the contributor raises on its own is not budget
     # exhaustion; it stays classified as a hook failure.
@@ -548,3 +608,74 @@ async def test_lead_stop_cancellation_is_deferred_rather_than_swallowed():
 
     assert record.finalizing is False
     bridge.publish_end.assert_awaited_once_with(record.run_id)
+
+
+def test_stopped_task_info_detaches_goal_verdict_and_keeps_identity():
+    from deerflow_extension_api import TaskStopDetail
+
+    from deerflow.extensions.notify import stopped_task_info
+
+    verdict = {"satisfied": False, "blocker": "missing_input", "stand_down_reason": "no data"}
+    info = _info()
+    stopped = stopped_task_info(info, status="success", goal_verdict=verdict)
+
+    assert stopped.task_id == info.task_id and stopped.metadata == info.metadata
+    assert info.stop is None
+    assert stopped.stop == TaskStopDetail(status="success", goal_verdict=verdict)
+    verdict["satisfied"] = True
+    assert stopped.stop.goal_verdict["satisfied"] is False
+    with pytest.raises(TypeError):
+        stopped.stop.goal_verdict["satisfied"] = True  # type: ignore[index]
+    assert hash(stopped) == hash(info)
+    assert stopped == info
+    assert {info: "span"}[stopped] == "span"
+
+
+def test_task_info_with_read_only_data_survives_asdict_deepcopy_and_pickle():
+    import copy
+    import dataclasses
+    import json
+    import pickle
+
+    from deerflow.extensions.notify import read_only_copy, stopped_task_info
+
+    info = dataclasses.replace(_info(), metadata=read_only_copy({"scheduled_task_id": "t1", "labels": {"team": ["a", "b"]}}))
+    stopped = stopped_task_info(info, status="success", goal_verdict={"satisfied": True, "evidence": [{"k": "v"}]})
+
+    for value in (TaskInfo(task_id="t", run_id="r", thread_id="th", kind="lead"), info, stopped):
+        exported = dataclasses.asdict(value)
+        json.dumps(exported)
+        assert copy.deepcopy(value) == value
+        assert pickle.loads(pickle.dumps(value)) == value
+    exported = dataclasses.asdict(stopped)
+    assert exported["metadata"] == {"scheduled_task_id": "t1", "labels": {"team": ("a", "b")}}
+    assert exported["stop"]["goal_verdict"]["evidence"][0] == {"k": "v"}
+    assert pickle.loads(pickle.dumps(stopped)).stop == stopped.stop
+
+
+def test_read_only_copy_freezes_nested_values():
+    from deerflow.extensions.notify import read_only_copy
+
+    source = {"labels": {"team": "a"}, "items": [{"k": "v"}]}
+    snapshot = read_only_copy(source)
+    source["labels"]["team"] = "b"
+    assert snapshot["labels"]["team"] == "a"
+    for mutate in (
+        lambda: snapshot.__setitem__("x", 1),
+        lambda: snapshot["labels"].pop("team"),
+        lambda: snapshot["labels"].update(team="b"),
+        lambda: snapshot["items"][0].clear(),
+        lambda: snapshot.setdefault("x", 1),
+    ):
+        with pytest.raises(TypeError):
+            mutate()
+    with pytest.raises(AttributeError):
+        snapshot["items"].append({})  # type: ignore[attr-defined]
+    assert snapshot == {"labels": {"team": "a"}, "items": ({"k": "v"},)}
+
+
+def test_stopped_task_info_carries_persisted_flag():
+    from deerflow.extensions.notify import stopped_task_info
+
+    assert stopped_task_info(_info(), status="success").stop.persisted is True
+    assert stopped_task_info(_info(), status="success", persisted=False).stop.persisted is False

@@ -1,6 +1,9 @@
 import hashlib
+import logging
 import mimetypes
+from collections.abc import Mapping
 from pathlib import Path
+from stat import S_ISREG
 from typing import Annotated
 
 from langchain.tools import InjectedToolCallId
@@ -8,9 +11,12 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.types import Command
 
-from deerflow.agents.thread_state import ThreadDataState
+from deerflow.agents.thread_state import ThreadDataState, ViewedImageData
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
 from deerflow.tools.types import Runtime
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_IMAGE_VIRTUAL_ROOTS = (
     f"{VIRTUAL_PATH_PREFIX}/workspace",
@@ -18,7 +24,6 @@ _ALLOWED_IMAGE_VIRTUAL_ROOTS = (
     f"{VIRTUAL_PATH_PREFIX}/outputs",
 )
 _ALLOWED_IMAGE_VIRTUAL_ROOTS_TEXT = ", ".join(_ALLOWED_IMAGE_VIRTUAL_ROOTS)
-_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _EXTENSION_TO_MIME = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -48,6 +53,19 @@ def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None)
     from deerflow.sandbox.tools import mask_local_paths_in_output
 
     return mask_local_paths_in_output(f"{type(error).__name__}: {error}", thread_data)
+
+
+def _get_thread_id(runtime: Runtime) -> str | None:
+    """Resolve advisory blob provenance without depending on ambient config."""
+    context = getattr(runtime, "context", None)
+    if isinstance(context, Mapping):
+        thread_id = context.get("thread_id")
+        if isinstance(thread_id, str) and thread_id:
+            return thread_id
+    config = getattr(runtime, "config", None)
+    configurable = config.get("configurable") if isinstance(config, Mapping) else None
+    thread_id = configurable.get("thread_id") if isinstance(configurable, Mapping) else None
+    return thread_id if isinstance(thread_id, str) and thread_id else None
 
 
 def _is_file_not_found_error(error: BaseException) -> bool:
@@ -122,6 +140,20 @@ def _view_image(
     Args:
         image_path: Absolute /mnt/user-data virtual path to the image file. Common formats supported: jpg, jpeg, png, webp, gif.
     """
+    from deerflow.sandbox.tools import sandbox_authorization_scope
+
+    with sandbox_authorization_scope(runtime):
+        return _view_image_authorized(runtime, image_path, tool_call_id)
+
+
+def _missing_image_result(image_path: str, tool_call_id: str) -> Command:
+    return Command(
+        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id, status="error")]},
+    )
+
+
+def _view_image_authorized(runtime: Runtime, image_path: str, tool_call_id: str) -> Command:
+    """Read image bytes only after the sandbox execution gate has passed."""
     from deerflow.sandbox.exceptions import SandboxRuntimeError
     from deerflow.sandbox.overwrite import unwrap_sandbox
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
@@ -175,7 +207,7 @@ def _view_image(
 
     if sandbox is not None:
         try:
-            image_data = sandbox.download_file(image_path)
+            image_data = sandbox.download_file(image_path, max_bytes=_MAX_IMAGE_BYTES)
             read_source_sandbox_id = sandbox_id
         except IsADirectoryError:
             return Command(
@@ -199,39 +231,33 @@ def _view_image(
                     if recovered is not None:
                         image_data = recovered
                     else:
-                        return Command(
-                            update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                        )
+                        return _missing_image_result(image_path, tool_call_id)
                 else:
-                    return Command(
-                        update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                    )
+                    return _missing_image_result(image_path, tool_call_id)
             elif _is_file_not_found_error(e):
-                return Command(
-                    update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
-                )
+                return _missing_image_result(image_path, tool_call_id)
             else:
                 return Command(
                     update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
                 )
         image_size = len(image_data)
     else:
-        path = Path(actual_path)
-        if not path.exists():
+        try:
+            metadata = Path(actual_path).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return _missing_image_result(image_path, tool_call_id)
+        except OSError as e:
             return Command(
-                update={"messages": [ToolMessage(f"Error: Image file not found: {image_path}", tool_call_id=tool_call_id)]},
+                update={
+                    "messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id, status="error")],
+                },
             )
-        if not path.is_file():
+
+        if not S_ISREG(metadata.st_mode):
             return Command(
                 update={"messages": [ToolMessage(f"Error: Path is not a file: {image_path}", tool_call_id=tool_call_id)]},
             )
-
-        try:
-            image_size = path.stat().st_size
-        except OSError as e:
-            return Command(
-                update={"messages": [ToolMessage(f"Error reading image metadata: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
-            )
+        image_size = metadata.st_size
         if image_size > _MAX_IMAGE_BYTES:
             return Command(
                 update={"messages": [ToolMessage(f"Error: Image file is too large: {image_size} bytes. Maximum supported size is {_MAX_IMAGE_BYTES} bytes", tool_call_id=tool_call_id)]},
@@ -240,6 +266,8 @@ def _view_image(
         try:
             with open(actual_path, "rb") as f:
                 image_data = f.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return _missing_image_result(image_path, tool_call_id)
         except Exception as e:
             return Command(
                 update={"messages": [ToolMessage(f"Error reading image file: {_sanitize_image_error(e, thread_data)}", tool_call_id=tool_call_id)]},
@@ -266,12 +294,36 @@ def _view_image(
         )
     mime_type = detected_mime_type
 
-    image_metadata = {
+    image_metadata: ViewedImageData = {
         "mime_type": mime_type,
         "size": image_size,
         "actual_path": str(actual_path),
         "sha256": hashlib.sha256(image_data).hexdigest(),
     }
+    from deerflow.storage import get_blob_store_if_enabled
+
+    try:
+        blob_store = get_blob_store_if_enabled()
+        if blob_store is not None:
+            blob_ref = blob_store.put_bytes(
+                image_data,
+                kind="viewed-image",
+                content_type=mime_type,
+                thread_id=_get_thread_id(runtime),
+            )
+            image_metadata["blob_ref"] = blob_ref.model_dump(mode="json", exclude_none=True)
+    except Exception:
+        logger.warning("Failed to persist viewed image in shared blob storage", exc_info=True)
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        "Error: Failed to persist image in shared blob storage",
+                        tool_call_id=tool_call_id,
+                    )
+                ]
+            },
+        )
     if read_source_sandbox_id is not None:
         image_metadata["source_sandbox_id"] = read_source_sandbox_id
     new_viewed_images = {image_path: image_metadata}
@@ -288,13 +340,15 @@ async def _aview_image(
 ) -> Command:
     """Run the blocking image read without letting cancellation outlive it."""
     from deerflow.sandbox.lease import run_sync_lifecycle_operation
+    from deerflow.sandbox.tools import sandbox_authorization_scope_async
 
-    return await run_sync_lifecycle_operation(
-        _view_image,
-        runtime,
-        image_path,
-        tool_call_id,
-    )
+    async with sandbox_authorization_scope_async(runtime):
+        return await run_sync_lifecycle_operation(
+            _view_image_authorized,
+            runtime,
+            image_path,
+            tool_call_id,
+        )
 
 
 view_image_tool = StructuredTool.from_function(

@@ -1,364 +1,99 @@
-### Memory System
+# Memory (`deerflow/agents/memory/`)
 
-This directory owns memory capture, storage, retrieval, prompt injection, and model-driven memory tools.
+Memory capture, storage, retrieval, prompt injection and the model-driven memory
+tools. `manager.py` defines the backend-neutral `MemoryManager` contract.
+`backends/deermem/` is the default local backend. `backends/mem0/`,
+`backends/openviking/` and `backends/honcho/` are optional remote adapters.
+Configuration fields are defined in the config models; they are not repeated here.
 
-#### Main components
-
-- `manager.py` defines the backend-neutral `MemoryManager` contract.
-- `agents/middlewares/memory_middleware.py` queues filtered conversations for passive capture.
-- `summarization_hook.py` connects memory work to the summarization lifecycle.
-- `tools.py` provides `memory_search`, `memory_add`, `memory_update`, and `memory_delete`.
-- `backends/deermem/` contains the default local backend.
-- `backends/mem0/`, `backends/openviking/`, and `backends/honcho/` contain optional adapters.
-
-`cancel_by_agent` cancels only pending debounce contexts in one user scope.
-`user_id=None` selects only the legacy no-user root.
-`agent_name=None` selects all agent buckets in that user scope.
-It does not interrupt a context after `_process_queue` removes it from `_items`.
-Broader cancellation must iterate known user scopes.
-
-Focused updater tests live in `backend/tests/test_memory_updater.py`.
-Backend-specific tests use `backend/tests/test_<backend>_memory_backend.py`.
-
-#### Identity and isolation
-
-Resolve users with `resolve_runtime_user_id(runtime)` in middleware and tools.
-This keeps Gateway and standalone LangGraph runs in the same user scope.
-
-Server-owned `langgraph_auth_user_id` takes precedence over ordinary client identity.
-Lead-agent construction normalizes it with `make_safe_user_id`.
-Memory, custom agents, user skills, skill policy, and prompt assembly reuse that identity.
-Gateway removes client-supplied `langgraph_auth_user` and `langgraph_auth_user_id` before graph construction.
-
-Gateway memory routes use `_resolve_memory_user_id(request)`.
-Trusted IM requests can act for the connection owner.
-Other requests use `get_effective_user_id()`.
-Only `AuthMiddleware` can authorize the internal owner header.
-
-No-auth mode uses `DEFAULT_USER_ID`, which is `"default"`.
-An absolute `storage_path` opts out of the default per-user root.
-`UserRepository.list_user_ids()` returns registered IDs in creation order for
-administrative workflows such as `scripts/load_memory_sample.py --all-users`.
-The bulk loader requires persistent database mode and backs up each user's memory by default.
-
-DeerMem uses this layout:
-
-```text
-{base_dir}/users/{user_id}/memory.json
-{base_dir}/users/{user_id}/agents/{agent_name}/facts/{sha256-prefix}/{fact-id}.md
-```
-
-`memory.json` stores only shared summaries, revision data, and timestamps.
-It never stores facts or a fact index.
-Each Markdown file stores one fact with YAML front matter.
-
-Custom agent files share the per-user agent directory.
-The legacy shared agent layout is read-only fallback data.
-
-DeerMem maps a missing agent name to `__default__`.
-That name is reserved and cannot identify a custom agent.
-Public agent names use lowercase canonical form.
-
-#### Operating modes
-
-`memory.mode: middleware` is the default passive mode.
-`MemoryMiddleware` queues filtered user and final assistant messages.
-It captures `user_id` when it enqueues work.
-This identity survives the background timer boundary.
-
-`memory.mode: tool` registers the four memory tools.
-The model chooses when to search or change facts.
-Tool mode still uses `MemoryMiddleware` for passive writes on supported remote backends.
-
-Middleware injection includes shared summaries and the selected agent's facts.
-Tool-mode injection includes only shared summaries.
-Tool mode leaves agent facts behind `memory_search`.
-`memory.injection_enabled: false` disables the complete injected block.
-
-Per-user lead-agent Custom Agents may set `memory_enabled: false` in their own
-`config.yaml`. This is a complete per-agent opt-out: dynamic context remains
-date-only, passive capture is not installed, automatic and manual compaction do
-not flush summarized messages, tool mode exposes no memory tools or tool
-guidance, and the global memory configuration remains unchanged for other
-agents. On the next run after an existing agent opts out, Dynamic Context emits
-`RemoveMessage` updates for its server-tagged frozen `__memory` entries while
-retaining date reminders and real user messages. Omission defaults to the
-existing enabled behavior.
-
-#### DeerMem storage contract
-
-`memory.backend_config.storage_class: markdown` opts into tolerant summary
-reads; writes still use JSON. Only a JSON object in a closed `memory-json`
-fence is accepted from Markdown. Decode the value before checking its closing
-fence so embedded backticks and later fenced notes stay lossless. Parser and
-storage regressions belong in `tests/test_memory_storage.py`; configure a data
-root directory, not the existing manifest file. Legacy v1 reads still migrate
-and advance the revision. Unparseable summary text is quarantined before rebuild.
-
-`FileMemoryStorage` owns canonical storage and the retrieval adapter.
-Do not reach into its private adapter state from higher layers.
-
-The repository supports fact CRUD, summary updates, migration, search, and index lifecycle operations.
-Targeted writes change only the selected Markdown files.
-Whole-document `load` and `save` remain compatibility operations.
-
-`apply_changes()` returns `complete: false` with fact deltas.
-It never labels a partial cache as a complete memory document.
-Public callers reload only when their response contract requires a complete document.
-
-Writes use a user lock, shared revision, fact revisions, and a recovery journal.
-Point operations can rebase only when all original fact preconditions still hold.
-Snapshot operations must reload and recompute after a manifest conflict.
-Use the typed conflict classes instead of matching exception text.
-
-The weak lock cache must not retain inactive user scopes.
-Cache validation uses the manifest metadata and persisted revision.
-Out-of-band Markdown edits require `reload()`.
-POSIX atomic replacement must sync the parent directory.
-
-DeerMem converts storage conflicts to the public `MemoryManager` error types.
-The Gateway maps conflicts to HTTP 409.
-The Gateway maps storage corruption to a stable HTTP 500 response.
-
-#### Migration
-
-A normal default-manager read migrates legacy facts into `__default__`.
-It adopts an old `lead-agent` bucket only when no custom-agent config exists.
-Unexpected files stop migration and remain on disk.
-
-The v1-to-v2 migration is one-way during application operation.
-Operators must stop DeerFlow and snapshot the storage root before migration.
-Every destructive migration first writes a verified `{manifest_filename}.v1.bak` file.
-Missing or mismatched backups abort migration without changing v1 data.
-Delete legacy agent JSON only after safe summary adoption or equality checks.
-Summary conflicts keep the source file and return an error.
-Compare both summary operands after additive normalization; preserve extension
-fields and keep fact migration validation strict. Replacement imports reject
-invalid fact containers or unusable content before normalization or storage
-access; recoverable metadata may default, but malformed facts never mean clear.
-
-Run the proactive migration from `backend/`:
+## Verify
 
 ```bash
-PYTHONPATH=. python scripts/migrate_memory_markdown.py --all-users --dry-run
+cd backend
+python -m pytest tests -q -k "memory or deermem or mem0 or honcho or openviking"
+make test-blocking-io
 ```
 
-Remove `--dry-run` to migrate.
-Use repeated `--user-id` options for exact source identities.
-Use `--storage-path` for a non-default DeerMem root.
-The command is idempotent and continues after per-user failures.
-It returns a nonzero status when any user fails.
+Queue tests use a fake monotonic clock. Backend tests go through the real HTTP
+client or the real storage, because the payload shape is the contract.
 
-The older isolation migration remains available:
+## Identity
 
-```bash
-PYTHONPATH=. python scripts/migrate_user_isolation.py --dry-run
-```
+- **Resolve the user with `resolve_runtime_user_id(runtime)`** in middleware and
+  tools. Gateway runs and standalone LangGraph runs then land in the same user
+  scope. The server-owned auth identity wins over anything a client sends.
+- **Capture the identity when work is queued.** Extraction runs later on a timer,
+  where no request context exists.
+- **Agent-scoped management is opt-in per backend.** A backend that does not set
+  `supports_agent_scoped_management` answers a scoped request with 501. Silently
+  operating on user-wide data would clear or export the wrong facts.
+- **A scoped import replaces one agent's facts only.** The user's shared summaries
+  stay, even when the payload carries empty summary defaults.
 
-It assigns legacy `memory.json`, `threads/`, `agents/`, `skills/`, and the global
-`USER.md` to `--user-id` (default `default`).
+## What may be written
 
-#### Retrieval
+- **Tool-call intent is not memory.** Every backend excludes assistant tool-call
+  content in all of its representations. A message with an attempted call is not a
+  final response, even when the parsed call list is empty.
+- **Checkpoint messages are never changed.** Locale and other capture metadata are
+  stamped on the queued copies, after PII redaction.
+- **Invalid extraction output is dropped per item.** Filter a bad fact before the
+  storage validation can abort the whole batch. A removal that is paired with a
+  replacement applies only when the replacement passes every write gate.
+- **Keep project extraction scoped to the captured membership.** User edits
+  fence queued writes, and project injection follows memory opt-outs. After
+  the user pool commits, a project write failure consumes the batch. See
+  [project memory](../../../../../../docs/guide/projects.md#project-memory).
+- **Confirmation needs human evidence.** Extraction must not raise confirmation
+  counters from lexical or model hints. Search raises access heat only for the
+  facts it returns.
+- **One eviction path.** Automatic, manual, tool and import writes all use
+  `deermem/core/eviction.py`.
+- **Emergency snapshots and normal updates stay separate.** Normal updates for one
+  conversation coalesce. Snapshots taken before compaction do not, because
+  successive compactions remove different messages.
 
-`retrieval_adapter` owns indexing and retrieval.
-DeerMem selects persistent SQLite FTS5 by default.
-An empty value selects the substring fallback.
+## DeerMem storage
 
-SQLite index data lives below `.retrieval/` and remains rebuildable.
-Chinese tokenization uses `jieba` only with the `memory-zh` extra.
-Malformed facts are logged and skipped during rebuild.
-A fatal rebuild failure keeps lazy retry active.
-A corrupt persistent database is deleted and recreated once.
+- **Facts are one Markdown file each.** `memory.json` holds shared summaries and
+  revision data only. It never holds facts or a fact index.
+- **Writes take the user lock and check revisions.** A snapshot operation reloads
+  and recomputes after a manifest conflict. The Gateway maps the conflict to
+  HTTP 409.
+- **An unreadable file is corruption, not absence.** Skip an entry that was deleted
+  after listing; raise for one that exists and cannot be read. A partial cache is
+  never presented as the complete memory document.
+- **The v1-to-v2 migration is one-way and backs up first.** Delete legacy agent
+  JSON only after the summaries were adopted or shown equal.
+- **The retrieval index is derived data.** It can be rebuilt from the Markdown
+  files at any time. Storage updates it after the durable locks are released, and
+  search falls back to substring matching until a rebuild succeeds. Recreate index
+  files only for SQLite corruption codes; an operational error is not corruption.
+- **A full rebuild reads only the memory buckets.** The host's storage root is
+  the runtime home, which also holds sandbox-writable thread workspaces; walking
+  the whole root would index files a sandbox wrote as the user's memory.
+- **The parsed-document cache is bounded.** A request can name any valid agent,
+  so a per-scope cache without a cap grows for the process lifetime.
+- **Sidecars do not touch canonical files.** Usage, audit and watermark data must
+  not change a fact's timestamps or revisions. User delete and clear remove them.
 
-Storage sends adapter updates after it releases durable locks.
-Adapter failures mark the scope dirty.
-Search then uses canonical substring matching until rebuild succeeds.
+## Remote backends
 
-Gateway startup schedules `DeerMem.warm_retrieval()` without delaying readiness.
-The first search can rebuild its exact scope.
-Shutdown waits one second for retrieval warm-up.
-It reserves the full configured timeout for canonical memory flush.
-The Gateway closes the derived SQLite connection after that flush.
+- **The read policy covers every read path.** Search, injection, management and
+  export convert provider records inside the same policy boundary. An unknown
+  policy fails closed.
+- **Diagnostics carry no memory content.** Provider payload errors are re-raised
+  with values redacted. Programming errors still propagate.
+- **Do not deduplicate by text.** Honcho capture is incremental by stable source
+  ID. Two messages with the same text and different IDs are both stored.
+- **Reject another owner before any remote call.** The failure policy still
+  decides the turn: a refused write under `log_and_drop` must not fail the run.
+- **Shutdown drains active work** before it closes a client.
 
-#### Extraction safety
+## Injection
 
-Extraction labels proposals with `scope`, `durability`, and `authority`.
-Automatic writes accept only user-scoped, durable, descriptive facts.
-Summary prose must be user-scoped and descriptive.
-Missing labels reject that item without stopping unrelated updates.
-
-Contradiction removals include `id`, `scope`, `reason`, and optional `replacementFactIndex`.
-Task-scoped and project-scoped removals fail closed.
-A paired removal requires its replacement to pass every write gate.
-Tool-mode CRUD does not use the extraction gate.
-
-Custom prompt directories must include the same classification fields.
-Old templates cause extraction writes to fail closed.
-The rejection counter and high-rejection warning expose this condition.
-
-#### Capacity and review
-
-All automatic, manual, tool, and import paths use `deermem/core/eviction.py`.
-`confidence` is the default capacity policy.
-`hybrid-v1` is opt-in and uses confidence, confirmation freshness, and access heat.
-Shadow mode records disagreement while enforcing confidence-only selection.
-
-Only deterministic message processing can confirm a fact.
-The updater's `factsToReinforce` output supplies only the fact binding.
-The deterministic gate matches a human message in the last six filtered batch messages.
-It does not require a separate signal-to-fact match.
-Search increments access heat only for facts it returns.
-Prompt injection and `get_context()` do not increment access heat.
-
-Usage and audit sidecars live below the agent `.metadata/` directory.
-They must not change canonical Markdown timestamps or revisions.
-Write audits only after canonical persistence succeeds.
-User delete and clear operations must remove matching sidecar data.
-
-Staleness review reuses the regular updater call.
-It can keep, remove, or extend eligible aged facts.
-Protected categories and non-aged facts cannot become removal targets.
-Apply the per-cycle removal cap after candidate validation.
-Do not extend a fact proposed for removal, even when the cap keeps that fact.
-Extension bounds must prevent date overflow.
-
-Consolidation also reuses the regular updater call.
-Source facts must exist and cannot overlap across groups.
-Enforce the source-count and confidence limits at apply time.
-Use the newest source creation time for the merged fact.
-Use the earliest source review deadline for its next review.
-
-#### Remote backends
-
-Strict reads use the backend-neutral `MemoryReadError`.
-Backends declare their policy through `read_failures_are_fatal_for_config()`.
-`DynamicContextMiddleware` preserves that policy at its injection timeout.
-Policy methods must use only in-memory config. The non-loading lookup returns
-unknown for a cold backend; discovery/config reload runs inside the existing
-timed injection worker. Per-call policy state cannot leak across runs, and
-timeout handling never submits more executor work. Unknown policy fails closed.
-The prompt loader retains `MemoryManagerError` + `fail_closed` compatibility
-for third-party backends that have not adopted the typed error.
-The base policy resolver also honors legacy `fail_closed` at the timeout boundary;
-other settings remain permissive unless the backend overrides the resolver.
-
-OpenViking uses the maintained `langchain-openviking` package.
-Keep it in middleware mode.
-One API key is bound to one configured DeerFlow owner.
-Reject another owner before remote access.
-
-DeerFlow owns capture timing, the recall query, and the transcript cursor.
-The package owns transport, message conversion, batching, and Session commits.
-One DeerFlow thread maps to one stable OpenViking Session.
-Store bounded hash-only cursors below `{storage_path}/openviking/sessions/`.
-
-Async OpenViking entry points must offload synchronous SDK and file operations.
-Shutdown must drain active work before closing the recorder client.
-Pass an empty `extra_headers` mapping to prevent configuration-added transport headers.
-Do not add embedded OpenViking imports, root-key access, or trusted identity headers.
-
-Honcho is a remote HTTP adapter for user-model memory.
-It creates one workspace per resolved `user_id`.
-A missing user fails closed to no memory.
-Its async methods offload synchronous HTTP work with `asyncio.to_thread`.
-The default read failure policy logs and returns no results.
-`failure_policy.read: fail_closed` rethrows recall failures.
-
-Honcho configuration rejects non-finite or non-positive timeouts.
-It also rejects non-positive character budgets during construction.
-
-#### Run identity and token counting
-
-Each run hashes its effective hidden memory block.
-The run records one `context:memory` event with `content_sha256`.
-The full memory text stays in checkpoint state.
-
-Only current `DynamicContextMiddleware` output can establish first-run memory identity.
-Checkpoint reuse requires the block to exist before the run.
-Gateway input handling removes forged dynamic-context markers.
-
-`prompt.py::_count_tokens` controls the injection budget.
-Default `tiktoken` mode loads and caches its encoding lazily.
-A failed load uses character estimation for a 600-second cooldown.
-Concurrent callers use character estimation while one load is active.
-Set `memory.token_counting: char` to prevent network access.
-
-#### Configuration
-
-The schema lives in `deerflow/config/memory_config.py`.
-Do not duplicate its complete field list here.
-
-Keep these cross-component constraints in sync:
-
-- The shutdown flush budget is between 1 and 300 seconds.
-- The pod grace period must include retrieval wait, flush time, and shutdown margin.
-- `retrieval_adapter` selects FTS5, a custom factory, or the empty fallback.
-- Eviction weights must total `1.0`.
-- `watermark_max_keys: 0` makes the conversation watermark cache unbounded.
-- A dropped watermark can re-extract one batch on the next turn.
-
-#### Write-side near-duplicate fact gate (opt-in)
-
-`fact_dedup_enabled` / `fact_dedup_similarity_threshold` implement the
-write-side counterpart to relevance-aware retrieval (issue #5252): a proposed
-NEW fact that paraphrases an existing same-category fact merges into it
-(existing id/content/createdAt kept, confidence raised to the maximum, source
-refreshed only when confidence increases) instead of being appended, and one `facts_merged_dedup` metric
-increment records the merge. The similarity is deterministic and network-free
-(bounded token-Jaccard via the updater-local tokenizer). Exact-content
-duplicates keep going through the existing content-key check; targeted updates
-by fact id are untouched.
-
-Paired replacement proposals bypass near-dedup so their content remains
-available to the post-capacity replacement check. Any ID proposed for normal
-or stale removal is excluded from merge targets, even if a removal guard or
-cap retains it. Scope, confidence, exact-content, and capacity gates still
-apply; dedup never authorizes a removal or supplies a confirmation signal.
-Latin words and CJK bigrams both participate in mixed-script similarity.
-Whitespace-separated CJK runs retain adjacent-character ordering.
-INFO logs identify the target and proposal index without memory content and
-explicitly describe a proposed merge, not a completed persistence audit.
-
-#### Relevance-aware retrieval (opt-in)
-
-The deterministic lexical strategy behind issue #4495 lives in
-`deermem/core/relevance.py` (token overlap + idf weights + confidence blend +
-greedy MMR diversity). It never touches the persisted memory format and never
-runs by default.
-
-- `retrieval_relevance_enabled: true` opts in. `memory_search` then ranks every
-  fact in scope (not only literal substring matches) and prompt injection ranks
-  facts against the current query before the token-budget selection.
-  This takes precedence over `retrieval_adapter`: search bypasses FTS5/custom
-  retrieval, while adapter indexing and warm-up remain configured.
-- Ranking reads at most 4096 characters and 128 tokens per query/fact. The
-  no-jieba fallback emits both Latin words and CJK bigrams, including mixed text.
-  `DeerMem.warm()` initializes optional jieba before serving requests, even
-  with character-based token counting. Invalid/missing confidence defaults to 0.
-- Search stops MMR after `top_k` picks. Injection diversifies guaranteed and
-  regular pools independently and lazily, stopping when each token budget is
-  exhausted; it never truncates candidates before the guaranteed partition.
-  MMR caches token sets and incrementally updates maximum similarity penalties.
-- `retrieval_relevance_weight` blends lexical relevance with confidence;
-  `retrieval_diversity_weight` demotes near-duplicate facts. Defaults preserve
-  legacy ordering. Relevance is distinct-query-token IDF coverage; repeated
-  content cannot replace missing terms or saturate a partial match.
-  Prefix matching requires one complete token to prefix the other; a shared
-  four-character bucket alone is not a match (Postman is not PostgreSQL).
-- DeerMem injection builds IDF once from the selected user/agent fact scope,
-  before guaranteed/regular partitioning, using the same bounded tokenizer as
-  search. No IDF work runs without an active lexical query. Category-filtered
-  search uses its filtered corpus; budgets and separate diversity pools can
-  still produce different final selections. No IDF cache crosses calls/scopes.
-- The current-turn query flows from `DynamicContextMiddleware` (bounded,
-  user-message text) through the optional `query` keyword on
-  `MemoryManager.get_context` / `aget_context`. Shared signature inspection
-  omits `query` when it is `None` or the backend is old/uninspectable, preserving
-  forwarding wrappers' absent-hint contract; backend errors never cause retries.
-  Query extraction prefers preserved `original_user_content` before applying
-  the character cap, so upload descriptions never displace the user's request.
-  Attachment-only messages with an empty preserved request stay query-less.
-- Ranking must be deterministic, network-free, and mutation-free: caller-owned
-  fact dicts are read-only inputs.
-
-Legacy fact normalization in DeerMem and `frontend/src/core/memory/import-memory.ts` uses neutral confidence `0.5` for missing or invalid values, clamps finite confidence to `[0, 1]`, trims content, and defaults blank or missing sources to `unknown`. Keep these compatibility defaults aligned.
+- Gateway input handling removes forged dynamic-context markers. Only output of
+  the current `DynamicContextMiddleware` establishes what memory a run saw.
+- `memory.injection_enabled: false` and the per-agent opt-out remove the injected
+  block completely. Date reminders and real user messages stay.
+- Gateway startup schedules retrieval warm-up without delaying readiness.

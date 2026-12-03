@@ -5,6 +5,7 @@ import os
 import stat
 import tempfile
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.gateway.authz import require_permission, try_acquire_sandbox_for_request
 from app.gateway.deps import get_config
+from app.gateway.persistent_writes import run_drained_write
 from app.gateway.upload_ingestion import ThreadUploadIngestionService, UnsafeFilenameError, UnsafeUploadDestinationError
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import get_paths
@@ -30,9 +32,11 @@ from deerflow.uploads.manager import (
     enrich_file_listing,
     ensure_uploads_dir,
     get_uploads_dir,
+    is_reserved_upload_filename,
     list_files_in_dir,
     normalize_filename,
     upload_artifact_url,
+    upload_copy_lock,
     upload_virtual_path,
     validate_path_traversal,
 )
@@ -163,6 +167,8 @@ def _get_upload_limit(app_config: AppConfig, key: str, default: int, *, legacy_k
             value = _get_uploads_config_value(app_config, legacy_key, None)
         if value is None:
             value = default
+        if isinstance(value, bool):
+            raise ValueError
         limit = int(value)
         if limit <= 0:
             raise ValueError
@@ -187,7 +193,8 @@ def _cleanup_uploaded_paths(paths: list[os.PathLike[str] | str]) -> None:
         except FileNotFoundError:
             pass
         except Exception:
-            logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
+            with suppress(Exception):
+                logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
 
 
 def _pure_destination(uploads_dir: os.PathLike[str] | str, display_filename: str) -> Path:
@@ -253,15 +260,16 @@ def _link_staged_no_overwrite(
     happens AFTER the atomic failure: an existing non-regular file (a planted
     symlink — symlinks are excluded from the seeded listing, so one could
     only come from outside) stays an unsafe destination; anything else is a
-    plain collision to retry. Any other failure removes the staged file and
-    propagates; success unlinks it. Staging and destination are co-located in
-    the uploads dir, so the hard link is always same-filesystem.
+    plain collision to retry. Any other failure removes the staged file
+    best-effort and propagates; success also removes it best-effort. Staging and destination
+    are co-located in the uploads dir, so the hard link is always same-filesystem.
 
     ``unlink_staged=False`` publishes the link but leaves the staged name in
     place, for a caller that still holds a descriptor on the staged inode and
     therefore must remove it itself. Windows refuses to remove a file that
     has an open handle, so the removal cannot happen here in that case; the
-    caller owns the staged path from the moment this returns.
+    caller owns the staged path from the moment this returns — including on
+    the failure arms below, which leave it for that caller's own cleanup.
     """
     file_path = _pure_destination(uploads_dir, display_filename)
     try:
@@ -274,13 +282,11 @@ def _link_staged_no_overwrite(
             pass  # The winner vanished between link and lstat — plain retry.
         raise
     except Exception:
-        try:
-            os.unlink(staged_path)
-        except FileNotFoundError:
-            pass
+        if unlink_staged:
+            _remove_staged_file(staged_path)
         raise
     if unlink_staged:
-        os.unlink(staged_path)
+        _remove_staged_file(staged_path)
     return file_path
 
 
@@ -296,8 +302,10 @@ def _commit_upload_temp_no_overwrite(
     Same no-overwrite contract as :func:`_link_staged_no_overwrite`:
     :class:`FileExistsError` leaves the staged part in place for a
     next-suffix retry (the handle's second ``close`` is idempotent); any
-    other failure removes it. ``unlink_staged=False`` hands the staged name
-    back to the caller, which still holds a descriptor on its inode.
+    other failure removes the staged name only when this call owns it.
+    ``unlink_staged=False`` leaves the name for the caller on every exit,
+    including the failure arms: that caller still holds a descriptor on the
+    inode and removes it itself (``_abort_upload_temp`` on its error path).
     """
     upload_temp.handle.close()
     return _link_staged_no_overwrite(upload_temp.temp_path, uploads_dir, display_filename, unlink_staged=unlink_staged)
@@ -316,7 +324,8 @@ def _remove_staged_file(staged_path: os.PathLike[str] | str) -> None:
     except FileNotFoundError:
         pass
     except OSError:
-        logger.warning("Failed to remove staged upload file: %s", staged_path, exc_info=True)
+        with suppress(Exception):
+            logger.warning("Failed to remove staged upload file: %s", staged_path, exc_info=True)
 
 
 def _write_upload_chunk(upload_temp: _UploadTempFile, chunk: bytes) -> None:
@@ -326,6 +335,9 @@ def _write_upload_chunk(upload_temp: _UploadTempFile, chunk: bytes) -> None:
 def _abort_upload_temp(upload_temp: _UploadTempFile) -> None:
     try:
         upload_temp.handle.close()
+    except Exception:
+        with suppress(Exception):
+            logger.warning("Failed to close staged upload file: %s", upload_temp.temp_path, exc_info=True)
     finally:
         # Best-effort, not ``os.unlink``: an abandoned duplication worker can
         # still hold this inode open (Windows refuses to remove it then), and
@@ -344,6 +356,10 @@ def _sync_upload_to_sandbox(sandbox, file_path: os.PathLike[str] | str, virtual_
     sandbox.update_file(virtual_path, Path(file_path).read_bytes())
 
 
+def _upload_copy_lock(uploads_dir: Path):
+    return upload_copy_lock(uploads_dir)
+
+
 def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
     result = list_files_in_dir(uploads_dir)
@@ -355,9 +371,37 @@ def _list_uploaded_files_for_thread(thread_id: str, user_id: str) -> dict:
     return result
 
 
+def _stored_upload_name(uploads_dir: Path, filename: str) -> str:
+    """The directory entry *filename* resolves to.
+
+    On a case-insensitive Gateway filesystem a request can name an upload with
+    another spelling; the remote copy is stored under the published name.
+    """
+    try:
+        target = (uploads_dir / filename).lstat()
+        with os.scandir(uploads_dir) as entries:
+            matches = [entry.name for entry in entries if os.path.samestat(entry.stat(follow_symlinks=False), target)]
+    except OSError:
+        return filename
+    return matches[0] if len(matches) == 1 and filename not in matches else filename
+
+
 def _delete_uploaded_file_for_thread(thread_id: str, filename: str, user_id: str) -> dict:
     uploads_dir = get_uploads_dir(thread_id, user_id=user_id)
-    return delete_file_safe(uploads_dir, filename)
+    if not uploads_dir.is_dir():
+        return delete_file_safe(uploads_dir, filename)
+    with _upload_copy_lock(uploads_dir):
+        filename = _stored_upload_name(uploads_dir, filename)
+        result = delete_file_safe(uploads_dir, filename)
+        # A replacement can claim the name after unlink. Its remote sync waits
+        # until cleanup of the previous copy finishes.
+        try:
+            sandbox_provider = get_sandbox_provider()
+            if not _uses_thread_data_mounts(sandbox_provider):
+                sandbox_provider.delete_thread_upload(thread_id, Path(filename).name, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to delete the sandbox copy of an upload in thread %s", thread_id, exc_info=True)
+    return result
 
 
 async def _stream_upload_file(file: UploadFile) -> AsyncIterator[bytes]:
@@ -407,6 +451,16 @@ async def upload_files(
     if len(files) > limits.max_files:
         raise HTTPException(status_code=413, detail=f"Too many files: maximum is {limits.max_files}")
 
+    # Check reserved staging basenames and Win32 aliases using either separator before
+    # opening storage or a sandbox, so a later reserved name cannot partially
+    # upload the batch. Other unsafe filenames keep ingestion's skip behavior.
+    for file in files:
+        if file.filename and is_reserved_upload_filename(Path(file.filename.replace("\\", "/")).name):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Filename uses reserved upload staging pattern: {file.filename!r}. Rename the file and upload it again.",
+            )
+
     # Setup runs INSIDE the cleanup scope: open() can acquire the sandbox
     # request lease and then raise (e.g. the acquired lease yields no
     # sandbox), and the finally's aclose() is what releases that partially
@@ -421,11 +475,22 @@ async def upload_files(
             raise HTTPException(status_code=400, detail=str(e))
         for file in files:
             if not file.filename:
+                # Starlette builds an UploadFile even for a part with an empty
+                # filename; dropping it silently kept `success: true` over an
+                # empty `files` + `skipped_files`, bypassing the #7122 gate
+                # exactly like the unsafe-name arm below (#7160).
+                logger.warning("Skipping upload part without a filename")
+                skipped_files.append("(unnamed file)")
                 continue
             try:
                 file_info = await service.ingest_chunks(_stream_upload_file(file), display_name=file.filename)
-            except UnsafeFilenameError:
-                logger.warning(f"Skipping file with unsafe filename: {file.filename!r}")
+            except UnsafeFilenameError as exc:
+                # The rejected name must reach the caller: leaving it out of
+                # skipped_files kept `success: true` over an empty `files`
+                # list, which let the chat send proceed without the
+                # attachment the user asked for (#7160).
+                logger.warning("Skipping upload with unsafe filename %r: %s", file.filename, exc)
+                skipped_files.append(file.filename)
                 continue
             except UnsafeUploadDestinationError as e:
                 logger.warning("Skipping upload with unsafe destination %s: %s", file.filename, e)
@@ -437,7 +502,7 @@ async def upload_files(
             except Exception as e:
                 logger.error(f"Failed to upload {file.filename}: {e}")
                 await service.cleanup_written()
-                raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}: {str(e)}")
+                raise HTTPException(status_code=500, detail=f"Failed to upload {file.filename}.")
             uploaded_files.append(file_info)
 
         await service.finalize()
@@ -447,7 +512,11 @@ async def upload_files(
             message += f"; skipped {len(skipped_files)} unsafe file(s)"
 
         return UploadResponse(
-            success=not skipped_files,
+            # ``success`` means "at least one file was stored": an all-rejected
+            # batch must be a failure so the #7122 frontend gate blocks the
+            # send, while a mixed batch still succeeds and reports the dropped
+            # names through ``skipped_files`` (#7160).
+            success=bool(uploaded_files),
             files=uploaded_files,
             message=message,
             skipped_files=skipped_files,
@@ -484,7 +553,7 @@ async def list_uploaded_files(thread_id: ThreadId, request: Request) -> UploadLi
 async def delete_uploaded_file(thread_id: ThreadId, filename: str, request: Request) -> dict:
     """Delete a file from a thread's uploads directory."""
     try:
-        return await run_file_io(_delete_uploaded_file_for_thread, thread_id, filename, get_effective_user_id())
+        return await run_drained_write("Delete upload", _delete_uploaded_file_for_thread, (FileNotFoundError, PathTraversalError, ValueError), thread_id, filename, get_effective_user_id())
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
     except PathTraversalError:
@@ -493,4 +562,4 @@ async def delete_uploaded_file(thread_id: ThreadId, filename: str, request: Requ
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"Failed to delete {filename}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete {filename}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to delete {filename}.")

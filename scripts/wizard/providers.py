@@ -23,12 +23,18 @@ class LLMProvider:
     # capability (e.g. MiniMax M3 supports vision but M2.7 is text-only). The
     # provider-level extra_config holds the default (default_model) capability.
     model_vision_overrides: dict[str, bool] = field(default_factory=dict)
+    # Per-model extra_config keys to leave out for models whose API rejects
+    # them (e.g. Claude Sonnet 5.5 rejects budget_tokens and thinking disabled).
+    model_omitted_config: dict[str, tuple[str, ...]] = field(default_factory=dict)
     auth_hint: str | None = None
     base_url_prompt: str | None = None
     model_prompt: str | None = None
     # For generic OpenAI-compatible gateways the wizard cannot infer whether the
     # user-supplied model supports thinking/reasoning, so prompt for it explicitly.
     ask_thinking_support: bool = False
+    # Optional host environment variables forwarded into sandbox.environment so
+    # multimodal skills (e.g. Seedream image & Seedance video) work with one key.
+    sandbox_env_vars: tuple[str, ...] = ()
 
     def extra_config_for(self, model_name: str) -> dict:
         """Return extra_config for a selected model, applying per-model overrides.
@@ -38,6 +44,8 @@ class LLMProvider:
         config = dict(self.extra_config)
         if model_name in self.model_vision_overrides:
             config["supports_vision"] = self.model_vision_overrides[model_name]
+        for key in self.model_omitted_config.get(model_name, ()):
+            config.pop(key, None)
         return config
 
 
@@ -115,6 +123,40 @@ def with_thinking_support(provider: LLMProvider, supports_thinking: bool) -> LLM
 
 LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
+        name="byteplus_agentplan",
+        display_name="BytePlus Agent Plan",
+        description="One key for LLM, Seedream images/slides & Seedance 2.5 video (Personal & Team)",
+        use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+        models=[
+            "dola-seed-2.1-turbo",
+            "deepseek-v4-pro",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-economy",
+            "seed-2.0-lite",
+            "seed-2.0-mini",
+        ],
+        default_model="dola-seed-2.1-turbo",
+        env_var="BYTEPLUS_AGENTPLAN_API_KEY",
+        package="langchain-deepseek",
+        extra_config={
+            "api_base": "https://ark.ap-southeast.bytepluses.com/api/plan/v3",
+            "timeout": 600.0,
+            "max_retries": 2,
+            "supports_vision": True,
+            "supports_reasoning_effort": True,
+            **OPENAI_COMPAT_THINKING_CONFIG,
+        },
+        model_vision_overrides={
+            "dola-seed-2.1-turbo": True,
+            "deepseek-v4.1-flash": True,
+            "seed-2.0-lite": True,
+            "seed-2.0-mini": True,
+            "deepseek-v4-pro": False,
+            "deepseek-v4.1-flash-economy": False,
+        },
+        sandbox_env_vars=("BYTEPLUS_AGENTPLAN_API_KEY",),
+    ),
+    LLMProvider(
         name="volcengine",
         display_name="Volcengine Doubao",
         description="Doubao Seed with thinking support",
@@ -178,7 +220,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="zai",
         display_name="Z.AI GLM-5.3-Flash",
-        description="GLM-5.3-Flash with required thinking and native vision",
+        description="GLM-5.3-Flash with required thinking, low/high/max effort, and native vision",
         use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
         models=["glm-5.3-flash"],
         default_model="glm-5.3-flash",
@@ -192,25 +234,28 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "top_p": 0.95,
             "max_tokens": 131072,
             "context_window": 1000000,
-            "supports_thinking": True,
-            # GLM-5.3-Flash only accepts low/high/max, while DeerFlow's current
-            # generic UI can emit minimal/medium. Keep provider effort control
-            # disabled until model-specific reasoning capabilities are exposed.
-            "supports_reasoning_effort": False,
             "supports_vision": True,
-            # The model cannot disable thinking. This unconditional base payload
-            # deliberately avoids when_thinking_enabled/disabled so background
-            # callers that request thinking_enabled=False cannot synthesize an
-            # invalid disabled/minimal combination in the model factory.
-            "extra_body": {
-                "thinking": {
-                    "type": "enabled",
-                    # Avoid preserved-thinking history requirements until the
-                    # reasoning-history abstraction handles summarization.
-                    "clear_thinking": True,
+            # Declarative reasoning contract (issue #5073). GLM-5.3-Flash cannot
+            # disable thinking and only accepts low/high/max effort, so the
+            # contract keeps thinking on for every foreground and background
+            # call, maps DeerFlow's generic minimal/medium presets onto the
+            # provider vocabulary, and serializes clear_thinking=true so the
+            # model does not require exact reasoning replay after summarization.
+            # `default` also governs callers that never choose an effort
+            # (summarization, title generation, subagents), so it stays at
+            # `high` rather than the provider's deepest `max`; `max` remains
+            # selectable in the composer.
+            "reasoning": {
+                "thinking": "required",
+                "dialect": "openai_extra_body",
+                "history": "clear",
+                "effort": {
+                    "values": ["low", "high", "max"],
+                    "default": "high",
+                    "aliases": {"minimal": "low", "medium": "high"},
                 },
-                "tool_stream": True,
             },
+            "extra_body": {"tool_stream": True},
             # Z.AI streams terminal usage without requiring OpenAI's undocumented
             # stream_options.include_usage request field.
             "stream_usage": False,
@@ -253,10 +298,10 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="anthropic",
         display_name="Anthropic",
-        description="Claude Sonnet 4 with extended thinking",
+        description="Claude Sonnet 5.5 with thinking",
         use="langchain_anthropic:ChatAnthropic",
-        models=["claude-sonnet-4-20250514", "claude-opus-4-5", "claude-sonnet-4-5"],
-        default_model="claude-sonnet-4-20250514",
+        models=["claude-sonnet-5-5", "claude-opus-4-5"],
+        default_model="claude-sonnet-5-5",
         env_var="ANTHROPIC_API_KEY",
         package="langchain-anthropic",
         extra_config={
@@ -266,6 +311,8 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "supports_vision": True,
             **ANTHROPIC_THINKING_CONFIG,
         },
+        # Sonnet 5.5 thinks by default and rejects budget_tokens and thinking disabled.
+        model_omitted_config={"claude-sonnet-5-5": ("when_thinking_enabled", "when_thinking_disabled")},
     ),
     LLMProvider(
         name="deepseek",
@@ -287,13 +334,13 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="google",
         display_name="Google Gemini",
-        description="Native Gemini SDK, no thinking support",
+        description="Native Gemini SDK",
         use="langchain_google_genai:ChatGoogleGenerativeAI",
-        models=["gemini-2.5-pro", "gemini-2.0-flash"],
-        default_model="gemini-2.5-pro",
+        models=["gemini-3.8-flash"],
+        default_model="gemini-3.8-flash",
         env_var="GEMINI_API_KEY",
         package="langchain-google-genai",
-        api_key_field="gemini_api_key",
+        model_prompt="Gemini model ID",
         extra_config={
             "timeout": 600.0,
             "max_retries": 2,
@@ -417,7 +464,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
         display_name="MiniMax",
         description="International OpenAI-compatible endpoint",
         use="langchain_openai:ChatOpenAI",
-        models=["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+        models=["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
         default_model="MiniMax-M3",
         env_var="MINIMAX_API_KEY",
         package="langchain-openai",
@@ -440,7 +487,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
         display_name="MiniMax CN",
         description="China OpenAI-compatible endpoint",
         use="langchain_openai:ChatOpenAI",
-        models=["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+        models=["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
         default_model="MiniMax-M3",
         env_var="MINIMAX_API_KEY",
         package="langchain-openai",
@@ -491,6 +538,78 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "max_tokens": 8192,
             "temperature": 0.7,
         },
+    ),
+    LLMProvider(
+        name="opper",
+        display_name="Opper",
+        description="EU-hosted AI gateway, 700+ models behind one OpenAI-compatible API",
+        use="langchain_openai:ChatOpenAI",
+        models=["claude-sonnet-4-6", "gpt-5.5", "gemini-3.8-flash", "gpt-5.4-mini"],
+        default_model="claude-sonnet-4-6",
+        env_var="OPPER_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://api.opper.ai/v3/compat",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
+        name="nvidia",
+        display_name="NVIDIA NIM",
+        description="OpenAI-compatible NVIDIA-hosted and self-hosted NIM endpoints",
+        use="langchain_openai:ChatOpenAI",
+        models=["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+        default_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        env_var="NVIDIA_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+            "supports_vision": False,
+        },
+        model_vision_overrides={"nvidia/nemotron-3.5-super-vl-120b-a12b": True},
+        base_url_prompt="NVIDIA NIM base URL",
+        model_prompt="Exact model ID served by your NIM endpoint",
+    ),
+    LLMProvider(
+        name="api_route",
+        display_name="API Route",
+        description="OpenAI-compatible gateway (models depend on your API key)",
+        use="langchain_openai:ChatOpenAI",
+        models=["gpt-6.1-sol"],
+        default_model="gpt-6.1-sol",
+        env_var="API_ROUTE_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://global.api-route.com/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
+        name="rapid_mlx",
+        display_name="Rapid-MLX (local)",
+        description="OpenAI-compatible local inference on Apple Silicon",
+        use="langchain_openai:ChatOpenAI",
+        models=["qwen3.5-4b-4bit"],
+        default_model="qwen3.5-4b-4bit",
+        env_var=None,
+        package="langchain-openai",
+        extra_config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "api_key": "not-required",
+        },
+        base_url_prompt="Rapid-MLX base URL",
+        model_prompt="Exact model ID from GET /v1/models",
+        auth_hint="Rapid-MLX requires no API key. A non-secret placeholder is used by the OpenAI client.",
     ),
     LLMProvider(
         name="vllm",
@@ -671,6 +790,33 @@ SEARCH_PROVIDERS: list[SearchProvider] = [
         env_var="GROUNDROUTE_API_KEY",
         extra_config={"max_results": 5},
     ),
+    SearchProvider(
+        name="webz",
+        display_name="Webz.io News Search",
+        description="Recent news search (not general web search), API key required",
+        use="deerflow.community.webz.tools:web_search_tool",
+        env_var="WEBZ_API_KEY",
+        extra_config={"max_results": 5},
+    ),
+    SearchProvider(
+        name="youcom",
+        display_name="You.com",
+        description="Own index with extracted page snippets, free tier needs no key",
+        use="deerflow.community.youcom.tools:web_search_tool",
+        # No env_var: the provider falls back to You.com's keyless endpoint, so the
+        # wizard should not demand a key. Operators who have one set YDC_API_KEY in
+        # .env (or api_key in config.yaml) and the provider switches endpoints.
+        env_var=None,
+        extra_config={"max_results": 5},
+    ),
+    SearchProvider(
+        name="specstream",
+        display_name="SpecStream",
+        description="Answers from the live web with a source for each result, API key required",
+        use="deerflow.community.specstream.tools:web_search_tool",
+        env_var="SPECSTREAM_API_KEY",
+        extra_config={"max_results": 5},
+    ),
 ]
 
 WEB_FETCH_PROVIDERS: list[WebProvider] = [
@@ -733,6 +879,14 @@ WEB_FETCH_PROVIDERS: list[WebProvider] = [
         tool_name="web_fetch",
     ),
     WebProvider(
+        name="unbrowse",
+        display_name="Unbrowse",
+        description="Page as markdown, cloud browser for JavaScript pages, API key required",
+        use="deerflow.community.unbrowse.tools:web_fetch_tool",
+        env_var="UNBROWSE_API_KEY",
+        tool_name="web_fetch",
+    ),
+    WebProvider(
         name="crawl4ai",
         display_name="Crawl4AI",
         description="Self-hosted headless Chromium with markdown output, no API key required",
@@ -740,5 +894,13 @@ WEB_FETCH_PROVIDERS: list[WebProvider] = [
         env_var=None,
         tool_name="web_fetch",
         extra_config={"base_url": "http://localhost:11235", "timeout": 30},
+    ),
+    WebProvider(
+        name="specstream",
+        display_name="SpecStream",
+        description="Page text as markdown, also PDF, Word and Excel, API key required",
+        use="deerflow.community.specstream.tools:web_fetch_tool",
+        env_var="SPECSTREAM_API_KEY",
+        tool_name="web_fetch",
     ),
 ]

@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from deerflow.skills.frontmatter import split_skill_markdown
 from deerflow.skills.validation import ALLOWED_FRONTMATTER_PROPERTIES, _validate_skill_frontmatter
 
 
-def _write_skill(tmp_path: Path, content: str) -> Path:
+def _write_skill(tmp_path: Path, content: str, encoding: str = "utf-8") -> Path:
     """Write a SKILL.md file and return its parent directory."""
     skill_file = tmp_path / "SKILL.md"
-    skill_file.write_text(content, encoding="utf-8")
+    skill_file.write_text(content, encoding=encoding)
     return tmp_path
 
 
@@ -117,6 +118,13 @@ class TestValidateSkillFrontmatter:
         valid, msg, name = _validate_skill_frontmatter(tmp_path)
         assert valid is False
         assert "not found" in msg
+        assert name is None
+
+    def test_skill_md_directory_is_rejected(self, tmp_path):
+        (tmp_path / "SKILL.md").mkdir()
+        valid, msg, name = _validate_skill_frontmatter(tmp_path)
+        assert valid is False
+        assert msg == "SKILL.md must be a file"
         assert name is None
 
     def test_no_frontmatter(self, tmp_path):
@@ -296,3 +304,108 @@ class TestValidateSkillFrontmatter:
         assert valid is True
         assert msg == "Skill is valid!"
         assert name == "demo-skill"
+
+    def test_valid_when_saved_with_utf8_bom(self, tmp_path):
+        """A SKILL.md saved as "UTF-8 with BOM" installs like any other file.
+
+        Windows Notepad and PowerShell's ``Set-Content -Encoding UTF8`` prepend U+FEFF,
+        which used to fall outside the ``^---`` anchor and report "No YAML frontmatter
+        found" for a file that is byte-for-byte a valid skill.
+        """
+        skill_dir = _write_skill(
+            tmp_path,
+            "---\nname: my-skill\ndescription: A valid skill\n---\n\nBody\n",
+            encoding="utf-8-sig",
+        )
+        assert (skill_dir / "SKILL.md").read_bytes().startswith(b"\xef\xbb\xbf"), "fixture must carry a real BOM"
+
+        valid, msg, name = _validate_skill_frontmatter(skill_dir)
+        assert valid is True
+        assert msg == "Skill is valid!"
+        assert name == "my-skill"
+
+
+class TestSplitSkillMarkdownBom:
+    def test_bom_is_consumed_and_reaches_neither_metadata_nor_body(self):
+        """The mark is swallowed by the anchor instead of leaking into the parsed parts."""
+        parts, error = split_skill_markdown("\ufeff---\nname: my-skill\ndescription: A valid skill\n---\nBody\n")
+
+        assert error is None
+        assert parts is not None
+        assert parts.metadata["name"] == "my-skill"
+        assert parts.frontmatter_text == "name: my-skill\ndescription: A valid skill"
+        assert parts.body == "Body\n"
+
+
+class TestSplitSkillMarkdownDuplicateKeys:
+    def test_duplicate_top_level_key_is_rejected(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nrequired-secrets:\n  - TOKEN_A\nrequired-secrets:\n  - TOKEN_B\n---\n",
+        )
+
+        assert parts is None
+        assert "found duplicate key 'required-secrets'" in error
+
+    def test_duplicate_nested_key_is_rejected(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  owner: first\n  owner: second\n---\n",
+        )
+
+        assert parts is None
+        assert "found duplicate key 'owner'" in error
+
+    def test_unquoted_equals_key_keeps_safeloader_semantics(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  =: first\n---\n",
+        )
+
+        assert error is None
+        assert parts is not None
+        assert parts.metadata["metadata"] == {"=": "first"}
+
+    def test_yaml_merge_keys_remain_supported(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  defaults: &defaults\n    owner: team\n    tier: basic\n  override:\n    <<: *defaults\n    owner: local\n---\n",
+        )
+
+        assert error is None
+        assert parts is not None
+        assert parts.metadata["metadata"]["override"] == {
+            "owner": "local",
+            "tier": "basic",
+        }
+
+    def test_reused_merged_profile_preserves_explicit_override(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  base: &base\n    owner: team\n  inherited:\n    <<: &profile\n      <<: *base\n      owner: local\n  reuse: *profile\n---\n",
+        )
+
+        assert error is None
+        assert parts is not None
+        assert parts.metadata["metadata"]["inherited"] == {"owner": "local"}
+        assert parts.metadata["metadata"]["reuse"] == {"owner": "local"}
+
+    def test_duplicate_yaml_merge_keys_are_rejected(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  first: &first\n    owner: team\n  second: &second\n    tier: basic\n  merged:\n    <<: *first\n    <<: *second\n---\n",
+        )
+
+        assert parts is None
+        assert "found duplicate key '<<'" in error
+
+    def test_recursive_yaml_merge_reference_is_rejected(self):
+        parts, error = split_skill_markdown(
+            "---\nname: my-skill\ndescription: A valid skill\nmetadata:\n  profile: &profile\n    <<: *profile\n---\n",
+        )
+
+        assert parts is None
+        assert "found recursive merge reference" in error
+
+    def test_control_document_without_bom_is_parsed_identically(self):
+        parts, error = split_skill_markdown("---\nname: my-skill\ndescription: A valid skill\n---\nBody\n")
+
+        assert error is None
+        assert parts is not None
+        assert parts.metadata["name"] == "my-skill"
+        assert parts.frontmatter_text == "name: my-skill\ndescription: A valid skill"
+        assert parts.body == "Body\n"

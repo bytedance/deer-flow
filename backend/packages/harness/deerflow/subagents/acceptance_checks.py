@@ -8,6 +8,12 @@ requirement.
 
 Leaf families:
 
+- ``file:<path> csv-columns:["id","name"]`` — UTF-8 CSV header only, optional BOM,
+  exact required columns. Bounded prefix; no data-row or schema validation.
+
+- ``file:<path> json-valid`` — explicit UTF-8 JSON syntax check, capped at 50,000 bytes.
+  Read up to the cap plus one byte and verify completeness; oversize, truncated reads
+  and parser resource limits remain UNVERIFIED. Reject NaN/Infinity; no schema or semantic validation.
 - ``file:<path> exists`` / ``file:<path> non-empty`` — read through
   ``read_current_file_content`` (the ``ReadBeforeWriteMiddleware``
   precedent), **scoped to the shared thread workspace**: the path must
@@ -35,7 +41,8 @@ Leaf families:
   anchor to a *specific recorded execution* — a matching bash execution
   (harvested by the executor from the same stamped ``ToolMessage``s the
   receipt layer reads) with ``status=success`` and a test-summary shape in
-  its output tail — not merely to some successful call. Matching accounts
+  its recorded output (classified before tail truncation) — not merely to
+  some successful call. Matching accounts
   for shell command structure (operator-separated segments, executables,
   arguments), so an unrelated command that merely mentions the criterion
   string (e.g. inside an ``echo`` argument or a comment) cannot anchor the
@@ -50,20 +57,26 @@ to the runtime hard gate so the model never conflates deterministic
 execution evidence with task acceptance.
 
 All functions are pure (sandbox IO only through the injected reader/prober);
-the async caller offloads the whole check with ``asyncio.to_thread``.
+the async caller offloads the whole check and drains it on cancellation.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import csv
+import io
+import json
 import ntpath
 import os
 import posixpath
 import re
 import shlex
 import stat
+import time
 import unicodedata
 from collections.abc import Callable, Mapping
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
@@ -86,6 +99,8 @@ _DETAIL_MAX_CHARS = 160
 _PROVIDER_ERROR_PREFIX = "Error:"
 
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
+_JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
+_CSV_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+csv-columns:(?P<columns>.+)$", re.IGNORECASE)
 _FILE_WRITTEN_RE = re.compile(r"^file_written:(?P<path>.+)$", re.IGNORECASE)
 _TESTS_PASSED_RE = re.compile(r"^tests_passed:(?P<command>.+)$", re.IGNORECASE)
 
@@ -102,21 +117,162 @@ _FILE_CONTENT_READ_CAP_BYTES = 50_000
 #: way (UNVERIFIED), and fail shapes win over pass shapes when both appear.
 _TEST_PASS_SHAPE_RE = re.compile(
     r"\b[1-9]\d*\s+passed\b"  # pytest / jest: "5 passed" (zero is not a pass)
-    r"|^OK$"  # unittest: bare OK line
-    r"|test result: ok"  # cargo test
-    r"|^ok\s+\S"  # go test: "ok  \tpkg/path"
-    r"|\bBUILD SUCCESS(?:FUL)?\b"  # maven / gradle
     r"|\ball tests passed\b",
     re.IGNORECASE | re.MULTILINE,
 )
+
+# Go's lowercase, same-line prefix must not consume unittest's uppercase OK
+# annotations (or a package name on a later line).
+_GO_TEST_PASS_SHAPE_RE = re.compile(r"^ok[ \t]+\S", re.MULTILINE)
+_UNITTEST_RESULT_LINE_RE = re.compile(r"^OK(?:[ \t]+\([^\r\n]*\))?[ \t]*\r?$", re.MULTILINE)
+_UNITTEST_SUCCESS_SUMMARY_RE = re.compile(
+    r"^Ran (?P<total>0|[1-9][0-9]{0,8}) tests? in [0-9]+(?:\.[0-9]+)?s\r?\n\r?\n"
+    r"OK(?: \((?P<counts>[^\r\n()]*)\))?[ \t]*\r?$",
+    re.MULTILINE,
+)
+
+
+def _unittest_test_summary_holds(text: str) -> bool:
+    """Require at least one ordinary pass in a complete unittest summary."""
+    for match in _UNITTEST_SUCCESS_SUMMARY_RE.finditer(text):
+        counts: dict[str, int] = {}
+        for field in match["counts"].split(", ") if match["counts"] is not None else []:
+            counter = re.fullmatch(r"(skipped|expected failures)=(0|[1-9][0-9]{0,8})", field)
+            if counter is None or counter[1] in counts:
+                break
+            counts[counter[1]] = int(counter[2])
+        else:
+            if int(match["total"]) > sum(counts.values()):
+                return True
+    return False
+
+
+# Node's TAP/spec reporters share the same ordered counters. Individual TAP
+# points (including skipped/todo tests) are not a complete run summary and
+# must not be mistaken for Go's package-level `ok` record above.
+_NODE_TEST_POINT_RE = re.compile(r"^[ \t]*(?:\#[ \t]+Subtest:[^\r\n]*|(?:not )?ok[ \t]+[0-9]+(?:[ \t]+[-#][^\r\n]*|[ \t]*)|[✔✖﹣▶⚠][ \t]+[^\r\n]*)\r?$", re.MULTILINE)
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+_NODE_TEST_SUMMARY_RE = re.compile(
+    r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
+    r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
+    r"(?P=prefix)[ \t]+pass (?P<passed>[0-9]{1,9})\r?\n"
+    r"(?P=prefix)[ \t]+fail (?P<failed>[0-9]{1,9})\r?\n"
+    r"(?P=prefix)[ \t]+cancelled (?P<cancelled>[0-9]{1,9})\r?\n"
+    r"(?P=prefix)[ \t]+skipped (?P<skipped>[0-9]{1,9})\r?\n"
+    r"(?P=prefix)[ \t]+todo (?P<todo>[0-9]{1,9})[ \t]*\r?$",
+    re.MULTILINE,
+)
+
+
+def _node_test_summary_outcome(text: str) -> Literal["passed", "failed", "unverified"] | None:
+    """Use complete, consistent counts; failures/cancellations win."""
+    positive = False
+    complete = False
+    for match in _NODE_TEST_SUMMARY_RE.finditer(text):
+        total, passed, failed, cancelled, skipped, todo = (int(match[key]) for key in ("total", "passed", "failed", "cancelled", "skipped", "todo"))
+        if total != passed + failed + cancelled + skipped + todo:
+            continue
+        complete = True
+        if failed or cancelled:
+            return "failed"
+        positive = positive or passed > 0
+    return "passed" if positive else "unverified" if complete else None
+
 
 #: Zero-test evidence vetoes the pass shapes the count-bearing alternatives
 #: cannot see: "0 passed", go's no-test markers, unittest "Ran 0 tests".
 _TEST_ZERO_SHAPE_RE = re.compile(r"\b0\s+passed\b|\[no test files\]|\[no tests to run\]|\bRan 0 tests\b", re.IGNORECASE)
 
+_GO_ZERO_TEST_LINE_RE = re.compile(r"^(?:ok|\?)[ \t]+\S+[^\r\n]*\[(?:no test files|no tests to run)\][ \t]*\r?$", re.MULTILINE)
+
+# ``go test -v`` is the only shape that records what actually happened inside a
+# package: one ``--- PASS|FAIL|SKIP:`` line per case.
+_GO_TEST_RESULT_LINE_RE = re.compile(r"^[ \t]*--- (PASS|FAIL|SKIP):", re.MULTILINE)
+
+
+def _go_package_summary_is_evidence(text: str) -> bool:
+    """Whether a Go ``ok`` package line can carry positive test evidence.
+
+    A package whose cases are all skipped still exits 0 and prints the same
+    ``ok`` banner a passing package does, so under ``-v`` the per-case lines are
+    the only evidence separating an executed test from a declined one — the bar
+    unittest's ``OK (skipped=N)`` (#6916) and Cargo's ignored-only targets (#6891)
+    already enforce. Records without per-case lines (plain ``go test``) stay
+    judged by the banner alone: Go's non-verbose output for an all-skipped
+    package is byte-identical to a passing one, so nothing in the record can
+    separate them and inventing a veto there would fail real passes.
+    """
+    results = _GO_TEST_RESULT_LINE_RE.findall(text)
+    return not results or "PASS" in results
+
+
+# Cargo emits separate summaries for unit, integration and documentation
+# targets. Only complete successful records may qualify an empty sibling;
+# a bare success banner or clipped counters cannot erase zero-test evidence.
+_CARGO_SUCCESS_SUMMARY_RE = re.compile(
+    r"^[ \t]*test result: ok\.[ \t]+(?P<passed>0|[1-9][0-9]{0,8}) passed;[ \t]+0 failed;"
+    r"[ \t]+[0-9]{1,9} ignored;[ \t]+[0-9]{1,9} measured;[ \t]+[0-9]{1,9} filtered out;"
+    r"[ \t]+finished in [0-9]+(?:\.[0-9]+)?s[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _without_empty_cargo_targets(text: str) -> str:
+    """Keep zero records unless a complete sibling proves tests executed."""
+    if not any(match["passed"] != "0" for match in _CARGO_SUCCESS_SUMMARY_RE.finditer(text)):
+        return text
+    return _CARGO_SUCCESS_SUMMARY_RE.sub(lambda match: "" if match["passed"] == "0" else match[0], text)
+
+
+# A successful build can skip every test. Require runner counts instead of
+# accepting Maven/Gradle's build banner as positive test evidence.
+_MAVEN_TEST_SUMMARY_RE = re.compile(
+    r"^[ \t]*(?:\[(?:INFO|WARNING|ERROR)\][ \t]*)?Tests run:[ \t]*(?P<total>[0-9]+),[ \t]*"
+    r"Failures:[ \t]*(?P<failed>[0-9]+),[ \t]*Errors:[ \t]*(?P<errors>[0-9]+),[ \t]*"
+    r"Skipped:[ \t]*(?P<skipped>[0-9]+)(?:,[ \t]*Time elapsed:[^\r\n]*)?[ \t]*\r?$",
+    re.MULTILINE,
+)
+_GRADLE_TEST_SUMMARY_RE = re.compile(
+    r"^[ \t]*(?P<total>[0-9]+) tests? completed(?:,[ \t]*(?P<failed>[0-9]+) failed)?"
+    r"(?:,[ \t]*(?P<skipped>[0-9]+) skipped)?[ \t]*\r?$",
+    re.MULTILINE,
+)
+# Preserve the command-attribution guard for build strings, even though these
+# strings no longer suffice as positive test evidence.
+_BUILD_SUCCESS_RE = re.compile(r"\bBUILD SUCCESS(?:FUL)?\b", re.IGNORECASE)
+
+
+def _build_test_summary_holds(text: str) -> bool | None:
+    """Return count-based JVM evidence; ``None`` means no executed-test proof.
+
+    Empty/all-skipped modules cannot supply positive evidence, but do not
+    veto other tested modules. Failures in any complete summary take priority.
+    Inconsistent counters are not evidence, and build banners never fill in
+    fields missing from a truncated summary.
+    """
+    positive = False
+    for pattern in (_MAVEN_TEST_SUMMARY_RE, _GRADLE_TEST_SUMMARY_RE):
+        for match in pattern.finditer(text):
+            # Bounded tool tails may still contain enormous decimal strings;
+            # leave these unverified instead of hitting Python's int limit.
+            fields = match.groupdict()
+            if any(len(value) > 9 for value in fields.values() if value is not None):
+                continue
+            total = int(fields["total"])
+            failed = int(fields.get("failed") or 0)
+            errors = int(fields.get("errors") or 0)
+            skipped = int(fields.get("skipped") or 0)
+            if failed + errors + skipped > total:
+                continue
+            if failed or errors:
+                return False
+            positive = positive or total > skipped
+    return True if positive else None
+
+
 _TEST_FAIL_SHAPE_RE = re.compile(
-    r"\b[1-9]\d*\s+failed\b"  # pytest / jest: "1 failed"
-    r"|\b[1-9]\d*\s+errors?\b"  # pytest: "1 error" — an errored collection means part of the selection never ran
+    r"\b[1-9]\d*[ \t]+failed\b"  # pytest / jest: same-line "1 failed", never a diagnostic location on the previous line
+    r"|\b[1-9]\d*[ \t]+errors?\b"  # pytest: "1 error" — an errored collection means part of the selection never ran
     r"|^FAILED\b"  # unittest summary line
     r"|^ERROR\s+\S"  # pytest short summary: "ERROR tests/unit/test_auth.py"
     r"|test result: FAILED"  # cargo test
@@ -128,7 +284,7 @@ _TEST_FAIL_SHAPE_RE = re.compile(
 
 class AcceptanceLeaf(TypedDict):
     criterion: str  # original criterion text (bounded)
-    family: str  # file_exists | file_non_empty | file_written | tests_passed | undecidable
+    family: str  # file_exists | file_non_empty | file_json_valid | file_csv_columns | file_written | tests_passed | undecidable
     checked: bool  # a deterministic check ran
     holds: bool  # checked AND the condition holds; always False when unchecked
     detail: str  # short evidence note (bounded)
@@ -152,6 +308,12 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     if file_match is not None:
         family = "file_exists" if file_match.group("mode").lower() == "exists" else "file_non_empty"
         return family, file_match.group("path")
+    json_match = _JSON_FILE_LEAF_RE.match(criterion)
+    if json_match is not None:
+        return "file_json_valid", json_match.group("path")
+    csv_match = _CSV_FILE_LEAF_RE.match(criterion)
+    if csv_match is not None:
+        return "file_csv_columns", csv_match.group("path")
     written_match = _FILE_WRITTEN_RE.match(criterion)
     if written_match is not None:
         return "file_written", written_match.group("path")
@@ -214,6 +376,24 @@ def _resolve_scoped_path(path: str, thread_data: Mapping[str, Any] | None, *, re
     return None
 
 
+# A failed existence test can mean EACCES. Prove a searchable ancestor and
+# canonical containment before reporting absence; broken symlinks stay uncertain.
+_REMOTE_ABSENCE_GUARD = (
+    'if [ ! -e "$1" ]; then '
+    '[ ! -L "$1" ] || { echo NONREGULAR; exit 0; }; '
+    'd=$(/usr/bin/dirname -- "$1") || { echo UNREADABLE; exit 0; }; '
+    'while [ ! -e "$d" ]; do '
+    '[ ! -L "$d" ] && [ "$d" != / ] || { echo UNREADABLE; exit 0; }; '
+    'd=${d%/*}; [ -n "$d" ] || d=/; '
+    "done; "
+    '[ -d "$d" ] && [ -x "$d" ] || { echo UNREADABLE; exit 0; }; '
+    'r=$(/usr/bin/realpath -- "$2") || { echo UNREADABLE; exit 0; }; '
+    'p=$(/usr/bin/realpath -m -- "$1") || { echo UNREADABLE; exit 0; }; '
+    'case $p in "$r"/*) echo NOFILE ;; *) echo ESCAPED ;; esac; exit 0; '
+    "fi; "
+)
+
+
 #: Remote size-probe script (POSIX sh, positional params: ``$1`` path,
 #: ``$2`` mount root). Answers a bare byte count for a regular file, or one
 #: of ``NOFILE`` / ``UNREADABLE`` / ``NONREGULAR`` / ``ESCAPED``. Everything
@@ -230,8 +410,7 @@ def _resolve_scoped_path(path: str, thread_data: Mapping[str, Any] | None, *, re
 #: lands outside the canonical root (ESCAPED). GNU stat labels zero-byte
 #: regular files as ``regular empty file``; both regular-file labels qualify.
 _SIZE_PROBE_INNER_SCRIPT = (
-    '[ -e "$1" ] || { echo NOFILE; exit 0; }; '
-    't=$(/usr/bin/stat -c %F -- "$1") || { echo UNREADABLE; exit 0; }; '
+    _REMOTE_ABSENCE_GUARD + 't=$(/usr/bin/stat -c %F -- "$1") || { echo UNREADABLE; exit 0; }; '
     'case "$t" in "regular file"|"regular empty file") ;; *) echo NONREGULAR; exit 0 ;; esac; '
     'r=$(/usr/bin/realpath -- "$2") || { echo UNREADABLE; exit 0; }; '
     'p=$(/usr/bin/realpath -- "$1") || { echo UNREADABLE; exit 0; }; '
@@ -281,7 +460,12 @@ def _probe_file_size(runtime: Any, resolved: str, thread_data: Mapping[str, Any]
     try:
         from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
 
+        sandbox = None if is_local_sandbox(runtime) else ensure_sandbox_initialized(runtime)
         if is_local_sandbox(runtime):
+            # Lazy acquisition followed a lexical scope check. Apply the
+            # same canonical scope check as for an initialized local sandbox.
+            if sandbox is not None and _resolve_scoped_path(resolved, thread_data, resolve_symlinks=True) is None:
+                return None
             host_path = _resolve_local_read_path(resolved, thread_data)
             if host_path == resolved:
                 # A mount-mapped virtual path: only the provider's mount
@@ -289,7 +473,7 @@ def _probe_file_size(runtime: Any, resolved: str, thread_data: Mapping[str, Any]
                 return None
             stat_result = os.stat(host_path)
             return stat_result.st_size if stat.S_ISREG(stat_result.st_mode) else None
-        sandbox = ensure_sandbox_initialized(runtime)
+        assert sandbox is not None
         root = "/".join(resolved.split("/")[:4])  # the /mnt/user-data/{workspace|outputs} mount root
         output = sandbox.execute_command(
             f"/usr/bin/env -i /bin/sh -c {shlex.quote(_SIZE_PROBE_INNER_SCRIPT)} probe {shlex.quote(resolved)} {shlex.quote(root)}",
@@ -320,8 +504,7 @@ def _probe_file_size(runtime: Any, resolved: str, thread_data: Mapping[str, Any]
 #: claim. The regular-file gate runs first, so no FIFO or device is ever
 #: opened.
 _READ_PROBE_INNER_SCRIPT = (
-    '[ -e "$1" ] || { echo NOFILE; exit 0; }; '
-    't=$(/usr/bin/stat -c %F -- "$1") || { echo UNREADABLE; exit 0; }; '
+    _REMOTE_ABSENCE_GUARD + 't=$(/usr/bin/stat -c %F -- "$1") || { echo UNREADABLE; exit 0; }; '
     'case "$t" in "regular file"|"regular empty file") ;; *) echo NONREGULAR; exit 0 ;; esac; '
     'r=$(/usr/bin/realpath -- "$2") || { echo UNREADABLE; exit 0; }; '
     'p=$(/usr/bin/realpath -- "$1") || { echo UNREADABLE; exit 0; }; '
@@ -379,6 +562,222 @@ def _probe_file_readable(runtime: Any, resolved: str, thread_data: Mapping[str, 
     return None
 
 
+# Encode content with the read exit code; the outer marker detects provider truncation, and file content cannot forge the exit code.
+_JSON_READ_INNER_SCRIPT = (
+    _REMOTE_ABSENCE_GUARD + 't=$(/usr/bin/stat -c %F -- "$1") || exit 1; '
+    'case "$t" in "regular file"|"regular empty file") ;; *) exit 1 ;; esac; '
+    'r=$(/usr/bin/realpath -- "$2") || exit 1; '
+    'p=$(/usr/bin/realpath -- "$1") || exit 1; '
+    'case $p in "$r"/*) ;; *) exit 1 ;; esac; '
+    'printf "JSON\\n"; '
+    '{ /usr/bin/timeout 5 /usr/bin/head -c "$3" -- "$p"; printf "\\n%03d" "$?"; } | /usr/bin/base64 -w 0; '
+    'printf "\\nEND\\n"'
+)
+
+
+def _read_bounded_file_content(
+    runtime: Any,
+    resolved: str,
+    thread_data: Mapping[str, Any] | None,
+    *,
+    deadline: float | None = None,
+    admission_denied: bool | None = None,
+) -> bytes | None:
+    """Read up to the cap plus one byte to detect growth; return None if completeness is uncertain.
+
+    ``admission_denied=False`` carries an admission decision already made on
+    the owning event loop; ``None`` rechecks the live grant here (sync path).
+    """
+    from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+    from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
+
+    if not is_local_sandbox(runtime):
+        sandbox = ensure_sandbox_initialized(runtime)
+        root = "/".join(resolved.split("/")[:4])
+        output = sandbox.execute_command(
+            f"/usr/bin/env -i /bin/sh -c {shlex.quote(_JSON_READ_INNER_SCRIPT)} json-read {shlex.quote(resolved)} {shlex.quote(root)} {_FILE_CONTENT_READ_CAP_BYTES + 1}",
+            env={"_DEERFLOW_SIZE_PROBE": "1"},
+            timeout=10,
+        )
+        if not isinstance(output, str):
+            return None
+        output = output.strip()
+        if output == "NOFILE":
+            raise FileNotFoundError(resolved)
+        if not output.startswith("JSON\n") or not output.endswith("\nEND"):
+            return None
+        encoded = output[5:-4]
+        if len(encoded) > 4 * ((_FILE_CONTENT_READ_CAP_BYTES + 5 + 2) // 3):
+            return None
+        try:
+            payload = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        return payload[:-4] if payload.endswith(b"\n000") else None
+    # Reuse live sandbox authorization; persisted local sandbox IDs cannot bypass revoked permissions.
+    if admission_denied is None:
+        authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+    host_path = _resolve_local_read_path(resolved, thread_data)
+    if host_path == resolved:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(host_path, flags), "rb", buffering=0) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        content = bytearray()
+        # Disable buffered read-ahead; continue short reads to EOF or cap plus one to distinguish complete from truncated content.
+        while len(content) <= _FILE_CONTENT_READ_CAP_BYTES:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            chunk = handle.read(_FILE_CONTENT_READ_CAP_BYTES + 1 - len(content))
+            if not chunk:
+                break
+            content.extend(chunk)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        return bytes(content)
+
+
+class _NonStandardJSONConstant(ValueError):
+    """Distinguish nonstandard constants from parser resource limits."""
+
+
+def _reject_json_constant(value: str) -> None:
+    raise _NonStandardJSONConstant(value)
+
+
+def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    """Check JSON syntax only for complete UTF-8 documents within the read cap."""
+    from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
+
+    if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
+        base["detail"] = f"JSON file exceeds {_FILE_CONTENT_READ_CAP_BYTES}-byte read cap; content not read"
+        return base
+    try:
+        content = _read_bounded_file_content(runtime, resolved, thread_data, admission_denied=admission_denied)
+    except (FileNotFoundError, SandboxFileNotFoundError):
+        base["checked"] = True
+        base["detail"] = "file does not exist"
+        return base
+    except (OSError, SandboxError):
+        base["detail"] = "bounded JSON read failed"
+        return base
+    if content is None or len(content) > _FILE_CONTENT_READ_CAP_BYTES or len(content) != probed_size:
+        base["detail"] = "complete JSON content unavailable within the read cap"
+        return base
+    try:
+        # Validate numeric syntax without converting large integers or overflowing floating-point values.
+        json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant, parse_int=str, parse_float=str)
+    except (UnicodeDecodeError, json.JSONDecodeError, _NonStandardJSONConstant):
+        base["checked"] = True
+        base["detail"] = "invalid UTF-8 JSON syntax"
+        return base
+    except (RecursionError, ValueError, MemoryError):
+        base["detail"] = "JSON parser resource limit; syntax unverified"
+        return base
+    base["checked"] = True
+    base["holds"] = True
+    base["detail"] = f"valid JSON syntax, {len(content)} bytes; no schema validation"
+    return base
+
+
+def _parse_csv_columns(criterion: str) -> list[str] | None:
+    """Require an explicit JSON array of unique, nonempty, exact column names."""
+    match = _CSV_FILE_LEAF_RE.match(criterion)
+    if match is None:
+        return None
+    try:
+        columns = json.loads(match.group("columns"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(columns, list) or not columns or any(not isinstance(column, str) or not column for column in columns):
+        return None
+    try:
+        for column in columns:
+            column.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return columns if len(set(columns)) == len(columns) else None
+
+
+def _check_csv_header(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, columns: list[str], *, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    """Check only the first CSV record from a bounded prefix, never the data rows."""
+    from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
+    from deerflow.sandbox.tools import is_local_sandbox
+
+    deadline = time.monotonic() + 5 if is_local_sandbox(runtime) else None
+    try:
+        content = _read_bounded_file_content(runtime, resolved, thread_data, deadline=deadline, admission_denied=admission_denied)
+    except (FileNotFoundError, SandboxFileNotFoundError):
+        base["checked"] = True
+        base["detail"] = "file does not exist"
+        return base
+    except (OSError, SandboxError):
+        base["detail"] = "bounded CSV read failed"
+        return base
+    # Remote transport owns its timeouts; start the parser budget after it returns.
+    if deadline is None:
+        deadline = time.monotonic() + 5
+    if time.monotonic() >= deadline:
+        base["detail"] = "CSV header deadline exceeded"
+        return base
+    if content is None or len(content) != min(probed_size, _FILE_CONTENT_READ_CAP_BYTES + 1):
+        base["detail"] = "complete CSV prefix unavailable within the read cap"
+        return base
+    # Surrogate escape lets an invalid or split UTF-8 sequence in a data row
+    # remain irrelevant. Validate UTF-8 only in the consumed header below.
+    text = content.decode("utf-8-sig", errors="surrogateescape")
+    stream = io.StringIO(text, newline="")
+    complete = len(content) == probed_size
+    malformed = False
+    try:
+        header = next(csv.reader(stream, strict=True), [])
+    except csv.Error as exc:
+        if "field larger than field limit" in str(exc):
+            base["detail"] = "CSV parser resource limit; header unverified"
+            return base
+        if str(exc) == "unexpected end of data" and not complete:
+            base["detail"] = "CSV header incomplete within the read cap"
+            return base
+        # A syntax error already observed in the header cannot be repaired by later data rows.
+        malformed = True
+        header = []
+    except MemoryError:
+        base["detail"] = "CSV parser resource limit; header unverified"
+        return base
+    consumed = text[: stream.tell()]
+    header_bytes = len(consumed.encode("utf-8", errors="surrogateescape")) + (3 if content.startswith(b"\xef\xbb\xbf") else 0)
+    if not malformed and not complete and not consumed.endswith(("\r", "\n")):
+        base["detail"] = "CSV header incomplete within the read cap"
+        return base
+    if header_bytes > _FILE_CONTENT_READ_CAP_BYTES:
+        base["detail"] = f"CSV header exceeds the {_FILE_CONTENT_READ_CAP_BYTES}-byte read budget"
+        return base
+    if time.monotonic() >= deadline:
+        base["detail"] = "CSV header deadline exceeded"
+        return base
+    if malformed:
+        base["checked"] = True
+        base["detail"] = "invalid CSV header"
+        return base
+    try:
+        consumed.encode("utf-8")
+    except UnicodeEncodeError:
+        base["checked"] = True
+        base["detail"] = "CSV header is not UTF-8"
+        return base
+    base["checked"] = True
+    if not header or any(not column for column in header) or len(set(header)) != len(header):
+        base["detail"] = "CSV header is empty or contains empty or duplicate column names"
+    elif not set(columns).issubset(header):
+        missing = sorted(set(columns) - set(header))
+        base["detail"] = f"CSV header is missing required columns: {json.dumps(missing, ensure_ascii=False)}"
+    else:
+        base["holds"] = True
+        base["detail"] = "CSV header contains required columns; data rows not validated"
+    return base
+
+
 def _check_file_leaf(
     family: str,
     path: str,
@@ -388,7 +787,17 @@ def _check_file_leaf(
     content_reader: Callable[[Any, str], str],
     size_prober: Callable[[Any, str, Mapping[str, Any] | None], int | None],
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None],
+    csv_columns: list[str] | None = None,
+    admission_denied: bool | None = None,
 ) -> AcceptanceLeaf:
+    """Check one file criterion.
+
+    ``admission_denied`` carries a ``sandbox:execute`` decision made by the
+    async entry point (``check_acceptance_criteria_async``): ``True`` denies
+    without probing, ``False`` means already authorized, and ``None`` (the
+    synchronous default) runs the live gate here — a persisted local sandbox
+    id never retains a grant.
+    """
     criterion_path = path.strip()
     # Lazy imports: the sandbox helpers pull the provider stack, and this
     # package is imported in cycles with deerflow.tools (same pattern as
@@ -396,11 +805,28 @@ def _check_file_leaf(
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
     from deerflow.sandbox.tools import is_local_sandbox
 
+    base: AcceptanceLeaf = {"criterion": "", "family": family, "checked": False, "holds": False, "detail": ""}
+    if family == "file_csv_columns" and csv_columns is None:
+        base["detail"] = "csv-columns requires a nonempty JSON array of unique nonempty strings"
+        return base
+    if admission_denied is True:
+        base["detail"] = "sandbox access denied; file unverified"
+        return base
+    local = is_local_sandbox(runtime)
+    if local and admission_denied is None:
+        from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+
+        # Authorize before canonicalization or metadata probes.
+        try:
+            authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+        except SandboxError:
+            base["detail"] = "sandbox access denied; file unverified"
+            return base
+
     # Symlink escapes are a local-sandbox concern (host-visible links); remote
     # providers resolve paths inside the sandbox where the parent cannot
     # canonicalize, so the check stays lexical there.
-    resolved = _resolve_scoped_path(criterion_path, thread_data, resolve_symlinks=is_local_sandbox(runtime))
-    base: AcceptanceLeaf = {"criterion": "", "family": family, "checked": False, "holds": False, "detail": ""}
+    resolved = _resolve_scoped_path(criterion_path, thread_data, resolve_symlinks=local)
     if resolved is None:
         base["detail"] = "path is outside the shared thread workspace" if thread_data else "shared thread workspace unavailable"
         return base
@@ -417,6 +843,10 @@ def _check_file_leaf(
         # worker — degrade to UNVERIFIED instead.
         base["detail"] = "file size could not be established by a bounded probe; content not read"
         return base
+    if family == "file_csv_columns" and csv_columns is not None:
+        return _check_csv_header(base, runtime, resolved, thread_data, probed_size, csv_columns, admission_denied=admission_denied)
+    if family == "file_json_valid":
+        return _check_json_file(base, runtime, resolved, thread_data, probed_size, admission_denied=admission_denied)
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
         # Large deliverable: the size probe proved the file exists, is
         # regular, and is non-empty (size > cap > 0) — answering the
@@ -457,6 +887,10 @@ def _check_file_leaf(
     except (OSError, SandboxError) as exc:
         base["detail"] = _bound_detail(f"read failed: {exc}")
         return base
+    # The probes above may have lazily initialized the parent's sandbox, so the
+    # earlier classification can be stale: recheck before interpreting the
+    # provider result. A local read returns genuine content even when it starts
+    # with ``Error:``; only a remote provider encodes failures as text.
     if not is_local_sandbox(runtime) and content.startswith(_PROVIDER_ERROR_PREFIX):
         # A missing/inaccessible file on a REMOTE provider comes back as an
         # error string, not an exception — the check ran and the file cannot
@@ -524,7 +958,18 @@ def _carries_summary_shape(text: str) -> bool:
     or zero-test veto). The pass shapes match as substrings, so
     subagent-chosen strings — a ``cd`` argument, a ``CDPATH`` value — must
     not be allowed to lend the recorded tail a summary shape."""
-    return bool(_TEST_PASS_SHAPE_RE.search(text) or _TEST_FAIL_SHAPE_RE.search(text) or _TEST_ZERO_SHAPE_RE.search(text))
+    text = _ANSI_SGR_RE.sub("", text)
+    return bool(
+        _TEST_PASS_SHAPE_RE.search(text)
+        or _GO_TEST_PASS_SHAPE_RE.search(text)
+        or _UNITTEST_RESULT_LINE_RE.search(text)
+        or _TEST_FAIL_SHAPE_RE.search(text)
+        or _TEST_ZERO_SHAPE_RE.search(text)
+        or _MAVEN_TEST_SUMMARY_RE.search(text)
+        or _GRADLE_TEST_SUMMARY_RE.search(text)
+        or _BUILD_SUCCESS_RE.search(text)
+        or _NODE_TEST_SUMMARY_RE.search(text)
+    )
 
 
 def _normalize_cd_scope_path(path: str) -> tuple[str, bool] | None:
@@ -1618,6 +2063,49 @@ def _output_attribution(executed_command: str, thread_data: Mapping[str, Any] | 
     return None
 
 
+# With complete Node counters present, only independently shaped sibling runner
+# summaries may contribute evidence. Bare "N passed/errors" in program logs
+# cannot override those counters. Keep the legacy loose fallback without Node.
+_SIBLING_TEST_SUMMARY_RE = re.compile(
+    r"^[ \t=]*(?:[0-9]+ (?:passed|failed|errors?|warnings?|skipped|deselected|xfailed|xpassed)(?:, )?)+ in [0-9]+(?:\.[0-9]+)?s"
+    r"(?: \((?:[0-9]+ days?, )?[0-9]+:[0-5][0-9]:[0-5][0-9]\))?[ \t=]*\r?$"
+    r"|^test result: (?:ok|FAILED)\.[^\r\n]*$"
+    r"|^(?:ok|FAIL)[ \t]+[^\r\n]+$"
+    r"|^[ \t]*--- (?:PASS|FAIL|SKIP):[^\r\n]*$"
+    r"|^Ran [0-9]+ tests? in [0-9]+(?:\.[0-9]+)?s\r?\n\r?\n(?:OK|FAILED)[^\r\n]*$",
+    re.MULTILINE,
+)
+
+
+def summarize_test_output(output: str) -> Literal["passed", "failed", "unverified"]:
+    """Classify the complete recorded tool output before evidence is truncated.
+
+    This bounded stamp carries summary semantics without retaining full logs.
+    It is execution evidence, not an acceptance verdict: consumers must still
+    enforce command matching, exit status, output attribution and shell provenance.
+    """
+    # Test names are arbitrary data, not runner summaries. Exclude TAP/spec
+    # point labels from negative/zero evidence too (`test('1 failed', ...)`).
+    text = _NODE_TEST_POINT_RE.sub("", _ANSI_SGR_RE.sub("", output))
+    build_summary = _build_test_summary_holds(text)
+    node_summary = _node_test_summary_outcome(text)
+    if node_summary is not None:
+        # A complete Node report owns its family. Recognizable sibling reports
+        # still participate (for make/test scripts running several frameworks).
+        # Retain pytest warnings/durations and Go per-case markers too: these
+        # are part of the sibling evidence, not disposable diagnostic text.
+        text = "\n".join(match[0] for pattern in (_SIBLING_TEST_SUMMARY_RE, _MAVEN_TEST_SUMMARY_RE, _GRADLE_TEST_SUMMARY_RE) for match in pattern.finditer(text))
+    if _TEST_FAIL_SHAPE_RE.search(text) or build_summary is False or node_summary == "failed":
+        return "failed"
+    # Empty packages/targets cannot veto complete positive sibling evidence.
+    summary_text = _without_empty_cargo_targets(_GO_ZERO_TEST_LINE_RE.sub("", text))
+    go_ok = _GO_TEST_PASS_SHAPE_RE.search(summary_text) and _go_package_summary_is_evidence(summary_text)
+    passing = _TEST_PASS_SHAPE_RE.search(summary_text) or go_ok or _unittest_test_summary_holds(summary_text) or build_summary is True or node_summary == "passed"
+    if passing and not _TEST_ZERO_SHAPE_RE.search(summary_text):
+        return "passed"
+    return "unverified"
+
+
 def _check_tests_passed_leaf(command: str, bash_executions: list[dict[str, Any]] | None, thread_data: Mapping[str, Any] | None = None) -> AcceptanceLeaf:
     base: AcceptanceLeaf = {"criterion": "", "family": "tests_passed", "checked": False, "holds": False, "detail": ""}
     matches: list[tuple[str, dict[str, Any]]] = []
@@ -1675,17 +2163,21 @@ def _check_tests_passed_leaf(command: str, bash_executions: list[dict[str, Any]]
         else:
             base["detail"] = f"latest matching run recorded status={status or 'unknown'}"
         return base
-    output_tail = str(latest.get("output_tail") or "")
     unattributable = _output_attribution(str(latest.get("command") or ""), thread_data)
     if unattributable is not None:
         # Neither a pass nor a fail shape here can be trusted either way.
         base["detail"] = unattributable
         return base
-    if _TEST_FAIL_SHAPE_RE.search(output_tail):
+    # New harvests classify the full ToolMessage before truncating its tail.
+    # Legacy entries have only the tail; retain their existing conservative check.
+    summary = latest.get("test_summary")
+    if summary not in ("passed", "failed", "unverified"):
+        summary = summarize_test_output(str(latest.get("output_tail") or ""))
+    if summary == "failed":
         base["checked"] = True
         base["detail"] = "recorded output carries a failing test summary"
         return base
-    if _TEST_PASS_SHAPE_RE.search(output_tail) and not _TEST_ZERO_SHAPE_RE.search(output_tail):
+    if summary == "passed":
         base["checked"] = True
         base["holds"] = True
         base["detail"] = "recorded output carries a passing test summary"
@@ -1703,13 +2195,20 @@ def check_acceptance_criteria(
     content_reader: Callable[[Any, str], str] | None = None,
     size_prober: Callable[[Any, str, Mapping[str, Any] | None], int | None] | None = None,
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None] | None = None,
+    admission_denied: bool | None = None,
 ) -> AcceptanceVerdict | None:
     """Check each decidable criterion against recorded execution evidence.
 
     Returns ``None`` when no usable criterion exists (caller stamps nothing).
-    Synchronous: the async call site offloads via ``asyncio.to_thread`` —
-    ``content_reader`` performs sandbox IO. The shared normalizer keeps the
+    The async call site offloads the synchronous sandbox IO and drains it
+    before cleanup. The shared normalizer keeps the
     checked list identical to the persisted and delegated list.
+
+    ``admission_denied`` carries a ``sandbox:execute`` decision already made
+    by an async entry point (``check_acceptance_criteria_async``): ``True``
+    denies every file leaf without probing, ``False`` skips the worker
+    gate, and ``None`` (default) runs the live gate per leaf. The worker never
+    reconstructs a loop-affine authorization provider off the event loop.
     """
     criteria = normalize_acceptance_criteria(acceptance_criteria)
     if not criteria:
@@ -1731,7 +2230,17 @@ def check_acceptance_criteria(
         tests_match = _TESTS_PASSED_RE.match(criterion)
         if file_criterion is not None:
             family, path = file_criterion
-            leaf = _check_file_leaf(family, path, runtime=runtime, thread_data=thread_data, content_reader=content_reader, size_prober=size_prober, readable_prober=readable_prober)
+            leaf = _check_file_leaf(
+                family,
+                path,
+                runtime=runtime,
+                thread_data=thread_data,
+                content_reader=content_reader,
+                size_prober=size_prober,
+                readable_prober=readable_prober,
+                csv_columns=_parse_csv_columns(criterion) if family == "file_csv_columns" else None,
+                admission_denied=admission_denied,
+            )
         elif tests_match is not None:
             leaf = _check_tests_passed_leaf(tests_match.group("command"), bash_executions, thread_data)
         else:
@@ -1747,6 +2256,58 @@ def check_acceptance_criteria(
         unchecked=[leaf["criterion"] for leaf in leaves if not leaf["checked"]],
         all_hold=all(leaf["checked"] and leaf["holds"] for leaf in leaves),
     )
+
+
+async def check_acceptance_criteria_async(
+    acceptance_criteria: list[str] | None,
+    *,
+    runtime: Any = None,
+    thread_data: Mapping[str, Any] | None = None,
+    bash_executions: list[dict[str, Any]] | None = None,
+) -> AcceptanceVerdict | None:
+    """Async entry point: decide ``sandbox:execute`` on the owning event loop.
+
+    Custom authorization providers may create loop-affine clients in
+    ``__init__``, so the admission decision must be made here — before the
+    checklist is offloaded to a worker — not reconstructed inside the worker.
+    The decision applies even when the sandbox kind is unknown before lazy
+    acquisition. Drain the checklist before the parent releases its sandbox.
+    """
+    from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
+    from deerflow.sandbox.exceptions import SandboxError
+    from deerflow.sandbox.lease import run_sync_lifecycle_operation
+    from deerflow.sandbox.tools import _SANDBOX_AUTHORIZATION_CHECKED
+
+    criteria = normalize_acceptance_criteria(acceptance_criteria)
+    if not criteria:
+        return None
+
+    admission_denied: bool | None = None
+    token = None
+    if any(parse_file_criterion(criterion) is not None for criterion in criteria):
+        try:
+            await authorize_sandbox_execution_async(
+                context=getattr(runtime, "context", None) or {},
+                app_config=await safe_app_config_async(),
+            )
+        except SandboxError:
+            admission_denied = True
+        else:
+            admission_denied = False
+            token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+
+    try:
+        return await run_sync_lifecycle_operation(
+            check_acceptance_criteria,
+            criteria,
+            runtime=runtime,
+            thread_data=thread_data,
+            bash_executions=bash_executions,
+            admission_denied=admission_denied,
+        )
+    finally:
+        if token is not None:
+            _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def validate_acceptance_verdict(value: object) -> AcceptanceVerdict | None:

@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import ntpath
@@ -6,14 +7,17 @@ import os
 import posixpath
 import re
 import shlex
+import string
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 from langchain.tools import tool
+from langchain_core.messages import ToolMessage
 
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadDataState
 from deerflow.authz.sandbox_authz import (
     authorize_sandbox_execution,
@@ -22,29 +26,50 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
+from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.sandbox.command_scope import command_owner
 from deerflow.sandbox.exceptions import (
+    SandboxAuthorizationError,
+    SandboxCapacityExceededError,
     SandboxError,
+    SandboxFileNotFoundError,
     SandboxNotFoundError,
+    SandboxPermissionError,
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
     sandbox_lease_owner,
 )
+from deerflow.sandbox.local.local_sandbox import LocalSandbox, escape_powershell_path
 from deerflow.sandbox.overwrite import unwrap_sandbox
-from deerflow.sandbox.path_patterns import build_output_mask_pattern, normalize_mask_tail, replace_output_path_matches
-from deerflow.sandbox.sandbox import Sandbox
+from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, build_output_mask_pattern, normalize_mask_tail, replace_output_path_matches
+from deerflow.sandbox.prewarm import claim_sandbox_prewarm
+from deerflow.sandbox.read_file_contract import (
+    READ_FILE_EMPTY,
+    READ_FILE_INVALID_END_LINE,
+    READ_FILE_INVALID_RANGE,
+    READ_FILE_INVALID_START_LINE,
+    READ_FILE_NO_CONTENT_RESULTS,
+    READ_FILE_NUMBERED_MAX_LINES,
+    READ_FILE_START_LINE_EXCEEDS,
+    READ_FILE_TRUNCATION_PREFIX,
+)
+from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
-from deerflow.sandbox.search import GrepMatch
-from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE, is_host_bash_allowed
+from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
+from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
+from deerflow.utils.file_io import await_drained
+from deerflow.utils.host_paths import windows_incompatible_segment
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +83,29 @@ _SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
 )
 
 _ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
+# ``$NAME/...`` expands to a host path at runtime (``$HOME/.ssh/id_rsa``), but
+# the absolute-path regex skips a ``/`` that follows a word character, so the
+# bare-name form needs its own scan. Positional ``$1/etc/passwd`` slips the
+# same way, and ``bash -c`` gets no positionals, so it expands to ``/etc/passwd``.
+# ``${NAME}/``, ``~/`` and special parameters (``$@/``, ``$?/``) already surface
+# through the absolute-path regex because ``}``, ``~``, ``@`` and ``?`` are not
+# word chars. The remainder is captured in a lookahead so a skipped prefix does
+# not hide a later one (``$1/$2/etc/passwd``).
+# The one structural exemption is a ``$`` inside the single-quoted inline
+# program of an awk-family command (``awk '{print $NF/2}'``): bash expands
+# nothing there and awk reads ``$NAME`` as a field reference. See
+# ``_awk_program_field_spans`` for what keeps that exemption narrow.
+_SHELL_VARIABLE_PATH_PATTERN = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*|[0-9])/(?=([^\s\"'`;&|<>()]*))")
+# ``~name/`` expands to that user's home (``~root/.ssh/id_rsa``) and slips the
+# absolute-path regex for the same reason. Tilde expansion only applies at the
+# start of a word or after ``=``/``:``, so ``HEAD~1/`` stays out of scope.
+_NAMED_TILDE_PATH_PATTERN = re.compile(r"(?<![^\s=:;&|<>()\"'`])~[A-Za-z0-9._-]+/[^\s\"'`;&|<>()]*")
+# ``PWD`` written anywhere except as a ``$PWD`` expansion (``PWD=/``,
+# ``read PWD``, ``for PWD in``) may rebind it away from the workspace.
+_PWD_REBIND_PATTERN = re.compile(r"(?<!\$)\bPWD\b")
+# ``CDPATH`` makes a relative ``cd docs`` land outside the workspace without any
+# absolute path in the command.
+_CDPATH_PATTERN = re.compile(r"\bCDPATH\b")
 # A ``{...}`` block holding a single identifier-like placeholder (e.g. ``{id}``
 # in a REST template or ``{port}`` in an f-string). Bash brace expansion such as
 # ``{passwd,shadow}`` or ``{,.bak}`` does NOT match (commas/dots/empty inner).
@@ -193,11 +241,12 @@ def _extract_skill_name_from_skills_path(path: str) -> str | None:
     /mnt/skills/public/bootstrap/ → "bootstrap"
     Returns None if the path doesn't contain a recognizable skill name pattern.
     """
-    skills_prefix = _get_skills_container_path()
-    if not _is_skills_path(path):
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    normalized = normalize_sandbox_path(path)
+    if not (normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")):
         return None
     # Strip the skills prefix, e.g. "/mnt/skills/"
-    relative = path[len(skills_prefix) :].lstrip("/")
+    relative = normalized[len(skills_prefix) :].lstrip("/")
     if not relative:
         return None
     # Expected patterns: "public/<name>/...", "custom/<name>/...",
@@ -240,8 +289,8 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         # Determine the category from the path
-        skills_prefix = _get_skills_container_path()
-        relative = path[len(skills_prefix) :].lstrip("/")
+        skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+        relative = normalize_sandbox_path(path)[len(skills_prefix) :].lstrip("/")
         if relative.startswith("public/"):
             category = "public"
         elif relative.startswith("custom/"):
@@ -279,7 +328,7 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         return True
 
 
-def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) -> list[str]:
+def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None, sandbox: Sandbox | None = None) -> list[str]:
     """Filter out paths that belong to a disabled skill.
 
     ``_is_disabled_skill_path`` gates the *requested* path, which is enough for
@@ -288,25 +337,43 @@ def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) 
     above a disabled skill still surfaces its files.  This applies the same check
     to the results.
 
+    Providers that back ``VIRTUAL_PATH_PREFIX`` with another directory report
+    those results virtually, while the enabled-state check compares against
+    ``skills.container_path`` in the provider-internal spelling. Passing the
+    sandbox lets each path be mapped back before extraction, so a result
+    cannot dodge the check by using the virtual alias.
+
     The enabled-state lookup re-reads ``extensions_config.json`` (or the per-user
     skill state) on every call, so the verdict is memoized per skill — a 100-match
     grep must not become 100 config reads.
     """
-    skills_prefix = _get_skills_container_path()
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
     verdicts: dict[tuple[str, str], bool] = {}
     kept: list[str] = []
     for path in paths:
-        skill_name = _extract_skill_name_from_skills_path(path)
+        skill_path = path
+        skill_name = _extract_skill_name_from_skills_path(skill_path)
+        if skill_name is None and sandbox is not None:
+            try:
+                skill_path = sandbox.resolve_access_control_path(path)
+            except (OSError, ValueError):
+                skill_path = path
+            skill_name = _extract_skill_name_from_skills_path(skill_path)
         if skill_name is None:
             kept.append(path)
             continue
         # Leading segment (the category, or the skill itself in the direct
         # layout) plus the name identifies the skill the same way
         # _is_disabled_skill_path does, so paths sharing a key share a verdict.
-        category = path[len(skills_prefix) :].lstrip("/").split("/")[0]
+        # Both sides of the slice must be normalized, as the enabled-state check
+        # normalizes: an un-normalized spelling (``/mnt//skills/...``) would
+        # otherwise yield a bogus category and share a cached verdict between a
+        # public and a custom skill with the same name.
+        relative = normalize_sandbox_path(skill_path)[len(skills_prefix) :].lstrip("/")
+        category = relative.split("/")[0]
         key = (category, skill_name)
         if key not in verdicts:
-            verdicts[key] = _is_disabled_skill_path(path, user_id=user_id)
+            verdicts[key] = _is_disabled_skill_path(skill_path, user_id=user_id)
         if not verdicts[key]:
             kept.append(path)
     return kept
@@ -438,7 +505,7 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
     """Extract thread_id from thread_data by inspecting workspace_path.
 
     The workspace path ends with
-    ``threads/{thread_id}/user-data/workspace``.
+    ``threads/{thread_directory_name}/user-data/workspace``.
     """
     if thread_data is None:
         return None
@@ -447,7 +514,13 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
         return None
     normalized = workspace_path.replace("\\", "/").rstrip("/")
     parts = normalized.rsplit("/", 3)
-    return parts[-3] if len(parts) == 4 and parts[-3] else None
+    if len(parts) != 4 or not parts[-3]:
+        return None
+    name = parts[-3]
+    try:
+        return thread_id_from_directory(name) if name.startswith("~") else name
+    except ValueError:
+        return None
 
 
 def _get_acp_workspace_host_path(thread_id: str | None = None) -> str | None:
@@ -668,6 +741,12 @@ def _sanitize_error(error: Exception, runtime: Runtime | None = None) -> str:
     msg = f"{type(error).__name__}: {error}"
     if runtime is not None and is_local_sandbox(runtime):
         thread_data = get_thread_data(runtime)
+        # OSError renders filenames with repr(), escaping Windows backslashes.
+        if isinstance(error, OSError):
+            for filename in (error.filename, error.filename2):
+                if filename is not None:
+                    masked = mask_local_paths_in_output(os.fsdecode(filename), thread_data)
+                    msg = msg.replace(repr(filename), repr(masked))
         msg = mask_local_paths_in_output(msg, thread_data)
     return msg
 
@@ -892,13 +971,102 @@ def mask_local_paths_in_output(output: str, thread_data: ThreadDataState | None)
     return result
 
 
+def _windows_incompatible_path_reason(path: str) -> str | None:
+    """Return why *path* is not portable, or None when every segment is fine."""
+    normalised = path.replace("\\", "/")
+    for segment in normalised.split("/"):
+        reason = windows_incompatible_segment(segment)
+        if reason:
+            return reason
+    return None
+
+
+def _host_path_exists(candidate: str) -> bool:
+    """Return True when *candidate* is already on the host filesystem.
+
+    ``pathlib`` and the Win32 ANSI APIs strip a trailing space or dot, so a
+    file created with those characters is checked again with the Windows
+    extended-length path prefix. Virtual ``/mnt/...`` paths are not rewritten.
+    """
+    try:
+        if os.path.lexists(candidate):
+            return True
+    except OSError:
+        pass
+    if os.name != "nt":
+        return False
+    normalized = candidate.replace("/", "\\")
+    if len(normalized) < 3 or normalized[1] != ":" or normalized[2] != "\\":
+        return False
+    if normalized.startswith("\\\\?\\"):
+        return False
+    try:
+        return os.path.lexists("\\\\?\\" + normalized)
+    except OSError:
+        return False
+
+
+def _stored_host_path_exists(path: str, thread_data: ThreadDataState | None) -> bool:
+    """Return True when *path* already names a host file or directory.
+
+    ``/mnt/user-data`` paths are resolved through *thread_data*. The literal
+    path is also checked so a name that exists inside the sandbox mount is
+    recognized. A missing mapping does not count as stored.
+    """
+    candidates: list[str] = []
+    if path == VIRTUAL_PATH_PREFIX or path.startswith(f"{VIRTUAL_PATH_PREFIX}/"):
+        if thread_data is not None:
+            try:
+                resolved = replace_virtual_path(path, thread_data)
+            except Exception:
+                resolved = None
+            if resolved and resolved != path:
+                candidates.append(resolved)
+        candidates.append(path)
+    else:
+        candidates.append(path)
+    return any(_host_path_exists(candidate) for candidate in candidates)
+
+
+def _reject_unstored_windows_incompatible_path(path: str, thread_data: ThreadDataState | None) -> None:
+    """Reject a non-portable path unless that exact path is already stored."""
+    reason = _windows_incompatible_path_reason(path)
+    if reason is None:
+        return
+    if _stored_host_path_exists(path, thread_data):
+        return
+    raise PermissionError(f"Access denied: {reason}")
+
+
 def _reject_path_traversal(path: str) -> None:
-    """Reject paths that contain '..' segments to prevent directory traversal."""
+    """Reject paths that contain '..' segments to prevent directory traversal.
+
+    Windows reserved names and trailing dots or spaces are intentionally not
+    checked here. Portability is enforced when a path is created, not on every
+    read of a name the host already stored.
+    """
     # Normalise to forward slashes, then check for '..' segments.
     normalised = path.replace("\\", "/")
     for segment in normalised.split("/"):
         if segment == "..":
             raise PermissionError("Access denied: path traversal detected")
+
+
+def _normalize_virtual_posix_path(path: str) -> str:
+    """Normalize a virtual POSIX path and collapse leading double slashes."""
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def _reject_readonly_virtual_write_path(path: str) -> None:
+    """Block writes to read-only virtual roots across all sandbox providers."""
+    normalized = _normalize_virtual_posix_path(path)
+    if _is_skills_path(normalized):
+        raise PermissionError(f"Write access to skills path is not allowed: {path}")
+    if _is_acp_workspace_path(normalized):
+        raise PermissionError(f"Write access to ACP workspace is not allowed: {path}")
 
 
 def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, read_only: bool = False) -> None:
@@ -911,6 +1079,7 @@ def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, 
 
     Allowed virtual-path families:
       - ``/mnt/user-data/*``  — always allowed (read + write)
+      - ``/mnt/user-data``    — the bare root, allowed only when *read_only* is True
       - ``/mnt/skills/*``     — allowed only when *read_only* is True
       - ``/mnt/acp-workspace/*`` — allowed only when *read_only* is True
       - Custom mount paths (from config.yaml) — respects per-mount ``read_only`` flag
@@ -928,6 +1097,10 @@ def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, 
         raise SandboxRuntimeError("Thread data not available for local sandbox")
 
     _reject_path_traversal(path)
+    # Creating a non-portable name is rejected. Reading, and editing a file
+    # that is already stored under that name, is not.
+    if not read_only:
+        _reject_unstored_windows_incompatible_path(path, thread_data)
 
     # Skills paths — read-only access only
     if _is_skills_path(path):
@@ -941,8 +1114,10 @@ def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, 
             raise PermissionError(f"Write access to ACP workspace is not allowed: {path}")
         return
 
-    # User-data paths
-    if path.startswith(f"{VIRTUAL_PATH_PREFIX}/"):
+    # User-data paths. The bare root passes for reads because the local
+    # provider maps it for parity with AIO; the resolver still rejects it,
+    # and only ls lists it, one allowed directory at a time.
+    if path.startswith(f"{VIRTUAL_PATH_PREFIX}/") or (read_only and path == VIRTUAL_PATH_PREFIX):
         return
 
     # Custom mount paths — respect read_only config
@@ -994,6 +1169,29 @@ def _resolve_and_validate_user_data_path(path: str, thread_data: ThreadDataState
     return str(resolved)
 
 
+def _user_data_root_dirs(path: str, thread_data: ThreadDataState) -> dict[str, str] | None:
+    """Map virtual to host workspace/uploads/outputs when *path* is the user-data root.
+
+    The local provider maps the root so ``ls`` matches AIO, but its host
+    directory can hold more than the three allowed directories. Callers list
+    each of them instead of walking the root. Any other path returns None.
+    """
+    mappings = _thread_virtual_to_actual_mappings(thread_data)
+    user_data_root = mappings.pop(VIRTUAL_PATH_PREFIX, None)
+    if user_data_root is None or Path(replace_virtual_path(path, thread_data)).resolve() != Path(user_data_root).resolve():
+        return None
+    return mappings
+
+
+def _list_user_data_root(sandbox: Sandbox, user_data_dirs: dict[str, str]) -> list[str]:
+    """List each allowed directory and one level below it, matching ls depth 2."""
+    entries: list[str] = []
+    for virtual_dir, actual_dir in user_data_dirs.items():
+        entries.append(f"{virtual_dir}/")
+        entries.extend(sandbox.list_dir(actual_dir, max_depth=1))
+    return entries
+
+
 def _is_non_file_url_token(token: str) -> bool:
     """Return True for URL tokens that should not be interpreted as paths."""
     values = [token]
@@ -1038,6 +1236,435 @@ def _split_shell_tokens(command: str) -> list[str]:
         return command.split()
 
 
+_SHELL_PATH_HARD_TERMINATORS = frozenset("\"'`;&|<>()")
+
+_AWK_COMMAND_NAMES = frozenset({"awk", "gawk", "mawk", "nawk"})
+# awk options whose value is the next word. ``-f`` is handled separately: it
+# means there is no inline program, so the first operand is an input file. Any
+# other option (gawk's ``--assign``, ``-e``, ...) may also consume the next
+# word, so it forfeits the exemption.
+_AWK_OPTIONS_WITH_VALUE = frozenset({"-F", "-v"})
+# Command words that can make a later ``awk`` word run something other than
+# awk, or re-read quoted text: definitions (``alias``, ``function``, ``name()``
+# handled in the walk), ``eval``, sourcing, ``hash -p``, ``enable -f`` (loads a
+# builtin under any name) and a ``PATH`` rebind.
+# Any of them anywhere in the command forfeits the exemption for the whole
+# command; the words are compared after basename reduction.
+_AWK_EXEMPTION_BLOCKING_COMMANDS = frozenset({".", "alias", "autoload", "enable", "eval", "function", "hash", "source"})
+# ``name[...]=`` at a command start is never an environment prefix for awk, but
+# zsh's ``functions[awk]=...`` / ``aliases[awk]=...`` define a function or alias.
+_SHELL_ARRAY_ASSIGNMENT_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
+# awk keywords after which ``/`` opens a regex literal (``print /re/``), and the
+# keywords whose closing ``)`` is followed by a pattern (``if (x) /re/``) rather
+# than a divisor (``($2+$3)/2``).
+_AWK_REGEX_KEYWORDS = frozenset({"case", "delete", "do", "else", "exit", "getline", "in", "print", "printf", "return"})
+_AWK_CONDITION_KEYWORDS = frozenset({"for", "if", "while"})
+_AWK_WORD_CHARS = frozenset(string.ascii_letters + string.digits + "_")
+_SHELL_WORD_OPERATOR_CHARS = frozenset(";&|()<>\n\r")
+_SHELL_ARITHMETIC_CHARS = frozenset(string.ascii_letters + string.digits + "_ \t\r\n+-*/%<>=!&|^~?:,[]")
+_SHELL_ARITHMETIC_VARIABLE_PATTERN = re.compile(r"\$(?:\{#?[A-Za-z_][A-Za-z0-9_]*\}|\{[0-9]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)")
+
+
+def _awk_word_before(program: str, position: int) -> str | None:
+    """The identifier, number or ``]`` that ends just before *position*, or None.
+
+    Scans backward over spaces and tabs only, so the token must sit on the same
+    line. Returns ``"]"`` or ``")"`` for a closing bracket, the word for an
+    identifier or number, and None for anything else (operators, punctuation,
+    start of line).
+    """
+    end = position
+    while end > 0 and program[end - 1] in " \t":
+        end -= 1
+    if end == 0:
+        return None
+    if program[end - 1] in "])":
+        return program[end - 1]
+    start = end
+    while start > 0 and program[start - 1] in _AWK_WORD_CHARS:
+        start -= 1
+    return program[start:end] or None
+
+
+def _awk_program_code_spans(program: str, offset: int) -> list[tuple[int, int]] | None:
+    """Spans of *program* (shifted by *offset*) that awk reads as code, not string text.
+
+    A ``$NAME/`` in awk code is a field reference; inside a string literal it
+    is text that ``system("...")`` or ``getline < "..."`` may hand to a shell,
+    so string literals are left out. Rather than lex awk fully, walk the
+    program once: a ``"`` toggles a string literal (``\\`` escapes inside),
+    ``#`` outside one starts a comment that runs to the end of the line, and
+    inside a literal ``/`` and ``#`` are plain text (``split($0, p, "/")``).
+    A ``/`` outside a literal must be division, which in awk follows an
+    identifier, number, ``]`` or a ``)`` that does not close an ``if``,
+    ``while`` or ``for`` condition, all on the same line. Any other ``/``
+    (``gsub(/"/, ...)``, ``if (x) /re/``, a ``/`` at the start of a line)
+    opens a regex literal whose ``"`` would desynchronise the tracker, so
+    return None and the caller grants no exemption.
+    """
+    spans: list[tuple[int, int]] = []
+    in_string = False
+    segment_start = 0
+    open_parens: list[int] = []
+    last_closed_opener: int | None = None
+    position = 0
+    while position < len(program):
+        char = program[position]
+        if in_string:
+            if char == "\\":
+                position += 1
+            elif char == '"':
+                in_string = False
+                segment_start = position + 1
+        elif char == '"':
+            spans.append((offset + segment_start, offset + position))
+            in_string = True
+        elif char == "#":
+            newline = program.find("\n", position)
+            position = len(program) if newline == -1 else newline
+            continue
+        elif char == "(":
+            open_parens.append(position)
+        elif char == ")":
+            last_closed_opener = open_parens.pop() if open_parens else None
+        elif char == "/":
+            word = _awk_word_before(program, position)
+            if word == ")":
+                if last_closed_opener is None or _awk_word_before(program, last_closed_opener) in _AWK_CONDITION_KEYWORDS:
+                    return None
+            elif word is None or word in _AWK_REGEX_KEYWORDS:
+                return None
+        position += 1
+    if not in_string:
+        spans.append((offset + segment_start, offset + len(program)))
+    return spans
+
+
+class _ShellWord:
+    """One word of a scanned shell command.
+
+    ``text`` is the word with quotes removed; ``single_quoted`` is the span of
+    the word's content in the original command when the whole word is exactly
+    one single-quoted string, else None. ``kind`` is ``"word"``, ``"op"`` (a
+    command separator, including ``(`` and ``)``) or ``"redir"``.
+    """
+
+    __slots__ = ("kind", "single_quoted", "text")
+
+    def __init__(self, kind: str, text: str, single_quoted: tuple[int, int] | None = None) -> None:
+        self.kind = kind
+        self.text = text
+        self.single_quoted = single_quoted
+
+
+def _shell_arithmetic_end(command: str, start: int) -> int | None:
+    """End of a simple ``$((...))``, without strings or command substitutions.
+
+    Only ordinary arithmetic and simple variable/length expansions qualify.
+    Unknown parameter operators, quoting and executable substitutions forfeit
+    the exemption instead of guessing where the expression ends.
+    """
+    position = start + 3
+    depth = 0
+    while position < len(command):
+        char = command[position]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return position + 2 if command.startswith("))", position) else None
+            depth -= 1
+        elif char == "$":
+            variable = _SHELL_ARITHMETIC_VARIABLE_PATTERN.match(command, position)
+            if variable is None:
+                return None
+            position = variable.end()
+            continue
+        elif char not in _SHELL_ARITHMETIC_CHARS:
+            return None
+        position += 1
+    return None
+
+
+def _scan_shell_words(command: str, arithmetic_spans: list[tuple[int, int]] | None = None) -> list[list[_ShellWord]] | None:
+    """Split *command* into word lists, one per command context, bash-style.
+
+    The first list is the top-level command; every ``$(...)`` substitution adds
+    its own list, since quoting starts afresh inside it and its first word is
+    a command. Single quotes, double quotes with ``\\`` escapes, ``\\x``
+    escapes, ``#`` comments at the start of a word, ``2>``-style redirections
+    and the ``;``, ``&&``, ``||``, ``|``, ``|&``, ``&``, ``(``, ``)`` and
+    newline separators follow bash. Returns None, so that no exemption is
+    granted, for anything it does not model: a backslash-newline (bash splices
+    the lines before parsing, which can spell ``awk`` across lines), backticks,
+    ``$'...'`` strings, a heredoc, an unmatched ``)`` and unbalanced quotes.
+    Simple arithmetic expansions are opaque words; optionally collect their
+    content spans separately from command substitutions and shell comments.
+    """
+    if "\\\n" in command or "\\\r" in command:
+        return None
+    contexts: list[list[_ShellWord]] = []
+
+    def scan(position: int, nested: bool) -> int | None:
+        items: list[_ShellWord] = []
+        contexts.append(items)
+        text: list[str] = []
+        quoted_spans: list[tuple[int, int]] = []
+        in_word = False
+        plain_so_far = True  # no quotes or substitutions seen in this word yet
+        depth = 0
+        n = len(command)
+
+        def flush() -> None:
+            nonlocal text, quoted_spans, in_word, plain_so_far
+            if in_word:
+                joined = "".join(text)
+                span = quoted_spans[0] if len(quoted_spans) == 1 and quoted_spans[0][1] - quoted_spans[0][0] == len(joined) else None
+                items.append(_ShellWord("word", joined, span))
+            text, quoted_spans, in_word, plain_so_far = [], [], False, True
+
+        while position < n:
+            char = command[position]
+            if char in " \t":
+                flush()
+                position += 1
+            elif char == "#" and not in_word:
+                newline = command.find("\n", position)
+                position = n if newline == -1 else newline
+            elif char in _SHELL_WORD_OPERATOR_CHARS:
+                if char in "<>" and in_word and plain_so_far and "".join(text).isdigit():
+                    text, in_word = [], False  # ``2>``: the digits belong to the operator
+                flush()
+                if char == ")":
+                    if depth == 0:
+                        return position + 1 if nested else None
+                    depth -= 1
+                    items.append(_ShellWord("op", ")"))
+                    position += 1
+                    continue
+                if char == "(":
+                    depth += 1
+                end = position + 1
+                group = "&|" if char in "&|" else "<>&|" if char in "<>" else ""
+                while end < n and command[end] in group:
+                    end += 1
+                operator = command[position:end]
+                if operator.startswith("<<") and not operator.startswith("<<<"):
+                    return None  # heredoc bodies are re-read by the shell
+                items.append(_ShellWord("redir" if char in "<>" else "op", operator))
+                position = end
+            elif char == "`":
+                return None
+            elif char == "'":
+                end = command.find("'", position + 1)
+                if end == -1:
+                    return None
+                quoted_spans.append((position + 1, end))
+                text.append(command[position + 1 : end])
+                in_word, plain_so_far = True, False
+                position = end + 1
+            elif char == '"':
+                position += 1
+                while position < n and command[position] != '"':
+                    if command[position] == "\\":
+                        position += 2
+                    elif command[position] == "`":
+                        return None
+                    elif command.startswith("$((", position):
+                        after = _shell_arithmetic_end(command, position)
+                        if after is None:
+                            return None
+                        if arithmetic_spans is not None:
+                            arithmetic_spans.append((position + 3, after - 2))
+                        position = after
+                    elif command.startswith("$(", position):
+                        after = scan(position + 2, True)
+                        if after is None:
+                            return None
+                        position = after
+                    else:
+                        position += 1
+                if position >= n:
+                    return None
+                text.append("\x00")  # opaque: content is never a bare awk program
+                in_word, plain_so_far = True, False
+                position += 1
+            elif command.startswith("$'", position):
+                return None
+            elif command.startswith("$((", position):
+                after = _shell_arithmetic_end(command, position)
+                if after is None:
+                    return None
+                if arithmetic_spans is not None:
+                    arithmetic_spans.append((position + 3, after - 2))
+                text.append("\x00")
+                in_word, plain_so_far = True, False
+                position = after
+            elif command.startswith("$(", position):
+                after = scan(position + 2, True)
+                if after is None:
+                    return None
+                text.append("\x00")
+                in_word, plain_so_far = True, False
+                position = after
+            elif char == "\\":
+                if position + 1 >= n:
+                    return None
+                text.append(command[position + 1])
+                in_word, plain_so_far = True, False
+                position += 2
+            else:
+                text.append(char)
+                in_word = True
+                position += 1
+        flush()
+        if nested or depth:
+            return None
+        return position
+
+    if scan(0, False) is None:
+        return None
+    return contexts
+
+
+def _awk_inline_program_span(items: list[_ShellWord], index: int) -> tuple[tuple[int, int] | None, int]:
+    """Return the span of a wholly single-quoted awk program and the next index."""
+    while index < len(items):
+        item = items[index]
+        if item.kind == "op":
+            break
+        if item.kind == "redir" or item.text in _AWK_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if item.text == "--file" or item.text.startswith(("-f", "--file=")):
+            return None, index + 1
+        if item.text == "--":
+            index += 1
+            break
+        if not item.text.startswith("-") or item.text == "-":
+            break
+        if not item.text.startswith(("-F", "-v")):
+            return None, index + 1
+        index += 1
+    if index < len(items) and items[index].kind == "word" and items[index].single_quoted is not None:
+        return items[index].single_quoted, index + 1
+    return None, index + 1
+
+
+def _shell_commands_for_exemptions(command: str, arithmetic_spans: list[tuple[int, int]] | None = None) -> list[tuple[str, list[_ShellWord]]] | None:
+    """Command names and arguments, unless shell syntax can redefine/re-read them."""
+    contexts = _scan_shell_words(command, arithmetic_spans)
+    if contexts is None:
+        return None
+
+    commands: list[tuple[str, list[_ShellWord]]] = []
+    for items in contexts:
+        at_command_start = True
+        index = 0
+        while index < len(items):
+            item = items[index]
+            if item.text.startswith("PATH=") or (index + 1 < len(items) and items[index + 1].kind == "op" and items[index + 1].text.startswith("(")):
+                return None  # PATH rebind or ``name ()`` function definition
+            if at_command_start and item.kind == "word" and _SHELL_ARRAY_ASSIGNMENT_PATTERN.match(item.text):
+                return None  # zsh ``functions[awk]=...`` / ``aliases[awk]=...``
+            if item.kind == "op":
+                at_command_start = True
+                index += 1
+                continue
+            if item.kind == "redir":
+                index += 1 if item.text.endswith("&") and item.text not in ("&>", "&>>") else 2
+                continue
+            if not at_command_start:
+                index += 1
+                continue
+            if _is_shell_assignment(item.text):
+                index += 1
+                continue
+            name = item.text.rsplit("/", 1)[-1]
+            if name in _LOCAL_BASH_COMMAND_PREFIX_KEYWORDS or name in _LOCAL_BASH_COMMAND_END_KEYWORDS or name in _LOCAL_BASH_COMMAND_WRAPPERS:
+                index += 1
+                continue
+            if name in _AWK_EXEMPTION_BLOCKING_COMMANDS:
+                return None
+            at_command_start = False
+            argument_end = index + 1
+            while argument_end < len(items) and items[argument_end].kind != "op":
+                argument_end += 1
+            commands.append((name, items[index + 1 : argument_end]))
+            index += 1
+    return commands
+
+
+def _awk_program_field_spans(command: str) -> list[tuple[int, int]]:
+    """Spans where ``$NAME/`` is an awk field reference rather than a path.
+
+    Only wholly single-quoted awk-family inline programs qualify. The shared
+    shell scanner rejects definitions, re-reading commands and uncertain shell
+    syntax. Awk string literals and ambiguous regex syntax remain checked.
+    """
+    field_spans: list[tuple[int, int]] = []
+    for name, arguments in _shell_commands_for_exemptions(command) or []:
+        if name in _AWK_COMMAND_NAMES:
+            program, _ = _awk_inline_program_span(arguments, 0)
+            if program is None:
+                continue
+            start, end = program
+            field_spans.extend(_awk_program_code_spans(command[start:end], start) or [])
+    return field_spans
+
+
+def _absolute_path_token_occurrences(command: str, tokens: list[str]) -> list[tuple[int, int, str]]:
+    """Locate contiguous occurrences of path-bearing shell tokens in *command*.
+
+    shlex strips quotes, so a quoted path with spaces is one token. Occurrences
+    stay tied to their position so a later quoted ``.../CON notes.txt`` cannot
+    excuse an earlier real ``/.../CON``. Tokens that are not a contiguous
+    substring (newline normalization, escapes) yield no occurrence.
+    """
+    occurrences: list[tuple[int, int, str]] = []
+    for token in tokens:
+        if "/" not in token:
+            continue
+        start = command.find(token)
+        while start != -1:
+            occurrences.append((start, start + len(token), token))
+            start = command.find(token, start + 1)
+    return occurrences
+
+
+def _extend_absolute_path_within_span(command: str, match_start: int, span_end: int) -> str:
+    """Continue a regex path through spaces inside one shell word.
+
+    Stop before quotes and shell metacharacters the absolute-path regex already
+    treats as boundaries, so a trailing dot is not hidden by a closing quote.
+    """
+    chars: list[str] = []
+    for char in command[match_start:span_end]:
+        if char in _SHELL_PATH_HARD_TERMINATORS:
+            break
+        chars.append(char)
+    return "".join(chars)
+
+
+def _shell_absolute_path_candidate(command: str, occurrences: list[tuple[int, int, str]], match: re.Match[str]) -> str | None:
+    """Return the path to validate for one regex match, or None if already covered.
+
+    A match that starts a shell word is validated as that whole word. A later
+    match inside that same absolute-path word is skipped. A match embedded in a
+    larger word is extended through spaces only up to a hard terminator.
+    """
+    covering = [item for item in occurrences if item[0] <= match.start() < item[1]]
+    if not covering:
+        return match.group()
+    start, end, token = max(covering, key=lambda item: item[1] - item[0])
+    if token.startswith("/") and start == match.start():
+        return token
+    if token.startswith("/") and start < match.start():
+        return None
+    extended = _extend_absolute_path_within_span(command, match.start(), end)
+    return extended or match.group()
+
+
 def _is_shell_command_separator(token: str) -> bool:
     return token in _SHELL_COMMAND_SEPARATORS
 
@@ -1053,29 +1680,41 @@ def _is_shell_assignment(token: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name))
 
 
-def _is_allowed_local_bash_absolute_path(path: str, allowed_paths: list[str], *, allow_system_paths: bool) -> bool:
+def _reject_allowed_bash_path(path: str, thread_data: ThreadDataState | None) -> None:
+    """Traversal always; portability only when the host path is not stored yet."""
+    _reject_path_traversal(path)
+    _reject_unstored_windows_incompatible_path(path, thread_data)
+
+
+def _is_allowed_local_bash_absolute_path(
+    path: str,
+    allowed_paths: list[str],
+    *,
+    allow_system_paths: bool,
+    thread_data: ThreadDataState | None,
+) -> bool:
     # Check for MCP filesystem server allowed paths
     if any(path.startswith(allowed_path) or path == allowed_path.rstrip("/") for allowed_path in allowed_paths):
-        _reject_path_traversal(path)
+        _reject_allowed_bash_path(path, thread_data)
         return True
 
     if path == VIRTUAL_PATH_PREFIX or path.startswith(f"{VIRTUAL_PATH_PREFIX}/"):
-        _reject_path_traversal(path)
+        _reject_allowed_bash_path(path, thread_data)
         return True
 
     # Allow skills container path (resolved by tools.py before passing to sandbox)
     if _is_skills_path(path):
-        _reject_path_traversal(path)
+        _reject_allowed_bash_path(path, thread_data)
         return True
 
     # Allow ACP workspace path (path-traversal check only)
     if _is_acp_workspace_path(path):
-        _reject_path_traversal(path)
+        _reject_allowed_bash_path(path, thread_data)
         return True
 
     # Allow custom mount container paths
     if _is_custom_mount_path(path):
-        _reject_path_traversal(path)
+        _reject_allowed_bash_path(path, thread_data)
         return True
 
     if allow_system_paths and any(path == prefix.rstrip("/") or path.startswith(prefix) for prefix in _LOCAL_BASH_SYSTEM_PATH_PREFIXES):
@@ -1106,7 +1745,7 @@ def _next_cd_target(tokens: list[str], start_index: int) -> tuple[str | None, in
     return None, index
 
 
-def _validate_local_bash_cwd_target(command_name: str, target: str | None, allowed_paths: list[str]) -> None:
+def _validate_local_bash_cwd_target(command_name: str, target: str | None, allowed_paths: list[str], thread_data: ThreadDataState | None) -> None:
     if target is None or target == "-":
         raise PermissionError(f"Unsafe working directory change in command: {command_name}. Use paths under {VIRTUAL_PATH_PREFIX}")
     if target.startswith(("$", "`")):
@@ -1115,7 +1754,7 @@ def _validate_local_bash_cwd_target(command_name: str, target: str | None, allow
         raise PermissionError(f"Unsafe working directory change in command: {command_name} {target}. Use paths under {VIRTUAL_PATH_PREFIX}")
     if target.startswith("/"):
         _reject_path_traversal(target)
-        if not _is_allowed_local_bash_absolute_path(target, allowed_paths, allow_system_paths=False):
+        if not _is_allowed_local_bash_absolute_path(target, allowed_paths, allow_system_paths=False, thread_data=thread_data):
             raise PermissionError(f"Unsafe working directory change in command: {command_name} {target}. Use paths under {VIRTUAL_PATH_PREFIX}")
 
 
@@ -1136,12 +1775,12 @@ def _validate_local_bash_root_path_args(command_name: str, tokens: list[str], st
         index += 1
 
 
-def _validate_local_bash_shell_tokens(command: str, allowed_paths: list[str]) -> None:
+def _validate_local_bash_shell_tokens(command: str, allowed_paths: list[str], tokens: list[str], thread_data: ThreadDataState | None) -> None:
     """Conservatively reject relative path escapes missed by absolute-path scanning."""
     if re.search(r"\$\([^)]*\b(?:cd|pushd)\b", command):
         raise PermissionError(f"Unsafe working directory change in command substitution. Use paths under {VIRTUAL_PATH_PREFIX}")
-
-    tokens = _split_shell_tokens(command)
+    if _CDPATH_PATTERN.search(command):
+        raise PermissionError(f"Unsafe working directory change via CDPATH. Use paths under {VIRTUAL_PATH_PREFIX}")
 
     for token in tokens:
         if _is_shell_command_separator(token) or _is_shell_redirection_operator(token):
@@ -1181,7 +1820,7 @@ def _validate_local_bash_shell_tokens(command: str, allowed_paths: list[str]) ->
             wrapped_name = tokens[index + 1].rsplit("/", 1)[-1]
             if wrapped_name in _LOCAL_BASH_CWD_COMMANDS:
                 target, next_index = _next_cd_target(tokens, index + 2)
-                _validate_local_bash_cwd_target(wrapped_name, target, allowed_paths)
+                _validate_local_bash_cwd_target(wrapped_name, target, allowed_paths, thread_data)
                 index = next_index
                 continue
             _validate_local_bash_root_path_args(wrapped_name, tokens, index + 2)
@@ -1192,7 +1831,7 @@ def _validate_local_bash_shell_tokens(command: str, allowed_paths: list[str]) ->
             continue
 
         target, next_index = _next_cd_target(tokens, index + 1)
-        _validate_local_bash_cwd_target(command_name, target, allowed_paths)
+        _validate_local_bash_cwd_target(command_name, target, allowed_paths, thread_data)
         index = next_index
 
 
@@ -1249,12 +1888,51 @@ def _is_non_path_literal_fragment(fragment: str) -> bool:
     return False
 
 
+def _expression_division_spans(command: str) -> list[tuple[int, int]]:
+    """Verified inline-code and shell-arithmetic spans for closer division.
+
+    A shell word ending in a closer can still construct a path, including a
+    numeric filename or a variable-prefixed glob. Only simple shell arithmetic
+    and wholly single-quoted Python/Node/Perl program arguments qualify. The
+    existing conservative awk lexer also excludes double-quoted strings and
+    ambiguous regex syntax. Python triple quotes, JavaScript comments, backticks
+    and Perl alternative quoting forfeit the exemption because their lexical
+    rules differ. Single-quoted ``sh/bash -c`` arguments are
+    scanned as shell source, so their paths never become program expressions.
+    """
+    spans: list[tuple[int, int]] = []
+    commands = _shell_commands_for_exemptions(command, spans)
+    if commands is None:
+        return []
+    for name, arguments in commands:
+        if len(arguments) < 2 or arguments[0].kind != "word" or arguments[1].single_quoted is None:
+            continue
+        option = arguments[0].text
+        python = re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", name) and option == "-c"
+        node = name in {"node", "nodejs"} and option in {"-e", "--eval"}
+        perl = name == "perl" and re.fullmatch(r"-[alnpw]*e", option)
+        shell = name in {"sh", "bash"} and option == "-c"
+        start, end = arguments[1].single_quoted
+        program = command[start:end]
+        if shell:
+            spans.extend((start + left, start + right) for left, right in _expression_division_spans(program))
+        elif python or node or perl:
+            if "`" in program or (python and '"""' in program) or (node and ("/*" in program or "//" in program)) or (perl and re.search(r"\b(?:q[qrxw]?|m|s|tr|y)\b", program)):
+                continue
+            spans.extend(_awk_program_code_spans(program, start) or [])
+    return spans
+
+
+def _is_expression_division_after_closer(command: str, start: int, spans: list[tuple[int, int]]) -> bool:
+    """A single-segment slash after a closer must belong to verified code."""
+    return start > 0 and command[start - 1] in ")]}" and _is_in_spans(start - 1, spans) and _is_in_spans(start, spans)
+
+
 def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState | None) -> None:
     """Validate absolute paths in local-sandbox bash commands.
 
-    This validation is only a best-effort guard for the explicit
-    ``sandbox.allow_host_bash: true`` opt-in. It is not a secure sandbox
-    boundary and must not be treated as isolation from the host filesystem.
+    This compatibility helper checks literal paths in trusted local commands.
+    Agent shell commands are handled by a separate sandbox provider.
 
     In local mode, commands must use virtual paths under /mnt/user-data for
     user data access. Skills paths under /mnt/skills, ACP workspace paths
@@ -1262,7 +1940,22 @@ def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState
     config.yaml) are allowed (path-traversal checks only; write prevention
     for bash commands is not enforced here).
     A small allowlist of common system path prefixes is kept for executable
-    and device references (e.g. /bin/sh, /dev/null).
+    and device references (e.g. /bin/sh, /dev/null). Quoted shell words are
+    validated whole, so a space inside quotes is not treated as a new segment.
+    A shell variable used as a path prefix (``$HOME/...``, ``$1/...``) or a named
+    home (``~root/...``) is rejected like ``${HOME}/...`` and ``~/...``, since its
+    runtime value is unknown here, except inside the single-quoted inline
+    program of awk/gawk/mawk/nawk (outside awk string literals), where bash
+    expands nothing and ``$NF/2`` or ``($2+$3)/2`` is field arithmetic; that
+    exemption is withheld from any command that could redefine ``awk`` or
+    re-read quoted text (see ``_awk_program_field_spans``);
+    ``$PWD/...`` is checked like the relative path it is equivalent to.
+    Outside awk programs, a single-segment match directly after ``)``, ``]``
+    or ``}`` is exempt only in verified single-quoted interpreter code or
+    simple shell arithmetic. Shell path construction stays checked regardless
+    of whether the filename is numeric or follows a glob or substitution.
+    A windows-incompatible segment still rejects a path that is not already
+    stored on the host; an existing host file may be read or renamed.
     """
     if thread_data is None:
         raise SandboxRuntimeError("Thread data not available for local sandbox")
@@ -1274,26 +1967,76 @@ def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState
 
     unsafe_paths: list[str] = []
     allowed_paths = _get_mcp_allowed_paths()
-    _validate_local_bash_shell_tokens(command, allowed_paths)
+    tokens = _split_shell_tokens(command)
+    _validate_local_bash_shell_tokens(command, allowed_paths, tokens, thread_data)
+    path_token_occurrences = _absolute_path_token_occurrences(command, tokens)
     url_spans = _non_file_url_spans(command)
 
+    # Inside the single-quoted program of an awk command a ``/`` after ``)``
+    # is division (``($2+$3)/2``); only awk string literals, which the spans
+    # leave out, can carry text to a shell. Only a single-segment match
+    # (``/2``, ``/n``, ``/NR``) is exempt, so anything shaped like ``/a/b``
+    # is still rejected should the scanner ever misjudge a span.
+    awk_field_spans: list[tuple[int, int]] | None = None
+    expression_spans: list[tuple[int, int]] | None = None
     for match in _ABSOLUTE_PATH_PATTERN.finditer(command):
         if _is_in_spans(match.start(), url_spans):
             continue
+        if "/" not in match.group()[1:]:
+            if awk_field_spans is None:
+                awk_field_spans = _awk_program_field_spans(command)
+            if _is_in_spans(match.start(), awk_field_spans):
+                continue
+            if expression_spans is None:
+                expression_spans = _expression_division_spans(command)
+            if _is_expression_division_after_closer(command, match.start(), expression_spans):
+                continue
         absolute_path = match.group()
         if _is_non_path_literal_fragment(absolute_path):
             continue
-        if _is_allowed_local_bash_absolute_path(absolute_path, allowed_paths, allow_system_paths=True):
+        candidate = _shell_absolute_path_candidate(command, path_token_occurrences, match)
+        if candidate is None:
+            continue
+        if _is_allowed_local_bash_absolute_path(candidate, allowed_paths, allow_system_paths=True, thread_data=thread_data):
             continue
 
-        unsafe_paths.append(absolute_path)
+        unsafe_paths.append(candidate)
+
+    # A variable's value is unknown here, so its path is never allowed. The one
+    # exception is ``$PWD``: ``$PWD/.venv/bin`` names the same file as the
+    # relative ``.venv/bin``, which this guard already accepts, unless the
+    # command rebinds ``PWD`` itself.
+    # The prose exemption used above does not apply: ``$HOME/文档`` is a real
+    # host directory.
+    pwd_is_workspace = not _PWD_REBIND_PATTERN.search(command)
+    for match in _SHELL_VARIABLE_PATH_PATTERN.finditer(command):
+        if _is_in_spans(match.start(), url_spans):
+            continue
+        if awk_field_spans is None:
+            awk_field_spans = _awk_program_field_spans(command)
+        if _is_in_spans(match.start(), awk_field_spans):
+            continue
+        name, remainder = match.group(1), match.group(2)
+        if name == "PWD" and pwd_is_workspace:
+            continue
+        # ``$1/1024`` and ``$1/$2`` are awk-style field arithmetic
+        # (``awk '{print $1/$2}'``), not paths: standard top-level host
+        # directories do not start with a digit.
+        if name.isdigit() and remainder.removeprefix("$")[:1].isdigit():
+            continue
+        unsafe_paths.append(match.group() + remainder)
+
+    for match in _NAMED_TILDE_PATH_PATTERN.finditer(command):
+        if _is_in_spans(match.start(), url_spans):
+            continue
+        unsafe_paths.append(match.group())
 
     if unsafe_paths:
         unsafe = ", ".join(sorted(dict.fromkeys(unsafe_paths)))
         raise PermissionError(f"Unsafe absolute paths in command: {unsafe}. Use paths under {VIRTUAL_PATH_PREFIX}. {_LOCAL_BASH_PATH_RECOVERY_GUIDANCE}")
 
 
-def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState | None) -> str:
+def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState | None, *, shell: str | None = None) -> str:
     """Replace /mnt/user-data virtual paths in a command string for local sandbox.
 
     Skills paths (/mnt/skills) and ACP workspace paths (/mnt/acp-workspace)
@@ -1306,6 +2049,7 @@ def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState 
     Args:
         command: The command string that may contain virtual paths.
         thread_data: The thread data containing actual paths.
+        shell: Local execution shell, auto-detected when omitted.
 
     Returns:
         The command with user-data virtual paths replaced.
@@ -1324,37 +2068,31 @@ def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState 
         # bare root still matches and the sibling is rewritten into the thread's
         # host directory — a real path outside the mount contract. Same defect as
         # #4035 (reverse patterns) and #4053 (masking patterns), mirrored into
-        # this direction.
+        # this direction. ``PATH_START_BOUNDARY`` is the left-hand counterpart:
+        # the root must start a path, so an artifact URL such as
+        # ``.../artifacts/mnt/user-data/outputs/x.html`` is not rewritten.
         #
         # The class mirrors ``LocalSandbox._content_pattern``'s rather than
         # ``_command_pattern``'s: a virtual root can legitimately be followed by
         # ``:`` (PATH-style concatenation) or ``,``, which the shell-oriented
         # class rejects — narrowing to it would stop translating paths that
         # translate today. ``$`` covers a command ending exactly at the root.
-        pattern = re.compile(rf"{re.escape(VIRTUAL_PATH_PREFIX)}(?=/|$|[^\w./-])(/[^\s\"';&|<>()]*)?")
+        #
+        # The tail ends at ``:`` (like ``path_patterns._PATH_TAIL``): the
+        # boundary above admits PATH-style concatenation, but a tail that ran
+        # through the ``:`` swallowed every later entry of the list, leaving
+        # those virtual paths unresolved in the command.
+        pattern = re.compile(rf"{PATH_START_BOUNDARY}{re.escape(VIRTUAL_PATH_PREFIX)}(?=/|$|[^\w./-])(/[^\s\"';&|<>():,]*)?")
 
         def replace_user_data_match(match: re.Match) -> str:
-            return replace_virtual_path(match.group(0), thread_data).replace("\\", "/")
+            resolved = replace_virtual_path(match.group(0), thread_data).replace("\\", "/")
+            if LocalSandbox._is_powershell(shell or LocalSandbox._get_shell()):
+                return escape_powershell_path(match, resolved)
+            return resolved
 
         result = pattern.sub(replace_user_data_match, result)
 
     return result
-
-
-def _apply_cwd_prefix(command: str, thread_data: ThreadDataState | None) -> str:
-    """Prepend 'cd <workspace> &&' so relative paths are anchored to the thread workspace.
-
-    Args:
-        command: The bash command to execute.
-        thread_data: The thread data containing the workspace path.
-
-    Returns:
-        The command prefixed with 'cd <workspace> &&' if workspace_path is available,
-        otherwise the original command unchanged.
-    """
-    if thread_data and (workspace := thread_data.get("workspace_path")):
-        return f"cd {shlex.quote(workspace)} && {command}"
-    return command
 
 
 def get_thread_data(runtime: Runtime | None) -> ThreadDataState | None:
@@ -1402,6 +2140,8 @@ def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
         raise SandboxRuntimeError("Tool runtime not available")
     if runtime.state is None:
         raise SandboxRuntimeError("Tool runtime state not available")
+    if isinstance(_resolve_runtime_thread_id(runtime), SkillSandboxScope):
+        return ensure_sandbox_initialized(runtime)
     # Read-only lookup: this only resolves the provider entry, and ownership
     # (release) stays with after_agent's short-circuit on the wrapped state.
     sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -1448,7 +2188,7 @@ async def _rollback_failed_sandbox_lookup_async(
         if owner_id is not None:
             await get_sandbox_lease_manager(provider).release_async(owner_id)
         else:
-            await asyncio.to_thread(provider.release, sandbox_id)
+            await await_drained(asyncio.to_thread(provider.release, sandbox_id))
     except Exception:
         logger.warning(
             "Failed to roll back sandbox after async post-acquire lookup failure: %s",
@@ -1498,7 +2238,16 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     thread_id = runtime.context.get("thread_id") if runtime.context else None
     if thread_id is None:
         thread_id = runtime.config.get("configurable", {}).get("thread_id") if runtime.config else None
-    return thread_id
+    return sandbox_thread_id(thread_id, runtime.context or {})
+
+
+def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
+    view = (runtime.context or {}).get(DEFERRED_SKILL_VIEW_KEY)
+    if not isinstance(view, DeferredSkillView):
+        return None
+    if view.scope != _resolve_runtime_thread_id(runtime) or view.user_id != resolve_runtime_user_id(runtime) or view.owner_id != sandbox_lease_owner(runtime.context):
+        raise SandboxRuntimeError("The isolated sandbox scope does not match the execution")
+    return view
 
 
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
@@ -1534,6 +2283,10 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             app_config=safe_app_config(),
         )
 
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return view.initialize(runtime)
+
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
     # binds a non-releasing holder: parent cleanup cannot close the client under
@@ -1545,6 +2298,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:
@@ -1636,6 +2390,10 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             app_config=await safe_app_config_async(),
         )
 
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return await view.initialize_async(runtime)
+
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.
     sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -1645,6 +2403,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
             thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
             if thread_id is not None:
                 if owner_id is None:
@@ -1687,14 +2446,16 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
-    if owner_id is None:
-        sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
-    else:
-        sandbox_id = await get_sandbox_lease_manager(provider).acquire_async(
-            owner_id,
-            thread_id,
-            user_id=user_id,
-        )
+    sandbox_id = await claim_sandbox_prewarm(runtime, provider=provider)
+    if sandbox_id is None:
+        if owner_id is None:
+            sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
+        else:
+            sandbox_id = await get_sandbox_lease_manager(provider).acquire_async(
+                owner_id,
+                thread_id,
+                user_id=user_id,
+            )
 
     runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
 
@@ -1708,24 +2469,67 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     return sandbox
 
 
+def _sandbox_capacity_result(runtime: Runtime, error: SandboxCapacityExceededError, tool_name: str | None) -> str | ToolMessage:
+    reason = {
+        "capacity": "The sandbox pool is busy",
+        "capacity_backend": "The sandbox capacity service is unavailable",
+        "capacity_initializing": "The sandbox capacity service is initializing",
+        "shutdown": "The sandbox provider is shutting down",
+    }.get(error.reason, "Sandbox capacity is temporarily unavailable")
+    retry_after = error.retry_after_seconds
+    content = f"Error: {reason}. Retry in about {retry_after:g} seconds. If the sandbox is still unavailable, tell the user to try again later."
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(call_id, str) or not call_id:
+        return content
+    return ToolMessage(
+        content=content,
+        name=tool_name,
+        tool_call_id=call_id,
+        status="error",
+        additional_kwargs={
+            TOOL_META_KEY: {
+                "status": "error",
+                "error_type": "capacity",
+                "recoverable_by_model": True,
+                "recommended_next_action": "retry_later",
+                "retry_after_seconds": retry_after,
+                "source": "tool_return",
+            }
+        },
+    )
+
+
 async def _run_sync_tool_after_async_sandbox_init(
-    func: Callable[..., str] | None,
+    func: Callable[..., str | ToolMessage] | None,
     runtime: Runtime,
     *args: object,
-) -> str:
+    _error_result: Callable[[str, BaseException | None], str | ToolMessage] | None = None,
+) -> str | ToolMessage:
     """Initialize lazily via async provider, then run sync tool body off-thread."""
     try:
         async with sandbox_authorization_scope_async(runtime):
-            await ensure_sandbox_initialized_async(runtime)
+            sandbox = await ensure_sandbox_initialized_async(runtime)
 
             if func is None:
-                return "Error: Tool implementation not available"
+                text = "Error: Tool implementation not available"
+                return _error_result(text, None) if _error_result else text
 
-            return await run_sync_lifecycle_operation(func, runtime, *args)
+            owner = sandbox_lease_owner(runtime.context)
+            signal_cancel = None
+            if func is bash_tool.func and owner and getattr(sandbox, "supports_command_cancellation", False):
+                signal_cancel = partial(sandbox.request_command_cancel, owner)
+            return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
+    except SandboxCapacityExceededError as e:
+        # Built-in tool callbacks are named <tool name>_tool.
+        tool_name = getattr(func, "__name__", "").removesuffix("_tool") or None
+        return _sandbox_capacity_result(runtime, e, tool_name)
     except SandboxError as e:
-        return f"Error: {e}"
+        text = f"Error: {e}"
+        return _error_result(text, e) if _error_result else text
     except Exception as e:
-        return f"Error: Unexpected error initializing sandbox: {_sanitize_error(e, runtime)}"
+        detail = await run_sync_lifecycle_operation(_sanitize_error, e, runtime)
+        text = f"Error: Unexpected error initializing sandbox: {detail}"
+        return _error_result(text, e) if _error_result else text
 
 
 def _execute_bash_command(
@@ -1735,21 +2539,25 @@ def _execute_bash_command(
     runtime: Runtime,
     env: dict[str, str] | None,
     timeout: float | None = None,
+    cwd: str | None = None,
 ) -> str:
     """Route subagent bash calls through their isolated shell-session scope."""
-    scope_id = sandbox_command_scope(runtime.context)
-    scoped_execute = getattr(sandbox, "execute_command_in_scope", None)
-    if scope_id is not None and callable(scoped_execute):
-        return scoped_execute(
-            command,
-            env=env,
-            timeout=timeout,
-            scope_id=scope_id,
-        )
-    # Keep duck-typed custom providers and test doubles compatible: the scoped
-    # method is an additive Sandbox API, and ordinary/lead executions retain
-    # the original execute_command path.
-    return sandbox.execute_command(command, env=env, timeout=timeout)
+    with command_owner(sandbox, sandbox_lease_owner(runtime.context)):
+        if cwd is not None and isinstance(sandbox, LocalSandbox):
+            return sandbox.execute_command(command, env=env, timeout=timeout, cwd=cwd)
+        scope_id = sandbox_command_scope(runtime.context)
+        scoped_execute = getattr(sandbox, "execute_command_in_scope", None)
+        if scope_id is not None and callable(scoped_execute):
+            return scoped_execute(
+                command,
+                env=env,
+                timeout=timeout,
+                scope_id=scope_id,
+            )
+        # Keep duck-typed custom providers and test doubles compatible: the scoped
+        # method is an additive Sandbox API, and ordinary/lead executions retain
+        # the original execute_command path.
+        return sandbox.execute_command(command, env=env, timeout=timeout)
 
 
 def ensure_thread_directories_exist(runtime: Runtime | None) -> None:
@@ -1909,9 +2717,9 @@ def _read_file_truncation_marker(*, line_offset: int, shown_lines: int, total_li
     span = f"of {total_lines}" if line_offset == 0 else f"of {first}-{line_offset + total_lines}"
     if inside_line is None:
         shown = f"first {shown_lines}" if line_offset == 0 else f"lines {first}-{line_offset + shown_lines}"
-        return f"... [truncated: showing {shown} {span} lines ({kept} of {total} chars). Continue with start_line={line_offset + shown_lines + 1}, or use start_line/end_line to read a specific range] ..."
+        return f"{READ_FILE_TRUNCATION_PREFIX} showing {shown} {span} lines ({kept} of {total} chars). Continue with start_line={line_offset + shown_lines + 1}, or use start_line/end_line to read a specific range] ..."
     line = line_offset + inside_line
-    head = f"\n... [truncated: showing first {kept} of {total} chars, cut inside line {line} {span} lines"
+    head = f"\n{READ_FILE_TRUNCATION_PREFIX} showing first {kept} of {total} chars, cut inside line {line} {span} lines"
     if continuation == "next":
         return f"{head}. Continue with start_line={line}, or use start_line/end_line to read a specific range] ..."
     if continuation == "whole_line":
@@ -1945,7 +2753,7 @@ def _read_file_marker_reserve(*, line_offset: int, total_lines: int, total: int)
 
 # Emitted when the budget cannot even hold a marker: the model must still
 # learn the output was cut and how to read it in pieces.
-_READ_FILE_TINY_BUDGET_MARKER = "... [truncated: {total} chars exceed the {max_chars}-char read limit; use start_line/end_line to read a smaller range] ..."
+_READ_FILE_TINY_BUDGET_MARKER = READ_FILE_TRUNCATION_PREFIX + " {total} chars exceed the {max_chars}-char read limit; use start_line/end_line to read a smaller range] ..."
 
 
 def _truncate_read_file_output(output: str, max_chars: int, *, line_offset: int = 0, joined_lines: bool = False, ends_at_eof: bool = True) -> str:
@@ -2045,9 +2853,16 @@ _CHANNEL_USER_ID_CONTEXT_KEY = "channel_user_id"
 # this is corrupt and must not bloat every sandbox command string.
 _CHANNEL_USER_ID_MAX_LEN = 256
 
+# Fixed env var exposing the authenticated DeerFlow user id to sandbox
+# commands, so skill scripts and the subprocesses they launch can scope their
+# work to the current user instead of guessing or hard-coding (#3919). An
+# identifier, not a secret.
+USER_ID_ENV = "DEERFLOW_USER_ID"
 
-def _is_windows() -> bool:
-    return os.name == "nt"
+# Same defensive bound as the channel identity: a real user id is short
+# (``make_safe_user_id`` output), so anything past this is corrupt and must not
+# bloat every sandbox command string.
+_USER_ID_MAX_LEN = 256
 
 
 def _channel_identity_prefix(runtime: Runtime) -> str | None:
@@ -2081,55 +2896,61 @@ def _channel_identity_prefix(runtime: Runtime) -> str | None:
     return f"unset {CHANNEL_USER_ID_ENV}; "
 
 
-def _github_env_from_runtime(runtime: Runtime) -> dict[str, str] | None:
-    """Build a per-call env overlay carrying a GitHub App installation token.
+def _resolved_user_id(runtime: Runtime) -> str | None:
+    """Return the effective user id when it is publishable, else ``None``.
 
-    The GitHub channel mints a short-lived installation token in the
-    ``ChannelManager`` (app layer) and threads it through ``run_context``
-    so it lands in ``runtime.context["github_token"]``. We expose it to
-    the agent's bash as both ``GH_TOKEN`` (what the ``gh`` CLI reads) and
-    ``GITHUB_TOKEN`` (the conventional name). Returning ``None`` when no
-    token is present keeps non-GitHub runs identical to before.
-
-    The value at ``runtime.context["github_token"]`` may be either:
-
-    * a ``str`` — the captured token, the simple shape used by tests and
-      by older code paths that don't need refresh; or
-    * a zero-arg sync callable returning ``str`` — a provider that re-mints
-      transparently when the underlying installation token's 1h TTL is
-      nearing expiry. The provider's cache logic lives app-side (see
-      ``app.gateway.github.app_auth.mint_installation_token`` for the
-      cache + leeway semantics); the harness just calls it.
-
-    The callable path is what lets long autonomous runs survive past the
-    60-minute installation-token life: every bash invocation re-asks the
-    provider, which returns the cached token until ~55 min, then mints a
-    fresh one. Without this, a coder agent doing a multi-hour refactor
-    would do most of the work and then 401 on the final ``git push``.
-
-    The token still crosses the harness/app boundary as opaque data — the
-    harness never imports the app-layer minting code, preserving the
-    dependency firewall enforced by ``tests/test_harness_boundary.py``.
+    ``resolve_runtime_user_id`` is the authorization-grade source (see its
+    docstring): server-owned for external callers, channel-authenticated for
+    internal ones. The guards are the same defensive bound the channel identity
+    uses — a real id is short (``make_safe_user_id`` output), so an empty /
+    non-str / over-cap value is corrupt and must not reach a command.
     """
-    context = runtime.context if runtime.context is not None else None
-    value = context.get("github_token") if context else None
-    if callable(value):
-        try:
-            token = value()
-        except Exception:
-            logger.warning("github_token provider raised; skipping env overlay", exc_info=True)
-            return None
-    else:
-        token = value
-    if not isinstance(token, str) or not token:
-        return None
-    return {"GH_TOKEN": token, "GITHUB_TOKEN": token}
+    user_id = resolve_runtime_user_id(runtime)
+    if isinstance(user_id, str) and 0 < len(user_id) <= _USER_ID_MAX_LEN:
+        return user_id
+    return None
+
+
+def _user_identity_prefix(runtime: Runtime) -> str:
+    """Build the command prefix that publishes the effective user id to bash.
+
+    Unlike :func:`_channel_identity_prefix`, this always returns a prefix.
+    ``resolve_runtime_user_id`` falls back to ``DEFAULT_USER_ID``, so there is
+    no "not applicable" run: every command is attributable to a user. Stating
+    the value on every command is also what keeps a skill script correct
+    regardless of what an earlier command exported into a reused shell session
+    — the same per-call discipline the channel identity needs.
+
+    - usable id (non-empty str within the length cap) → ``export VAR=<quoted>; ``
+    - unusable id (empty / non-str / over the cap) → ``unset VAR; ``
+
+    The id deliberately rides the command string instead of the
+    ``execute_command(env=...)`` channel: a non-empty ``env`` switches
+    ``AioSandbox`` to the ``bash.exec`` API (fresh session per call, image
+    >= 1.9.3 required), which is reserved for request-scoped secrets. The value
+    is an identifier, not a secret, so keeping it in the audit-visible command
+    string is fine.
+
+    **Informational, not authenticated identity.** The exported shell variable
+    is a convenience for skill scripts — exactly like
+    ``DEERFLOW_CHANNEL_USER_ID`` — not a credential and not proof of who is
+    acting. Any bash command can overwrite its own environment, and anything the
+    command sources or launches (such as a dependency or shell startup file) can silently re-export a different id before a skill's
+    scoping logic reads it; only the outer prefix on the *next* ``bash_tool``
+    call re-asserts the true value. Skills that need user-scoped *authorization*
+    must resolve the identity server-side via ``resolve_runtime_user_id`` rather
+    than trusting this variable.
+    """
+    user_id = _resolved_user_id(runtime)
+    if user_id is not None:
+        return f"export {USER_ID_ENV}={shlex.quote(user_id)}; "
+    return f"unset {USER_ID_ENV}; "
 
 
 _LARK_CLI_COMMAND_RE = re.compile(r"(?<![A-Za-z0-9_.-])lark-cli(?![A-Za-z0-9_.-])")
 
 
-def _lark_cli_env_from_runtime(runtime: Runtime, command: str, *, sandbox_paths: bool) -> dict[str, str] | None:
+def _lark_cli_env_from_runtime(runtime: Runtime, command: str, *, sandbox_paths: bool, sandbox: Sandbox | None = None) -> dict[str, str] | None:
     """Expose Settings-page Lark auth to sandbox ``lark-cli`` commands.
 
     Settings authorizes ``lark-cli`` under DeerFlow's per-user integration
@@ -2145,30 +2966,22 @@ def _lark_cli_env_from_runtime(runtime: Runtime, command: str, *, sandbox_paths:
     """
     if not _LARK_CLI_COMMAND_RE.search(command):
         return None
-    try:
-        from deerflow.integrations.lark_cli import lark_cli_env_overlay, sandbox_lark_broker_active
+    from deerflow.integrations.lark_cli import lark_cli_env_overlay
 
-        broker = sandbox_paths and sandbox_lark_broker_active()
-        return lark_cli_env_overlay(resolve_runtime_user_id(runtime), sandbox_paths=sandbox_paths, broker=broker)
-    except Exception:
-        logger.warning("Could not build Lark CLI env overlay; running command without managed auth", exc_info=True)
-        return None
+    broker = getattr(sandbox, "lark_cli_broker", None) if sandbox_paths else False
+    if broker is None:
+        raise RuntimeError("Sandbox Lark broker mode is unverified; refusing to execute lark-cli")
+    return lark_cli_env_overlay(resolve_runtime_user_id(runtime), sandbox_paths=sandbox_paths, broker=broker)
 
 
 @tool("bash", parse_docstring=True)
-def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
-    """Execute a bash command in the configured execution environment.
+def bash_tool(runtime: Runtime, command: str, description: str = "") -> str | ToolMessage:
+    """Execute a bash command in the configured isolated sandbox.
 
 
     - Use `python` to run Python code.
     - Prefer a thread-local virtual environment in `/mnt/user-data/workspace/.venv`.
     - Use `python -m pip` (inside the virtual environment) to install Python packages.
-    - When running against the local host via host bash, inspect the current environment instead of
-      guessing. For OS detection, start with `uname -s`; on Darwin follow with `sw_vers`. On Linux,
-      start with `uname -a` and read host system files such as `/etc/os-release` only when the active
-      sandbox policy permits it.
-    - If local host bash rejects a path, do not repeat the rejected command. For environment questions,
-      retry with command-only probes; otherwise use allowed virtual paths or explain the restriction.
     - To start a long-lived process such as a web server, ALWAYS run it in the background with its
       output redirected, e.g. `your-command > /mnt/user-data/workspace/server.log 2>&1 &`, then check
       the log file or poll the port. A long-lived process run in the foreground blocks the turn until
@@ -2178,84 +2991,77 @@ def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
         command: The bash command to execute. Always use absolute paths for files and directories.
         description: Optional short explanation of this command shown in the UI.
     """
+    redaction_env = None
     try:
         sandbox = ensure_sandbox_initialized(runtime)
-        # Request-scoped secrets resolved for the active skill (#3861), plus a
-        # short-lived GitHub App installation token threaded through by the
-        # GitHub channel. Both are injected as per-call env into the subprocess,
-        # never placed in the command string.
+        if isinstance(sandbox, LocalSandbox) or is_local_sandbox(runtime):
+            return f"Error: {LOCAL_HOST_BASH_DISABLED_MESSAGE}"
+        # Only the active skill's explicitly resolved secrets belong here.
         injected_env = read_active_secrets(getattr(runtime, "context", None)) or None
         identity_prefix = _channel_identity_prefix(runtime)
-        github_env = _github_env_from_runtime(runtime)
-        lark_cli_env = _lark_cli_env_from_runtime(runtime, command, sandbox_paths=not is_local_sandbox(runtime))
-        if github_env:
-            injected_env = {**(injected_env or {}), **github_env}
+        user_prefix = _user_identity_prefix(runtime)
+        lark_cli_env = _lark_cli_env_from_runtime(runtime, command, sandbox_paths=True, sandbox=sandbox)
         if lark_cli_env:
             injected_env = {**(injected_env or {}), **lark_cli_env}
-        if is_local_sandbox(runtime):
-            if not is_host_bash_allowed():
-                return f"Error: {LOCAL_HOST_BASH_DISABLED_MESSAGE}"
-            ensure_thread_directories_exist(runtime)
-            thread_data = get_thread_data(runtime)
-            validate_local_bash_command_paths(command, thread_data)
-            command = replace_virtual_paths_in_command(command, thread_data)
-            command = _apply_cwd_prefix(command, thread_data)
-            # POSIX-only: the Windows local sandbox may execute via
-            # PowerShell/cmd.exe where `export` is not valid syntax.
-            if identity_prefix and not _is_windows():
-                command = identity_prefix + command
-            try:
-                from deerflow.config.app_config import get_app_config
-
-                sandbox_cfg = get_app_config().sandbox
-                max_chars = sandbox_cfg.bash_output_max_chars if sandbox_cfg else 20000
-                command_timeout = sandbox_cfg.bash_command_timeout if sandbox_cfg else None
-            except Exception:
-                max_chars = 20000
-                command_timeout = None
-            output = _execute_bash_command(
-                sandbox,
-                command,
-                runtime=runtime,
-                env=injected_env,
-                timeout=command_timeout,
-            )
-            return _truncate_bash_output(
-                mask_secret_values(mask_local_paths_in_output(output, thread_data), injected_env),
-                max_chars,
-            )
+        redaction_env = injected_env
         ensure_thread_directories_exist(runtime)
         command = f"cd {VIRTUAL_PATH_PREFIX}/workspace; {command}"
-        if identity_prefix:
-            command = identity_prefix + command
+        command = user_prefix + (identity_prefix or "") + command
         try:
             from deerflow.config.app_config import get_app_config
 
             sandbox_cfg = get_app_config().sandbox
             max_chars = sandbox_cfg.bash_output_max_chars if sandbox_cfg else 20000
+            command_timeout = sandbox_cfg.bash_command_timeout if sandbox_cfg else None
         except Exception:
             max_chars = 20000
-        return _truncate_bash_output(
-            mask_secret_values(
-                _execute_bash_command(
-                    sandbox,
-                    command,
-                    runtime=runtime,
-                    env=injected_env,
-                ),
-                injected_env,
-            ),
-            max_chars,
+            command_timeout = None
+        output = _execute_bash_command(
+            sandbox,
+            command,
+            runtime=runtime,
+            env=injected_env,
+            timeout=command_timeout,
         )
+        content = _truncate_bash_output(mask_secret_values(output, injected_env), max_chars)
+        return _bash_command_result(runtime, output, content)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "bash")
     except SandboxError as e:
-        return f"Error: {e}"
+        return mask_secret_values(f"Error: {e}", redaction_env)
     except PermissionError as e:
-        return f"Error: {e}"
+        return mask_secret_values(f"Error: {e}", redaction_env)
     except Exception as e:
-        return f"Error: Unexpected error executing command: {_sanitize_error(e, runtime)}"
+        return mask_secret_values(f"Error: Unexpected error executing command: {_sanitize_error(e, runtime)}", redaction_env)
 
 
-async def _bash_tool_async(runtime: Runtime, command: str, description: str = "") -> str:
+def _bash_command_result(runtime: Runtime, output: str, content: str) -> str | ToolMessage:
+    """Stamp provider execution state before stdout can be interpreted as an error."""
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(output, CommandOutput) or not isinstance(call_id, str) or not call_id:
+        # Legacy providers retain their existing error envelopes; direct Python
+        # callers without a tool-call ID retain their string return contract.
+        return content
+    status = "error" if output.exit_code != 0 else "success"
+    return ToolMessage(
+        content=content,
+        name="bash",
+        tool_call_id=call_id,
+        status=status,
+        additional_kwargs={
+            "deerflow_tool_meta": {
+                "status": status,
+                "exit_code": output.exit_code,
+                "error_type": "unknown" if status == "error" else None,
+                "recoverable_by_model": True,
+                "recommended_next_action": "try_alternative" if status == "error" else "continue",
+                "source": "tool_return",
+            }
+        },
+    )
+
+
+async def _bash_tool_async(runtime: Runtime, command: str, description: str = "") -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(bash_tool.func, runtime, command, description)
 
 
@@ -2263,7 +3069,7 @@ bash_tool.coroutine = _bash_tool_async
 
 
 @tool("ls", parse_docstring=True)
-def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
+def ls_tool(runtime: Runtime, path: str, description: str = "") -> str | ToolMessage:
     """List the contents of a directory up to 2 levels deep in tree format.
 
     Args:
@@ -2280,6 +3086,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
         ensure_thread_directories_exist(runtime)
         requested_path = path
         thread_data = None
+        user_data_dirs = None
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data, read_only=True)
@@ -2291,9 +3098,11 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
                 # from the sandbox mapping's user_id).
                 pass
             elif not _is_custom_mount_path(path):
-                path = _resolve_and_validate_user_data_path(path, thread_data)
+                user_data_dirs = _user_data_root_dirs(path, thread_data)
+                if user_data_dirs is None:
+                    path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths and skills/ACP paths are resolved by LocalSandbox._resolve_path()
-        children = sandbox.list_dir(path)
+        children = _list_user_data_root(sandbox, user_data_dirs) if user_data_dirs is not None else sandbox.list_dir(path)
         if not children:
             return "(empty)"
         output = "\n".join(children)
@@ -2301,7 +3110,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
             output = mask_local_paths_in_output(output, thread_data)
         # The gate above only covers `path` itself; the listing descends into
         # children, so a root above a disabled skill still exposes its files.
-        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id)
+        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id, sandbox=sandbox)
         if not entries:
             return "(empty)"
         output = "\n".join(entries)
@@ -2313,17 +3122,20 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
         except Exception:
             max_chars = 20000
         return _truncate_ls_output(output, max_chars)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "ls")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
         return f"Error: Directory not found: {requested_path}"
-    except PermissionError:
-        return f"Error: Permission denied: {requested_path}"
+    except PermissionError as e:
+        detail = _sanitize_error(e, runtime) if e.filename is not None else requested_path
+        return f"Error: Permission denied: {detail}"
     except Exception as e:
         return f"Error: Unexpected error listing directory: {_sanitize_error(e, runtime)}"
 
 
-async def _ls_tool_async(runtime: Runtime, path: str, description: str = "") -> str:
+async def _ls_tool_async(runtime: Runtime, path: str, description: str = "") -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(ls_tool.func, runtime, path, description)
 
 
@@ -2338,7 +3150,7 @@ def glob_tool(
     description: str = "",
     include_dirs: bool = False,
     max_results: int = _DEFAULT_GLOB_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     """Find files or directories that match a glob pattern under a root directory.
 
     Args:
@@ -2374,16 +3186,19 @@ def glob_tool(
             matches = [mask_local_paths_in_output(match, thread_data) for match in matches]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its files.
-        matches = _drop_disabled_skill_paths(matches, user_id=user_id)
+        matches = _drop_disabled_skill_paths(matches, user_id=user_id, sandbox=sandbox)
         return _format_glob_results(requested_path, matches, truncated)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "glob")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
         return f"Error: Directory not found: {requested_path}"
     except NotADirectoryError:
         return f"Error: Path is not a directory: {requested_path}"
-    except PermissionError:
-        return f"Error: Permission denied: {requested_path}"
+    except PermissionError as e:
+        detail = _sanitize_error(e, runtime) if e.filename is not None else requested_path
+        return f"Error: Permission denied: {detail}"
     except Exception as e:
         return f"Error: Unexpected error searching paths: {_sanitize_error(e, runtime)}"
 
@@ -2395,7 +3210,7 @@ async def _glob_tool_async(
     description: str = "",
     include_dirs: bool = False,
     max_results: int = _DEFAULT_GLOB_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(
         glob_tool.func,
         runtime,
@@ -2420,12 +3235,13 @@ def grep_tool(
     literal: bool = False,
     case_sensitive: bool = False,
     max_results: int = _DEFAULT_GREP_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     """Search for matching lines inside a text file or files under a root directory.
 
     Args:
         pattern: The string or regex pattern to search for.
-        path: The **absolute** file or root directory to search.
+        path: The **absolute** file or root directory to search. Naming a file
+            searches it at any size; a directory walk skips files over 1 MB.
         description: Optional short explanation of this search shown in the UI.
         glob: Optional glob filter for candidate files, for example `**/*.py`.
         literal: Whether to treat `pattern` as a plain string. Default is False.
@@ -2472,9 +3288,11 @@ def grep_tool(
             ]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its file contents.
-        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id))
+        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id, sandbox=sandbox))
         matches = [match for match in matches if match.path in allowed]
         return _format_grep_results(requested_path, matches, truncated)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "grep")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
@@ -2483,8 +3301,9 @@ def grep_tool(
         return f"Error: Path is not a directory: {requested_path}"
     except re.error as e:
         return f"Error: Invalid regex pattern: {e}"
-    except PermissionError:
-        return f"Error: Permission denied: {requested_path}"
+    except PermissionError as e:
+        detail = _sanitize_error(e, runtime) if e.filename is not None else requested_path
+        return f"Error: Permission denied: {detail}"
     except Exception as e:
         return f"Error: Unexpected error searching file contents: {_sanitize_error(e, runtime)}"
 
@@ -2498,7 +3317,7 @@ async def _grep_tool_async(
     literal: bool = False,
     case_sensitive: bool = False,
     max_results: int = _DEFAULT_GREP_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(
         grep_tool.func,
         runtime,
@@ -2552,6 +3371,40 @@ def _ranged_read_hits_a_line(runtime: Runtime | None, path: str, line: int) -> b
     return "\n" in _read_file_from_sandbox(runtime, path, start_line=line - 1, end_line=line)
 
 
+def _read_file_result(runtime: Runtime, content: str, *, status: str = "success", error_type: str | None = None) -> str | ToolMessage:
+    """Stamp execution state at the producer; file text is never a status signal."""
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(call_id, str) or not call_id:
+        # Keep direct Python callers that have no LangChain tool call compatible.
+        return content
+    return ToolMessage(
+        content=content,
+        name="read_file",
+        tool_call_id=call_id,
+        status="error" if status == "error" else "success",
+        additional_kwargs={
+            "deerflow_tool_meta": {
+                "status": status,
+                "error_type": error_type,
+                "recoverable_by_model": True,
+                "recommended_next_action": "try_alternative" if status == "error" else "continue",
+                "source": "tool_return",
+            }
+        },
+    )
+
+
+def _read_file_failure(runtime: Runtime, content: str, exc: BaseException | None = None) -> str | ToolMessage:
+    category = "unknown"
+    if isinstance(exc, (FileNotFoundError, SandboxFileNotFoundError)):
+        category = "not_found"
+    elif isinstance(exc, (PermissionError, SandboxPermissionError, SandboxAuthorizationError)):
+        category = "permission"
+    elif isinstance(exc, (TimeoutError, ConnectionError)):
+        category = "transient"
+    return _read_file_result(runtime, content, status="error", error_type=category)
+
+
 @tool("read_file", parse_docstring=True)
 def read_file_tool(
     runtime: Runtime,
@@ -2559,8 +3412,11 @@ def read_file_tool(
     description: str = "",
     start_line: int | None = None,
     end_line: int | None = None,
-) -> str:
+) -> str | ToolMessage:
     """Read the contents of a text file. Use this to examine source code, configuration files, logs, or any text-based file.
+
+    Ranges returning 1-40 lines from uploads or workspace files show source line labels when the labeled output fits the budget.
+    For edits or writes, copy only the text after the first ' | ' on each labeled line.
 
     Args:
         path: The **absolute** path to the file to read.
@@ -2568,18 +3424,19 @@ def read_file_tool(
         start_line: Optional starting line number (1-indexed, inclusive). Omit to start at the first line.
         end_line: Optional ending line number (1-indexed, inclusive). Omit to read through the last line.
     """
+    requested_path = path
     try:
         # Block access to disabled skill files
         if _is_disabled_skill_path(path, user_id=resolve_runtime_user_id(runtime)):
             skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
-            return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
+            return _read_file_result(runtime, f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it.", status="error", error_type="permission")
         if start_line is not None and start_line < 1:
-            return "(start_line must be >= 1)"
+            return _read_file_failure(runtime, READ_FILE_INVALID_START_LINE)
         effective_start = start_line or 1
         if end_line is not None and end_line < 1:
-            return "(end_line must be >= 1)"
+            return _read_file_failure(runtime, READ_FILE_INVALID_END_LINE)
         if end_line is not None and effective_start > end_line:
-            return "(start_line > end_line — no lines in range)"
+            return _read_file_failure(runtime, READ_FILE_INVALID_RANGE)
 
         requested_path = path
         use_line_range = start_line is not None or end_line is not None
@@ -2593,9 +3450,9 @@ def read_file_tool(
                 # tell them apart so a continuation named by a truncation
                 # marker is not reported as beyond the file.
                 if _ranged_read_hits_a_line(runtime, path, start_line):
-                    return "(empty)"
-                return "(start_line exceeds file length)"
-            return "(empty)"
+                    return _read_file_result(runtime, READ_FILE_EMPTY)
+                return _read_file_failure(runtime, READ_FILE_START_LINE_EXCEEDS)
+            return _read_file_result(runtime, READ_FILE_EMPTY)
         try:
             from deerflow.config.app_config import get_app_config
 
@@ -2604,23 +3461,47 @@ def read_file_tool(
         except Exception:
             max_chars = 50000
         # Line numbers in the marker are file line numbers, so a ranged read passes its offset along.
-        return _truncate_read_file_output(content, max_chars, line_offset=effective_start - 1, joined_lines=use_line_range, ends_at_eof=end_line is None)
+        output = _truncate_read_file_output(content, max_chars, line_offset=effective_start - 1, joined_lines=use_line_range, ends_at_eof=end_line is None)
+        call_id = getattr(runtime, "tool_call_id", None)
+        # Leave in-band provider failures and range markers recognizable to consumers.
+        if (
+            use_line_range
+            and isinstance(call_id, str)
+            and call_id
+            and requested_path.startswith((f"{VIRTUAL_PATH_PREFIX}/uploads/", f"{VIRTUAL_PATH_PREFIX}/workspace/"))
+            and output == content
+            and not content.startswith("Error:")
+            and content.strip() not in READ_FILE_NO_CONTENT_RESULTS
+        ):
+            # A provider's ranged result joins source lines, including a trailing empty line.
+            lines = content.split("\n")
+            if 1 <= len(lines) <= READ_FILE_NUMBERED_MAX_LINES and (end_line is None or len(lines) <= end_line - effective_start + 1):
+                rows = "\n".join(f"{number} | {line}" for number, line in enumerate(lines, start=effective_start))
+                # Write tools accept literal 'N | ' text. A verbatim write-back of
+                # this display can therefore persist the labels as file content.
+                numbered = "Source lines (for exact edits, copy the text after the first ' | '):\n" + rows
+                if max_chars == 0 or len(numbered) <= max_chars:
+                    output = numbered
+        return _read_file_result(runtime, output, status="partial_success" if max_chars != 0 and len(content) > max_chars else "success")
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "read_file")
     except SandboxError as e:
-        return f"Error: {e}"
-    except FileNotFoundError:
-        return f"Error: File not found: {requested_path}"
-    except PermissionError:
-        return f"Error: Permission denied reading file: {requested_path}"
-    except IsADirectoryError:
-        return f"Error: Path is a directory, not a file: {requested_path}"
-    except UnicodeDecodeError:
-        return (
+        return _read_file_failure(runtime, f"Error: {e}", e)
+    except FileNotFoundError as e:
+        return _read_file_failure(runtime, f"Error: File not found: {requested_path}", e)
+    except PermissionError as e:
+        return _read_file_failure(runtime, f"Error: Permission denied reading file: {requested_path}", e)
+    except IsADirectoryError as e:
+        return _read_file_failure(runtime, f"Error: Path is a directory, not a file: {requested_path}", e)
+    except UnicodeDecodeError as e:
+        text = (
             f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
             "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
             "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
         )
+        return _read_file_failure(runtime, text, e)
     except Exception as e:
-        return f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}"
+        return _read_file_failure(runtime, f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}", e)
 
 
 async def _read_file_tool_async(
@@ -2629,11 +3510,26 @@ async def _read_file_tool_async(
     description: str = "",
     start_line: int | None = None,
     end_line: int | None = None,
-) -> str:
-    return await _run_sync_tool_after_async_sandbox_init(read_file_tool.func, runtime, path, description, start_line, end_line)
+) -> str | ToolMessage:
+    return await _run_sync_tool_after_async_sandbox_init(read_file_tool.func, runtime, path, description, start_line, end_line, _error_result=partial(_read_file_failure, runtime))
 
 
 read_file_tool.coroutine = _read_file_tool_async
+
+
+def _reject_elision_placeholder_content(content: str) -> str | None:
+    """Reject a complete framework placeholder, allowing surrounding whitespace."""
+    pattern = re.escape(WRITE_ELISION_PLACEHOLDER_TEMPLATE).replace(re.escape("{chars}"), r"[0-9]+")
+    if re.fullmatch(pattern, content.strip()) is None:
+        return None
+    return (
+        "Error: write_file content is the tool-output elision placeholder, which is "
+        "framework-generated history text rather than file content. Nothing was written. "
+        "The placeholder stands in for a write_file payload that the harness removed from "
+        "the model-bound request because a later read or write superseded it; the real "
+        "content is the file on disk. Call read_file on the target path and write the "
+        "actual content."
+    )
 
 
 def _effective_write_file_max_bytes() -> int:
@@ -2660,7 +3556,7 @@ def write_file_tool(
     content: str,
     description: str = "",
     append: bool = False,
-) -> str:
+) -> str | ToolMessage:
     """Write text content to a file. By default this overwrites the target file; set append=True to add content to the end without replacing existing content.
 
     READ-BEFORE-WRITE (issue #3857): if the target file already exists (including
@@ -2689,12 +3585,23 @@ def write_file_tool(
     Operators can override the cap via env var `DEERFLOW_WRITE_FILE_MAX_BYTES`
     (0 disables the guard entirely). Raising it risks streaming timeouts.
 
+    PLACEHOLDER GUARD (issue #7319):
+    A call whose content is the tool-output budget middleware's elision
+    placeholder is rejected. That text is framework-owned history compression,
+    never file content: the model occasionally copies it out of its own elided
+    history and submits it as a write, which silently replaces a real
+    deliverable with a ~200-byte placeholder. Re-read the source and write the
+    actual content instead.
+
     Args:
         path: The **absolute** path to the file to write to.
         content: The content to write to the file.
         description: Optional short explanation of this write shown in the UI.
         append: Whether to append content to the end of the file instead of overwriting it. Defaults to False.
     """
+    placeholder_error = _reject_elision_placeholder_content(content)
+    if placeholder_error is not None:
+        return placeholder_error
     if not append:
         max_bytes = _effective_write_file_max_bytes()
         if max_bytes > 0:
@@ -2710,6 +3617,7 @@ def write_file_tool(
                 )
     try:
         requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
         if is_local_sandbox(runtime):
@@ -2721,6 +3629,8 @@ def write_file_tool(
         with get_file_operation_lock(sandbox, path):
             sandbox.write_file(path, content, append)
         return "OK"
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "write_file")
     except SandboxError as e:
         return _format_write_file_error(requested_path, e, runtime)
     except PermissionError:
@@ -2745,11 +3655,189 @@ async def _write_file_tool_async(
     content: str,
     description: str = "",
     append: bool = False,
-) -> str:
+) -> str | ToolMessage:
+    placeholder_error = _reject_elision_placeholder_content(content)
+    if placeholder_error is not None:
+        return placeholder_error
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return _truncate_write_file_error_detail(
+            f"Error: Permission denied writing to file: {path}",
+            _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS,
+        )
     return await _run_sync_tool_after_async_sandbox_init(write_file_tool.func, runtime, path, content, description, append)
 
 
 write_file_tool.coroutine = _write_file_tool_async
+
+
+def _replace_keeping_line_endings(content: str, old_str: str, new_str: str, replace_all: bool) -> str | None:
+    """Return ``content`` with ``old_str`` replaced, or None when it is absent.
+
+    A file without CRLF is matched and written literally. In a file with CRLF,
+    a CRLF is one line break, and a match never starts or ends between its
+    ``\\r`` and ``\\n``. An ``old_str`` without ``\\r\\n``, as a ranged read
+    (lines joined with ``\\n``) or the model writes it, matches with each
+    ``\\n`` read as an LF or a CRLF and every other character, ``\\r``
+    included, matching itself. An ``old_str`` with ``\\r\\n``, as copied from
+    a full read, matches as written or with every line break spelled CRLF; a
+    leading ``\\n`` may also be the LF of a CRLF.
+    Matches are taken in file order without overlapping, as ``str.replace``
+    takes them: the first one, or every one with ``replace_all``. The n-th line
+    break of ``new_str`` is written in the ending of the n-th line break inside
+    the match, and later ones in the ending of the last; a match without a line
+    break lends the ending of the line it is on (on a last line without one,
+    the line before). Everything outside the matches keeps its bytes.
+
+    Every search is a fixed number of forward scans of ``content``, so the
+    time is linear in the file and the snippet whatever they contain. That is why a snippet that
+    itself mixes ``\\r\\n`` and ``\\n`` does not also match lines that mix their
+    endings in another way: that search is a subset match, which no forward
+    scan does, and checking each overlapping candidate in turn is quadratic.
+    """
+    if not old_str:
+        # str_replace treats an empty old_str as a no-op edit.
+        return content
+    count = -1 if replace_all else 1
+    if "\r\n" not in content or not ("\r" in old_str or "\n" in old_str or "\n" in new_str):
+        # Without CRLF in the file, or without a line break or CR on either
+        # side, the rule above matches and writes exactly as str.replace.
+        return content.replace(old_str, new_str, count) if old_str in content else None
+    flat_old = old_str.replace("\r\n", "\n")
+    lf_new = new_str.replace("\r\n", "\n")
+    if content.count("\r\n") == content.count("\n") and not flat_old.endswith("\r"):
+        # Every line break is a CRLF, so the CRLF spelling of old_str finds the
+        # same matches in place. Only a trailing bare "\r" could differ, by
+        # matching the "\r" of a CRLF, and that case takes the general path.
+        crlf_old = flat_old.replace("\n", "\r\n")
+        return content.replace(crlf_old, lf_new.replace("\n", "\r\n"), count) if crlf_old in content else None
+    if "\r\n" not in old_str:
+        spans = _flat_spans(content, flat_old)
+    else:
+        spans = _spelled_spans(content, old_str, flat_old.replace("\n", "\r\n"))
+    return _splice_keeping_line_endings(content, spans, lf_new, count)
+
+
+def _flat_spans(content: str, flat_old: str) -> Iterator[tuple[int, int]]:
+    """Yield, in file order and without overlap, the spans of ``content`` that read as ``flat_old`` with CRLF read as LF."""
+    flat = content.replace("\r\n", "\n")
+    # content[:pos] reads as flat[:flat_pos]. Matches arrive in file order, so
+    # each step counts only the CRLFs since the previous one: linear time and
+    # no per-line bookkeeping.
+    pos = flat_pos = 0
+    index = flat.find(flat_old)
+    while index >= 0:
+        bounds = []
+        for target in (index, index + len(flat_old)):
+            while True:
+                end = pos + target - flat_pos
+                crlfs = content.count("\r\n", pos, end)
+                if end > pos and content[end - 1] == "\r" and content.startswith("\n", end):
+                    # A CRLF is one flat character: never stop between its \r and \n.
+                    crlfs += 1
+                    end += 1
+                flat_pos += end - pos - crlfs
+                pos = end
+                if not crlfs:
+                    break
+            bounds.append(pos)
+        yield bounds[0], bounds[1]
+        index = flat.find(flat_old, index + len(flat_old))
+
+
+def _spelled_spans(content: str, *spellings: str) -> Iterator[tuple[int, int]]:
+    """Yield, in file order and without overlap, the spans of ``content`` spelled as one of ``spellings``."""
+    finders = [_crlf_safe_finder(content, spelling) for spelling in dict.fromkeys(spellings)]
+    found = [find(0) for find in finders]
+    while spans := [span for span in found if span is not None]:
+        start, stop = min(spans)
+        yield start, stop
+        # Two spellings that match at the same offset match the same text:
+        # elsewhere they differ where one has "\n" and the other "\r\n". A
+        # finder searches again only when its next match overlaps the one
+        # just taken, from where that ends.
+        found = [span if span is None or span[0] >= stop else find(stop) for span, find in zip(found, finders)]
+
+
+def _crlf_safe_finder(content: str, spelling: str) -> Callable[[int], tuple[int, int] | None]:
+    """Return a function that finds ``spelling`` in ``content`` from an offset, never splitting a CRLF.
+
+    Inside a match, the spelling's own characters already tell a CRLF from a
+    bare ``\\r`` or LF; only its first and last character can meet half a
+    CRLF of the file. A leading ``\\n`` may be the LF of a CRLF, and the match
+    then starts at that CRLF's ``\\r``. A trailing ``\\r`` must not be the CR
+    of a CRLF.
+    """
+    if spelling.endswith("\r") and spelling + "\n" in content:
+        # Skipping a candidate that ends on the CR of a CRLF and searching
+        # again from the next offset rescans the overlap of every skipped
+        # candidate, which is quadratic. re scans a pattern whose literal
+        # prefix is the whole spelling with a KMP overlap table, and checks the
+        # lookahead once per candidate. Compiling costs time linear in the
+        # spelling, so plain str.find serves every file where no candidate
+        # can be skipped.
+        regex = re.compile(re.escape(spelling) + r"(?!\n)")
+
+        def locate(pos: int) -> int:
+            match = regex.search(content, pos)
+            return match.start() if match else -1
+
+    else:
+
+        def locate(pos: int) -> int:
+            return content.find(spelling, pos)
+
+    def find(pos: int) -> tuple[int, int] | None:
+        index = locate(pos)
+        if index < 0:
+            return None
+        start = index - 1 if spelling.startswith("\n") and index > 0 and content[index - 1] == "\r" else index
+        return start, index + len(spelling)
+
+    return find
+
+
+def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int]], lf_new: str, count: int) -> str | None:
+    """Replace the first ``count`` of ``spans`` (all when negative) with ``lf_new`` in their line endings."""
+    new_lines = lf_new.split("\n")
+    out = io.StringIO()
+    copied = 0
+    line_end = -1
+    line_crlf = False
+    found = False
+    for start, stop in spans:
+        found = True
+        endings: list[str] = []
+        at = start
+        while len(endings) < len(new_lines) - 1:
+            at = content.find("\n", at, stop) + 1
+            if not at:
+                break
+            endings.append("\r\n" if content[at - 2 : at] == "\r\n" else "\n")
+        if not endings and len(new_lines) > 1:
+            if start > line_end:
+                line_end = content.find("\n", start)
+                if line_end < 0:
+                    line_end = len(content)
+                    line_break = content.rfind("\n", 0, start)
+                else:
+                    line_break = line_end
+                line_crlf = line_break > 0 and content[line_break - 1] == "\r"
+            endings.append("\r\n" if line_crlf else "\n")
+        out.write(content[copied:start])
+        out.write(new_lines[0])
+        for n, line in enumerate(new_lines[1:]):
+            out.write(endings[min(n, len(endings) - 1)])
+            out.write(line)
+        copied = stop
+        count -= 1
+        if not count:
+            break
+    if not found:
+        return None
+    out.write(content[copied:])
+    return out.getvalue()
 
 
 @tool("str_replace", parse_docstring=True)
@@ -2760,7 +3848,7 @@ def str_replace_tool(
     new_str: str,
     description: str = "",
     replace_all: bool = False,
-) -> str:
+) -> str | ToolMessage:
     """Replace a substring in a file with another substring.
     If `replace_all` is False (default), the substring to replace must appear **exactly once** in the file.
 
@@ -2775,9 +3863,10 @@ def str_replace_tool(
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
     try:
+        requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        requested_path = path
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
@@ -2790,14 +3879,13 @@ def str_replace_tool(
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.
                 return "OK"
-            if not content or old_str not in content:
+            replaced = _replace_keeping_line_endings(content, old_str, new_str, replace_all)
+            if replaced is None:
                 return f"Error: String to replace not found in file: {requested_path}"
-            if replace_all:
-                content = content.replace(old_str, new_str)
-            else:
-                content = content.replace(old_str, new_str, 1)
-            sandbox.write_file(path, content)
+            sandbox.write_file(path, replaced)
         return "OK"
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "str_replace")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
@@ -2815,7 +3903,11 @@ async def _str_replace_tool_async(
     new_str: str,
     description: str = "",
     replace_all: bool = False,
-) -> str:
+) -> str | ToolMessage:
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return f"Error: Permission denied accessing file: {path}"
     return await _run_sync_tool_after_async_sandbox_init(
         str_replace_tool.func,
         runtime,

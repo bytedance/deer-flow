@@ -53,8 +53,7 @@ def _stub_agent_creation(monkeypatch, fake_agent: _FakeAgent) -> dict[str, Any]:
     def _stub_ensure_agent(self, config, **kwargs):
         captured["config"] = config
         captured["context"] = kwargs.get("context")
-        self._agent = fake_agent
-        self._agent_config_key = ("stub",)
+        return fake_agent, None
 
     monkeypatch.setattr(DeerFlowClient, "_ensure_agent", _stub_ensure_agent)
     return captured
@@ -80,8 +79,7 @@ def _make_client(_monkeypatch) -> DeerFlowClient:
     client._available_skills = None
     client._middlewares = None
     client._checkpointer = None
-    client._agent = None
-    client._agent_config_key = None
+    client._agent_cache = None
     client._environment = None
     return client
 
@@ -115,6 +113,27 @@ def test_stream_injects_langfuse_metadata_when_enabled(monkeypatch):
     assert metadata.get("langfuse_user_id") in {"default", "test-user-autouse"}
     callbacks = config.get("callbacks") or []
     assert sentinel in callbacks
+
+
+def test_stream_tags_the_effective_default_model(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_TRACING", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    from deerflow.config.tracing_config import reset_tracing_config
+
+    reset_tracing_config()
+    fake_agent = _FakeAgent()
+
+    def ensure_agent(self, config, **kwargs):
+        return fake_agent, "stub-model"
+
+    monkeypatch.setattr(DeerFlowClient, "_ensure_agent", ensure_agent)
+    client = _make_client(monkeypatch)
+    client._model_name = None
+
+    list(client.stream("hi", thread_id="thread-default-model"))
+
+    assert "model:stub-model" in fake_agent.captured_config["metadata"]["langfuse_tags"]
 
 
 def test_stream_is_inert_when_langfuse_disabled(monkeypatch):

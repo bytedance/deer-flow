@@ -36,6 +36,16 @@ logger = logging.getLogger(__name__)
 ProjectStatus = Literal["active", "archived"]
 
 
+async def _begin_immediate_if_sqlite(session: AsyncSession) -> None:
+    # SQLite has no row locks. Acquire its write lock before a read-then-write.
+    if session.get_bind().dialect.name == "sqlite":
+        await session.execute(text("BEGIN IMMEDIATE"))
+
+
+class ProjectInstructionsConflictError(ValueError):
+    """The saved instructions changed after the caller started editing."""
+
+
 class ProjectNotAssignableError(ValueError):
     """Raised when a thread cannot be assigned to a project.
 
@@ -117,14 +127,20 @@ class ProjectRepository:
         *,
         name: str | None = None,
         instructions: str | None = None,
+        expected_instructions: str | None = None,
         presentation: dict | None = None,
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> dict | None:
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectRepository.patch")
+        check_instructions = instructions is not None and expected_instructions is not None
         async with self._sf() as session:
-            row = await session.get(ProjectRow, project_id)
+            if check_instructions:
+                await _begin_immediate_if_sqlite(session)
+            row = await session.get(ProjectRow, project_id, with_for_update=check_instructions)
             if row is None or (resolved_user_id is not None and row.user_id != resolved_user_id):
                 return None
+            if check_instructions and row.instructions != expected_instructions:
+                raise ProjectInstructionsConflictError("Project instructions changed. Review the saved instructions before saving your draft.")
             if name is not None:
                 row.name = name
             if instructions is not None:
@@ -213,14 +229,6 @@ class ProjectDocumentRepository:
         return d
 
     @staticmethod
-    async def _begin_immediate_if_sqlite(session: AsyncSession) -> None:
-        if session.get_bind().dialect.name == "sqlite":
-            # Read-then-write transaction: take the write lock up front
-            # (ThreadMetaRepository precedent) so a concurrent writer cannot
-            # interleave between the project lock and the mutation.
-            await session.execute(text("BEGIN IMMEDIATE"))
-
-    @staticmethod
     async def _lock_active_project(session: AsyncSession, project_id: str, resolved_user_id: str | None) -> ProjectRow | None:
         """Lock the owned ``status='active'`` project row inside the transaction."""
         stmt = select(ProjectRow).where(ProjectRow.id == project_id, ProjectRow.status == "active")
@@ -249,15 +257,15 @@ class ProjectDocumentRepository:
         (``None`` when missing/foreign/archived), dedup-``SELECT`` among active
         ``(project_id, sha256)`` rows, and on a miss invoke *place_file* — the
         atomic staging→final rename into this document's exclusive namespace —
-        **before** the ``INSERT`` (file-before-row, §10.3): a crash leaves an
-        unreferenced file the sweep collects, never a visible row without
-        bytes. A dedup hit skips placement and returns the existing row — the
+        **before** the ``INSERT`` (file-before-row, §10.3). A crash between
+        placement and commit can leave an unreferenced original on disk.
+        A dedup hit skips placement and returns the existing row — the
         first writer's name and provenance win (§10.9); callers recognize the
         hit by ``row["id"] != document_id``.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.insert_active")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             if await self._lock_active_project(session, project_id, resolved_user_id) is None:
                 await session.rollback()
                 return None
@@ -352,6 +360,27 @@ class ProjectDocumentRepository:
             total = int(pairs[0][1]) if pairs else 0
             return rows, total
 
+    async def set_summary(self, document_id: str, summary: str, *, user_id: str | None | _AutoSentinel = AUTO) -> bool:
+        """Write one owned row's LLM summary without touching ``updated_at``.
+
+        The shelf order is ``updated_at DESC`` and the date is rendered in
+        every index line, so a background summary landing must not reorder
+        the shelf: the statement carries the literal self-assignment
+        ``updated_at = updated_at``, defeating the column's ``onupdate``
+        default without writing back a stale pre-read timestamp. The owner
+        predicate keeps the write scoped exactly like every other method;
+        a vanished or foreign row (purged mid-generation) makes the update
+        a no-op (``False``).
+        """
+        resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.set_summary")
+        stmt = update(ProjectDocumentRow).where(ProjectDocumentRow.id == document_id).values(summary=summary, updated_at=ProjectDocumentRow.updated_at)
+        if resolved_user_id is not None:
+            stmt = stmt.where(ProjectDocumentRow.user_id == resolved_user_id)
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            return result.rowcount > 0
+
     async def get(self, document_id: str, *, include_trashed: bool = False, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
         """Return one owned row, or ``None`` (missing/foreign; trashed unless included)."""
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.get")
@@ -383,7 +412,7 @@ class ProjectDocumentRepository:
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.trash")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             # Route to the owning project: the authoritative validation is the
             # locked re-read below, so this unlocked probe leaks nothing.
             probe = await session.get(ProjectDocumentRow, document_id)
@@ -466,7 +495,7 @@ class ProjectDocumentRepository:
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.stage_live_copy")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             locked = (await session.execute(select(ProjectDocumentRow).where(ProjectDocumentRow.id == document_id).with_for_update())).scalar_one_or_none()
             if locked is None or locked.project_id != project_id or locked.trashed_at is not None or (resolved_user_id is not None and locked.user_id != resolved_user_id):
                 await session.rollback()
@@ -477,43 +506,47 @@ class ProjectDocumentRepository:
             await session.commit()
             return row, staged
 
-    async def convert_under_live_lock[T](
+    async def publish_under_live_lock[T](
         self,
         document_id: str,
         *,
         project_id: str,
-        convert: Callable[[dict[str, Any]], Awaitable[T]],
+        publish: Callable[[dict[str, Any]], Awaitable[T]],
         user_id: str | None | _AutoSentinel = AUTO,
     ) -> tuple[dict[str, Any], T] | None:
-        """Run *convert* while holding the owned LIVE document row's lock (§6.3).
+        """Run *publish* while holding the owned LIVE document row's lock (§6.3).
 
         Lazy conversion publishes ``derived/converted.md`` serialized against
         trash and purge: this takes the document row lock inside one
         transaction (``BEGIN IMMEDIATE`` on SQLite, ``SELECT … FOR UPDATE``
         elsewhere), revalidates ownership, shelf membership and active state
-        (``trashed_at IS NULL``) AFTER locking, then invokes *convert* — the
-        offloaded convert-to-temp + atomic ``os.replace`` publish — and
-        commits. A concurrent trash/purge either commits first (the locked
-        re-read finds the row gone/trashed and this returns ``None`` without
-        invoking *convert*, so nothing is published) or blocks until the
-        publish commits — a derived file is never published after purge
-        removed the original (§6.3 lock order, §13). Only the document lock
-        is taken, so no lock-ordering hazard exists against trash's
-        project→document order. ``None`` means missing/foreign/trashed; the
-        caller maps it to its not-on-the-shelf / ``content_missing``
-        semantics.
+        (``trashed_at IS NULL``) AFTER locking, then invokes *publish* — the
+        atomic ``os.replace`` of an already-converted file — and commits. A
+        concurrent trash/purge either commits first (the locked re-read finds
+        the row gone/trashed and this returns ``None`` without invoking
+        *publish*) or blocks until the publish commits — a derived file is
+        never published after purge removed the original (§6.3 lock order,
+        §13). Only the document lock is taken, so no lock-ordering hazard
+        exists against trash's project→document order. ``None`` means
+        missing/foreign/trashed; the caller maps it to its not-on-the-shelf /
+        ``content_missing`` semantics.
+
+        *publish* must stay short: on SQLite ``BEGIN IMMEDIATE`` takes the
+        database-wide write lock, so every unrelated writer (run status,
+        thread metadata, the scheduler) waits for it. Convert BEFORE calling
+        this, never inside *publish*.
         """
-        resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.convert_under_live_lock")
+        resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.publish_under_live_lock")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             locked = (await session.execute(select(ProjectDocumentRow).where(ProjectDocumentRow.id == document_id).with_for_update())).scalar_one_or_none()
             if locked is None or locked.project_id != project_id or locked.trashed_at is not None or (resolved_user_id is not None and locked.user_id != resolved_user_id):
                 await session.rollback()
                 return None
             row = self._row_to_dict(locked)
-            # Drained: a cancelled conversion finishes its worker (and any
-            # publish) before the document lock unwinds (§6.3).
-            result = await await_drained(convert(row))
+            # Drained: a cancelled publish finishes its worker before the
+            # document lock unwinds (§6.3).
+            result = await await_drained(publish(row))
             await session.commit()
             return row, result
 
@@ -550,22 +583,24 @@ class ProjectDocumentRepository:
             result = await session.execute(stmt)
             return [self._row_to_dict(r) for r in result.scalars()]
 
-    async def list_all_for_sweep(self, *, user_id: str | None | _AutoSentinel = AUTO) -> list[dict]:
-        """Every row — active and trashed — for retention-sweep reconciliation.
+    async def list_all_for_sweep(self, *, user_id: str | None | _AutoSentinel = AUTO, project_shelves: set[tuple[str, str]] | None = None) -> list[dict]:
+        """Return all active and trashed documents, including those whose original project was deleted.
 
-        The sweep (§8.3) needs the full row set of the swept user(s): any row
-        protects its entire original/derived namespace from orphan collection
-        (even after restore re-pointed it to another project), and row-side
-        reconciliation detects missing/size-mismatched content without
-        deleting anything.
+        When requested, also collect (owner, project ID) pairs for storage reconciliation.
+        Even empty and archived projects can have leftover uploads.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.list_all_for_sweep")
-        stmt = select(ProjectDocumentRow).order_by(ProjectDocumentRow.id.asc())
+        documents = select(ProjectDocumentRow).order_by(ProjectDocumentRow.id.asc())
         if resolved_user_id is not None:
-            stmt = stmt.where(ProjectDocumentRow.user_id == resolved_user_id)
+            documents = documents.where(ProjectDocumentRow.user_id == resolved_user_id)
         async with self._sf() as session:
-            result = await session.execute(stmt)
-            return [self._row_to_dict(r) for r in result.scalars()]
+            if project_shelves is not None:
+                projects = select(ProjectRow.user_id, ProjectRow.id)
+                if resolved_user_id is not None:
+                    projects = projects.where(ProjectRow.user_id == resolved_user_id)
+                project_shelves.update((owner, project_id) for owner, project_id in await session.execute(projects))
+            rows = await session.scalars(documents)
+            return [self._row_to_dict(row) for row in rows]
 
     async def restore(
         self,
@@ -595,7 +630,7 @@ class ProjectDocumentRepository:
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.restore")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             locked_project = await self._lock_active_project(session, target_project_id, resolved_user_id)
             if locked_project is None:
                 await session.rollback()
@@ -701,7 +736,7 @@ class ProjectDocumentRepository:
         """
         resolved_user_id = resolve_user_id(user_id, method_name="ProjectDocumentRepository.purge")
         async with self._sf() as session:
-            await self._begin_immediate_if_sqlite(session)
+            await _begin_immediate_if_sqlite(session)
             lock_stmt = select(ProjectDocumentRow).where(ProjectDocumentRow.id == document_id)
             if resolved_user_id is not None:
                 lock_stmt = lock_stmt.where(ProjectDocumentRow.user_id == resolved_user_id)

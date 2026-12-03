@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextvars
+import threading
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
@@ -8,19 +10,24 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableBinding
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.constants import TAG_NOSTREAM
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
+from deerflow.agents.assembly_descriptor import describe_middleware
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, DynamicContextMiddleware, is_dynamic_context_reminder
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummarizationEvent, SummaryGenerationError, create_summarization_middleware
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
-from deerflow.config.model_config import ModelConfig
+from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.summarization_config import ContextSize, SummarizationConfig
+from deerflow.models.vllm_provider import VllmChatModel
 
 
 def _messages() -> list:
@@ -107,6 +114,27 @@ def test_before_summarization_hook_receives_messages_before_compression() -> Non
     assert isinstance(result["messages"][0], RemoveMessage)
     assert result["summary_text"] == "compressed summary"
     assert [message.content for message in result["messages"][1:]] == ["user-2", "assistant-2"]
+
+
+def test_before_summarization_hook_receives_the_imported_history_channel() -> None:
+    """Compaction removes the copied messages and their marks; the hook still learns the thread is a copy."""
+    captured: list[SummarizationEvent] = []
+    middleware = _middleware(before_summarization=[captured.append])
+
+    middleware.before_model({"messages": _messages(), "imported_history": "share"}, _runtime())
+    middleware.before_model({"messages": _messages()}, _runtime())
+
+    assert [event.imported_history for event in captured] == ["share", None]
+
+
+@pytest.mark.anyio
+async def test_abefore_summarization_hook_receives_the_imported_history_channel() -> None:
+    captured: list[SummarizationEvent] = []
+    middleware = _middleware(before_summarization=[captured.append])
+
+    await middleware.abefore_model({"messages": _messages(), "imported_history": "share"}, _runtime())
+
+    assert [event.imported_history for event in captured] == ["share"]
 
 
 def test_compaction_preserves_all_state_system_messages_in_order() -> None:
@@ -374,6 +402,38 @@ async def test_abefore_model_calls_hooks_same_as_sync() -> None:
 
     assert len(captured) == 1
     assert [message.content for message in captured[0].messages_to_summarize] == ["user-1", "assistant-1"]
+
+
+_HOOK_CONTEXT: contextvars.ContextVar[str] = contextvars.ContextVar("_HOOK_CONTEXT")
+
+
+@pytest.mark.anyio
+async def test_abefore_model_runs_hooks_in_a_worker_with_sync_semantics(caplog: pytest.LogCaptureFixture) -> None:
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, int, str | None]] = []
+
+    def _hook(name: str):
+        def hook(_: SummarizationEvent) -> None:
+            calls.append((name, threading.get_ident(), _HOOK_CONTEXT.get(None)))
+
+        return hook
+
+    def _broken_hook(_: SummarizationEvent) -> None:
+        raise RuntimeError("hook failure")
+
+    middleware = _middleware(before_summarization=[_hook("first"), _broken_hook, _hook("second")])
+    token = _HOOK_CONTEXT.set("run-context")
+    try:
+        with caplog.at_level("ERROR"):
+            result = await middleware.abefore_model({"messages": _messages()}, _runtime())
+    finally:
+        _HOOK_CONTEXT.reset(token)
+
+    assert [name for name, _, _ in calls] == ["first", "second"]
+    assert all(thread != loop_thread for _, thread, _ in calls)
+    assert all(context == "run-context" for _, _, context in calls)
+    assert "before_summarization hook _broken_hook failed" in caplog.text
+    assert isinstance(result["messages"][0], RemoveMessage)
 
 
 def test_memory_flush_hook_skips_when_memory_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -700,7 +760,9 @@ def test_factory_attaches_memory_flush_hook_by_default(monkeypatch):
     middleware = create_summarization_middleware(app_config=app_config)
 
     assert middleware is not None
-    assert memory_flush_hook in middleware._before_summarization_hooks
+    # The hook is wrapped in functools.partial to carry the pii_redaction
+    # config; unwrap it for the identity check.
+    assert any(getattr(h, "func", h) is memory_flush_hook for h in middleware._before_summarization_hooks)
 
 
 def test_factory_skip_memory_flush_omits_hook(monkeypatch):
@@ -849,6 +911,151 @@ def _blank_model(*, text: str = "   \n\t ") -> MagicMock:
     model.invoke.return_value = SimpleNamespace(text=text)
     model.ainvoke = AsyncMock(return_value=SimpleNamespace(text=text))
     return model
+
+
+class _CompactionSummaryModel(_StaticChatModel):
+    responses: list[AIMessage] = Field(default_factory=list)
+    prompts: list[str] = Field(default_factory=list)
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.prompts.append("\n".join(message.text for message in messages))
+        response = self.responses.pop(0) if self.responses else AIMessage(content=self.text)
+        return ChatResult(generations=[ChatGeneration(message=response)])
+
+
+def _compaction_with_response_models(primary, fallback, *, trim_tokens=None, before_summarization=None):
+    return DeerFlowSummarizationMiddleware(
+        model=primary,
+        trigger=("messages", 4),
+        keep=("messages", 2),
+        token_counter=lambda messages: sum(len(message.text) for message in messages),
+        trim_tokens_to_summarize=trim_tokens,
+        summary_prompt="{messages}",
+        configured_model_name="primary",
+        run_model_name="fallback",
+        anchor_model_name="primary",
+        prebuilt_models={"fallback": fallback},
+        before_summarization=before_summarization,
+    )
+
+
+def _long_compaction_state():
+    messages = _messages()
+    messages[0].content = " ".join(f"fact_{index:03d}: distinct evidence" for index in range(24))
+    return {"messages": messages, "summary_text": "S"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"finish_reason": "length"},
+        {"stop_reason": "max_tokens"},
+        {"finish_reason": "MAX_TOKENS"},
+        {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+        {"done_reason": "length"},
+    ],
+    ids=["openai-chat", "anthropic", "gemini", "openai-responses", "ollama"],
+)
+async def test_length_capped_middle_chunk_uses_fallback_before_next_carry(asynchronous, metadata):
+    primary = _CompactionSummaryModel(responses=[AIMessage(content="PRIMARY_ONE"), AIMessage(content="PARTIAL", response_metadata=metadata)])
+    fallback = _CompactionSummaryModel(text="FALLBACK_TWO")
+    middleware = _compaction_with_response_models(primary, fallback, trim_tokens=96)
+    state = _long_compaction_state()
+
+    update = await middleware.abefore_model(state, _runtime()) if asynchronous else middleware.before_model(state, _runtime())
+
+    assert update is not None
+    assert fallback.prompts == [primary.prompts[1]]
+    assert "<existing_summary>\nPRIMARY_ONE\n</existing_summary>" in primary.prompts[1]
+    assert "<existing_summary>\nFALLBACK_TWO\n</existing_summary>" in primary.prompts[2]
+
+
+def test_compaction_release_policy_lists_supported_length_detectors():
+    middleware = _compaction_with_response_models(_CompactionSummaryModel(), _CompactionSummaryModel())
+    descriptor = describe_middleware(middleware)
+
+    assert descriptor.policy_parameters["summary_length_detectors"] == [
+        "openai_compatible_length",
+        "anthropic_max_tokens",
+        "gemini_max_tokens",
+        "openai_responses_length",
+        "ollama_length",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("done_reason", ["length", "stop"])
+async def test_ollama_summary_compaction_checkpoint(asynchronous, done_reason):
+    summary = AIMessage(content="Ollama summary", response_metadata={"done_reason": done_reason})
+    primary = _CompactionSummaryModel(responses=[summary])
+    fallback = _CompactionSummaryModel(responses=[summary.model_copy(deep=True)])
+    middleware = _compaction_with_response_models(primary, fallback)
+    graph = create_agent(_StaticChatModel(text="new answer"), middleware=[middleware], state_schema=ThreadState, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "ollama-compaction"}}
+    messages = _messages()
+    for index, message in enumerate(messages):
+        message.id = f"message-{index}"
+    state = {"messages": messages, "summary_text": "S"}
+
+    if asynchronous:
+        await graph.ainvoke(state, config)
+        snapshot = await graph.aget_state(config)
+    else:
+        graph.invoke(state, config)
+        snapshot = graph.get_state(config)
+
+    persisted_messages = snapshot.values["messages"]
+    assert persisted_messages[-1].content == "new answer"
+    assert len(primary.prompts) == 1
+    if done_reason == "length":
+        assert persisted_messages[:2] == messages[:2]
+        assert snapshot.values["summary_text"] == "S"
+        assert fallback.prompts == primary.prompts
+    else:
+        assert {message.id for message in persisted_messages}.isdisjoint(message.id for message in messages[:2])
+        assert snapshot.values["summary_text"] == "Ollama summary"
+        assert fallback.prompts == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_length_capped_final_chunk_preserves_history_and_retries(asynchronous):
+    state = _long_compaction_state()
+    control = _CompactionSummaryModel(text="S")
+    control_middleware = _compaction_with_response_models(control, _CompactionSummaryModel(), trim_tokens=96)
+    control_result = await control_middleware.abefore_model(state, _runtime()) if asynchronous else control_middleware.before_model(state, _runtime())
+    assert control_result is not None
+    chunk_count = len(control.prompts)
+    assert chunk_count > 1
+
+    capped = AIMessage(content="S", response_metadata={"finish_reason": "length"})
+    primary = _CompactionSummaryModel(responses=[AIMessage(content="S") for _ in range(chunk_count - 1)] + [capped, capped.model_copy(), AIMessage(content="COMPLETE")])
+    fallback = _CompactionSummaryModel(responses=[capped.model_copy(), capped.model_copy()])
+    hook = mock.Mock()
+    middleware = _compaction_with_response_models(primary, fallback, trim_tokens=96, before_summarization=[hook])
+    original_messages = list(state["messages"])
+
+    result = await middleware.abefore_model(state, _runtime()) if asynchronous else middleware.before_model(state, _runtime())
+    assert result is None
+    assert state["messages"] == original_messages
+    assert state["summary_text"] == "S"
+    hook.assert_not_called()
+
+    with pytest.raises(SummaryGenerationError):
+        if asynchronous:
+            await middleware.acompact_state(state, _runtime(), force=True, raise_on_failure=True)
+        else:
+            middleware.compact_state(state, _runtime(), force=True, raise_on_failure=True)
+    hook.assert_not_called()
+
+    result = await middleware.abefore_model(state, _runtime()) if asynchronous else middleware.before_model(state, _runtime())
+    assert result is not None and result["summary_text"] == "COMPLETE"
+    assert len(primary.prompts) == chunk_count + 2
+    assert len(fallback.prompts) == 2
+    hook.assert_called_once()
 
 
 def test_null_model_summarizes_with_the_run_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1171,6 +1378,151 @@ def _factory_app_config(model_names, *, summary_model_name=None, summarization_k
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
+@pytest.mark.parametrize("custom_prompt", [None, "Operator summary:\n{messages}"], ids=["built-in", "custom"])
+async def test_compaction_requests_use_configured_or_builtin_summary_prompt(monkeypatch, manual, custom_prompt):
+    model = MagicMock()
+    model.invoke.return_value = AIMessage(content="compressed summary")
+    model.ainvoke = AsyncMock(return_value=AIMessage(content="compressed summary"))
+    model.with_config.return_value = model
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda *args, **kwargs: model)
+    app_config = _factory_app_config(
+        ("summary-model",),
+        summarization_kwargs={
+            "trigger": ContextSize(type="messages", value=4),
+            "keep": ContextSize(type="messages", value=2),
+            "summary_prompt": custom_prompt,
+        },
+    )
+    messages = _messages()
+    approval = 'Wait for the exact phrase "review V-592 approved" and then wait for final confirmation.'
+    messages[0] = HumanMessage(content=approval)
+    state = {"messages": messages}
+
+    if manual:
+        from deerflow.runtime.context_compaction import _create_compaction_middleware
+
+        middleware = _create_compaction_middleware(app_config=app_config, keep=None)
+        assert await middleware.acompact_state(state, _runtime(), force=True) is not None
+        prompt = model.ainvoke.await_args.args[0]
+    else:
+        middleware = create_summarization_middleware(app_config=app_config)
+        assert middleware is not None
+        assert middleware.before_model(state, _runtime()) is not None
+        prompt = model.invoke.call_args.args[0]
+
+    assert approval in prompt
+    if custom_prompt is None:
+        assert "## ACTIVE USER REQUIREMENTS" in prompt
+        assert "Preserve the original wording of any literal approval phrase" in prompt
+        assert "which action it permits" in prompt
+    else:
+        assert prompt.startswith("Operator summary:\n")
+        assert "## ACTIVE USER REQUIREMENTS" not in prompt
+
+
+@pytest.fixture
+def vllm_compaction(monkeypatch):
+    models = {
+        "vllm": VllmChatModel(model="test-model", api_key="dummy", base_url="http://localhost:8000/v1"),
+        "summary": _StaticChatModel(text="compressed summary"),
+    }
+    monkeypatch.setattr(
+        "deerflow.agents.middlewares.summarization_middleware.create_chat_model",
+        lambda name, **_: models[name],
+    )
+    config = _factory_app_config(
+        ("vllm", "summary"),
+        summary_model_name="summary",
+        summarization_kwargs={"trigger": ContextSize(type="tokens", value=150)},
+    )
+    middleware = create_summarization_middleware(app_config=config, run_model_name="vllm", keep=("tokens", 100))
+    assert middleware is not None
+    return middleware
+
+
+_REPLAYED_REASONING = "Review the tool results. " * 100
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["single-binding", "double-binding"])
+def test_vllm_compaction_counts_reasoning_through_bindings(vllm_compaction, nested):
+    model = vllm_compaction.model
+    if nested:
+        model = RunnableBinding(bound=model)
+    middleware = DeerFlowSummarizationMiddleware(model=model)
+    message = AIMessage(content="Checked.", additional_kwargs={"reasoning": _REPLAYED_REASONING})
+    counted = AIMessage(content="Checked." + _REPLAYED_REASONING)
+
+    assert middleware.token_counter([message]) == count_tokens_approximately([counted])
+
+
+@pytest.mark.parametrize(
+    ("fields", "replayed"),
+    [
+        pytest.param({}, None, id="ordinary-message"),
+        pytest.param({"reasoning": _REPLAYED_REASONING}, _REPLAYED_REASONING, id="reasoning-only"),
+        pytest.param({"reasoning_content": _REPLAYED_REASONING}, _REPLAYED_REASONING, id="legacy-only"),
+        pytest.param({"reasoning": None, "reasoning_content": _REPLAYED_REASONING}, _REPLAYED_REASONING, id="null-canonical"),
+        pytest.param({"reasoning": _REPLAYED_REASONING, "reasoning_content": _REPLAYED_REASONING}, _REPLAYED_REASONING, id="duplicate-alias"),
+        pytest.param({"reasoning": _REPLAYED_REASONING, "reasoning_content": "different text" * 500}, _REPLAYED_REASONING, id="canonical-wins"),
+        pytest.param({"reasoning": "", "reasoning_content": _REPLAYED_REASONING}, "", id="empty-canonical"),
+    ],
+)
+def test_vllm_compaction_counts_replayed_reasoning_once(vllm_compaction, fields, replayed):
+    message = AIMessage(
+        content="Checked.",
+        additional_kwargs=fields,
+        tool_calls=[{"name": "check", "args": {}, "id": "call-1"}],
+    )
+    payload = vllm_compaction.model._get_request_payload([message])
+    assert payload["messages"][0].get("reasoning") == replayed
+    assert "reasoning_content" not in payload["messages"][0]
+
+    counted = message.model_copy(update={"content": message.content + (replayed or "")})
+    assert vllm_compaction.token_counter([message]) == count_tokens_approximately([counted])
+    assert message.content == "Checked."
+    assert message.additional_kwargs == fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True], ids=["auto", "manual"])
+async def test_vllm_compaction_uses_replayed_reasoning_for_trigger_and_retention(vllm_compaction, manual):
+    messages = _messages()
+    plain_state = {"messages": messages}
+    assert await vllm_compaction.abefore_model(plain_state, _runtime()) is None
+    messages[1] = messages[1].model_copy(update={"additional_kwargs": {"reasoning": _REPLAYED_REASONING}})
+    state = {"messages": messages}
+
+    if manual:
+        result = await vllm_compaction.acompact_state(state, _runtime(), force=True)
+        assert result is not None
+        assert result.total_tokens >= 150
+        assert list(result.preserved_messages) == messages[2:]
+        assert result.summary_text == "compressed summary"
+    else:
+        update = await vllm_compaction.abefore_model(state, _runtime())
+        assert update is not None
+        assert update["messages"][1:] == messages[2:]
+        assert update["summary_text"] == "compressed summary"
+
+
+def test_non_vllm_compaction_keeps_existing_token_estimate():
+    middleware = DeerFlowSummarizationMiddleware(model=_StaticChatModel())
+    message = AIMessage(content="Checked.", additional_kwargs={"reasoning": _REPLAYED_REASONING})
+    assert middleware.token_counter([message]) == count_tokens_approximately([message])
+
+
+def test_vllm_compaction_ignores_reasoning_when_using_responses_api(vllm_compaction):
+    model = vllm_compaction.model.bound.model_copy(update={"use_responses_api": True})
+    middleware = DeerFlowSummarizationMiddleware(model=model)
+    message = AIMessage(content="Checked.", additional_kwargs={"reasoning": _REPLAYED_REASONING})
+    payload = model._get_request_payload([message])
+    assert "input" in payload
+    assert _REPLAYED_REASONING not in repr(payload["input"])
+    assert middleware.token_counter([message]) == count_tokens_approximately([message])
+
+
 @pytest.mark.parametrize("trim_limit", [None, 80, 4000])
 def test_factory_preserves_explicit_summary_input_limit(monkeypatch, trim_limit):
     monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", _tracking_create_chat_model([]))
@@ -1204,14 +1556,186 @@ def test_factory_null_case_anchor_is_run_model_not_models0(monkeypatch):
     assert result.summary_text == "from-run-model"
 
 
+@pytest.mark.parametrize(
+    ("run_window", "summary_window", "current_tokens", "expected"),
+    [
+        pytest.param(1_000, 100_000, 900, True, id="small-run-window-triggers"),
+        pytest.param(100_000, 1_000, 900, False, id="large-run-window-does-not-trigger"),
+    ],
+)
+def test_factory_fraction_trigger_uses_run_model_profile_with_explicit_summary(
+    monkeypatch,
+    run_window,
+    summary_window,
+    current_tokens,
+    expected,
+):
+    """An explicit summary model owns generation, not context-budget policy.
+
+    When the summary and active run models have different context windows, the
+    fraction trigger must follow the model that receives the next agent request.
+    Otherwise compaction can happen too late for a small run model or discard useful
+    history prematurely for a large one.
+    """
+    run_model = MagicMock()
+    run_model.profile = {"max_input_tokens": run_window}
+    run_model.with_config.return_value = run_model
+    run_model.invoke.return_value = SimpleNamespace(text="from-run-model")
+    summary_model = MagicMock()
+    summary_model.profile = {"max_input_tokens": summary_window}
+    summary_model.with_config.return_value = summary_model
+    summary_model.invoke.return_value = SimpleNamespace(text="from-summary-model")
+    models = {"run-model": run_model, "summary-model": summary_model}
+
+    monkeypatch.setattr(
+        "deerflow.agents.middlewares.summarization_middleware.create_chat_model",
+        lambda *, name=None, **_kwargs: models[name],
+    )
+    cfg = _factory_app_config(
+        ("run-model", "summary-model"),
+        summary_model_name="summary-model",
+        summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)},
+    )
+
+    middleware = create_summarization_middleware(
+        app_config=cfg,
+        run_model_name="run-model",
+        keep=("messages", 2),
+    )
+
+    assert middleware is not None
+    assert middleware.model is run_model
+    assert middleware._get_profile_limits() == run_window
+    assert middleware._should_summarize([], current_tokens) is expected
+
+    # Profile ownership must not change the generation model.
+    result = middleware.compact_state(
+        {"messages": _messages()},
+        _runtime(),
+        force=True,
+    )
+    assert result is not None
+    assert result.summary_text == "from-summary-model"
+    summary_model.invoke.assert_called_once()
+    run_model.invoke.assert_not_called()
+
+    # Release identity records the independently configurable owners.
+    policy = middleware.release_policy_parameters()
+    assert policy["summary_model"] == "summary-model"
+    assert policy["profile_model"] == "run-model"
+
+
+def test_factory_required_thinking_run_model_anchors_explicit_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A required-thinking run model remains the profile owner when a distinct
+    explicit model generates summaries.
+
+    ``on_disable_request: reject`` makes ``thinking_enabled=False`` an invalid
+    constructor request, so the anchor must use the model's accepted mode rather
+    than falling through to the default model or disabling compaction.
+    """
+    run_model = MagicMock()
+    run_model.profile = {"max_input_tokens": 4_096}
+    run_model.with_config.return_value = run_model
+    summary_model = MagicMock()
+    summary_model.profile = {"max_input_tokens": 65_536}
+    summary_model.with_config.return_value = summary_model
+    summary_model.invoke.return_value = SimpleNamespace(text="from-summary-model")
+    models = {"run-model": run_model, "summary-model": summary_model}
+    calls: list[tuple[str | None, bool]] = []
+
+    def _factory(*, name=None, thinking_enabled=False, **_kwargs):
+        calls.append((name, thinking_enabled))
+        if name == "run-model" and not thinking_enabled:
+            raise ValueError("model requires thinking, but the request asked for it to be disabled")
+        return models[name]
+
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", _factory)
+    cfg = _factory_app_config(
+        ("run-model", "summary-model"),
+        summary_model_name="summary-model",
+        summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)},
+    )
+    cfg.get_model_config("run-model").reasoning = ReasoningCapabilities(
+        thinking="required",
+        on_disable_request="reject",
+    )
+
+    middleware = create_summarization_middleware(
+        app_config=cfg,
+        run_model_name="run-model",
+        keep=("messages", 2),
+    )
+
+    assert middleware is not None
+    assert middleware.model is run_model
+    assert middleware._get_profile_limits() == 4_096
+    assert calls == [("run-model", True), ("summary-model", False)]
+
+    result = middleware.compact_state({"messages": _messages()}, _runtime(), force=True)
+
+    assert result is not None
+    assert result.summary_text == "from-summary-model"
+    summary_model.invoke.assert_called_once()
+    run_model.invoke.assert_not_called()
+
+
+def test_direct_construction_without_app_config_keeps_run_model_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct middleware construction resolves the global config before building
+    the run-model fallback.
+
+    This path has no injected ``app_config``. A failed explicit summary model must
+    still reach the configured run model, including when that model requires
+    thinking and rejects disable requests.
+    """
+    cfg = _factory_app_config(("run-model",))
+    cfg.get_model_config("run-model").reasoning = ReasoningCapabilities(
+        thinking="required",
+        on_disable_request="reject",
+    )
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.get_app_config", lambda: cfg)
+
+    run_model = MagicMock()
+    run_model.with_config.return_value = run_model
+    run_model.invoke.return_value = SimpleNamespace(text="from-run-model")
+    calls: list[tuple[str | None, bool, object]] = []
+
+    def _factory(*, name=None, thinking_enabled=False, app_config=None, **_kwargs):
+        calls.append((name, thinking_enabled, app_config))
+        if not thinking_enabled:
+            raise ValueError("model requires thinking, but the request asked for it to be disabled")
+        return run_model
+
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", _factory)
+
+    explicit_summary_model = MagicMock()
+    explicit_summary_model.with_config.return_value = explicit_summary_model
+    explicit_summary_model.invoke.side_effect = RuntimeError("summary provider down")
+    middleware = DeerFlowSummarizationMiddleware(
+        model=explicit_summary_model,
+        trigger=("messages", 4),
+        keep=("messages", 2),
+        token_counter=len,
+        configured_model_name="summary-model",
+        run_model_name="run-model",
+    )
+
+    result = middleware.before_model({"messages": _messages()}, _runtime())
+
+    assert result is not None
+    assert result["summary_text"] == "from-run-model"
+    assert calls == [("run-model", True, None)]
+
+
 def test_factory_configured_constructor_failure_falls_back_to_run_model(monkeypatch):
     """A configured summary model whose *constructor* raises must not break middleware
-    creation or skip the healthy run model. The anchor falls through the broken
-    constructor to the run model, and generation summarizes with it (the reviewer's
-    ``configured='broken-summary'`` reproduction)."""
+    creation or skip the healthy run model. The run model remains the profile anchor,
+    the failed generation model is cached as unavailable, and generation falls back to
+    the run model (the reviewer's ``configured='broken-summary'`` reproduction)."""
+    attempted: list = []
     built: list = []
 
     def _factory(*, name=None, thinking_enabled=False, app_config=None, attach_tracing=True, **kwargs):
+        attempted.append(name)
         if name == "broken-summary":
             raise RuntimeError("cannot construct summary provider")
         model = MagicMock()
@@ -1231,9 +1755,11 @@ def test_factory_configured_constructor_failure_falls_back_to_run_model(monkeypa
 
     assert middleware is not None  # a broken configured constructor did not break creation
     assert "run-model" in built  # the healthy run model was constructed as the anchor
+    assert attempted == ["run-model", "broken-summary"]
     result = middleware.compact_state({"messages": _messages()}, _runtime(), force=True)
     assert result is not None
     assert result.summary_text == "from-run-model"
+    assert attempted == ["run-model", "broken-summary"]  # failed config is not rebuilt
 
 
 def _profileless_anchor_stub() -> MagicMock:
@@ -1244,6 +1770,52 @@ def _profileless_anchor_stub() -> MagicMock:
     model.invoke.return_value = SimpleNamespace(text="summary")
     model.ainvoke = AsyncMock(return_value=SimpleNamespace(text="summary"))
     return model
+
+
+def test_factory_fraction_trigger_degrades_against_profileless_run_model_not_profiled_summary(
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A summary model's profile must not make an unsafe run-model trigger valid."""
+    run_model = _profileless_anchor_stub()
+    summary_model = _StaticChatModel(
+        text="from-summary-model",
+        profile={"max_input_tokens": 65_536},
+    )
+    models = {"run-model": run_model, "summary-model": summary_model}
+    monkeypatch.setattr(
+        "deerflow.agents.middlewares.summarization_middleware.create_chat_model",
+        lambda *, name=None, **_kwargs: models[name],
+    )
+    cfg = _factory_app_config(
+        ("run-model", "summary-model"),
+        summary_model_name="summary-model",
+        summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)},
+    )
+
+    with caplog.at_level(
+        "WARNING",
+        logger="deerflow.agents.middlewares.summarization_middleware",
+    ):
+        middleware = create_summarization_middleware(
+            app_config=cfg,
+            run_model_name="run-model",
+            keep=("messages", 2),
+        )
+
+    assert middleware is not None
+    assert middleware.model is run_model
+    assert middleware.trigger is None
+    assert "run model" in caplog.text
+
+    # Manual compaction remains available and still uses the explicit summary model.
+    result = middleware.compact_state(
+        {"messages": _messages()},
+        _runtime(),
+        force=True,
+    )
+    assert result is not None
+    assert result.summary_text == "from-summary-model"
 
 
 def test_factory_fraction_only_trigger_degrades_to_manual_compaction_only(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:

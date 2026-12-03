@@ -1,69 +1,104 @@
-# Backend Tests
+# Backend tests (`backend/tests/`)
 
-Backend tests must preserve the runtime invariants they exercise without changing production execution topology.
+The offline suite for the Gateway and the harness. `blocking_io/` is the strict
+event-loop gate, `support/` holds shared helpers, and `fixtures/` holds recorded
+data. What a single test file covers is stated in that file, not here.
 
-## Shared sandbox search contracts
+## Verify
 
-`test_sandbox_search_contract.py` runs shared `ls`/`glob`/`grep` scenarios through
-Local, AIO, E2B, BoxLite, Tenki and OpenSandbox adapters. POSIX shell transports
-execute production commands against temporary files; AIO file RPCs use an
-independent filesystem-backed double. Do not substitute precomputed final search
-results or import another test module's private fixtures. Provisioning, live SDK
-compatibility, permissions enforced above Sandbox, and session lifecycle remain
-in their existing suites. Windows skips this POSIX execution tier explicitly.
+```bash
+cd backend
+make test                 # six offline shards (matches CI); TEST_JOBS=1 runs serially
+make test-blocking-io     # strict gate over tests/blocking_io/
+python -m pytest tests/test_<feature>.py::test_<name> -q
+```
 
-Compare result names/content, errors and completeness, allowing documented root
-entries and directory suffixes to differ. First-stage cases use ordinary roots,
-positive caps and a plain literal pattern: ignored-root fixes (#5667), E2B literal
-metacharacters (#5627), and exactly-full local caps (#5491) have separate owners.
-Add those shared scenarios after their fixes land; do not encode known bugs as
-expected successful behavior or hide them with permanent xfails.
+Live tests run only with `DEER_FLOW_RUN_LIVE_TESTS=1`. PostgreSQL cases run when
+`TEST_POSTGRES_URI` is set and skip otherwise. Helm and real-Compose cases skip
+with a reason when the binary is missing.
 
-## External system-role admission
+## What a test must exercise
 
-`poc_external_system_message_injection.py --help` is the opt-in live reproduction
-and post-fix verifier; never run it automatically against an existing user's chat.
-`test_poc_external_system_message_injection.py` tests that CLI offline.
-`test_external_system_message_boundary.py` records model inputs with a fake model:
-the same regression must fail on unfixed admission and pass after rejection,
-without production-provider logging or interpreting model obedience as proof.
+- **Run the production path.** Drive the real graph, worker, repository, script
+  or HTTP client, and replace only the outermost boundary: the model response,
+  the network transport, the clock. A test that raises the expected error itself
+  or writes the stored result directly proves nothing about the code.
+- **Put the double below the SDK.** A fake HTTP transport under the real vendor
+  client checks the payload that DeerFlow sends. A mocked client method does not.
+- **A regression test fails on the unfixed code.** Check that before you commit
+  the fix. Do not encode a known bug as expected behaviour, and do not hide it
+  behind a permanent `xfail`.
+- **Assert on structure.** Check decoded payloads, stored rows and metadata.
+  User-facing wording is asserted only where the wording is the contract. Do not
+  assert on `inspect.getsource` or prose; enforce import boundaries statically.
+- **Grow module suites, not one-fix files.** Fold regression cases into the
+  owning module's behavioral suite and delete or update obsolete tests when
+  behavior changes.
+- **Scripts run as copies in a temporary checkout.** Never swap sources in the
+  working tree during a test, and never let a test read the developer's own
+  `config.yaml`, `.env` or runtime home.
 
-## Scope-isolation benchmark
+## Concurrency and timing
 
-`test_bench_deermem_scope_isolation.py` exercises production admission and storage.
-Check persisted facts and user/history summaries for semantic safety, but only
-agent-local facts for routing. Failed updates must not become sealed observations;
-report and resume must reject failed or old-schema rows. Stub live models so these
-tests never need credentials or network access.
+- **Synchronize with events and barriers.** A sleep or a timing threshold passes
+  on a fast machine and fails on a loaded CI runner. Park the code at a named
+  point, observe the peer reach it, then release.
+- **Use a controlled clock** for leases, expiry and scheduling.
+- **Release everything in `finally`.** Blocked workers, paused tasks, patched
+  process-wide state and event loops are restored even when the assertion fails.
+  A leaked worker fails a later, unrelated test.
+- **Treat an unhandled warning from a worker thread as an error.**
+- **Injected failures must be shown to fire.** Assert that the injection ran, so
+  a refactor cannot turn a failure test into a silent pass.
 
-## MCP claim fencing
+## Portability
 
-`test_mcp_task_repository.py` covers same-worker reclaim during an in-flight
-release, poll/cancel snapshot, or notification completion. Use explicit events
-to pause the old operation at the persistence boundary, reclaim via the real
-repository, then verify the entire new row remains unchanged. Reclaiming before
-the old operation starts does not catch SQLite SELECT/ORM-flush races. Keep the
-old completion timestamp within its original lease so expiry cannot mask a
-missing token fence; always drain paused tasks and restore session patches.
+- **Use the helpers in `support/`.** `support.postgres` builds the isolated schema
+  URL, `support.symlinks.symlink_or_skip` handles hosts without symlink rights,
+  `support.shell` finds a POSIX shell or Git Bash, and `support.compose` detects
+  the Compose version.
+- **Guard POSIX-only cases with `os.name`** so that Windows collection succeeds.
+  Permission tests also skip as root, where mode bits do not restrict access.
+- **Write fixtures with an explicit newline mode and encoding.** Platform
+  defaults change LF/CRLF hashes and non-ASCII paths.
+- **Do not import another test module's private fixtures.** Shared code moves to
+  `support/` or `conftest.py`.
+- **Circular imports are solved in `conftest.py`** with a `sys.modules` stub; see
+  the existing entry for `deerflow.subagents.executor`.
 
-## Executor starvation tests
+## Bundled extension behavior
 
-`test_executor_starvation.py` covers the deterministic starvation semantics from RFC #4560:
+A module that validates a bundled example's own behavior carries
+`pytest.mark.bundled_extension` at module level, so the core shards skip it and
+the bundled extension CI runs it. Host mechanisms stay in the core shards even
+when an example package is the payload: loading and registration, the public
+extension API, authorization, routing and runtime. Host/extension compatibility
+checks live in `test_extension_host_contracts.py`, so a broken compatibility
+guarantee still fails core CI, and `test_bundled_extension_ci.py` keeps the
+workflow's test-file list in step with the marker. Run the bundled suites with
+`make test-bundled-extensions`.
 
-- default-executor saturation and queueing;
-- cancellation of an awaiter while an already-started synchronous worker continues;
-- isolation between the asyncio default executor and DeerFlow's dedicated file-I/O executor.
+## Benchmark script tests
 
-Use explicit synchronization such as `threading.Event` rather than sleep-based timing thresholds for worker lifecycle assertions. Every test must release blocked workers and restore any process-global monkeypatches so teardown cannot leak threads or state into later tests.
+Tests for offline benchmark harnesses under `backend/scripts/benchmark/` live in
+`test_bench_*.py` and carry `pytest.mark.benchmark` at module level. Core shards
+exclude them so offline benchmark scripts do not inflate unrelated PRs;
+`.github/workflows/backend-benchmark-tests.yml` runs them when benchmark scripts
+or tests change, and `test_benchmark_ci.py` keeps the workflow and marker in
+sync. Run them locally with `make test-benchmark`.
 
-Stress/soak testing, AnyIO worker instrumentation, Uvicorn multi-process behavior, and broad production executor redesign are separate concerns and should not be folded into these deterministic regressions.
+## Blocking-I/O tests
 
-## Managed DeepSeek compatibility
+Every test under `blocking_io/` runs with a detector that fails on a blocking
+call made on the event loop through DeerFlow code. Add a case there when you add
+an async entry point that touches files, subprocesses or a synchronous SDK.
+The detector raises `BlockingError`, which is an `Exception`, so code that
+catches `Exception` hides a blocking call from it. On such a path, assert where
+the call ran, not only that the request succeeded.
+`@pytest.mark.allow_blocking_io` is for a test that needs the unguarded behaviour
+and states why.
 
-`test_managed_deepseek.py` exercises real SDK request serialization and SSE parsing
-with an HTTP double; do not replace the provider classes with successful stubs.
-`test_managed_deepseek_live.py` uses the same production probe/model configuration
-against DeepSeek only with `DEER_FLOW_RUN_LIVE_TESTS=1` and
-`DEEPSEEK_TEST_API_KEY`, never in CI. Keep credentials and provider payloads out of
-committed evidence. A passing connectivity probe does not establish full agent
-compatibility; distinguish protocol assertions from observed live behavior.
+## Guidance inventory
+
+When you add a scoped `AGENTS.md`, add its path to `EXPECTED_GUIDANCE_PATHS` in
+`test_agent_guidance_check.py` in the same change.

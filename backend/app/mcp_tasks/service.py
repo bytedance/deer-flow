@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from app.mcp_tasks.errors import PermanentNotificationError
 from deerflow.constants import (
@@ -18,6 +18,7 @@ from deerflow.constants import (
     MCP_TASK_RESULT_ARTIFACT_MAX_BYTES,
 )
 from deerflow.mcp.tasks import (
+    McpTaskConnectionUnavailableError,
     McpTaskDriverRegistry,
     McpTaskProtocolError,
     TaskReference,
@@ -41,6 +42,7 @@ _CANCELLATION_DRAIN_TIMEOUT_SECONDS = 5.0
 @dataclass(slots=True)
 class _BatchRecordState:
     record: dict[str, Any]
+    parent_task: asyncio.Task[Any] | None = None
     ordinary_release_task: asyncio.Future[Any] | None = None
     ordinary_release_terminal: bool = False
     cancellation_release_task: asyncio.Future[Any] | None = None
@@ -62,12 +64,24 @@ _current_batch_record: ContextVar[_BatchRecordState | None] = ContextVar(
     "mcp_task_current_batch_record",
     default=None,
 )
+_control_lease_lost: ContextVar[asyncio.Event | None] = ContextVar("mcp_control_lease_lost", default=None)
+
+
+def _require_control_lease() -> None:
+    lost = _control_lease_lost.get()
+    if lost is not None and lost.is_set():
+        raise asyncio.CancelledError("MCP control claim ownership was lost")
 
 
 def _bound_error(error: str | None) -> str | None:
     if error is None:
         return None
     return error[:_MAX_PERSISTED_ERROR_CHARS]
+
+
+def _notification_completion_time(*, not_before: datetime) -> datetime:
+    """Return notification completion time without moving before the claim."""
+    return max(not_before, datetime.now(UTC))
 
 
 def _consume_task_error(task: asyncio.Future[Any]) -> BaseException | None:
@@ -123,6 +137,8 @@ class McpTaskService:
         self._stop_timeout_logged = False
         self._compensation_tasks: set[asyncio.Future[Any]] = set()
         self._claim_owners: dict[str, _ClaimOwner] = {}
+        # Includes children still draining after a bounded cancellation handoff.
+        self._active_control_calls: set[str] = set()
         self._stop = asyncio.Event()
 
     @property
@@ -591,9 +607,9 @@ class McpTaskService:
         release: Callable[[dict[str, Any]], Awaitable[None]],
         action: str,
     ) -> tuple[list[_BatchRecordState], list[Any]]:
-        states = [_BatchRecordState(record) for record in records]
-        batch_state = _BatchState()
         parent_task = asyncio.current_task()
+        states = [_BatchRecordState(record, parent_task=parent_task) for record in records]
+        batch_state = _BatchState()
 
         async def run_one(state: _BatchRecordState) -> Any:
             context_token = _current_batch_record.set(state)
@@ -657,24 +673,150 @@ class McpTaskService:
 
         return states, results
 
+    async def _with_control_lease(
+        self,
+        record: dict[str, Any],
+        *,
+        phase: Literal["poll", "cancel"],
+        operation: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        task_id = record["id"]
+        if task_id in self._active_control_calls or len(self._active_control_calls) >= self._max_concurrent_polls:
+            raise asyncio.CancelledError("MCP control capacity is occupied")
+        self._active_control_calls.add(task_id)
+        lost = asyncio.Event()
+        children: list[asyncio.Task[Any]] = []
+        renewals: set[asyncio.Task[bool]] = set()
+        detach_cleanup = False
+        interval = self._lease_seconds / 3
+
+        def renewal_done(renewal: asyncio.Task[bool]) -> None:
+            renewals.discard(renewal)
+            # Its waiter may have been cancelled on the same turn it failed.
+            _consume_task_error(renewal)
+
+        async def renew() -> bool:
+            renewal = asyncio.create_task(
+                self._repository.renew_control_claim(
+                    task_id,
+                    phase=phase,
+                    lease_owner=self._lease_owner,
+                    lease_token=record["lease_token"],
+                    now=datetime.now(UTC),
+                    lease_seconds=self._lease_seconds,
+                ),
+                name=f"mcp-{phase}-renew-{task_id}",
+            )
+            renewals.add(renewal)
+            renewal.add_done_callback(renewal_done)
+            done, _ = await asyncio.wait({renewal}, timeout=interval)
+            if not done:
+                raise TimeoutError("MCP control claim renewal exceeded its deadline")
+            return renewal.result()
+
+        async def owned_operation() -> Any:
+            state = _current_batch_record.get()
+            if state is not None and state.parent_task is not None and state.parent_task.cancelling():
+                raise asyncio.CancelledError("MCP batch cancellation was requested before execution")
+            token = _control_lease_lost.set(lost)
+            try:
+                return await operation()
+            finally:
+                _control_lease_lost.reset(token)
+
+        async def heartbeat(work: asyncio.Task[Any]) -> None:
+            while not work.done():
+                await asyncio.sleep(interval)
+                try:
+                    renewed = await renew()
+                except Exception:
+                    if work.done():
+                        return
+                    logger.warning("Cannot confirm MCP %s claim ownership (task_id=%s); stopping the local call", phase, task_id, exc_info=True)
+                    lost.set()
+                    return
+                if not renewed:
+                    if not work.done():
+                        lost.set()
+                        logger.info("MCP %s claim ownership changed or expired (task_id=%s); stopping the local call", phase, task_id)
+                    return
+
+        try:
+            # Claim acquisition can itself outlast its lease. Check before any
+            # remote side effect, rather than waiting for the first heartbeat.
+            if not await renew():
+                detach_cleanup = True
+                raise asyncio.CancelledError("MCP control claim expired before execution")
+            work = asyncio.create_task(owned_operation(), name=f"mcp-{phase}-owned-{task_id}")
+            pulse = asyncio.create_task(heartbeat(work), name=f"mcp-{phase}-heartbeat-{task_id}")
+            children = [work, pulse]
+            await asyncio.wait(children, return_when=asyncio.FIRST_COMPLETED)
+            detach_cleanup = True
+            if work.done():
+                return await work
+            # Includes a heartbeat that cancelled itself: fail closed instead
+            # of continuing an unmonitored remote operation.
+            lost.set()
+            detach_cleanup = True
+            raise asyncio.CancelledError("MCP control claim ownership could not be confirmed")
+        except Exception:
+            detach_cleanup = True
+            raise
+        finally:
+            if children and not children[0].done():
+                lost.set()
+            children.extend(renewals)
+            for child in children:
+                if not child.done():
+                    child.cancel()
+            if children:
+                completion = asyncio.gather(*children, return_exceptions=True)
+                completion.add_done_callback(lambda _: self._active_control_calls.discard(task_id))
+                if detach_cleanup:
+                    # Ownership loss can happen without caller cancellation.
+                    # Keep uncooperative children owned without blocking scans.
+                    await self._drain_cancellation_task(
+                        completion,
+                        action=f"drain {phase} control children",
+                        task_id=task_id,
+                        deadline=asyncio.get_running_loop().time() + _CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                    )
+                else:
+                    # Caller cancellation already has a bounded batch handoff.
+                    # That owner must retain the children until they settle.
+                    while not completion.done():
+                        try:
+                            await asyncio.shield(completion)
+                        except asyncio.CancelledError:
+                            continue
+                    completion.result()
+            else:
+                self._active_control_calls.discard(task_id)
+
     async def run_once(self, *, now: datetime) -> None:
         await self._run_cancellations(now=now)
 
-        claimed = await self._claim_with_cancellation_release(
-            lambda: self._repository.claim_due_tasks(
-                now=now,
-                lease_owner=self._lease_owner,
-                lease_seconds=self._lease_seconds,
-                limit=self._max_concurrent_polls,
-            ),
-            phase="poll",
-            action="poll claim",
-            release=self._release_poll_after_cancellation,
+        capacity = self._max_concurrent_polls - len(self._active_control_calls)
+        claimed = (
+            await self._claim_with_cancellation_release(
+                lambda: self._repository.claim_due_tasks(
+                    now=now,
+                    lease_owner=self._lease_owner,
+                    lease_seconds=self._lease_seconds,
+                    limit=capacity,
+                    **({"exclude_task_ids": tuple(self._active_control_calls)} if self._active_control_calls else {}),
+                ),
+                phase="poll",
+                action="poll claim",
+                release=self._release_poll_after_cancellation,
+            )
+            if capacity > 0
+            else []
         )
         if claimed:
             states, results = await self._run_claimed_batch(
                 claimed,
-                operation=lambda record: self._poll_one_claimed(record, now=now),
+                operation=lambda record: self._with_control_lease(record, phase="poll", operation=lambda: self._poll_one_claimed(record, now=now)),
                 release=self._release_poll_after_cancellation,
                 action="poll",
             )
@@ -697,6 +839,7 @@ class McpTaskService:
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
+        status: TaskStatus | None = None,
     ) -> list[dict[str, Any]]:
         return await self._repository.list_by_thread(
             thread_id,
@@ -704,6 +847,7 @@ class McpTaskService:
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
+            **({"status": TaskStatus(status)} if status is not None else {}),
         )
 
     async def cancel_task(
@@ -759,14 +903,16 @@ class McpTaskService:
 
     async def _run_cancellations(self, *, now: datetime) -> None:
         claim = getattr(self._repository, "claim_cancel_requests", None)
-        if claim is None:
+        capacity = self._max_concurrent_polls - len(self._active_control_calls)
+        if claim is None or capacity <= 0:
             return
         records = await self._claim_with_cancellation_release(
             lambda: claim(
                 now=now,
                 lease_owner=self._lease_owner,
                 lease_seconds=self._lease_seconds,
-                limit=self._max_concurrent_polls,
+                limit=capacity,
+                **({"exclude_task_ids": tuple(self._active_control_calls)} if self._active_control_calls else {}),
             ),
             phase="cancel",
             action="cancel claim",
@@ -775,7 +921,7 @@ class McpTaskService:
         if records:
             states, results = await self._run_claimed_batch(
                 records,
-                operation=self._cancel_one_claimed,
+                operation=lambda record: self._with_control_lease(record, phase="cancel", operation=lambda: self._cancel_one_claimed(record)),
                 release=self._release_cancel_after_cancellation,
                 action="cancel",
             )
@@ -797,20 +943,23 @@ class McpTaskService:
             snapshot = self._normalize_snapshot(await driver.cancel(TaskReference.from_record(record)))
             if snapshot.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
                 raise McpTaskProtocolError("MCP task cancellation must return a terminal status")
-            await self._repository.apply_cancel_snapshot(
-                record["id"],
-                lease_owner=self._lease_owner,
-                lease_token=record["lease_token"],
-                status=snapshot.status.value,
-                result=snapshot.result,
-                result_preview=snapshot.result_preview,
-                result_truncated=snapshot.result_truncated,
-                result_artifact=snapshot.result_artifact,
-                error=snapshot.error,
-                input_required=snapshot.input_required,
-                completed_at=datetime.now(UTC),
+            await self._apply_cancel_snapshot(record, snapshot)
+        except McpTaskConnectionUnavailableError as exc:
+            logger.error(
+                "MCP task cancellation cannot resolve the task connection (task_id=%s, driver=%s): %s",
+                record.get("id"),
+                driver_name,
+                exc,
+            )
+            await self._apply_cancel_snapshot(
+                record,
+                TaskSnapshot(
+                    status=TaskStatus.FAILED,
+                    error=_bound_error(f"{exc}; the remote task could not be cancelled"),
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - remote cancellation is retryable
+            _require_control_lease()
             attempts = max(0, int(record.get("cancel_attempt_count") or 1) - 1)
             retry_seconds = min(self._poll_interval_seconds * (2 ** min(attempts, 16)), self._max_poll_backoff_seconds)
             failed_at = datetime.now(UTC)
@@ -825,6 +974,27 @@ class McpTaskService:
                     error=retry_error,
                 ),
                 action="release cancel retry",
+            )
+
+    async def _apply_cancel_snapshot(self, record: dict[str, Any], snapshot: TaskSnapshot) -> None:
+        _require_control_lease()
+        applied = await self._repository.apply_cancel_snapshot(
+            record["id"],
+            lease_owner=self._lease_owner,
+            lease_token=record["lease_token"],
+            status=snapshot.status.value,
+            result=snapshot.result,
+            result_preview=snapshot.result_preview,
+            result_truncated=snapshot.result_truncated,
+            result_artifact=snapshot.result_artifact,
+            error=snapshot.error,
+            input_required=snapshot.input_required,
+            completed_at=datetime.now(UTC),
+        )
+        if not applied:
+            logger.info(
+                "Discarded MCP task cancel result after lease ownership changed or expired (task_id=%s)",
+                record.get("id"),
             )
 
     async def _run_notifications(self, *, now: datetime) -> None:
@@ -843,43 +1013,33 @@ class McpTaskService:
             release=self._release_notification_after_cancellation,
         )
         if records:
-            states, results = await self._run_claimed_batch(
+            await self._run_claimed_batch(
                 records,
-                operation=lambda record: self._notify_one_claimed(record, now=now),
+                operation=lambda record: self._notify_one_claimed_safely(record, now=now),
                 release=self._release_notification_after_cancellation,
                 action="notification",
             )
-            for state, result in zip(states, results, strict=True):
-                if not isinstance(result, BaseException) or isinstance(result, asyncio.CancelledError):
-                    continue
-                record = state.record
-                error = _bound_error(str(result) or type(result).__name__) or type(result).__name__
-                logger.error(
-                    "Unexpected MCP task notification failure (task_id=%s)",
-                    record.get("id"),
-                    exc_info=(type(result), result, result.__traceback__),
-                )
-                await self._release_notification_failure(record, now=now, error=error)
+
+    async def _notify_one_claimed_safely(self, record: dict[str, Any], *, now: datetime) -> None:
+        try:
+            await self._notify_one_claimed(record, now=now)
+        except Exception as exc:  # noqa: BLE001 - isolate one notification from its claimed siblings
+            error = _bound_error(str(exc) or type(exc).__name__) or type(exc).__name__
+            logger.error(
+                "Unexpected MCP task notification failure (task_id=%s)",
+                record.get("id"),
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            await self._release_notification_failure(record, now=now, error=error)
 
     async def _notify_one_claimed(self, record: dict[str, Any], *, now: datetime) -> None:
         task_id = record["id"]
         dispatch_version = int(record.get("dispatch_version") or 0)
         notification_attempts = max(0, int(record.get("notification_attempt_count") or 0))
-        if notification_attempts >= _MAX_NOTIFICATION_ATTEMPTS:
-            previous_error = record.get("notification_error") or "delivery failed"
-            await self._repository.dead_letter_notification(
-                task_id,
-                lease_owner=self._lease_owner,
-                notification_lease_token=record["notification_lease_token"],
-                dispatch_version=dispatch_version,
-                error=_bound_error(f"Notification delivery stopped after {notification_attempts} failed attempts: {previous_error}"),
-                count_failure=False,
-                now=now,
-            )
-            return
 
         if record.get("notification_status") == "dispatched":
             run = await self._get_run(record.get("notification_run_id"), user_id=record["user_id"])
+            completed_at = _notification_completion_time(not_before=now)
             status = getattr(run, "status", None)
             if run is None:
                 run_id = record.get("notification_run_id")
@@ -889,9 +1049,9 @@ class McpTaskService:
                     notification_lease_token=record["notification_lease_token"],
                     dispatch_version=dispatch_version,
                     delivered=False,
-                    next_notification_at=now + timedelta(seconds=self._notification_retry_seconds(record)),
+                    next_notification_at=completed_at + timedelta(seconds=self._notification_retry_seconds(record)),
                     error=_bound_error(f"Notification run {run_id!r} was not found"),
-                    now=now,
+                    now=completed_at,
                 )
             elif status == RunStatus.success:
                 await self._repository.finish_notification_run(
@@ -902,7 +1062,7 @@ class McpTaskService:
                     delivered=True,
                     next_notification_at=None,
                     error=None,
-                    now=now,
+                    now=completed_at,
                 )
             elif status in {RunStatus.error, RunStatus.timeout, RunStatus.interrupted}:
                 await self._repository.finish_notification_run(
@@ -911,9 +1071,9 @@ class McpTaskService:
                     notification_lease_token=record["notification_lease_token"],
                     dispatch_version=dispatch_version,
                     delivered=False,
-                    next_notification_at=now + timedelta(seconds=self._notification_retry_seconds(record)),
+                    next_notification_at=completed_at + timedelta(seconds=self._notification_retry_seconds(record)),
                     error=_bound_error(getattr(run, "error", None) or f"Notification run ended with {status}"),
-                    now=now,
+                    now=completed_at,
                 )
             else:
                 await self._repository.defer_dispatched_notification(
@@ -921,12 +1081,67 @@ class McpTaskService:
                     lease_owner=self._lease_owner,
                     notification_lease_token=record["notification_lease_token"],
                     dispatch_version=dispatch_version,
-                    next_notification_at=now + timedelta(seconds=self._poll_interval_seconds),
-                    now=now,
+                    next_notification_at=completed_at + timedelta(seconds=self._poll_interval_seconds),
+                    now=completed_at,
                 )
             return
 
+        if record.get("notification_status") != "launching" and notification_attempts >= _MAX_NOTIFICATION_ATTEMPTS:
+            previous_error = record.get("notification_error") or "delivery failed"
+            completed_at = _notification_completion_time(not_before=now)
+            await self._repository.dead_letter_notification(
+                task_id,
+                lease_owner=self._lease_owner,
+                notification_lease_token=record["notification_lease_token"],
+                dispatch_version=dispatch_version,
+                error=_bound_error(f"Notification delivery stopped after {notification_attempts} failed attempts: {previous_error}"),
+                count_failure=False,
+                now=completed_at,
+            )
+            return
+
         source_run = await self._get_run(record.get("run_id"), user_id=record["user_id"]) if record.get("run_id") else None
+        launch_started_at = _notification_completion_time(not_before=now)
+        recovering_launch = record.get("notification_status") == "launching"
+        # Reservation commit outcome is ambiguous under cancellation. Prefer a
+        # phase-preserving lease release until the await returns definitively.
+        record["notification_status"] = "launching"
+        launch_reserved = await self._repository.begin_notification_launch(
+            task_id,
+            lease_owner=self._lease_owner,
+            notification_lease_token=record["notification_lease_token"],
+            dispatch_version=dispatch_version,
+            lease_seconds=self._lease_seconds,
+            now=launch_started_at,
+        )
+        if not launch_reserved:
+            if recovering_launch:
+                await self._release_ordinary_batch_record(
+                    record,
+                    release=lambda: self._repository.release_notification_lease(
+                        task_id,
+                        lease_owner=self._lease_owner,
+                        notification_lease_token=record["notification_lease_token"],
+                        next_notification_at=launch_started_at,
+                        error=record.get("notification_error"),
+                        count_failure=False,
+                    ),
+                    action="release expired notification launch",
+                )
+                return
+            await self._release_ordinary_batch_record(
+                record,
+                release=lambda: self._repository.release_notification_claim(
+                    task_id,
+                    lease_owner=self._lease_owner,
+                    notification_lease_token=record["notification_lease_token"],
+                    next_notification_at=launch_started_at,
+                    error=record.get("notification_error"),
+                    replace_with_latest=True,
+                ),
+                action="release stale notification launch",
+            )
+            return
         try:
             result = await self._launch_notification(
                 thread_id=record["thread_id"],
@@ -938,6 +1153,7 @@ class McpTaskService:
                 event=dict(record.get("dispatch_event") or {}),
             )
         except PermanentNotificationError as exc:
+            completed_at = _notification_completion_time(not_before=now)
             await self._repository.dead_letter_notification(
                 task_id,
                 lease_owner=self._lease_owner,
@@ -945,47 +1161,78 @@ class McpTaskService:
                 dispatch_version=dispatch_version,
                 error=_bound_error(str(exc) or type(exc).__name__),
                 count_failure=True,
-                now=now,
+                now=completed_at,
             )
             return
         except ConflictError as exc:
+            completed_at = _notification_completion_time(not_before=now)
             retry_error = _bound_error(str(exc))
-            await self._release_ordinary_batch_record(
-                record,
-                release=lambda: self._repository.release_notification_claim(
-                    task_id,
-                    lease_owner=self._lease_owner,
-                    notification_lease_token=record["notification_lease_token"],
-                    next_notification_at=now + timedelta(seconds=self._poll_interval_seconds),
-                    error=retry_error,
-                    replace_with_latest=True,
-                ),
-                action="release notification conflict retry",
-            )
+            if record.get("notification_status") == "launching":
+                await self._release_ordinary_batch_record(
+                    record,
+                    release=lambda: self._repository.release_notification_lease(
+                        task_id,
+                        lease_owner=self._lease_owner,
+                        notification_lease_token=record["notification_lease_token"],
+                        next_notification_at=completed_at + timedelta(seconds=self._poll_interval_seconds),
+                        error=retry_error,
+                        count_failure=False,
+                    ),
+                    action="release recovered notification conflict",
+                )
+            else:
+                await self._release_ordinary_batch_record(
+                    record,
+                    release=lambda: self._repository.release_notification_claim(
+                        task_id,
+                        lease_owner=self._lease_owner,
+                        notification_lease_token=record["notification_lease_token"],
+                        next_notification_at=completed_at + timedelta(seconds=self._poll_interval_seconds),
+                        error=retry_error,
+                        replace_with_latest=True,
+                    ),
+                    action="release notification conflict retry",
+                )
             return
         except Exception as exc:  # noqa: BLE001 - retry the same idempotency key
+            completed_at = _notification_completion_time(not_before=now)
             retry_error = _bound_error(str(exc) or type(exc).__name__)
-            await self._release_ordinary_batch_record(
-                record,
-                release=lambda: self._repository.release_notification_claim(
-                    task_id,
-                    lease_owner=self._lease_owner,
-                    notification_lease_token=record["notification_lease_token"],
-                    next_notification_at=now + timedelta(seconds=self._notification_retry_seconds(record)),
-                    error=retry_error,
-                    replace_with_latest=True,
-                    count_failure=True,
-                ),
-                action="release notification retry",
-            )
+            if record.get("notification_status") == "launching":
+                await self._release_ordinary_batch_record(
+                    record,
+                    release=lambda: self._repository.release_notification_lease(
+                        task_id,
+                        lease_owner=self._lease_owner,
+                        notification_lease_token=record["notification_lease_token"],
+                        next_notification_at=completed_at + timedelta(seconds=self._notification_retry_seconds(record)),
+                        error=retry_error,
+                        count_failure=False,
+                    ),
+                    action="release uncertain notification launch",
+                )
+            else:
+                await self._release_ordinary_batch_record(
+                    record,
+                    release=lambda: self._repository.release_notification_claim(
+                        task_id,
+                        lease_owner=self._lease_owner,
+                        notification_lease_token=record["notification_lease_token"],
+                        next_notification_at=completed_at + timedelta(seconds=self._notification_retry_seconds(record)),
+                        error=retry_error,
+                        replace_with_latest=True,
+                        count_failure=True,
+                    ),
+                    action="release notification retry",
+                )
             return
+        completed_at = _notification_completion_time(not_before=now)
         await self._repository.mark_notification_dispatched(
             task_id,
             lease_owner=self._lease_owner,
             notification_lease_token=record["notification_lease_token"],
             dispatch_version=dispatch_version,
             run_id=result["run_id"],
-            now=now,
+            now=completed_at,
         )
 
     def _notification_retry_seconds(self, record: dict[str, Any]) -> int:
@@ -1176,52 +1423,21 @@ class McpTaskService:
         now: datetime,
         error: str,
     ) -> None:
-        task = asyncio.create_task(
-            self._repository.release_notification_lease(
-                record["id"],
-                lease_owner=self._lease_owner,
-                notification_lease_token=record["notification_lease_token"],
-                next_notification_at=now + timedelta(seconds=self._notification_retry_seconds(record)),
-                error=error,
-                count_failure=True,
-            ),
-            name=f"mcp-release-notification-failure-{record.get('id', 'unknown')}",
-        )
+        completed_at = _notification_completion_time(not_before=now)
         try:
-            await asyncio.wait_for(
-                asyncio.shield(task),
-                timeout=_CANCELLATION_DRAIN_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            self._track_compensation_task(
-                task,
+            await self._release_ordinary_batch_record(
+                record,
+                release=lambda: self._repository.release_notification_lease(
+                    record["id"],
+                    lease_owner=self._lease_owner,
+                    notification_lease_token=record["notification_lease_token"],
+                    next_notification_at=completed_at + timedelta(seconds=self._notification_retry_seconds(record)),
+                    error=error,
+                    count_failure=record.get("notification_status") != "launching",
+                ),
                 action="release notification failure",
-                task_id=record["id"],
             )
-            logger.warning(
-                "Timed out after %.1f seconds waiting for MCP task notification release; it continues in the background (task_id=%s)",
-                _CANCELLATION_DRAIN_TIMEOUT_SECONDS,
-                record["id"],
-            )
-            return
         except asyncio.CancelledError:
-            caller_cancelling = asyncio.current_task().cancelling()
-            release_cancelled = _task_has_cancelled_terminal_state(task)
-            if release_cancelled and not caller_cancelling:
-                error = _consume_task_error(task)
-                if error is not None:
-                    self._log_batch_release_error(
-                        error,
-                        action="release notification failure",
-                        task_id=record["id"],
-                    )
-                return
-            await self._drain_cancellation_task(
-                task,
-                action="release notification failure",
-                task_id=record["id"],
-                deadline=asyncio.get_running_loop().time() + _CANCELLATION_DRAIN_TIMEOUT_SECONDS,
-            )
             raise
         except Exception:  # noqa: BLE001 - retain the task-scoped failure
             logger.exception(
@@ -1247,7 +1463,7 @@ class McpTaskService:
         record: dict[str, Any],
     ) -> None:
         task_id = record["id"]
-        if record.get("notification_status") == "dispatched":
+        if record.get("notification_status") in {"launching", "dispatched"}:
             compensation = self._repository.release_notification_lease(
                 task_id,
                 lease_owner=self._lease_owner,
@@ -1256,7 +1472,7 @@ class McpTaskService:
                 error=record.get("notification_error"),
                 count_failure=False,
             )
-            action = "release dispatched notification lease"
+            action = "release in-flight notification lease"
         else:
             compensation = self._repository.release_notification_claim(
                 task_id,
@@ -1301,9 +1517,9 @@ class McpTaskService:
 
         try:
             snapshot = self._normalize_snapshot(await driver.get_status(TaskReference.from_record(record)))
-        except McpTaskProtocolError as exc:
+        except (McpTaskConnectionUnavailableError, McpTaskProtocolError) as exc:
             logger.error(
-                "MCP task status contract failed permanently (task_id=%s, driver=%s): %s",
+                "MCP task status failed permanently (task_id=%s, driver=%s): %s",
                 record.get("id"),
                 driver_name,
                 exc,
@@ -1344,6 +1560,7 @@ class McpTaskService:
         *,
         polled_at: datetime,
     ) -> None:
+        _require_control_lease()
         applied = await self._repository.apply_snapshot(
             record["id"],
             lease_owner=self._lease_owner,
@@ -1374,6 +1591,7 @@ class McpTaskService:
         return now + timedelta(seconds=interval)
 
     async def _release_after_error(self, record: dict, *, now: datetime, error: str) -> None:
+        _require_control_lease()
         consecutive_errors = max(0, int(record.get("consecutive_poll_error_count") or 0))
         retry_seconds = min(
             self._poll_interval_seconds * (2 ** min(consecutive_errors, 16)),
@@ -1471,11 +1689,60 @@ class McpTaskService:
             _CANCELLATION_DRAIN_TIMEOUT_SECONDS,
         )
 
+    def _log_pending_compensation_tasks(self, *, reason: str) -> None:
+        pending_count = sum(not task.done() for task in self._compensation_tasks)
+        if pending_count:
+            logger.warning(
+                "%s; %d MCP compensation task(s) remain in the background",
+                reason,
+                pending_count,
+            )
+
+    async def _drain_compensation_tasks(self, *, deadline: float) -> None:
+        """Drain service-owned compensation work before Gateway dependencies close."""
+        loop = asyncio.get_running_loop()
+        while self._compensation_tasks:
+            tasks = tuple(self._compensation_tasks)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, _ = await asyncio.wait(
+                tasks,
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            # Run completion callbacks before taking the next snapshot. A
+            # handoff may finish one task while registering another.
+            await asyncio.sleep(0)
+
+        self._log_pending_compensation_tasks(
+            reason="MCP compensation drain reached its deadline",
+        )
+
+    async def _drain_compensation_tasks_preserving_cancellation(self, *, deadline: float) -> None:
+        """Finish the bounded drain before propagating caller cancellation."""
+        drain_task = asyncio.create_task(
+            self._drain_compensation_tasks(deadline=deadline),
+            name="deerflow-mcp-compensation-drain",
+        )
+        try:
+            await asyncio.shield(drain_task)
+        except asyncio.CancelledError:
+            await wait_for_task_until(drain_task, deadline=deadline)
+            if drain_task.done():
+                drain_task.result()
+            raise
+
     async def stop(self) -> None:
+        loop = asyncio.get_running_loop()
         task = self._task
         if task is None:
+            await self._drain_compensation_tasks_preserving_cancellation(
+                deadline=loop.time() + _CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+            )
             return
-        loop = asyncio.get_running_loop()
         if self._stopping_task is not task:
             self._stopping_task = task
             self._stop_deadline = loop.time() + _CANCELLATION_DRAIN_TIMEOUT_SECONDS
@@ -1492,9 +1759,19 @@ class McpTaskService:
         except asyncio.CancelledError:
             if not await wait_for_task_until(task, deadline=deadline):
                 self._log_stop_timeout(task)
+                self._log_pending_compensation_tasks(
+                    reason="MCP task poller cleanup reached its deadline before compensation drain could start",
+                )
+            else:
+                await self._drain_compensation_tasks_preserving_cancellation(deadline=deadline)
             raise
         if task not in done:
             self._log_stop_timeout(task)
+            self._log_pending_compensation_tasks(
+                reason="MCP task poller cleanup reached its deadline before compensation drain could start",
+            )
+            return
+        await self._drain_compensation_tasks_preserving_cancellation(deadline=deadline)
 
     async def _run_loop(self) -> None:
         while not self._stop.is_set():

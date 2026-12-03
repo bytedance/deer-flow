@@ -28,7 +28,7 @@ _refresh_compose_cmd() {
 }
 _refresh_compose_cmd
 
-# docker-compose-dev.yaml marks its env_file entries optional with the long-form
+# Both compose files mark their env_file entries optional with the long-form
 # `- path: ... / required: false` syntax, understood by Compose v2.24.0 and up.
 # Older clients abort while parsing the file, before any preflight below can run.
 COMPOSE_MIN_VERSION="2.24.0"
@@ -147,75 +147,141 @@ ensure_env_files() {
     ensure_from_example "$PROJECT_ROOT/frontend/.env" "$PROJECT_ROOT/frontend/.env.example" "frontend/.env"
 }
 
+# start runs Compose from docker/ without --env-file, so ${VAR} interpolation in
+# docker-compose-dev.yaml sees the shell only, never the checkout .env. Export
+# the .env values that interpolation consumes; a value already set in the shell
+# (even empty) wins, as it does for Compose. AUTH_TRUSTED_PROXIES,
+# DEER_FLOW_CREDENTIALS_KEY and PROVISIONER_API_KEY belong here because their
+# `environment:` entries (defaulting to nginx and to empty) outrank the same keys
+# loaded through env_file and would replace the operator's values. An empty
+# PROVISIONER_API_KEY makes the provisioner reject every /api/* request.
+#
+# Compose parses .env itself: a stub project rendered with --env-file reports
+# each value, so `export KEY=value`, `KEY = value`, quotes and inline comments
+# resolve as they do for env_file and for a direct `--env-file .env` run.
+# Passing --env-file to the real command instead would change every other
+# ${VAR} in the dev compose files as well.
 load_proxy_env_from_dotenv() {
     local env_file="$PROJECT_ROOT/.env"
     local var
-    local line
-    local value
+    local stub
+    local rendered
+    local wanted=()
 
     if [ ! -f "$env_file" ]; then
         return
     fi
 
-    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
-        if [ -z "${!var+x}" ]; then
-            line="$(grep -E "^[[:space:]]*${var}=" "$env_file" | tail -n 1 || true)"
-            if [ -n "$line" ]; then
-                value="${line#*=}"
-                value="${value%\"}"
-                value="${value#\"}"
-                value="${value%\'}"
-                value="${value#\'}"
-                value="${value%$'\r'}"
-                export "${var}=${value}"
+    for var in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy AUTH_TRUSTED_PROXIES DEER_FLOW_CREDENTIALS_KEY PROVISIONER_API_KEY; do
+        # A dotenv entry spells out its key, so a file that never names the key
+        # cannot set it, and the common case needs no Compose call.
+        if [ -z "${!var+x}" ] && grep -qF -- "$var" "$env_file"; then
+            wanted+=("$var")
+        fi
+    done
+    if [ "${#wanted[@]}" -eq 0 ]; then
+        return
+    fi
+
+    stub=$'services:\n  probe:\n    image: scratch\n    environment:\n'
+    for var in "${wanted[@]}"; do
+        stub+="      DOTENV_${var}: \${${var}-}"$'\n'
+    done
+    if ! rendered="$(printf '%s' "$stub" | "${COMPOSE_BIN[@]}" --env-file "$env_file" --project-directory "$DOCKER_DIR" -f - config --format json 2>&1)"; then
+        echo -e "${YELLOW}✗ docker compose could not read $env_file:${NC}" >&2
+        printf '%s\n' "$rendered" >&2
+        exit 1
+    fi
+
+    # An empty value stays unexported: the entries these keys feed use `:-` and
+    # `:+`, which treat empty as unset.
+    for var in "${wanted[@]}"; do
+        if _compose_probe_field "$rendered" "DOTENV_${var}" && [ -n "$_DOTENV_FIELD" ]; then
+            if ! _decode_compose_json_string "$_DOTENV_FIELD"; then
+                echo -e "${YELLOW}✗ ${var} in $env_file contains a NUL character. Export it in the shell instead.${NC}" >&2
+                exit 1
             fi
+            export "${var}=${_DOTENV_VALUE}"
         fi
     done
 }
 
+# Set _DOTENV_FIELD to the raw JSON string that the stub rendered for one
+# environment entry. `config --format json` prints one entry per line.
+_compose_probe_field() {
+    local rendered="$1"
+    local name="$2"
+    local line
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            "\"$name\": \""*)
+                line="${line#"\"$name\": \""}"
+                line="${line%,}"
+                _DOTENV_FIELD="${line%\"}"
+                return 0
+                ;;
+        esac
+    done <<EOF
+$rendered
+EOF
+    return 1
+}
+
+# Set _DOTENV_VALUE to the value Compose resolved. `config` writes every `$` as
+# `$$` so its output stays literal, and the JSON string escapes `"`, `\`, `&`,
+# `<`, `>`, control characters and U+2028/U+2029. Undo both, so a key keeps its
+# dollar signs and the surrounding whitespace the Gateway and the provisioner
+# strip. A NUL, which no environment variable can hold, fails.
+_decode_compose_json_string() {
+    local dollar='$'
+    local rest="${1//"$dollar$dollar"/$dollar}"
+    local char
+    local code
+
+    _DOTENV_VALUE=""
+    while [[ "$rest" == *\\* ]]; do
+        _DOTENV_VALUE+="${rest%%\\*}"
+        rest="${rest#*\\}"
+        char="${rest:0:1}"
+        rest="${rest:1}"
+        case "$char" in
+            \" | \\ | /) _DOTENV_VALUE+="$char" ;;
+            b) _DOTENV_VALUE+=$'\b' ;;
+            f) _DOTENV_VALUE+=$'\f' ;;
+            n) _DOTENV_VALUE+=$'\n' ;;
+            r) _DOTENV_VALUE+=$'\r' ;;
+            t) _DOTENV_VALUE+=$'\t' ;;
+            u)
+                code="${rest:0:4}"
+                rest="${rest:4}"
+                [[ "$code" == [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f] ]] || return 1
+                code=$((16#$code))
+                # NUL and lone UTF-16 surrogates have no byte form to export.
+                if [ "$code" -eq 0 ] || { [ "$code" -ge 55296 ] && [ "$code" -le 57343 ]; }; then
+                    return 1
+                fi
+                # Encode the code point as UTF-8 through octal printf escapes,
+                # which Bash 3.2 supports where `\u` does not.
+                if [ "$code" -lt 128 ]; then
+                    printf -v char "\\$(printf '%03o' "$code")"
+                elif [ "$code" -lt 2048 ]; then
+                    printf -v char "\\$(printf '%03o' $((192 | code >> 6)))\\$(printf '%03o' $((128 | code & 63)))"
+                else
+                    printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
+                fi
+                _DOTENV_VALUE+="$char"
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    _DOTENV_VALUE+="$rest"
+}
+
 detect_sandbox_mode() {
-    local config_file="$PROJECT_ROOT/config.yaml"
-    local sandbox_use=""
-    local provisioner_url=""
-
-    if [ ! -f "$config_file" ]; then
-        echo "local"
-        return
-    fi
-
-    sandbox_use=$(awk '
-        /^[[:space:]]*sandbox:[[:space:]]*$/ { in_sandbox=1; next }
-        in_sandbox && /^[^[:space:]#]/ { in_sandbox=0 }
-        in_sandbox && /^[[:space:]]*use:[[:space:]]*/ {
-            line=$0
-            sub(/^[[:space:]]*use:[[:space:]]*/, "", line)
-            print line
-            exit
-        }
-    ' "$config_file")
-
-    provisioner_url=$(awk '
-        /^[[:space:]]*sandbox:[[:space:]]*$/ { in_sandbox=1; next }
-        in_sandbox && /^[^[:space:]#]/ { in_sandbox=0 }
-        in_sandbox && /^[[:space:]]*provisioner_url:[[:space:]]*/ {
-            line=$0
-            sub(/^[[:space:]]*provisioner_url:[[:space:]]*/, "", line)
-            print line
-            exit
-        }
-    ' "$config_file")
-
-    if [[ "$sandbox_use" == *"deerflow.sandbox.local:LocalSandboxProvider"* ]]; then
-        echo "local"
-    elif [[ "$sandbox_use" == *"deerflow.community.aio_sandbox:AioSandboxProvider"* ]]; then
-        if [ -n "$provisioner_url" ]; then
-            echo "provisioner"
-        else
-            echo "aio"
-        fi
-    else
-        echo "local"
-    fi
+    bash "$SCRIPT_DIR/sandbox-mode.sh" "$PROJECT_ROOT/config.yaml"
 }
 
 # Cleanup function for Ctrl+C
@@ -329,6 +395,7 @@ start() {
     services="redis frontend gateway nginx"
     if [ "$sandbox_mode" = "provisioner" ]; then
         services="redis frontend gateway provisioner nginx"
+        COMPOSE_CMD="$COMPOSE_CMD --profile provisioner"
     fi
 
     # Only aio mode (AioSandboxProvider without provisioner_url) needs the host
@@ -424,6 +491,7 @@ start() {
 logs() {
     local service=""
     local is_prod=0
+    local env_file_args=()
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -451,6 +519,24 @@ logs() {
         # runs with cwd=$DOCKER_DIR.
         COMPOSE_FILE="docker-compose.yaml"
         COMPOSE_PROJECT="deer-flow"
+
+        # Match deploy.sh: resolve relative selectors from the checkout root
+        # and let Compose use the same file for interpolation and env_file.
+        local compose_env_file="${DEER_FLOW_COMPOSE_ENV_FILE:-$PROJECT_ROOT/.env}"
+        if command -v cygpath >/dev/null 2>&1; then
+            compose_env_file="$(cd "$PROJECT_ROOT" && cygpath -au -- "$compose_env_file")"
+        elif [[ "$compose_env_file" != /* ]]; then
+            compose_env_file="$PROJECT_ROOT/$compose_env_file"
+        fi
+        if [ -n "${DEER_FLOW_COMPOSE_ENV_FILE:-}" ] && { [ ! -f "$compose_env_file" ] || [ ! -r "$compose_env_file" ]; }; then
+            printf 'DEER_FLOW_COMPOSE_ENV_FILE must name a readable file: %s\n' "$compose_env_file" >&2
+            return 1
+        fi
+        export DEER_FLOW_COMPOSE_ENV_FILE="$compose_env_file"
+        if [ -f "$compose_env_file" ]; then
+            env_file_args=(--env-file "$compose_env_file")
+        fi
+
         # deploy.sh exports these before every compose invocation so the
         # volume specs in docker-compose.yaml interpolate; without them even
         # `logs` fails to parse the file on checkouts without a .env.
@@ -472,10 +558,12 @@ logs() {
 
     compose_preflight
 
-    # Append --env-file only after compose_preflight(): its Compose detection
-    # may rebuild COMPOSE_CMD, which would drop anything appended before it.
-    if [ "$is_prod" = 1 ] && [ -f "$PROJECT_ROOT/.env" ]; then
-        COMPOSE_CMD="$COMPOSE_CMD --env-file ../.env"
+    # The provisioner is profile-gated in docker-compose-dev.yaml. Enable the
+    # profile for dev logs that need to include it; --prod uses a different file.
+    if [ "$is_prod" = 0 ]; then
+        if [ "$service" = "provisioner" ] || { [ -z "$service" ] && [ "$(detect_sandbox_mode)" = "provisioner" ]; }; then
+            COMPOSE_CMD="$COMPOSE_CMD --profile provisioner"
+        fi
     fi
 
     if [ -n "$service" ]; then
@@ -486,14 +574,15 @@ logs() {
         echo -e "${BLUE}Viewing all logs...${NC}"
     fi
 
-    cd "$DOCKER_DIR" && $COMPOSE_CMD logs -f $service
+    cd "$DOCKER_DIR" && $COMPOSE_CMD "${env_file_args[@]}" logs -f $service
 }
 
 # Stop Docker development environment
 stop() {
     compose_preflight
     echo "Stopping Docker development services..."
-    cd "$DOCKER_DIR" && $COMPOSE_CMD down
+    # Include profile-gated services so a running provisioner is removed too.
+    cd "$DOCKER_DIR" && $COMPOSE_CMD --profile provisioner down
     echo "Cleaning up sandbox containers..."
     bash "$SCRIPT_DIR/cleanup-containers.sh" deer-flow-sandbox 2>/dev/null || true
     echo -e "${GREEN}✓ Docker services stopped${NC}"
@@ -501,7 +590,13 @@ stop() {
 
 # Restart Docker development environment
 restart() {
+    local sandbox_mode
+
     compose_preflight
+    sandbox_mode="$(detect_sandbox_mode)"
+    if [ "$sandbox_mode" = "provisioner" ]; then
+        COMPOSE_CMD="$COMPOSE_CMD --profile provisioner"
+    fi
     echo "========================================"
     echo "  Restarting DeerFlow Docker Services"
     echo "========================================"

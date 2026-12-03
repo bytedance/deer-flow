@@ -1,11 +1,20 @@
 """Tests for AioSandbox concurrent command serialization (#1433)."""
 
+import errno
+import json
+import logging
+import os
+import shlex
+import subprocess
+import sys
 import threading
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from support.scaling import LINEAR_LIMIT, growth
 
 
 class _TeardownFirstScopeLock:
@@ -105,6 +114,27 @@ def sandbox():
         return sb
 
 
+def test_lark_cli_broker_defaults_to_unverified(sandbox):
+    """The constructor default must stay None (unverified).
+
+    False would mean "attested non-broker" and authorize the plaintext
+    credential-mount overlay, so a construction site that forgets to thread
+    the attested value must fail closed instead (#6436 review).
+    """
+    assert sandbox.lark_cli_broker is None
+
+
+def test_sandbox_info_from_dict_keeps_missing_broker_attestation_unverified():
+    """A legacy record without the field must rehydrate as unverified (None),
+    never as attested non-broker — otherwise a future persistence path would
+    silently undo the fail-closed contract (#6436 review)."""
+    from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+
+    info = SandboxInfo.from_dict({"sandbox_id": "s", "sandbox_url": "http://x"})
+    assert info.lark_cli_broker is None
+    assert SandboxInfo.from_dict({"sandbox_id": "s", "sandbox_url": "http://x", "lark_cli_broker": False}).lark_cli_broker is False
+
+
 def test_exec_command_appends_exit_marker_when_failure_has_output(sandbox):
     """The legacy exec path must propagate the structured exit_code into the
     output text (LocalSandbox parity) instead of discarding it."""
@@ -118,6 +148,204 @@ def test_bash_exec_appends_exit_marker_when_failure_has_output(sandbox):
     sandbox._client.bash.exec = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(stdout="5 passed, 1 error\n", stderr="", exit_code=1)))
 
     assert sandbox.execute_command("make test", env={"A": "1"}) == "5 passed, 1 error\n\nExit Code: 1"
+
+
+def _execute_with_open_session_stdin(command, env=None, *, shell="/bin/sh", terminal=False, **_kwargs):
+    terminal_fds = None
+    if terminal:
+        import pty
+
+        terminal_fds = pty.openpty()
+    proc = subprocess.Popen(
+        [shell, "-c", command],
+        stdin=terminal_fds[1] if terminal_fds else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, **(env or {})},
+    )
+    try:
+        # communicate() would close the inherited session stdin and mask the bug.
+        proc.wait(timeout=5)
+        stdout = proc.stdout.read().decode()
+        return SimpleNamespace(data=SimpleNamespace(output=stdout, stdout=stdout, stderr=proc.stderr.read().decode(), exit_code=proc.returncode))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+        if terminal_fds:
+            for fd in terminal_fds:
+                os.close(fd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executes the POSIX sandbox shell transport")
+@pytest.mark.parametrize("input_kind", ["session", "pipeline", "heredoc", "file"])
+@pytest.mark.parametrize("execution_path", ["shell", "scope", "env"])
+def test_command_preserves_transport_stdin_and_explicit_input(sandbox, tmp_path, input_kind, execution_path):
+    """Model the actual AIO transports: shell PTY versus bash.exec's open pipe."""
+    from deerflow.integrations.lark_broker import LARK_BROKER_URL_ENV
+
+    # The shim ignores terminal input, while explicit input is drained to EOF.
+    reader = f"{shlex.quote(sys.executable)} -c 'import sys; print(\"tty\" if sys.stdin.isatty() else repr(sys.stdin.read()))'"
+    expected = "''\n" if execution_path == "env" else "tty\n"
+    if input_kind == "pipeline":
+        command = f"printf 'pipeline input' | {reader}"
+        expected = "'pipeline input'\n"
+    elif input_kind == "heredoc":
+        command = f"{reader} <<'INPUT'\nheredoc input\nINPUT"
+        expected = "'heredoc input\\n'\n"
+    elif input_kind == "file":
+        input_file = tmp_path / "input with spaces.txt"
+        input_file.write_text("file input", encoding="utf-8")
+        command = f"{reader} < {shlex.quote(str(input_file))}"
+        expected = "'file input'\n"
+    else:
+        command = reader
+
+    sandbox._client.bash.exec = _execute_with_open_session_stdin
+
+    def execute_on_terminal(command, **kwargs):
+        return _execute_with_open_session_stdin(command, terminal=True, **kwargs)
+
+    sandbox._client.shell.exec_command = execute_on_terminal
+    if execution_path == "env":
+        result = sandbox.execute_command(command, env={LARK_BROKER_URL_ENV: "http://127.0.0.1:8788"})
+        sandbox._client.bash.close_session.assert_called_once()
+    elif execution_path == "scope":
+        result = sandbox.execute_command_in_scope(command, scope_id="subagent")
+    else:
+        result = sandbox.execute_command(command)
+    assert result == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executes the Bash sandbox shell transport")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash"])
+@pytest.mark.parametrize("execution_path", ["shell", "scope", "env"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        pytest.param("printf '%s' " + "\\" * 2, "\\", id="literal_backslash"),
+        pytest.param("echo a \\\nb", "a b\n", id="internal_continuation"),
+        pytest.param("printf '%s' '中文 \"quoted\" $HOME $(echo literal)'", '中文 "quoted" $HOME $(echo literal)', id="quoted_shell_characters"),
+    ],
+)
+def test_command_preserves_line_continuations(sandbox, shell, execution_path, command, expected):
+    """The transport delimiter must not become part of the original command."""
+
+    def execute_in_shell(command, **kwargs):
+        return _execute_with_open_session_stdin(command, shell=shell, **kwargs)
+
+    sandbox._client.bash.exec = execute_in_shell
+    sandbox._client.shell.exec_command = execute_in_shell
+    if execution_path == "env":
+        result = sandbox.execute_command(command, env={"REQUEST_VALUE": "present"})
+    elif execution_path == "scope":
+        result = sandbox.execute_command_in_scope(command, scope_id="subagent")
+    else:
+        result = sandbox.execute_command(command)
+    assert result == expected
+
+
+@pytest.mark.parametrize("execution_path", ["shell", "scope", "env"])
+@pytest.mark.parametrize("command", ["echo a " + "\\", "printf '%s' " + "\\" * 3])
+def test_command_delivers_trailing_backslash_unmodified(sandbox, execution_path, command):
+    """A lone backslash at EOF is unspecified (bash drops it, dash keeps it),
+    so assert the transport property instead: the command arrives byte-for-byte
+    and nothing follows it that the backslash could consume."""
+    delivered = []
+
+    def capture(command, **kwargs):
+        delivered.append(command)
+        return SimpleNamespace(data=SimpleNamespace(output="ok", exit_code=0))
+
+    sandbox._client.bash.exec = capture
+    sandbox._client.shell.exec_command = capture
+    if execution_path == "env":
+        sandbox.execute_command(command, env={"REQUEST_VALUE": "present"})
+        assert delivered == [f"exec < /dev/null\n{command}"]
+    elif execution_path == "scope":
+        sandbox.execute_command_in_scope(command, scope_id="subagent")
+        assert delivered == [command]
+    else:
+        sandbox.execute_command(command)
+        assert delivered == [command]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executes the Bash sandbox shell transport")
+@pytest.mark.parametrize("execution_path", ["shell", "scope", "env"])
+@pytest.mark.parametrize(
+    ("command", "expected", "exit_code"),
+    [
+        pytest.param("shopt -s extglob\ncase test.py in *.@(py|sh)) printf extglob-ok;; esac", "extglob-ok", 0, id="enable_extglob"),
+        pytest.param("shopt -s expand_aliases\nalias project_status='printf alias-ok'\nproject_status", "alias-ok", 0, id="define_alias"),
+        pytest.param("false | true\nprintf '%s' \"${PIPESTATUS[*]}\"", "1 0", 0, id="pipeline_status"),
+        pytest.param("trap 'printf error-trap' ERR\nfalse", "error-trap", 1, id="error_trap"),
+    ],
+)
+def test_command_preserves_bash_parsing_and_status(sandbox, execution_path, command, expected, exit_code):
+    def execute_in_bash(command, **kwargs):
+        return _execute_with_open_session_stdin(command, shell="/bin/bash", terminal=execution_path != "env", **kwargs)
+
+    sandbox._client.bash.exec = execute_in_bash
+    sandbox._client.shell.exec_command = execute_in_bash
+    if execution_path == "env":
+        result = sandbox.execute_command(command, env={"REQUEST_VALUE": "present"})
+    elif execution_path == "scope":
+        result = sandbox.execute_command_in_scope(command, scope_id="subagent")
+    else:
+        result = sandbox.execute_command(command)
+    assert result == expected + (f"\nExit Code: {exit_code}" if exit_code else "")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executes the POSIX sandbox shell transport")
+def test_persistent_shell_preserves_session_state(sandbox, tmp_path):
+    """PTY commands must not be rewritten or permanently close session fd0."""
+    commands = []
+
+    def record_command(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(data=SimpleNamespace(output="ok", exit_code=0))
+
+    sandbox._client.shell.exec_command = record_command
+    sandbox.execute_command(f"cd {shlex.quote(str(tmp_path))}; export SESSION_VALUE=preserved")
+    sandbox.execute_command('printf "%s\\n" "$PWD" "$SESSION_VALUE"; exit 7')
+    # Run the commands in one shell, as the persistent AIO session does.
+    completed = subprocess.run(["/bin/sh", "-c", "\n".join(commands)], input=b"", capture_output=True, timeout=5)
+    assert completed.returncode == 7
+    assert completed.stdout.decode().splitlines() == [str(tmp_path), "preserved"]
+
+    commands.clear()
+    sandbox.execute_command("false")
+    sandbox.execute_command('printf "%s" "$?"')
+    completed = subprocess.run(["/bin/sh", "-c", "\n".join(commands)], input=b"", capture_output=True, timeout=5)
+    assert completed.returncode == 0
+    assert completed.stdout == b"1"
+
+    commands.clear()
+    sandbox.execute_command("false | true")
+    sandbox.execute_command('printf "%s" "${PIPESTATUS[*]}"')
+    completed = subprocess.run(["/bin/bash", "-c", "\n".join(commands)], input=b"", capture_output=True, timeout=5)
+    assert completed.returncode == 0
+    assert completed.stdout == b"1 0"
+
+    commands.clear()
+    sandbox.execute_command("trap 'printf error-trap' ERR")
+    sandbox.execute_command("false")
+    completed = subprocess.run(["/bin/bash", "-c", "\n".join(commands)], input=b"", capture_output=True, timeout=5)
+    assert completed.returncode == 1
+    assert completed.stdout == b"error-trap"
+
+    commands.clear()
+    sandbox.execute_command("true")
+    completed = subprocess.run(["/bin/sh", "-c", commands[0] + '\nread session_input; printf "%s" "$session_input"'], input=b"session still open\n", capture_output=True, timeout=5)
+    assert completed.returncode == 0
+    assert completed.stdout == b"session still open"
+
+
+@pytest.mark.parametrize("command", ["", " \t\n", "# comment\n \t# another comment"])
+def test_empty_or_comment_only_command_keeps_session_status(sandbox, command):
+    sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="ok", exit_code=0)))
+    sandbox.execute_command(command)
+    assert sandbox._client.shell.exec_command.call_args.kwargs["command"] == command
 
 
 class TestExecuteCommandSerialization:
@@ -746,18 +974,17 @@ class TestShellSessionCreationOwnership:
         self,
         sandbox,
     ):
-        sandbox._default_shell_corrupted = True
         create_session = MagicMock(side_effect=httpx.ConnectError("connection refused"))
         cleanup_session = MagicMock()
 
         sandbox._client.shell.create_session = create_session
         sandbox._client.shell.cleanup_session = cleanup_session
 
-        assert sandbox.execute_command("first").startswith("Error:")
+        assert sandbox.execute_command_in_scope("first", scope_id="create-failure").startswith("Error:")
         assert sandbox.requires_container_recycle is False
         cleanup_session.assert_not_called()
 
-        sandbox.execute_command("second")
+        sandbox.execute_command_in_scope("second", scope_id="create-failure")
         assert create_session.call_count == 2
 
     def test_shell_client_error_is_definite_and_does_not_quarantine(
@@ -766,7 +993,6 @@ class TestShellSessionCreationOwnership:
     ):
         from agent_sandbox.core.api_error import ApiError
 
-        sandbox._default_shell_corrupted = True
         sandbox._client.shell.create_session = MagicMock(
             side_effect=ApiError(
                 status_code=400,
@@ -775,7 +1001,7 @@ class TestShellSessionCreationOwnership:
         )
         sandbox._client.shell.cleanup_session = MagicMock()
 
-        assert sandbox.execute_command("bad").startswith("Error:")
+        assert sandbox.execute_command_in_scope("bad", scope_id="create-failure").startswith("Error:")
         assert sandbox.requires_container_recycle is False
         sandbox._client.shell.cleanup_session.assert_not_called()
 
@@ -893,6 +1119,40 @@ class TestShellSessionCreationOwnership:
         assert "earlier ambiguous create outcome" in blocked
         assert create_calls == before
 
+    def test_in_flight_shell_create_does_not_fence_the_container(self, sandbox):
+        """A pending create is transient, not an uncertain outcome.
+
+        While the create is in flight the container is healthy, so a
+        concurrent acquire must not read `requires_container_recycle` as a
+        recycle reason and destroy a live run's runtime (#6436 review P1).
+        Only the unresolved (ambiguous) outcome fences the container.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+        results: list[str] = []
+
+        def stalled_create(id, **kwargs):
+            entered.set()
+            assert release.wait(timeout=2)
+            raise httpx.ReadTimeout("create stalled")
+
+        sandbox._client.shell.create_session = stalled_create
+        sandbox._client.shell.cleanup_session = MagicMock()
+
+        thread = threading.Thread(target=lambda: results.append(sandbox.execute_command_in_scope("first", scope_id="scope-a")))
+        thread.start()
+        try:
+            assert entered.wait(timeout=2)
+            assert sandbox.has_pending_session_creates is True
+            assert sandbox.requires_container_recycle is False
+        finally:
+            release.set()
+            thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert "session creation outcome is unknown" in results[0]
+        assert sandbox.has_pending_session_creates is False
+        assert sandbox.requires_container_recycle is True
+
 
 class TestBashSessionCreationOwnership:
     """Bash env-session creation follows the same bounded ownership contract."""
@@ -983,6 +1243,43 @@ class TestBashSessionCreationOwnership:
 
         assert "earlier ambiguous create outcome" in second
         create_session.assert_not_called()
+
+    def test_in_flight_bash_create_does_not_fence_the_container(self, sandbox):
+        """The bash plane follows the same transient-pending contract."""
+        entered = threading.Event()
+        release = threading.Event()
+        results: list[str] = []
+
+        def stalled_create(session_id, **kwargs):
+            entered.set()
+            assert release.wait(timeout=2)
+            raise httpx.ReadTimeout("create stalled")
+
+        sandbox._client.bash.create_session = stalled_create
+        sandbox._client.bash.close_session = MagicMock()
+        sandbox._client.bash.exec = MagicMock()
+
+        thread = threading.Thread(
+            target=lambda: results.append(
+                sandbox.execute_command(
+                    "echo $TOKEN",
+                    env={"TOKEN": "secret"},
+                )
+            )
+        )
+        thread.start()
+        try:
+            assert entered.wait(timeout=2)
+            assert sandbox.has_pending_session_creates is True
+            assert sandbox.requires_container_recycle is False
+            sandbox._client.bash.exec.assert_not_called()
+        finally:
+            release.set()
+            thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert "session creation outcome is unknown" in results[0]
+        assert sandbox.has_pending_session_creates is False
+        assert sandbox.requires_container_recycle is True
 
     def test_shell_creation_quarantine_does_not_block_bash_plane(
         self,
@@ -1648,6 +1945,8 @@ class TestScopedShellSessions:
             },
         )
         sandbox._client.shell.create_session.assert_not_called()
+        assert sandbox._scoped_shell_sessions["subagent-a"].session_id is None
+        sandbox.release_command_scope("subagent-a")
         assert sandbox._scoped_shell_sessions == {}
 
     def test_env_session_cleanup_failure_does_not_mask_command_output(self, sandbox):
@@ -2445,18 +2744,318 @@ class TestNoChangeTimeout:
         assert calls[0].get("no_change_timeout") == sandbox._DEFAULT_NO_CHANGE_TIMEOUT
 
 
+class _AioFileRoutes:
+    """The AIO file routes as observed on AIO 1.11.0, served under the real SDK.
+
+    ``/v1/file/read`` turns ``\\r\\n`` and ``\\r`` into ``\\n``. ``/v1/file/download``
+    streams the stored bytes, answers 404 for a missing path and 400 for a
+    directory. ``/v1/file/write`` stores the JSON ``content`` as given, ``\\r``
+    included. ``streams`` serves a path from an iterator of chunks instead, to
+    observe how much of a large or broken body the client consumed, and
+    ``failures`` makes a download of a path fail in the transport.
+    """
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.streams: dict[str, Iterator[bytes]] = {}
+        self.failures: dict[str, type[httpx.TransportError]] = {}
+        self.routes: list[str] = []
+
+    @staticmethod
+    def _envelope(status: int, message: str, data=None) -> httpx.Response:
+        return httpx.Response(status, json={"success": status == 200, "message": message, "data": data, "hint": None})
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        route = request.url.path
+        self.routes.append(route)
+        if route == "/v1/file/download":
+            path = request.url.params["path"]
+            if path in self.failures:
+                raise self.failures[path]("connection reset", request=request)
+            if path in self.streams:
+                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.streams.pop(path))
+            if path in self.files:
+                return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.files[path])
+            if any(name.startswith(path.rstrip("/") + "/") for name in self.files):
+                return self._envelope(400, f"Path is not a file: {path}")
+            return self._envelope(404, f"File does not exist: {path}")
+        body = json.loads(request.content)
+        if route == "/v1/file/write":
+            data = body["content"].encode("utf-8")
+            self.files[body["file"]] = self.files.get(body["file"], b"") + data if body.get("append") else data
+            return self._envelope(200, "File written successfully", {"file": body["file"], "bytes_written": len(data)})
+        if route == "/v1/file/read":
+            text = self.files[body["file"]].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            return self._envelope(200, "File read successfully", {"content": text, "file": body["file"]})
+        return self._envelope(404, "Not Found")
+
+
+@pytest.fixture()
+def aio_files(monkeypatch):
+    """An ``AioSandbox`` whose real SDK client talks to ``_AioFileRoutes``, with the sandbox tools bound to it."""
+    from agent_sandbox import Sandbox as RealSdkClient
+
+    import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+    routes = _AioFileRoutes()
+    transport_client = httpx.Client(transport=httpx.MockTransport(routes), follow_redirects=True)
+    monkeypatch.setattr(aio_module, "AioSandboxClient", lambda **kwargs: RealSdkClient(**{**kwargs, "httpx_client": transport_client}))
+    sandbox = aio_module.AioSandbox(id="test-sandbox", base_url="http://localhost:8080")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    try:
+        yield sandbox, routes
+    finally:
+        transport_client.close()
+
+
+def _tool_runtime() -> SimpleNamespace:
+    return SimpleNamespace(state={"sandbox": {"sandbox_id": "test-sandbox"}}, context={"thread_id": "t1"})
+
+
 class TestReadFile:
-    def test_read_file_forwards_requested_line_range(self, sandbox):
-        sandbox._client.file.read_file = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(content="line 1\nline 2")))
+    """``/v1/file/read`` turns every line ending into "\\n" and its ranges also
+    end lines at a bare "\\r", \\f and Unicode separators. ``read_file`` takes the
+    stored bytes from the download route instead and slices ranges like
+    ``LocalSandbox``, so a full read returns the endings as stored and a ranged
+    read numbers the lines that ``count_file_lines`` counts."""
 
-        result = sandbox.read_file("/mnt/user-data/workspace/huge.log", start_line=1, end_line=10)
+    def test_read_file_returns_line_endings_as_stored(self, aio_files):
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/run.bat"] = b"a\r\nb\rc\n"
 
-        assert result == "line 1\nline 2"
-        sandbox._client.file.read_file.assert_called_once_with(
-            file="/mnt/user-data/workspace/huge.log",
-            start_line=0,
-            end_line=10,
-        )
+        assert sandbox.read_file("/mnt/user-data/workspace/run.bat") == "a\r\nb\rc\n"
+        assert routes.routes == ["/v1/file/download"]
+
+    @pytest.mark.parametrize(
+        ("stored", "start_line", "end_line", "expected"),
+        [
+            pytest.param(b"one\r\ntwo\r\nthree\r\n", 2, 3, "two\nthree", id="crlf"),
+            pytest.param(b"one\rtwo\nthree\n", 2, 2, "three", id="bare-cr-is-not-a-line-end"),
+            pytest.param("one two\fx\nthree\n".encode(), 1, 1, "one two\fx", id="unicode-separators"),
+            pytest.param(b"one\ntwo\n", 3, None, "", id="past-the-end"),
+            pytest.param(b"one\ntwo\n", None, 1, "one", id="end-only"),
+            pytest.param(b"a\n" + b"\r" * 5 + b"x\n", 2, 2, "\r" * 5 + "x", id="cr-run-then-text"),
+            pytest.param(b"a\r\r\r\nb\r\n", 1, 2, "a\nb", id="several-crs-end-a-line"),
+        ],
+    )
+    def test_ranged_read_file_ends_lines_only_at_lf(self, aio_files, stored, start_line, end_line, expected):
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/f.txt"] = stored
+
+        assert sandbox.read_file("/mnt/user-data/workspace/f.txt", start_line=start_line, end_line=end_line) == expected
+        assert routes.routes == ["/v1/file/download"]
+
+    def test_a_ranged_read_scans_a_run_of_carriage_returns_once(self, aio_files):
+        # A run of "\r" followed by text made the ranged read quadratic in the
+        # length of the run.
+        sandbox, routes = aio_files
+
+        def ranged_read(n: int) -> str:
+            routes.files["/mnt/user-data/workspace/progress.log"] = b"a\n" + b"\r" * n + b"x\n"
+            return sandbox.read_file("/mnt/user-data/workspace/progress.log", start_line=1, end_line=2)
+
+        assert ranged_read(3) == "a\n\r\r\rx"
+        assert growth(ranged_read, 4000) < LINEAR_LIMIT
+
+    def test_read_file_reads_paths_outside_user_data(self, aio_files):
+        # download_file() refuses paths outside /mnt/user-data; read_file must
+        # keep reading skills and custom mounts.
+        sandbox, routes = aio_files
+        routes.files["/mnt/skills/custom/x/SKILL.md"] = b"---\r\nname: x\r\n"
+
+        assert sandbox.read_file("/mnt/skills/custom/x/SKILL.md") == "---\r\nname: x\r\n"
+
+    def test_read_file_does_not_wait_for_a_running_command(self, aio_files):
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/f.txt"] = b"ok"
+        results: list[str] = []
+
+        with sandbox._lock:
+            # A read that waited for the lock would park here; fail instead of hanging.
+            reader = threading.Thread(target=lambda: results.append(sandbox.read_file("/mnt/user-data/workspace/f.txt")), daemon=True)
+            reader.start()
+            reader.join(timeout=10)
+            finished = not reader.is_alive()
+        reader.join()
+
+        assert finished
+        assert results == ["ok"]
+
+    def test_an_oversized_file_raises_without_reading_the_rest(self, aio_files, monkeypatch):
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        sandbox, routes = aio_files
+        monkeypatch.setattr(aio_module, "_MAX_DOWNLOAD_SIZE", 4 * 1024 * 1024)
+        chunks = iter([b"x" * (3 * 1024 * 1024), b"x" * (3 * 1024 * 1024), b"never read"])
+        routes.streams["/mnt/user-data/workspace/huge.log"] = chunks
+
+        with pytest.raises(OSError, match="larger than 4 MB; read part of it with bash") as raised:
+            sandbox.read_file("/mnt/user-data/workspace/huge.log", start_line=1, end_line=10)
+        assert raised.value.errno == errno.EFBIG
+        assert next(chunks) == b"never read"
+
+    def test_read_file_reports_a_binary_file_as_unreadable(self, aio_files):
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/uploads/a.bin"] = b"\xafI~m\xd3"
+
+        assert sandbox.read_file("/mnt/user-data/uploads/a.bin") == "Error: file not found or unreadable: /mnt/user-data/uploads/a.bin"
+
+    def test_read_file_reports_a_directory_as_unreadable(self, aio_files):
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/dir/inner.txt"] = b"x"
+
+        assert sandbox.read_file("/mnt/user-data/workspace/dir") == "Error: file not found or unreadable: /mnt/user-data/workspace/dir"
+
+    def test_read_file_reports_a_file_the_server_cannot_open_as_unreadable(self, aio_files):
+        # The server sends headers before it opens the file, so a root-owned
+        # file ends the response body early.
+        def cut_off():
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete message body (received 0 bytes, expected 7)")
+            yield b""
+
+        sandbox, routes = aio_files
+        routes.streams["/mnt/user-data/workspace/root600.txt"] = cut_off()
+
+        assert sandbox.read_file("/mnt/user-data/workspace/root600.txt") == "Error: file not found or unreadable: /mnt/user-data/workspace/root600.txt"
+
+
+_AIO_PATH = "/mnt/user-data/outputs/f.txt"
+
+
+def _aio_str_replace(old_str: str, new_str: str, replace_all: bool = False, path: str = _AIO_PATH):
+    from deerflow.sandbox.tools import str_replace_tool
+
+    return str_replace_tool.func(runtime=_tool_runtime(), description="d", path=path, old_str=old_str, new_str=new_str, replace_all=replace_all)
+
+
+def _aio_ranged_read(start_line: int, end_line: int) -> str:
+    from deerflow.sandbox.tools import read_file_tool
+
+    return read_file_tool.func(runtime=_tool_runtime(), path=_AIO_PATH, start_line=start_line, end_line=end_line)
+
+
+@pytest.mark.parametrize(
+    ("stored", "old_str", "new_str", "expected"),
+    [
+        pytest.param(b"@echo off\r\nset NAME=old\r\necho %NAME%\r\n", "old", "new", b"@echo off\r\nset NAME=new\r\necho %NAME%\r\n", id="crlf"),
+        pytest.param(b"one\rtwo old\rthree\r", "old", "new", b"one\rtwo new\rthree\r", id="cr-only"),
+        pytest.param(b"one\r\ntwo old\nthree\rfour", "old", "new", b"one\r\ntwo new\nthree\rfour", id="mixed"),
+        pytest.param(b"one\ntwo old\nthree\n", "old", "new", b"one\ntwo new\nthree\n", id="lf"),
+        pytest.param(b"first\r\nsecond\r\n", "first\nsecond", "1\n2", b"1\r\n2\r\n", id="crlf-multiline-lf-old-str"),
+    ],
+)
+def test_str_replace_on_aio_keeps_the_file_line_endings(aio_files, stored, old_str, new_str, expected):
+    _, routes = aio_files
+    routes.files[_AIO_PATH] = stored
+
+    assert _aio_str_replace(old_str, new_str) == "OK"
+    assert routes.files[_AIO_PATH] == expected
+    assert routes.routes == ["/v1/file/download", "/v1/file/write"]
+
+
+@pytest.mark.parametrize(
+    ("stored", "lines", "first", "every"),
+    [
+        # Lines 1-3 end in CRLF, LF, LF; the same text occurs again with LF
+        # only and with CRLF only. The ranged read is "a\nb\nc" either way,
+        # and the first match in file order is the mixed one.
+        pytest.param(b"a\r\nb\nc\nsep\na\nb\nc\n", (1, 3), b"A\r\nB\nC\nsep\na\nb\nc\n", b"A\r\nB\nC\nsep\nA\nB\nC\n", id="later-lf-only"),
+        pytest.param(b"a\r\nb\nc\nsep\na\r\nb\r\nc\r\n", (1, 3), b"A\r\nB\nC\nsep\na\r\nb\r\nc\r\n", b"A\r\nB\nC\nsep\nA\r\nB\r\nC\r\n", id="later-crlf-only"),
+        # An earlier plain occurrence still comes first.
+        pytest.param(b"a\nb\nsep\na\r\nb\n", (4, 5), b"A\nB\nsep\na\r\nb\n", b"A\nB\nsep\nA\r\nB\n", id="earlier-lf-only"),
+        # Lines 3-5 read as "c\nd\ne"; the span crosses from CRLF to LF.
+        pytest.param(b"a\r\nb\r\nc\r\nd\ne\n", (3, 5), b"a\r\nb\r\nC\r\nD\nE\n", b"a\r\nb\r\nC\r\nD\nE\n", id="single-mixed-span"),
+    ],
+)
+def test_str_replace_on_aio_edits_a_ranged_read_in_file_order(aio_files, stored, lines, first, every):
+    # Each line of new_str keeps the ending of the line it replaces.
+    _, routes = aio_files
+    routes.files[_AIO_PATH] = stored
+    old_str = _aio_ranged_read(*lines)
+    new_str = old_str.upper()
+
+    assert _aio_str_replace(old_str, new_str) == "OK"
+    assert routes.files[_AIO_PATH] == first
+
+    routes.files[_AIO_PATH] = stored
+    assert _aio_str_replace(old_str, new_str, replace_all=True) == "OK"
+    assert routes.files[_AIO_PATH] == every
+    assert "/v1/file/read" not in routes.routes
+
+
+def test_str_replace_on_aio_leaves_a_file_without_the_snippet_unchanged(aio_files):
+    _, routes = aio_files
+    routes.files[_AIO_PATH] = b"a\r\nb\nc\r\n"
+
+    assert _aio_str_replace("a\nc", "x").startswith("Error: String to replace not found in file")
+    assert routes.files[_AIO_PATH] == b"a\r\nb\nc\r\n"
+    assert "/v1/file/write" not in routes.routes
+
+
+class TestOversizedFileGate:
+    """A file over the download limit cannot be read, so read_file never marks
+    it. The read-before-write gate blocks writes to it instead of failing
+    open, and str_replace never writes an error string over it."""
+
+    @pytest.fixture()
+    def huge_file(self, aio_files, monkeypatch):
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+
+        sandbox, routes = aio_files
+        monkeypatch.setattr(aio_module, "_MAX_DOWNLOAD_SIZE", 1024)
+        routes.files["/mnt/user-data/workspace/huge.log"] = b"read me\n" * 512
+        return routes
+
+    @staticmethod
+    def _gated_call(name: str, args: dict):
+        from langchain_core.messages import ToolMessage
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.sandbox.tools import str_replace_tool, write_file_tool
+
+        tool = {"write_file": write_file_tool, "str_replace": str_replace_tool}[name]
+        runtime = _tool_runtime()
+        request = ToolCallRequest(tool_call={"name": name, "args": args, "id": "call-1"}, tool=None, state={"messages": []}, runtime=runtime)
+
+        def handler(req):
+            return ToolMessage(content=tool.func(runtime=runtime, **req.tool_call["args"]), tool_call_id="call-1", name=name)
+
+        result = ReadBeforeWriteMiddleware().wrap_tool_call(request, handler)
+        return result, WRITE_BLOCK_KEY
+
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            pytest.param("write_file", {"path": "/mnt/user-data/workspace/huge.log", "content": "replaced"}, id="write_file"),
+            pytest.param("write_file", {"path": "/mnt/user-data/workspace/huge.log", "content": "more", "append": True}, id="append"),
+            pytest.param("str_replace", {"path": "/mnt/user-data/workspace/huge.log", "old_str": "read", "new_str": "x"}, id="str_replace"),
+        ],
+    )
+    def test_a_write_over_an_oversized_file_is_blocked(self, huge_file, name, args):
+        result, write_block_key = self._gated_call(name, args)
+
+        assert result.status == "error"
+        assert result.additional_kwargs[write_block_key]["tool"] == name
+        assert "too large to read" in result.content
+        assert huge_file.files["/mnt/user-data/workspace/huge.log"] == b"read me\n" * 512
+        assert "/v1/file/write" not in huge_file.routes
+
+    def test_str_replace_does_not_write_an_error_string_over_it(self, huge_file):
+        # Without the gate, str_replace itself must still refuse: "read"
+        # occurs in an error message and would be replaced inside it.
+        result = _aio_str_replace("read", "x", path="/mnt/user-data/workspace/huge.log")
+
+        assert result.startswith("Error: ")
+        assert "/v1/file/write" not in huge_file.routes
+
+    def test_a_new_file_is_still_created(self, huge_file):
+        result, _ = self._gated_call("write_file", {"path": "/mnt/user-data/workspace/new.txt", "content": "fresh\r\n"})
+
+        assert result.status != "error"
+        assert huge_file.files["/mnt/user-data/workspace/new.txt"] == b"fresh\r\n"
 
 
 class TestWriteFile:
@@ -2609,6 +3208,77 @@ class TestDownloadFile:
 class TestClose:
     """Verify AioSandbox.close() tears down the host-side HTTP client (#2872)."""
 
+    def test_close_waits_for_download_stream_cleanup(self, sandbox):
+        reading = threading.Event()
+        allow_read = threading.Event()
+        closing = threading.Event()
+        stream_closed = threading.Event()
+        close_observed_cleanup = []
+        outcomes = []
+
+        class ObservedLock:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.waited_for_reader = False
+
+            def __enter__(self):
+                if threading.current_thread().name == "download-close":
+                    if self.lock.acquire(blocking=False):
+                        closing.set()
+                        return
+                    self.waited_for_reader = True
+                    closing.set()
+                self.lock.acquire()
+
+            def __exit__(self, *args):
+                self.lock.release()
+
+        def stream():
+            try:
+                reading.set()
+                assert allow_read.wait(timeout=5)
+                yield b"data"
+            finally:
+                stream_closed.set()
+
+        def close_client():
+            close_observed_cleanup.append(stream_closed.is_set())
+
+        http_client = MagicMock(spec=["close"])
+        http_client.close.side_effect = close_client
+        sandbox._client._client_wrapper = SimpleNamespace(httpx_client=SimpleNamespace(httpx_client=http_client))
+        sandbox._client.file.download_file.return_value = stream()
+        sandbox._lock = ObservedLock()
+
+        def download():
+            try:
+                outcomes.append(sandbox.download_file("/mnt/user-data/outputs/image.png", max_bytes=4))
+            except BaseException as error:
+                outcomes.append(error)
+
+        reader = threading.Thread(target=download)
+        closer = threading.Thread(target=sandbox.close, name="download-close")
+        reader.start()
+        try:
+            assert reading.wait(timeout=5)
+            closer.start()
+            assert closing.wait(timeout=5)
+            assert sandbox._lock.waited_for_reader
+            http_client.close.assert_not_called()
+            assert not stream_closed.is_set()
+        finally:
+            allow_read.set()
+            reader.join(timeout=5)
+            if closer.ident is not None:
+                closer.join(timeout=5)
+        assert not reader.is_alive()
+        assert not closer.is_alive()
+        assert outcomes == [b"data"]
+        assert stream_closed.is_set()
+        assert close_observed_cleanup == [True]
+        http_client.close.assert_called_once_with()
+        assert sandbox._client is None
+
     def test_close_calls_real_nested_httpx_client(self, sandbox):
         """close() must close the real httpx.Client at the bottom of the chain.
 
@@ -2717,3 +3387,49 @@ def test_list_dir_preserves_trailing_space_in_filename(sandbox):
     sandbox._client.shell.exec_command = MagicMock(return_value=SimpleNamespace(data=SimpleNamespace(output="/test/notes.txt \n/test/sub\n\n__DF_FIND_STATUS__:0\n", exit_code=0)))
 
     assert sandbox.list_dir("/test") == ["/test/notes.txt ", "/test/sub"]
+
+
+def test_read_file_missing_file_returns_actionable_error(aio_files, caplog):
+    """A missing file must not leak the SDK's error text (headers included)
+    to the model. The result must state the file is missing/unreadable so the
+    agent can act on it (create it, pick another path) instead of retrying
+    the same read or "fixing" a nonexistent file."""
+    sandbox, _ = aio_files
+
+    with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.aio_sandbox"):
+        result = sandbox.read_file("/workspace/new_file.py")
+
+    assert result == "Error: file not found or unreadable: /workspace/new_file.py"
+    assert "headers" not in result
+
+
+def test_read_file_missing_file_does_not_log_error_noise(aio_files, caplog):
+    """Missing files are an expected outcome — ReadBeforeWriteMiddleware
+    probes every new-file write — so the 404 must stay out of the
+    error-level gateway log."""
+    sandbox, _ = aio_files
+
+    with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.aio_sandbox"):
+        sandbox.read_file("/workspace/new_file.py")
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_read_file_success_returns_content(aio_files):
+    sandbox, routes = aio_files
+    routes.files["/workspace/a.txt"] = b"hello\n"
+
+    assert sandbox.read_file("/workspace/a.txt") == "hello\n"
+    assert routes.routes == ["/v1/file/download"]
+
+
+def test_read_file_unexpected_error_still_logged(aio_files, caplog):
+    """Other failures keep the error log and the generic error string; only
+    a missing file is downgraded to debug."""
+    sandbox, routes = aio_files
+    routes.failures["/workspace/a.txt"] = httpx.ConnectError
+    with caplog.at_level(logging.ERROR, logger="deerflow.community.aio_sandbox.aio_sandbox"):
+        result = sandbox.read_file("/workspace/a.txt")
+
+    assert result == "Error: connection reset"
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)

@@ -1,10 +1,14 @@
 import asyncio
+import signal
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.sandbox import Sandbox
 
@@ -21,6 +25,62 @@ class SandboxProvider(ABC):
     # provider's current Agent-accessible tool surface. Host-backed providers
     # must return False whenever shell access can bypass managed path mappings.
     supports_agent_skill_isolation: bool = False
+    # Opt in only when acquire/reuse itself exposes the prepared thread view,
+    # without a separate sync_agent_skills upload before tools can access it.
+    supports_lazy_agent_skill_isolation: bool = False
+
+    _signal_handlers_deferred = False
+
+    def require_isolated_skill_scope(self) -> None:
+        """Require isolation and a live workspace shared with the thread sandbox."""
+        provider_name = type(self).__name__
+        if not self.supports_agent_skill_isolation:
+            raise SandboxRuntimeError(f"Sandbox provider {provider_name} cannot enforce subagent skill filesystem isolation")
+        if not self.uses_thread_data_mounts:
+            raise SandboxRuntimeError(
+                f"Sandbox provider {provider_name} cannot share the thread workspace with a separate subagent skill view. "
+                "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
+                "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
+            )
+
+    def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
+        """Whether this scope needs eager synchronization on a lazy provider.
+
+        Providers can require eager acquisition and strict ``sync_agent_skills``
+        when an active or initializing remote could reuse an older skill view.
+        This lookup reads only in-memory state.
+        """
+        return False
+
+    def _register_signal_handlers(self) -> None:
+        """Install process signal handlers for providers that own sandbox resources."""
+
+    def _register_or_defer_signal_handlers(self) -> None:
+        if threading.current_thread() is threading.main_thread():
+            self._register_signal_handlers()
+        else:
+            self._signal_handlers_deferred = True
+
+    @contextmanager
+    def gateway_signal_handlers(self) -> Iterator[None]:
+        """Install a worker-built provider's SIGHUP fallback for the Gateway lifespan."""
+        if not self._signal_handlers_deferred or not hasattr(signal, "SIGHUP") or threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        previous = signal.getsignal(signal.SIGHUP)
+        if previous is None:  # A native handler cannot be restored with signal.signal().
+            yield
+            return
+        self._register_signal_handlers()
+        installed = signal.getsignal(signal.SIGHUP)
+        self._signal_handlers_deferred = False
+        try:
+            yield
+        finally:
+            if signal.getsignal(signal.SIGHUP) is installed:
+                signal.signal(signal.SIGHUP, previous)
+            self._signal_handlers_deferred = True
 
     @abstractmethod
     def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
@@ -97,6 +157,22 @@ class SandboxProvider(ABC):
         del sandbox_id, thread_id, user_id
         return None
 
+    def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
+        """Remove the remote copy of an upload the Gateway has just deleted.
+
+        Providers that mount the Gateway's thread directory, or keep no copy
+        outside the Gateway, need nothing here.
+        """
+        del thread_id, filename, user_id
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        """Remove thread files the provider keeps outside the Gateway.
+
+        Called before a thread is deleted. Raise when the files could not be
+        removed so the deletion can be retried.
+        """
+        del thread_id, user_id
+
     @abstractmethod
     def release(self, sandbox_id: str) -> None:
         """Release a sandbox environment.
@@ -129,7 +205,10 @@ class SandboxProvider(ABC):
         return []
 
     async def consume_network_policy_events_async(self, sandbox_id: str) -> list[dict[str, object]]:
-        return await asyncio.to_thread(self.consume_network_policy_events, sandbox_id)
+        return await run_sync_lifecycle_operation(
+            self.consume_network_policy_events,
+            sandbox_id,
+        )
 
     def deny_pending_network_policy_events(self, sandbox_id: str) -> bool:
         """Atomically deny all unsurfaced trusted-proxy events for a sandbox."""
@@ -137,7 +216,10 @@ class SandboxProvider(ABC):
         return False
 
     async def deny_pending_network_policy_events_async(self, sandbox_id: str) -> bool:
-        return await asyncio.to_thread(self.deny_pending_network_policy_events, sandbox_id)
+        return await run_sync_lifecycle_operation(
+            self.deny_pending_network_policy_events,
+            sandbox_id,
+        )
 
     def decide_network_policy_request(self, sandbox_id: str, request_id: str, decision: str) -> bool:
         """Apply a user decision to one trusted-proxy event."""
@@ -145,7 +227,12 @@ class SandboxProvider(ABC):
         return False
 
     async def decide_network_policy_request_async(self, sandbox_id: str, request_id: str, decision: str) -> bool:
-        return await asyncio.to_thread(self.decide_network_policy_request, sandbox_id, request_id, decision)
+        return await run_sync_lifecycle_operation(
+            self.decide_network_policy_request,
+            sandbox_id,
+            request_id,
+            decision,
+        )
 
 
 _default_sandbox_provider: SandboxProvider | None = None
@@ -164,6 +251,37 @@ _default_sandbox_provider: SandboxProvider | None = None
 # self-deadlock such a provider and would block every concurrent `get()` during a
 # slow teardown. Keeping callbacks off the lock avoids both.
 _provider_lock = threading.Lock()
+
+# Number of hosts (the Gateway lifespan) currently owning provider shutdown.
+# Providers built while it is positive leave SIGTERM/SIGINT to the host, which
+# drains in-flight runs before calling `shutdown_sandbox_provider()`. Guarded by
+# `_provider_lock`; read by provider constructors, never under it.
+_host_shutdown_owners = 0
+
+
+@contextmanager
+def hold_sandbox_shutdown_ownership() -> Iterator[None]:
+    """Declare that the host, not provider signal handlers, shuts sandboxes down.
+
+    Enter this before any provider can be built. Providers built inside it skip
+    their SIGTERM/SIGINT handlers and keep the SIGHUP fallback, since uvicorn
+    does not handle SIGHUP. A provider built earlier keeps the handlers it
+    already installed.
+    """
+    global _host_shutdown_owners
+    with _provider_lock:
+        _host_shutdown_owners += 1
+    try:
+        yield
+    finally:
+        with _provider_lock:
+            _host_shutdown_owners -= 1
+
+
+def host_owns_sandbox_shutdown() -> bool:
+    """Return whether a host currently owns sandbox provider shutdown."""
+    with _provider_lock:
+        return _host_shutdown_owners > 0
 
 
 def get_initialized_sandbox_provider() -> SandboxProvider | None:
@@ -242,11 +360,11 @@ def reset_sandbox_provider() -> None:
 
 
 def shutdown_sandbox_provider() -> None:
-    """Shutdown and reset the sandbox provider.
+    """Shutdown the provider, keeping failed cleanup reachable for retry.
 
-    This properly shuts down the provider (releasing all sandboxes)
-    before clearing the singleton. Call this when the application
-    is shutting down or when you need to completely reset the sandbox system.
+    A provider installed concurrently takes precedence over a failed instance.
+    Provider callbacks run outside the registry lock; discard execution leases
+    only after successful shutdown.
     """
     global _default_sandbox_provider
     # Detach the reference under the lock, then run the (potentially slow)
@@ -257,8 +375,17 @@ def shutdown_sandbox_provider() -> None:
     if provider is not None and hasattr(provider, "shutdown"):
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
-        discard_sandbox_lease_manager(provider)
-        provider.shutdown()
+        try:
+            provider.shutdown()
+        except BaseException:
+            # Keep a failed cleanup reachable for a later shutdown call, without
+            # replacing a new provider installed while this callback ran.
+            with _provider_lock:
+                if _default_sandbox_provider is None:
+                    _default_sandbox_provider = provider
+            raise
+        else:
+            discard_sandbox_lease_manager(provider)
 
 
 def set_sandbox_provider(provider: SandboxProvider) -> None:

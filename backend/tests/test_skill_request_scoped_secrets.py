@@ -93,6 +93,96 @@ class TestLocalSandboxEnvInjection:
         assert "scoped-value" in out
 
 
+class TestLocalSandboxOperatorEnvironment:
+    """``sandbox.environment`` (operator config) rides the authorized injection channel.
+
+    The env-policy scrubber drops secret-looking names from inherited os.environ,
+    and dashboard-driven runs cannot supply request-scoped ``context.secrets``
+    (there is no UI for it), so ``sandbox.environment`` is the only operator-owned
+    path for e.g. ``MINIMAX_API_KEY`` to reach public generation skills on the
+    local provider — matching the AIO provider, which already honors the field.
+    """
+
+    def test_operator_environment_survives_scrub(self):
+        sandbox = LocalSandbox(id="local", environment={"MINIMAX_API_KEY": "operator-value"})
+        out = sandbox.execute_command(_echo_env_probe("MINIMAX_API_KEY"))
+        assert "operator-value" in out
+
+    def test_request_scoped_env_wins_over_operator_environment(self):
+        """A request-scoped value (declared ``required-secrets``) overrides the
+        shared operator value — the per-user-key-overrides-shared-key case."""
+        sandbox = LocalSandbox(id="local", environment={"SHARED_API_KEY": "operator-value"})
+        out = sandbox.execute_command(
+            _echo_env_probe("SHARED_API_KEY"),
+            env={"SHARED_API_KEY": "request-scoped-value"},
+        )
+        assert "request-scoped-value" in out
+        assert "operator-value" not in out
+
+    def test_no_environment_config_keeps_pure_scrubbing(self, monkeypatch):
+        """Omitting the parameter must not weaken the baseline: a platform secret
+        in os.environ still never reaches the subprocess."""
+        monkeypatch.setenv("MINIMAX_API_KEY", "platform-key-should-vanish")
+        sandbox = LocalSandbox(id="local")
+        out = sandbox.execute_command(_echo_env_probe("MINIMAX_API_KEY"))
+        assert "platform-key-should-vanish" not in out
+
+    def test_provider_consumes_config_values_verbatim(self, monkeypatch):
+        """Values from the file-backed AppConfig loader arrive pre-resolved
+        ($VAR substitution happens during config load), so a credential that
+        legitimately starts with ``$`` must pass through untouched — re-running
+        $-resolution would expand it into a different variable or the empty
+        string."""
+        from types import SimpleNamespace
+
+        from deerflow.sandbox.local import local_sandbox_provider as provider_module
+
+        monkeypatch.setattr(
+            "deerflow.config.get_app_config",
+            lambda: SimpleNamespace(sandbox=SimpleNamespace(environment={"APP_PASSWORD": "$s3cret-value"})),
+            raising=False,
+        )
+        provider = provider_module.LocalSandboxProvider()
+        assert provider._environment == {"APP_PASSWORD": "$s3cret-value"}
+
+    def test_provider_missing_config_yields_empty_environment(self, monkeypatch):
+        """A missing/unloadable config must degrade to 'inject nothing', not crash."""
+        from deerflow.sandbox.local import local_sandbox_provider as provider_module
+
+        def _raise():
+            raise RuntimeError("no config on this host")
+
+        monkeypatch.setattr("deerflow.config.get_app_config", _raise, raising=False)
+        provider = provider_module.LocalSandboxProvider()
+        assert provider._environment == {}
+
+    def test_acquire_wires_environment_into_sandboxes(self, monkeypatch):
+        """Both ``acquire()`` call sites must hand the resolved mapping to the
+        LocalSandbox instances they yield — generic singleton and per-thread
+        alike (either construction site could silently drop the kwarg)."""
+        from deerflow.sandbox.local import local_sandbox_provider as provider_module
+
+        environment = {"MINIMAX_API_KEY": "operator-value", "APP_PASSWORD": "$s3cret-value"}
+        monkeypatch.setattr(
+            "deerflow.config.get_app_config",
+            lambda: SimpleNamespace(sandbox=SimpleNamespace(environment=environment)),
+        )
+        provider = provider_module.LocalSandboxProvider()
+
+        for thread_id in (None, "thread-env-wiring"):
+            sandbox = provider.get(provider.acquire(thread_id))
+            assert sandbox.environment == environment
+            for name, value in environment.items():
+                assert value in sandbox.execute_command(_echo_env_probe(name))
+
+    @pytest.mark.parametrize("name", ["MY=KEY", "", "MY-KEY", "MY KEY"])
+    def test_operator_environment_keys_validated_at_construction(self, name):
+        """A typo'd key (``MY=KEY``) fails at construction instead of on the
+        first command execution."""
+        with pytest.raises(ValueError):
+            LocalSandbox(id="local", environment={name: "v"})
+
+
 class TestAioSandboxEnvInjection:
     @pytest.fixture
     def sandbox(self):
@@ -605,6 +695,49 @@ class TestRequiredSecretsParsing:
         assert by_name["EXPLICIT_REQUIRED"].optional is False
         assert by_name["REQUIRED_ONE"].optional is False
 
+    def test_duplicate_declarations_keep_first_position_and_required_wins(self, tmp_path):
+        from deerflow.skills.parser import parse_skill_file
+        from deerflow.skills.types import SkillCategory
+
+        # The required duplicate comes *after* an optional one: the secret must
+        # still be required, otherwise a caller that omits it never gets a
+        # missing-secret diagnostic (issue #7568).
+        skill_file = self._write_skill(
+            tmp_path,
+            "name: erp-report\ndescription: d\nrequired-secrets:\n  - name: ERP_TOKEN\n    optional: true\n  - ERP_TOKEN\n  - name: OTHER_TOKEN\n    optional: true",
+        )
+        skill = parse_skill_file(skill_file, SkillCategory.CUSTOM)
+        assert skill.required_secrets == (
+            SecretRequirement(name="ERP_TOKEN", optional=False),
+            SecretRequirement(name="OTHER_TOKEN", optional=True),
+        )
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            [{"name": "ERP_TOKEN", "optional": True}, "ERP_TOKEN"],
+            ["ERP_TOKEN", {"name": "ERP_TOKEN", "optional": True}],
+            [{"name": "ERP_TOKEN", "optional": True}, {"name": " ERP_TOKEN ", "optional": False}],
+        ],
+    )
+    def test_duplicate_declaration_keeps_required(self, raw):
+        from deerflow.skills.parser import parse_required_secrets
+
+        requirements = parse_required_secrets([*raw, "OTHER_TOKEN"], Path("SKILL.md"))
+        assert requirements == (
+            SecretRequirement(name="ERP_TOKEN", optional=False),
+            SecretRequirement(name="OTHER_TOKEN", optional=False),
+        )
+
+    def test_optional_duplicates_stay_optional(self):
+        from deerflow.skills.parser import parse_required_secrets
+
+        requirements = parse_required_secrets(
+            [{"name": "ERP_TOKEN", "optional": True}, {"name": "ERP_TOKEN", "optional": True}],
+            Path("SKILL.md"),
+        )
+        assert requirements == (SecretRequirement(name="ERP_TOKEN", optional=True),)
+
     @pytest.mark.parametrize("value", ["false", "true", "no", 1, [], {}, None])
     def test_malformed_optional_fails_closed(self, value, caplog):
         from deerflow.skills.parser import parse_required_secrets
@@ -616,6 +749,24 @@ class TestRequiredSecretsParsing:
         assert requirements == (SecretRequirement(name="ERP_TOKEN", optional=False),)
         assert f"non-boolean optional value of type {type(value).__name__}" in caplog.text
         assert "required-secrets entry 'ERP_TOKEN' as required" in caplog.text
+
+    @pytest.mark.parametrize("value", ['"false"', '"true"', "1", "null"])
+    def test_malformed_optional_is_rejected_by_validation_too(self, value):
+        from deerflow.skills.frontmatter import split_skill_markdown
+        from deerflow.skills.parser import parse_required_secrets
+        from deerflow.skills.validation import validate_skill_frontmatter_text
+
+        # Export gates on this validation rule before it reads `optional`, which
+        # is why a malformed declaration is refused there instead of being
+        # coerced into optional=True; installation applies the same rule.
+        content = f"---\nname: erp-report\ndescription: d\nrequired-secrets:\n  - name: ERP_TOKEN\n    optional: {value}\n---\n"
+        valid, message, _ = validate_skill_frontmatter_text(content)
+        assert valid is False
+        assert "optional must be a boolean" in message
+
+        parts, error = split_skill_markdown(content)
+        assert error is None
+        assert parse_required_secrets(parts.metadata["required-secrets"], Path("SKILL.md")) == (SecretRequirement(name="ERP_TOKEN", optional=False),)
 
     def test_invalid_env_name_entry_is_dropped(self, tmp_path):
         from deerflow.skills.parser import parse_skill_file
@@ -1310,43 +1461,7 @@ class TestBashToolInjectsActiveSecrets:
         out, captured = self._run_bash({})
         assert captured["env"] in (None, {})
 
-    def test_local_bash_forwards_env_and_timeout(self, monkeypatch):
-        from deerflow.sandbox import tools as tools_mod
-
-        captured = {}
-
-        class FakeSandbox:
-            def execute_command(self, command, env=None, timeout=None):
-                captured["command"] = command
-                captured["env"] = env
-                captured["timeout"] = timeout
-                return "done"
-
-        runtime = SimpleNamespace(
-            context={"__active_skill_secrets": {"ERP_TOKEN": "tok-456"}},
-            state={"sandbox": {"sandbox_id": "local:1"}},
-        )
-        thread_data = {"workspace_path": "/tmp/ws", "cwd": "/mnt/user-data/workspace"}
-        fake_cfg = SimpleNamespace(sandbox=SimpleNamespace(bash_output_max_chars=321, bash_command_timeout=42))
-        with (
-            patch.object(tools_mod, "ensure_sandbox_initialized", return_value=FakeSandbox()),
-            patch.object(tools_mod, "is_local_sandbox", return_value=True),
-            patch.object(tools_mod, "is_host_bash_allowed", return_value=True),
-            patch.object(tools_mod, "ensure_thread_directories_exist", return_value=None),
-            patch.object(tools_mod, "get_thread_data", return_value=thread_data),
-            patch.object(tools_mod, "validate_local_bash_command_paths", return_value=None),
-            patch.object(tools_mod, "replace_virtual_paths_in_command", side_effect=lambda command, td: command),
-            patch.object(tools_mod, "_apply_cwd_prefix", side_effect=lambda command, td: command),
-            patch("deerflow.config.app_config.get_app_config", return_value=fake_cfg),
-        ):
-            out = tools_mod.bash_tool.func(runtime=runtime, command="echo hi", description="run local skill")
-
-        assert out == "done"
-        assert captured["command"] == "echo hi"
-        assert captured["env"] == {"ERP_TOKEN": "tok-456"}
-        assert captured["timeout"] == 42
-
-    def test_remote_bash_does_not_forward_shared_timeout(self):
+    def test_remote_bash_forwards_shared_timeout(self):
         from deerflow.sandbox import tools as tools_mod
 
         captured = {}
@@ -1393,7 +1508,7 @@ class TestBashToolInjectsActiveSecrets:
             )
 
         assert out == "done"
-        assert captured["timeout"] is None
+        assert captured["timeout"] == 42
 
 
 _SECRET = "sk-erp-9f3c-DO-NOT-LEAK"

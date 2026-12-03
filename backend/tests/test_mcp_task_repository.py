@@ -2,14 +2,18 @@ import asyncio
 import contextlib
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.mcp_tasks.service import McpTaskService
 from deerflow.config.database_config import DatabaseConfig
+from deerflow.mcp.tasks import McpTaskDriverRegistry
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.mcp_tasks import (
     DuplicateMcpRemoteTaskError,
@@ -18,6 +22,8 @@ from deerflow.persistence.mcp_tasks import (
 )
 from deerflow.persistence.mcp_tasks.model import McpTaskRow
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
+from deerflow.runtime.runs.manager import ConflictError
+from deerflow.runtime.runs.schemas import RunStatus
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -26,11 +32,12 @@ async def _close_persistence_engine():
     await close_engine()
 
 
-async def _make_repo(tmp_path) -> McpTaskRepository:
+async def _make_repo(tmp_path, *, database_clock: bool = False) -> McpTaskRepository:
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     session_factory = get_session_factory()
     assert session_factory is not None
-    return McpTaskRepository(session_factory)
+    lease_clock = None if database_clock else lambda now: now
+    return McpTaskRepository(session_factory, lease_clock=lease_clock)
 
 
 async def _create_working_task(
@@ -166,6 +173,74 @@ async def test_interleaved_reclaim_fences_inflight_poll_and_cancel_mutations(tmp
 
 
 @pytest.mark.asyncio
+async def test_cancel_request_between_poll_claim_select_and_write_is_not_re_leased(tmp_path, monkeypatch):
+    """A cancel that commits inside a poll claim keeps its cleared lease, so the cancel worker claims at once."""
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    await _create_working_task(repo, task_id="task-cancelled", now=now)
+    await _create_working_task(repo, task_id="task-polled", now=now)
+
+    async with _pause_claim_mutation(monkeypatch, repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=120, limit=2)) as (pending, resume):
+        requested = await repo.request_cancel("task-cancelled", user_id="user-1", thread_id="thread-1", thread_incarnation=None, requested_at=now)
+        assert requested is not None
+        assert requested["lease_owner"] is None
+        resume.set()
+        claimed = await asyncio.wait_for(pending, timeout=5)
+
+    # The other candidate is still claimed; only the cancelled row is skipped.
+    assert [(row["id"], row["lease_owner"], row["poll_attempt_count"]) for row in claimed] == [("task-polled", "poller", 1)]
+    assert claimed[0]["lease_token"]
+    cancelled = await repo.get("task-cancelled", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert cancelled is not None
+    assert cancelled["lease_owner"] is None
+    assert cancelled["poll_attempt_count"] == 0
+    cancel_claims = await repo.claim_cancel_requests(now=now + timedelta(seconds=1), lease_owner="canceller", lease_seconds=60, limit=1)
+    assert [row["id"] for row in cancel_claims] == ["task-cancelled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interleaving", ["claimed_by_peer", "completed_by_previous_lease"])
+async def test_poll_claim_skips_a_row_that_stops_being_claimable_after_its_select(tmp_path, monkeypatch, interleaving):
+    """The claim write re-checks the lease, status and schedule its SELECT saw, not just the row id."""
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    task_id = "claim-interleaved"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    claim_at = now
+    if interleaving == "completed_by_previous_lease":
+        previous = await repo.claim_due_tasks(now=now, lease_owner="previous", lease_seconds=60, limit=1)
+        # The previous lease has expired for the new claim, but its holder
+        # still finishes the poll it started inside the lease.
+        claim_at = now + timedelta(seconds=61)
+
+    async with _pause_claim_mutation(monkeypatch, repo.claim_due_tasks(now=claim_at, lease_owner="poller", lease_seconds=120, limit=1)) as (pending, resume):
+        if interleaving == "claimed_by_peer":
+            peer = await repo.claim_due_tasks(now=claim_at, lease_owner="peer", lease_seconds=120, limit=1)
+            assert [row["id"] for row in peer] == [task_id]
+        else:
+            assert await repo.apply_snapshot(
+                task_id,
+                lease_owner="previous",
+                lease_token=previous[0]["lease_token"],
+                status="completed",
+                result={"done": True},
+                result_preview=None,
+                result_truncated=False,
+                result_artifact=None,
+                error=None,
+                input_required=None,
+                next_poll_at=None,
+                polled_at=now + timedelta(seconds=30),
+            )
+        before = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+        resume.set()
+        claimed = await asyncio.wait_for(pending, timeout=5)
+
+    assert claimed == []
+    assert await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None) == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivered", [True, False], ids=["success", "failure"])
 async def test_interleaved_reclaim_fences_inflight_notification_completion(tmp_path, monkeypatch, delivered):
     repo = await _make_repo(tmp_path)
@@ -219,6 +294,113 @@ async def test_interleaved_reclaim_fences_inflight_notification_completion(tmp_p
 
     assert await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None) == before
     assert applied is False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_notification_claims_return_one_owner(tmp_path, monkeypatch):
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    task_id = "concurrent-notification-claim"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    assert await repo.apply_snapshot(
+        task_id,
+        lease_owner="poller",
+        lease_token=poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    claim_kwargs = {"now": now, "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+
+    async with _pause_claim_mutation(
+        monkeypatch,
+        repo.claim_notification_work(lease_owner="worker-a", **claim_kwargs),
+    ) as (paused_claim, resume):
+        winner = await asyncio.wait_for(repo.claim_notification_work(lease_owner="worker-b", **claim_kwargs), timeout=5)
+        assert len(winner) == 1
+        before_resume = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+        assert before_resume is not None
+        resume.set()
+        stale = await asyncio.wait_for(paused_claim, timeout=5)
+
+    # The paused claim read the row before worker-b won it; its write must not
+    # overwrite the winning owner, token or dispatch phase.
+    assert stale == []
+    stored = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_lease_owner"] == "worker-b"
+    assert stored["notification_lease_token"] == winner[0]["notification_lease_token"]
+    assert stored["notification_status"] == winner[0]["notification_status"]
+    assert stored["dispatch_version"] == winner[0]["dispatch_version"]
+
+
+@pytest.mark.asyncio
+async def test_stale_claim_does_not_bypass_deferred_next_notification(tmp_path, monkeypatch):
+    repo = await _make_repo(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    task_id = "deferred-notification-claim"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    assert await repo.apply_snapshot(
+        task_id,
+        lease_owner="poller",
+        lease_token=poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    claim_kwargs = {"now": now, "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+    seeded = await repo.claim_notification_work(lease_owner="seed", **claim_kwargs)
+    assert len(seeded) == 1
+    # Release the phase-preserving claim back to a due state: the status stays
+    # ``claimed`` while the row becomes claimable again.
+    assert await repo.release_notification_lease(
+        task_id,
+        lease_owner="seed",
+        notification_lease_token=seeded[0]["notification_lease_token"],
+        next_notification_at=now - timedelta(seconds=1),
+        error=None,
+    )
+    deferred_until = now + timedelta(seconds=30)
+
+    async with _pause_claim_mutation(
+        monkeypatch,
+        repo.claim_notification_work(lease_owner="worker-a", **claim_kwargs),
+    ) as (paused_claim, resume):
+        winner = await asyncio.wait_for(repo.claim_notification_work(lease_owner="worker-b", **claim_kwargs), timeout=5)
+        assert len(winner) == 1
+        # Worker-b releases the claim without changing its phase, moving the
+        # next attempt into the future (retry/defer backoff).
+        assert await repo.release_notification_lease(
+            task_id,
+            lease_owner="worker-b",
+            notification_lease_token=winner[0]["notification_lease_token"],
+            next_notification_at=deferred_until,
+            error="backoff",
+        )
+        resume.set()
+        stale = await asyncio.wait_for(paused_claim, timeout=5)
+
+    # The paused reader saw a due claim; the backoff belongs to the winning
+    # worker, so the stale claim must not deliver the notification early.
+    assert stale == []
+    stored = await repo.get(task_id, user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_lease_owner"] is None
+    assert datetime.fromisoformat(stored["next_notification_at"]) == deferred_until
 
 
 @pytest.mark.asyncio
@@ -990,6 +1172,315 @@ async def test_finish_notification_run_after_reclaim_cannot_clear_new_claim(tmp_
 
 
 @pytest.mark.asyncio
+async def test_reclaimed_launching_notification_preserves_reserved_snapshot(tmp_path):
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-launching-compat", now=now)
+    poll_claim = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-launching-compat",
+        lease_owner="poller",
+        lease_token=poll_claim[0]["lease_token"],
+        status="input_required",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required={"prompt": "Approve?"},
+        next_poll_at=now,
+        polled_at=now,
+    )
+    first = await repo.claim_notification_work(
+        now=now,
+        lease_owner="notifier-a",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    first_version = first[0]["dispatch_version"]
+    first_event = first[0]["dispatch_event"]
+    assert await repo.begin_notification_launch(
+        "task-launching-compat",
+        lease_owner="notifier-a",
+        notification_lease_token=first[0]["notification_lease_token"],
+        dispatch_version=first_version,
+        lease_seconds=60,
+        now=now,
+    )
+
+    second_poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-launching-compat",
+        lease_owner="poller",
+        lease_token=second_poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+
+    reclaimed_at = now + timedelta(seconds=61)
+    reclaimed = await repo.claim_notification_work(
+        now=reclaimed_at,
+        lease_owner="notifier-b",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+
+    assert len(reclaimed) == 1
+    assert reclaimed[0]["notification_status"] == "launching"
+    assert reclaimed[0]["dispatch_version"] == first_version
+    assert reclaimed[0]["dispatch_event"] == first_event
+    assert reclaimed[0]["event_version"] > first_version
+    service = McpTaskService(
+        repository=repo,
+        drivers=McpTaskDriverRegistry(),
+        poll_interval_seconds=5,
+        lease_seconds=60,
+        max_concurrent_polls=1,
+        launch_notification=AsyncMock(side_effect=ConflictError("thread busy")),
+        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
+    )
+    service._lease_owner = "notifier-b"
+    await service._notify_one_claimed(reclaimed[0], now=reclaimed_at)
+
+    retry_at = reclaimed_at + timedelta(seconds=10)
+    after_conflict = await repo.claim_notification_work(
+        now=retry_at,
+        lease_owner="notifier-c",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    assert len(after_conflict) == 1
+    assert after_conflict[0]["notification_status"] == "launching"
+    assert after_conflict[0]["dispatch_version"] == first_version
+    assert after_conflict[0]["dispatch_event"] == first_event
+    assert after_conflict[0]["notification_attempt_count"] == 0
+    assert await repo.mark_notification_dispatched(
+        "task-launching-compat",
+        lease_owner="notifier-c",
+        notification_lease_token=after_conflict[0]["notification_lease_token"],
+        dispatch_version=first_version,
+        run_id="notify-run-1",
+        now=retry_at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_begin_notification_launch_rejects_unstarted_stale_snapshot(tmp_path):
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-notify-stale", now=now)
+    poll_claim = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-notify-stale",
+        lease_owner="poller",
+        lease_token=poll_claim[0]["lease_token"],
+        status="input_required",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required={"prompt": "Approve?"},
+        next_poll_at=now,
+        polled_at=now,
+    )
+    first = await repo.claim_notification_work(
+        now=now,
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    second_poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-notify-stale",
+        lease_owner="poller",
+        lease_token=second_poll[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+
+    reserved = await repo.begin_notification_launch(
+        "task-notify-stale",
+        lease_owner="notifier",
+        notification_lease_token=first[0]["notification_lease_token"],
+        dispatch_version=first[0]["dispatch_version"],
+        lease_seconds=120,
+        now=now,
+    )
+
+    assert reserved is False
+    stored = await repo.get("task-notify-stale", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "claimed"
+    assert stored["event_version"] > stored["dispatch_version"]
+
+
+@pytest.mark.asyncio
+async def test_begin_notification_launch_is_fenced_by_reclaimed_token(tmp_path, monkeypatch):
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-launch-token-fence", now=now)
+    poll_claim = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-launch-token-fence",
+        lease_owner="poller",
+        lease_token=poll_claim[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    first = await repo.claim_notification_work(
+        now=now,
+        lease_owner="same-worker",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    operation = repo.begin_notification_launch(
+        "task-launch-token-fence",
+        lease_owner="same-worker",
+        notification_lease_token=first[0]["notification_lease_token"],
+        dispatch_version=first[0]["dispatch_version"],
+        lease_seconds=120,
+        now=now,
+    )
+
+    async with _pause_claim_mutation(monkeypatch, operation) as (stale_launch, resume):
+        reclaimed = await repo.claim_notification_work(
+            now=now + timedelta(seconds=61),
+            lease_owner="same-worker",
+            lease_seconds=60,
+            limit=1,
+            tracking_degraded_after_errors=3,
+        )
+        assert len(reclaimed) == 1
+        new_token = reclaimed[0]["notification_lease_token"]
+        assert new_token != first[0]["notification_lease_token"]
+        resume.set()
+        assert await stale_launch is False
+
+    stored = await repo.get("task-launch-token-fence", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "claimed"
+    assert stored["notification_lease_owner"] == "same-worker"
+    assert stored["notification_lease_token"] == new_token
+
+
+@pytest.mark.asyncio
+async def test_recovered_launching_at_retry_budget_reconciles_successful_run(tmp_path):
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-launching-success", now=now)
+    poll_claim = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-launching-success",
+        lease_owner="poller",
+        lease_token=poll_claim[0]["lease_token"],
+        status="completed",
+        result={"done": True},
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=None,
+        polled_at=now,
+    )
+    claimed = await repo.claim_notification_work(
+        now=now,
+        lease_owner="notifier-a",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    dispatch_version = claimed[0]["dispatch_version"]
+    async with repo._sf() as session:
+        row = await session.get(McpTaskRow, "task-launching-success")
+        assert row is not None
+        row.notification_status = "launching"
+        row.notification_attempt_count = 5
+        await session.commit()
+
+    launch = AsyncMock(return_value={"run_id": "notify-run-success"})
+    launching_service = McpTaskService(
+        repository=repo,
+        drivers=McpTaskDriverRegistry(),
+        poll_interval_seconds=5,
+        lease_seconds=60,
+        max_concurrent_polls=1,
+        launch_notification=launch,
+        get_run=AsyncMock(return_value=SimpleNamespace(assistant_id="lead_agent")),
+    )
+    launching_service._lease_owner = "notifier-a"
+    await launching_service._notify_one_claimed(
+        {
+            **claimed[0],
+            "notification_status": "launching",
+            "notification_attempt_count": 5,
+        },
+        now=now,
+    )
+
+    # Dispatch stores the completion time, which can be later than the scan time.
+    launched = await repo.get("task-launching-success", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert launched is not None
+    reconcile_at = datetime.fromisoformat(launched["next_notification_at"])
+    dispatched = await repo.claim_notification_work(
+        now=reconcile_at,
+        lease_owner="notifier-b",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    assert len(dispatched) == 1
+    assert dispatched[0]["notification_status"] == "dispatched"
+    assert dispatched[0]["notification_attempt_count"] == 5
+    get_run = AsyncMock(return_value=SimpleNamespace(status=RunStatus.success))
+    dispatched_service = McpTaskService(
+        repository=repo,
+        drivers=McpTaskDriverRegistry(),
+        poll_interval_seconds=5,
+        lease_seconds=60,
+        max_concurrent_polls=1,
+        launch_notification=AsyncMock(),
+        get_run=get_run,
+    )
+    dispatched_service._lease_owner = "notifier-b"
+    await dispatched_service._notify_one_claimed(dispatched[0], now=reconcile_at)
+
+    get_run.assert_awaited_once_with("notify-run-success", user_id="user-1")
+    stored = await repo.get("task-launching-success", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "delivered"
+    assert stored["notified_version"] == dispatch_version
+    assert stored["notification_attempt_count"] == 0
+
+
+@pytest.mark.asyncio
 async def test_release_poll_claim_after_cancellation_preserves_poll_failure_state(tmp_path):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
@@ -1262,6 +1753,395 @@ async def test_notification_retry_rebuilds_a_newer_event_and_resets_its_budget(t
 
 
 @pytest.mark.asyncio
+async def test_resolved_notification_snapshot_is_consumed_instead_of_launched_empty(tmp_path):
+    """A degraded snapshot that recovers before delivery must not launch empty.
+
+    Three poll failures record the tracking-degraded snapshot; the next poll
+    succeeds before any notification worker claims it. The resolved snapshot
+    must be consumed (nothing to notify) instead of being rebuilt as an empty
+    event and launched.
+    """
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-recovered", now=now)
+
+    for _ in range(3):
+        claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+        await repo.release_claim(
+            "task-recovered",
+            lease_owner="poller",
+            lease_token=claimed[0]["lease_token"],
+            next_poll_at=now - timedelta(seconds=1),
+            error="temporary network failure",
+        )
+    degraded = await repo.get("task-recovered", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert degraded is not None
+    assert degraded["notification_status"] == "pending"
+    assert degraded["event_version"] == 1
+
+    claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+    applied = await repo.apply_snapshot(
+        "task-recovered",
+        lease_owner="poller",
+        lease_token=claimed[0]["lease_token"],
+        status="working",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=now + timedelta(seconds=5),
+        polled_at=now,
+    )
+    assert applied is True
+
+    notifications = await repo.claim_notification_work(
+        now=datetime.now(UTC),
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=10,
+        tracking_degraded_after_errors=3,
+    )
+    assert notifications == []
+
+    stored = await repo.get("task-recovered", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "none"
+    assert stored["notified_version"] == stored["event_version"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_empty_notification_retry_is_consumed_on_claim(tmp_path):
+    """Rows left by pre-fix claims can carry no event; claiming must consume them.
+
+    A pre-fix worker could claim a stale snapshot, fail delivery, and release it
+    as ``retry`` while ``dispatch_event`` stayed ``None`` and ``dispatch_version``
+    already matched ``event_version``. Re-claiming would launch another empty
+    notification on every retry until dead-lettering, so the claim must consume
+    it instead.
+    """
+    from sqlalchemy import update as sql_update
+
+    from deerflow.persistence.mcp_tasks.model import McpTaskRow
+
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-legacy-empty", now=now)
+
+    async with repo._sf() as session:
+        await session.execute(
+            sql_update(McpTaskRow)
+            .where(McpTaskRow.id == "task-legacy-empty")
+            .values(
+                notification_status="retry",
+                event_version=1,
+                notified_version=0,
+                dispatch_version=1,
+                dispatch_event=None,
+                next_notification_at=now,
+            )
+        )
+        await session.commit()
+
+    notifications = await repo.claim_notification_work(
+        now=datetime.now(UTC),
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=10,
+        tracking_degraded_after_errors=3,
+    )
+    assert notifications == []
+
+    stored = await repo.get("task-legacy-empty", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "none"
+    assert stored["notified_version"] == stored["event_version"]
+
+
+@pytest.mark.asyncio
+async def test_expired_notification_claim_is_consumed_when_the_event_resolved(tmp_path):
+    """Reclaiming an expired claim whose event resolved must not launch it.
+
+    Claim a real attention event, let the notification lease expire, resolve the
+    condition with a successful poll, then reclaim: the rebuilt snapshot is
+    empty, so the reclaim must consume it instead of launching an empty event.
+    """
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-reclaim", now=now)
+
+    claimed_poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-reclaim",
+        lease_owner="poller",
+        lease_token=claimed_poll[0]["lease_token"],
+        status="input_required",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required={"prompt": "Approve?"},
+        next_poll_at=now,
+        polled_at=now,
+    )
+    first = await repo.claim_notification_work(
+        now=now,
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    assert first[0]["dispatch_event"]["status"] == "input_required"
+
+    claimed_poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+    await repo.apply_snapshot(
+        "task-reclaim",
+        lease_owner="poller",
+        lease_token=claimed_poll[0]["lease_token"],
+        status="working",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=now,
+        polled_at=now,
+    )
+
+    reclaim = await repo.claim_notification_work(
+        now=now + timedelta(seconds=61),
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=1,
+        tracking_degraded_after_errors=3,
+    )
+    assert reclaim == []
+
+    stored = await repo.get("task-reclaim", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "none"
+    assert stored["notified_version"] == stored["event_version"]
+    assert stored["dispatch_version"] is None
+    assert stored["dispatch_event"] is None
+    assert stored["notification_lease_owner"] is None
+
+
+@pytest.mark.asyncio
+async def test_identical_attention_event_after_consumed_snapshot_is_recorded(tmp_path):
+    """Consuming a resolved snapshot must not suppress an identical later event.
+
+    The degraded snapshot's content fingerprint must not survive consumption: if
+    the server degrades again with the same error string while no notification
+    was ever delivered, the event must be recorded and claimed again.
+    """
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="task-repeat", now=now)
+
+    async def fail_three_times() -> None:
+        for _ in range(3):
+            claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+            await repo.release_claim(
+                "task-repeat",
+                lease_owner="poller",
+                lease_token=claimed[0]["lease_token"],
+                next_poll_at=now - timedelta(seconds=1),
+                error="temporary network failure",
+            )
+
+    await fail_three_times()
+    degraded = await repo.get("task-repeat", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert degraded is not None
+    assert degraded["notification_status"] == "pending"
+    assert degraded["event_version"] == 1
+
+    # The task recovers before the notification is claimed; the snapshot is consumed.
+    claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+    await repo.apply_snapshot(
+        "task-repeat",
+        lease_owner="poller",
+        lease_token=claimed[0]["lease_token"],
+        status="working",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=now - timedelta(seconds=1),
+        polled_at=now,
+    )
+    consumed = await repo.claim_notification_work(
+        now=datetime.now(UTC),
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=10,
+        tracking_degraded_after_errors=3,
+    )
+    assert consumed == []
+
+    # The identical failure recurs; the event must be recorded again, not
+    # suppressed by the consumed snapshot's fingerprint.
+    await fail_three_times()
+    again = await repo.get("task-repeat", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert again is not None
+    assert again["notification_status"] == "pending"
+    assert again["event_version"] == 2
+
+    notifications = await repo.claim_notification_work(
+        now=datetime.now(UTC),
+        lease_owner="notifier",
+        lease_seconds=60,
+        limit=10,
+        tracking_degraded_after_errors=3,
+    )
+    assert len(notifications) == 1
+    assert notifications[0]["dispatch_event"]["tracking_degraded"] is True
+
+
+@pytest.mark.asyncio
+async def test_interleaved_consume_preserves_a_concurrently_recorded_completion(tmp_path, monkeypatch):
+    """A consume racing a newer event must not acknowledge that event (SQLite).
+
+    SQLite has no ``SELECT FOR UPDATE``, so a real completion recorded after the
+    claim's read but before its write must survive: the consume is fenced on the
+    event version it actually read, and the newer completion stays claimable.
+    """
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="interleaved-consume", now=now)
+
+    # Record the degraded snapshot, then let the task recover so the snapshot is
+    # resolved but still pending when the claim tries to consume it.
+    for _ in range(3):
+        claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+        await repo.release_claim(
+            "interleaved-consume",
+            lease_owner="poller",
+            lease_token=claimed[0]["lease_token"],
+            next_poll_at=now - timedelta(seconds=1),
+            error="temporary network failure",
+        )
+    claimed = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=10)
+    await repo.apply_snapshot(
+        "interleaved-consume",
+        lease_owner="poller",
+        lease_token=claimed[0]["lease_token"],
+        status="working",
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        result_artifact=None,
+        error=None,
+        input_required=None,
+        next_poll_at=now,
+        polled_at=now,
+    )
+
+    claim_kwargs = {"lease_owner": "notifier", "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+    async with _pause_claim_mutation(monkeypatch, repo.claim_notification_work(now=datetime.now(UTC), **claim_kwargs)) as (pending, resume):
+        # Record a real completion while the consume is paused after its SELECT.
+        poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+        assert await repo.apply_snapshot(
+            "interleaved-consume",
+            lease_owner="poller",
+            lease_token=poll[0]["lease_token"],
+            status="completed",
+            result={"done": True},
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            next_poll_at=None,
+            polled_at=now,
+        )
+        resume.set()
+        consumed = await asyncio.wait_for(pending, timeout=5)
+
+    # The paused claim consumed nothing; the completion stays claimable.
+    assert consumed == []
+    stored = await repo.get("interleaved-consume", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    assert stored["notification_status"] == "pending"
+    assert stored["event_version"] == 2
+    assert stored["notified_version"] == 0
+
+    notifications = await repo.claim_notification_work(now=datetime.now(UTC), **claim_kwargs)
+    assert len(notifications) == 1
+    assert notifications[0]["dispatch_event"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_status", ["launching", "dispatched"])
+@pytest.mark.parametrize("newer_event", [True, False], ids=["newer-event", "no-newer-event"])
+async def test_legacy_empty_dispatch_respects_a_newer_event(tmp_path, legacy_status, newer_event):
+    """A legacy empty dispatch must not swallow a newer completion.
+
+    Pre-fix workers could leave a launching/dispatched row whose dispatch event
+    is gone. If a real completion was recorded afterwards, it must be claimed;
+    only an empty generation with nothing newer may be consumed.
+    """
+    from sqlalchemy import update as sql_update
+
+    from deerflow.persistence.mcp_tasks.model import McpTaskRow
+
+    repo = await _make_repo(tmp_path)
+    now = datetime.now(UTC)
+    await _create_working_task(repo, task_id="legacy-newer", now=now)
+
+    async with repo._sf() as session:
+        await session.execute(
+            sql_update(McpTaskRow)
+            .where(McpTaskRow.id == "legacy-newer")
+            .values(
+                notification_status=legacy_status,
+                event_version=1,
+                notified_version=0,
+                dispatch_version=1,
+                dispatch_event=None,
+                notification_run_id="legacy-empty-run",
+                next_notification_at=now,
+            )
+        )
+        await session.commit()
+
+    if newer_event:
+        poll = await repo.claim_due_tasks(now=now, lease_owner="poller", lease_seconds=60, limit=1)
+        assert await repo.apply_snapshot(
+            "legacy-newer",
+            lease_owner="poller",
+            lease_token=poll[0]["lease_token"],
+            status="completed",
+            result={"done": True},
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            next_poll_at=None,
+            polled_at=now,
+        )
+
+    claim_kwargs = {"lease_owner": "notifier", "lease_seconds": 60, "limit": 1, "tracking_degraded_after_errors": 3}
+    notifications = await repo.claim_notification_work(now=datetime.now(UTC), **claim_kwargs)
+
+    stored = await repo.get("legacy-newer", user_id="user-1", thread_id="thread-1", thread_incarnation=None)
+    assert stored is not None
+    if newer_event:
+        assert len(notifications) == 1
+        assert notifications[0]["dispatch_event"]["status"] == "completed"
+        assert notifications[0]["dispatch_version"] == 2
+    else:
+        assert notifications == []
+        assert stored["notification_status"] == "none"
+        assert stored["notified_version"] == stored["event_version"]
+
+
+@pytest.mark.asyncio
 async def test_unexpected_notification_failure_releases_lease_without_changing_phase(tmp_path):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
@@ -1363,7 +2243,8 @@ async def test_notification_launch_failure_counts_and_reclaims_latest_snapshot(t
 
 
 @pytest.mark.asyncio
-async def test_permanent_notification_failure_is_not_reclaimed(tmp_path):
+@pytest.mark.parametrize("notification_status", ["claimed", "launching"])
+async def test_permanent_notification_failure_is_not_reclaimed(tmp_path, notification_status):
     repo = await _make_repo(tmp_path)
     now = datetime.now(UTC)
     await _create_working_task(repo, task_id="task-dead-letter", now=now)
@@ -1389,6 +2270,12 @@ async def test_permanent_notification_failure_is_not_reclaimed(tmp_path):
         limit=1,
         tracking_degraded_after_errors=3,
     )
+    if notification_status == "launching":
+        async with repo._sf() as session:
+            row = await session.get(McpTaskRow, "task-dead-letter")
+            assert row is not None
+            row.notification_status = "launching"
+            await session.commit()
 
     assert await repo.dead_letter_notification(
         "task-dead-letter",
@@ -1820,3 +2707,158 @@ async def test_late_snapshot_apply_after_same_worker_reclaim_is_fenced(tmp_path)
     assert stored is not None
     assert stored["lease_owner"] == "worker-same"
     assert stored["lease_token"] == reclaimed[0]["lease_token"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["poll", "cancel"])
+async def test_control_lease_clock_uses_database_time_not_worker_clock(tmp_path, phase):
+    repo = await _make_repo(tmp_path, database_clock=True)
+    database_now = datetime.now(UTC)
+    slow_worker_now = database_now - timedelta(hours=1)
+    created_at = database_now - timedelta(hours=2)
+    task_id = f"task-clock-skew-{phase}"
+    await _create_working_task(repo, task_id=task_id, now=created_at)
+    if phase == "cancel":
+        await repo.request_cancel(
+            task_id,
+            user_id="user-1",
+            thread_id="thread-1",
+            thread_incarnation=None,
+            requested_at=created_at,
+        )
+
+    claim = repo.claim_due_tasks if phase == "poll" else repo.claim_cancel_requests
+    claimed = await claim(
+        now=slow_worker_now,
+        lease_owner="slow-worker",
+        lease_seconds=120,
+        limit=1,
+    )
+    assert [row["id"] for row in claimed] == [task_id]
+    lease_expires_at = datetime.fromisoformat(claimed[0]["lease_expires_at"])
+    if lease_expires_at.tzinfo is None:
+        lease_expires_at = lease_expires_at.replace(tzinfo=UTC)
+    assert lease_expires_at >= database_now + timedelta(seconds=100), "lease expiry must use the database clock"
+
+    # A worker whose clock is ahead must not steal a lease that is still live
+    # according to the database.
+    stolen = await claim(
+        now=database_now + timedelta(hours=1),
+        lease_owner="fast-worker",
+        lease_seconds=120,
+        limit=1,
+    )
+    assert stolen == []
+
+    # Simulate expiry in the database while the old worker's local clock is
+    # still behind. Renewal and snapshot writes must both fail closed.
+    token = claimed[0]["lease_token"]
+    async with repo._sf() as session:
+        await session.execute(update(McpTaskRow).where(McpTaskRow.id == task_id).values(lease_expires_at=database_now - timedelta(seconds=1)))
+        await session.commit()
+
+    renewed = await repo.renew_control_claim(
+        task_id,
+        phase=phase,
+        lease_owner="slow-worker",
+        lease_token=token,
+        now=slow_worker_now,
+        lease_seconds=120,
+    )
+    assert renewed is False
+
+    if phase == "poll":
+        applied = await repo.apply_snapshot(
+            task_id,
+            lease_owner="slow-worker",
+            lease_token=token,
+            status="completed",
+            result={"stale": True},
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            next_poll_at=None,
+            polled_at=slow_worker_now,
+        )
+    else:
+        applied = await repo.apply_cancel_snapshot(
+            task_id,
+            lease_owner="slow-worker",
+            lease_token=token,
+            status="cancelled",
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            result_artifact=None,
+            error=None,
+            input_required=None,
+            completed_at=slow_worker_now,
+        )
+    assert applied is False
+
+    stored = await repo.get(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+    )
+    assert stored["status"] == "working"
+    assert stored["lease_owner"] == "slow-worker"
+    assert stored["lease_token"] == token
+
+
+@pytest.mark.asyncio
+async def test_sqlite_cancel_claim_keeps_millisecond_precision_live_lease(tmp_path):
+    repo = await _make_repo(tmp_path, database_clock=True)
+    now = datetime.now(UTC)
+    task_id = "task-live-cancel-expiry"
+    await _create_working_task(repo, task_id=task_id, now=now)
+    await repo.request_cancel(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+        requested_at=now,
+    )
+
+    token = "live-cancel-token"
+    async with repo._sf() as session:
+        await session.execute(
+            update(McpTaskRow)
+            .where(McpTaskRow.id == task_id)
+            .values(
+                lease_owner="current-cancel-worker",
+                lease_token=token,
+            )
+        )
+        # Store the database clock's millisecond representation, then freeze
+        # the claim predicate at that exact instant to exercise equality.
+        expiry = await session.scalar(text("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')"))
+        assert expiry is not None
+        await session.execute(
+            text("UPDATE mcp_tasks SET lease_expires_at = :expiry WHERE id = :task_id"),
+            {"expiry": expiry, "task_id": task_id},
+        )
+        await session.commit()
+
+    frozen_lease_time = datetime.fromisoformat(expiry).replace(tzinfo=UTC)
+    repo._lease_clock = lambda _: frozen_lease_time
+    claimed = await repo.claim_cancel_requests(
+        now=now,
+        lease_owner="reclaimer",
+        lease_seconds=60,
+        limit=1,
+    )
+    assert claimed == []
+
+    stored = await repo.get(
+        task_id,
+        user_id="user-1",
+        thread_id="thread-1",
+        thread_incarnation=None,
+    )
+    assert stored is not None
+    assert stored["lease_owner"] == "current-cancel-worker"
+    assert stored["lease_token"] == token

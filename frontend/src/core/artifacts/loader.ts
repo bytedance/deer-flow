@@ -1,10 +1,12 @@
 import type { BaseStream } from "@langchain/langgraph-sdk/react";
 
 import { fetch } from "@/core/api/fetcher";
+import { getFileExtension } from "@/core/utils/files";
 
 import type { AgentThreadState } from "../threads";
 
-import { buildWriteFileDraftContent } from "./preview";
+import { previewDataUrl } from "./binary-preview";
+import { buildWriteFileDraftContent, parseWriteFileArtifact } from "./preview";
 import { urlOfArtifact } from "./utils";
 
 function fnv1aHash(value: string): string {
@@ -52,11 +54,13 @@ export async function loadArtifactContent({
   threadId,
   isMock,
   full = false,
+  signal,
 }: {
   filepath: string;
   threadId: string;
   isMock?: boolean;
   full?: boolean;
+  signal?: AbortSignal;
 }) {
   let enhancedFilepath = filepath;
   if (filepath.endsWith(".skill")) {
@@ -65,6 +69,7 @@ export async function loadArtifactContent({
   const url = urlOfArtifact({ filepath: enhancedFilepath, threadId, isMock });
   const response = await fetch(url, {
     cache: "no-store",
+    signal,
     headers: full
       ? undefined
       : { Range: `bytes=0-${ARTIFACT_PREVIEW_MAX_BYTES - 1}` },
@@ -91,9 +96,15 @@ export async function loadArtifactContent({
     response.status === 206 &&
     (contentRange?.end === undefined ||
       contentRange.total > contentRange.end + 1);
-  // Streaming decode intentionally holds an incomplete trailing UTF-8 code
-  // point instead of fabricating U+FFFD at the range boundary.
-  const content = new TextDecoder().decode(bytes, { stream: truncated });
+  // A bounded text excerpt may end partway through an encoded character.
+  const isSvg = getFileExtension(filepath) === "svg";
+  const bom =
+    isSvg && bytes.byteLength >= 2 ? new DataView(bytes).getUint16(0) : 0;
+  const encoding =
+    bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+  const content = new TextDecoder(encoding).decode(bytes, {
+    stream: truncated,
+  });
   const etag = response.headers.get("etag");
   const sha256 =
     etag?.match(/^(?:W\/)?"([0-9a-fA-F]{64})"$/)?.[1]?.toLowerCase() ??
@@ -104,6 +115,9 @@ export async function loadArtifactContent({
   return {
     content,
     url,
+    // The image decoder needs the original XML declaration and encoded bytes.
+    ...(isSvg &&
+      !truncated && { svgImageUrl: previewDataUrl(bytes, "image/svg+xml") }),
     sha256,
     truncated,
     previewBytes: bytes.byteLength,
@@ -122,6 +136,11 @@ export function loadArtifactContentFromToolCall({
   url: string;
   thread: BaseStream<AgentThreadState>;
 }) {
+  const target = parseWriteFileArtifact(urlString);
+  if (!target) {
+    return undefined;
+  }
+
   const draftContent = buildWriteFileDraftContent({
     filepath: urlString,
     messages: thread.messages,
@@ -130,9 +149,7 @@ export function loadArtifactContentFromToolCall({
     return draftContent;
   }
 
-  const url = new URL(urlString);
-  const toolCallId = url.searchParams.get("tool_call_id");
-  const messageId = url.searchParams.get("message_id");
+  const { messageId, toolCallId } = target;
   if (messageId && toolCallId) {
     const message = thread.messages.find((message) => message.id === messageId);
     if (message?.type === "ai" && message.tool_calls) {

@@ -2,38 +2,48 @@
 
 Detects personally identifiable information in the two untrusted-content entry
 points — genuine user messages and remote-content tool results — and rewrites
-it to irreversible placeholders (``[EMAIL_1]`` …) before it reaches the model.
+it to keyed, value-derived placeholders (128-bit HMAC digests over base-26
+letters, keyed by the deployment-scoped ``token_secret``) before it reaches
+the model.
 Complements the structural guardrails: ``InputSanitizationMiddleware``
 neutralizes injection tags in user input and ``ToolResultSanitizationMiddleware``
 does the same for remote tool results; neither inspects *content* for PII.
 
 v1 is deterministic-only: fixed regex detectors with checksum validation where
 the identifier format defines one (Luhn for card numbers, mod-11 for CN resident
-IDs and CPF), no model calls, no new dependencies. Redaction is irreversible —
-no mapping table is stored, so there is nothing to protect and no
-re-identification path.
+IDs and CPF), no model calls, no new dependencies. Placeholders are HMAC-keyed
+with the deployment-scoped ``token_secret`` (required whenever redaction is
+enabled) and no mapping table is stored, so tokens cannot be re-derived
+offline — neither from the repository nor from an observed token.
 
 Scope model (mirrors the structural guardrails):
 
 * the user-message rewrite is request-scoped — thread state keeps the raw text,
   so the UI still shows the original message and the whole conversation is
-  re-redacted on every model call. Existing summary/message placeholders reserve
-  their indices before new values are assigned, avoiding collisions after
-  compaction. Without a persisted mapping, a repeated raw value cannot be
-  linked to a placeholder whose source was compacted away;
+  re-redacted on every model call. Placeholders are value-derived
+  (a 128-bit HMAC of the value under the deployment secret): the same raw
+  value always renders the same token, so identities stay stable across
+  turns, compaction, enqueues, and downstream content-signature
+  deduplication — without any stored mapping;
 * tool-result redaction runs at the tool boundary (``wrap_tool_call``) with the
   same allowlist as ``ToolResultSanitizationMiddleware`` (first-party web tools
   by name, MCP tools via their ``deerflow_mcp`` tag), so redacted text is what
-  enters model context in the first place; placeholders restart per result;
+  enters model context in the first place;
 * subagents are covered because ``build_subagent_runtime_middlewares`` reuses
   this base;
-* NOT covered in v1: the memory-extraction path (follow-up slice per the issue
-  discussion). Allowlisted tool results are redacted before budget externalization.
+* The memory-enqueue path is covered by the follow-up slice (#5577):
+  ``redact_queued_messages`` (memory middleware) applies the same configured
+  policy to the extraction payloads queued for the memory backend.
+* The hidden ``/goal`` continuation is a framework message this middleware
+  skips, so ``make_goal_continuation_message`` (``runtime/goal.py``) redacts
+  its objective, reason and evidence summary before the message is stored.
 * The compaction and durable-context seams run outside ``wrap_model_call``;
   :func:`redact_text` is the shared entry point they call, wired from
   SummarizationMiddleware (compaction input) and DurableContextMiddleware
   (reinjected ``summary_text``); TitleMiddleware redacts its complete user and
-  assistant fields before truncation and direct model invocation.
+  assistant fields before truncation and direct model invocation. The goal
+  evaluator (``runtime/goal.py``) likewise redacts whole messages before its
+  evidence caps, and its assembled input.
 
 Detector order is fixed and pinned by a regression test; email → api_key →
 national_id → credit_card → phone. Checksum-gated national IDs run *before*
@@ -45,9 +55,13 @@ gates did not claim.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from bisect import bisect_right
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from typing import override
@@ -142,9 +156,51 @@ class _Detector:
     name: str
     pattern: re.Pattern[str]
     validator: Callable[[str], bool] | None = None
+    # Replaces ``pattern.finditer`` when the pattern alone is too slow to scan
+    # with; it must yield exactly the matches ``pattern.sub`` would replace.
+    finditer: Callable[[str], Iterator[re.Match[str]]] | None = None
+
+    def sub(self, repl: Callable[[re.Match[str]], str], text: str) -> str:
+        if self.finditer is None:
+            return self.pattern.sub(repl, text)
+        pieces: list[str] = []
+        last = 0
+        for match in self.finditer(text):
+            pieces.append(text[last : match.start()])
+            pieces.append(repl(match))
+            last = match.end()
+        if not pieces:
+            return text
+        pieces.append(text[last:])
+        return "".join(pieces)
 
 
-_EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+_EMAIL_LOCAL_CHARS = "A-Za-z0-9._%+-"
+_EMAIL_PATTERN = re.compile(rf"[{_EMAIL_LOCAL_CHARS}]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{{2,}}")
+# Scanning with _EMAIL_PATTERN is quadratic in the longest local-part run: each
+# start inside a whitespace-free run (a hex dump, a long token) consumes the
+# rest of the run before failing to find "@" (100 KB took ~6 s, on the event
+# loop, on every model call). The local part must reach the run's end, so a
+# match exists anywhere in a run only if it exists at the run's start, which is
+# all this spelling tries.
+# The group keeps the lookbehind on every alternative should the pattern grow one.
+_EMAIL_RUN_START_PATTERN = re.compile(rf"(?<![{_EMAIL_LOCAL_CHARS}])(?:{_EMAIL_PATTERN.pattern})")
+
+
+def _iter_email_matches(text: str) -> Iterator[re.Match[str]]:
+    """Yield the matches ``_EMAIL_PATTERN.sub`` replaces, in linear time."""
+    pos = 0
+    while match := _EMAIL_RUN_START_PATTERN.search(text, pos):
+        yield match
+        pos = match.end()
+        # ``sub`` also resumes where the previous match ended, which can be
+        # inside a run ("a@b.cc+c@d.org" holds two matches). The run-start
+        # lookbehind rejects that position, so match there anchored, after
+        # every match. A failure there fails for the rest of that run too.
+        while glued := _EMAIL_PATTERN.match(text, pos):
+            yield glued
+            pos = glued.end()
+
 
 _API_KEY_PATTERN = re.compile(
     r"\b(?:"
@@ -176,7 +232,7 @@ _NATIONAL_ID_PATTERN = re.compile(
 )
 
 _DETECTORS: tuple[_Detector, ...] = (
-    _Detector("email", _EMAIL_PATTERN),
+    _Detector("email", _EMAIL_PATTERN, finditer=_iter_email_matches),
     _Detector("api_key", _API_KEY_PATTERN),
     _Detector("national_id", _NATIONAL_ID_PATTERN, _national_id_valid),
     _Detector("credit_card", _CREDIT_CARD_PATTERN, _luhn_valid),
@@ -202,83 +258,174 @@ def redact_text(text: str | None, config: PiiRedactionConfig | None) -> str | No
     """
     if config is None or not config.enabled or not isinstance(text, str) or not text:
         return text
-    return _Redactor(active_pii_detectors(config)).redact(text)
+    return _make_redactor(config).redact(text)
 
 
 def redact_texts(texts: Sequence[str], config: PiiRedactionConfig | None) -> list[str]:
-    """Redact related text fields with one allocation scope, before truncation."""
-    redactor = _Redactor(active_pii_detectors(config))
-    for text in texts:
-        redactor.reserve(text)
+    """Redact related text fields, before truncation."""
+    redactor = _make_redactor(config)
     return [redactor.redact(text) for text in texts]
 
 
-# Bound the numeric field before int() conversion; generated indices are tiny.
-_PLACEHOLDER_PATTERN = re.compile(r"\[(EMAIL|API_KEY|NATIONAL_ID|CREDIT_CARD|PHONE)_([1-9][0-9]{0,19})\]")
+def redact_message_content(content: object, config: PiiRedactionConfig) -> object:
+    """Apply the configured PII policy to model-bound message content."""
+    if not config.enabled:
+        return content
+    return _redact_content(content, _make_redactor(config))[0]
+
+
+def redact_text_excerpts(text: str, ranges: Sequence[tuple[int, int]], config: PiiRedactionConfig) -> list[str]:
+    """Extract validated ranges after redacting the full text.
+
+    When an endpoint falls inside a redacted value, include the entire
+    placeholder. Redacting a substring in isolation could miss a clipped value.
+    """
+    return _make_redactor(config).excerpts(text, ranges)
+
+
+def _make_redactor(config: PiiRedactionConfig | None) -> _Redactor:
+    """Build the scan redactor: active detectors + the configured token key."""
+    if config is None:
+        return _Redactor((), None)
+    return _Redactor(active_pii_detectors(config), config.token_secret)
+
+
+def _placeholder_token(category: str, value: str, token_key: str) -> str:
+    """Value-derived, deterministic placeholder (128-bit HMAC digest, base-26 letters).
+
+    Three properties the token format must uphold:
+
+    * **Value-derived** — sequential allocation is order-dependent: the same
+      unchanged message re-redacted in a later batch can get a different
+      token, which breaks downstream content-signature deduplication (e.g.
+      OpenViking capture) and cross-turn identity. A pure function of the
+      matched value keeps the token stable across batches, seams, and
+      enqueues, with no shared state and no stored mapping;
+    * **Letters-only** — the digest is encoded over ``a-z`` instead of hex, so
+      a minted token contains no digit runs and can never satisfy the
+      digit-anchored detectors that run later in the pinned order (no nested
+      ``[EMAIL_…[PHONE_…]…`` corruption);
+    * **Deployment-scoped linkability** — the digest is an HMAC over the
+      deployment-scoped ``token_secret``: tokens are linkable only within one
+      deployment and cannot be re-derived offline without the secret. The
+      config model rejects enabling redaction without a non-empty secret, and
+      the empty-key guard below is the backstop that keeps every code path on
+      keyed digests (an unkeyed digest would be a publicly computable
+      fingerprint, linkable across deployments and confirmable by guessing
+      for low-entropy values). 128 bits keep distinct identities
+      collision-free at any realistic volume.
+    """
+    if not token_key:
+        raise ValueError("placeholder tokens require the configured non-empty token_secret")
+    key_bytes = token_key.encode("utf-8")
+    digest = hmac.new(key_bytes, f"{category}\x00{value}".encode(), hashlib.sha256).digest()
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    number = int.from_bytes(digest[:16], "big")
+    letters = []
+    for _ in range(27):
+        number, rem = divmod(number, 26)
+        letters.append(alphabet[rem])
+    return f"[{category.upper()}_{''.join(letters)}]"  # noqa: FS003
 
 
 class _Redactor:
-    """Per-scan redaction state: one stable placeholder per distinct value.
+    """Applies the active detectors, in pinned order, to one piece of text.
 
-    A single instance covers one scan (one model request, or one tool result),
-    so identical raw values in that scan render the same placeholder. Existing
-    tokens reserve indices but cannot recover compacted raw-value identities. Placeholders are irreversible — the mapping lives only as
-    long as this instance.
+    Stateless by design: the placeholder is a pure function of the matched
+    value (see :func:`_placeholder_token`), so identical values render the
+    same token within a scan, across scans, across enqueues, and across every
+    seam that shares this module.
     """
 
-    def __init__(self, detectors: Sequence[_Detector]) -> None:
+    def __init__(self, detectors: Sequence[_Detector], token_key: str | None = None) -> None:
         self._detectors = detectors
-        self._tokens: dict[tuple[str, str], str] = {}
-        self._counts: dict[str, int] = {}
-
-    def reserve(self, content: object) -> None:
-        """Reserve visible placeholders before assigning any new values.
-
-        Only placeholder counters survive compaction, never raw-value mappings.
-        Pre-scan all fields so a token in a later block cannot collide with a
-        new value in an earlier one.
-        """
-        if isinstance(content, str):
-            for match in _PLACEHOLDER_PATTERN.finditer(content):
-                name, index = match.groups()
-                self._counts[name.lower()] = max(self._counts.get(name.lower(), 0), int(index))
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, str):
-                    self.reserve(block)
-                elif isinstance(block, dict) and block.get("type") == "text":
-                    self.reserve(block.get("text"))
+        self._token_key = token_key
 
     def redact(self, text: str) -> str:
-        self.reserve(text)
         for detector in self._detectors:
-            text = detector.pattern.sub(self._replacer(detector), text)
+            text = detector.sub(self._replacer(detector), text)
         return text
+
+    def excerpts(self, text: str, ranges: Sequence[tuple[int, int]]) -> list[str]:
+        for detector in self._detectors:
+            text, ranges = self._redact_excerpt_ranges(text, ranges, detector)
+        return [text[start:end] for start, end in ranges]
+
+    def _redact_excerpt_ranges(self, text: str, ranges: Sequence[tuple[int, int]], detector: _Detector) -> tuple[str, Sequence[tuple[int, int]]]:
+        replace = self._replacer(detector)
+        edits: list[tuple[int, int, int]] = []
+        deltas = [0]
+
+        def record_edit(match: re.Match[str]) -> str:
+            replacement = replace(match)
+            if replacement != match.group(0):
+                start, end = match.span()
+                edits.append((start, end, len(replacement)))
+                deltas.append(deltas[-1] + len(replacement) - (end - start))
+            return replacement
+
+        redacted = detector.sub(record_edit, text)
+        if not edits:
+            return redacted, ranges
+
+        def remap(boundary: int, *, is_end: bool) -> int:
+            # Completed edits shift the boundary by their cumulative length change.
+            # A boundary inside the next edit moves to the edge of its placeholder.
+            preceding = bisect_right(edits, boundary, key=lambda edit: edit[1])
+            if preceding < len(edits):
+                start, _, size = edits[preceding]
+                if start < boundary:
+                    boundary = start + (size if is_end else 0)
+            return boundary + deltas[preceding]
+
+        return redacted, [(remap(start, is_end=False), remap(end, is_end=True)) for start, end in ranges]
 
     def _replacer(self, detector: _Detector) -> Callable[[re.Match[str]], str]:
         def replace(match: re.Match[str]) -> str:
             value = match.group(0)
             if detector.validator is not None and not detector.validator(value):
                 return value
-            key = (detector.name, value)
-            token = self._tokens.get(key)
-            if token is None:
-                self._counts[detector.name] = self._counts.get(detector.name, 0) + 1
-                token = f"[{detector.name.upper()}_{self._counts[detector.name]}]"
-                self._tokens[key] = token
-            return token
+            return _placeholder_token(detector.name, value, self._token_key)
 
         return replace
+
+
+def _independent_copy(value: object, *, what: str) -> object:
+    """Copy *value* so the rebuilt message shares no mutable state with the original.
+
+    ``deepcopy`` keeps nested mutable blocks and metadata independent, which is
+    what the rewrite needs: ``_redact_content`` retains references to the blocks
+    it leaves untouched, and ``model_copy`` alone is shallow. It can raise for an
+    exotic value a caller placed in a block, and a copy failure must never skip
+    the rewrite — that would hand raw PII to the model. Fall back to a shallow
+    per-container copy, which still detaches the containers the rewrite touches.
+    """
+    try:
+        return deepcopy(value)
+    except Exception:
+        logger.warning(
+            "PII redaction could not deep-copy %s; using a shallow copy",
+            what,
+            exc_info=True,
+        )
+        if isinstance(value, list):
+            return [dict(item) if isinstance(item, dict) else item for item in value]
+        if isinstance(value, dict):
+            return dict(value)
+        return value
 
 
 def _redact_content(content: object, redactor: _Redactor) -> tuple[object, bool]:
     """Redact *content*, preserving its shape. Returns ``(content, changed)``.
 
     Handles the two shapes message content takes — plain ``str`` and a list of
-    content blocks. Non-text blocks (images, etc.) pass through untouched.
-    The input is never mutated.
+    content blocks. Blocks pass through untouched except for string-valued
+    ``text`` fields and structured ``json`` payloads. The latter is important
+    for MCP results: serializing a ``{"type": "json", "json": {...}}`` block
+    later must not bypass the PII boundary. Binary media fields are left alone
+    so redaction cannot corrupt an image or file payload. The input is never
+    mutated.
     """
-    redactor.reserve(content)
     if isinstance(content, str):
         redacted = redactor.redact(content)
         return redacted, redacted != content
@@ -291,16 +438,52 @@ def _redact_content(content: object, redactor: _Redactor) -> tuple[object, bool]
             redacted = redactor.redact(block)
             changed = changed or redacted != block
             new_content.append(redacted)
-        elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-            redacted = redactor.redact(block["text"])
-            if redacted != block["text"]:
-                new_content.append({**block, "text": redacted})
-                changed = True
-            else:
-                new_content.append(block)
+        elif isinstance(block, dict):
+            updated_block = block
+            block_changed = False
+
+            if isinstance(block.get("text"), str):
+                redacted = redactor.redact(block["text"])
+                if redacted != block["text"]:
+                    updated_block = {**updated_block, "text": redacted}
+                    block_changed = True
+
+            if "json" in block:
+                redacted_json, json_changed = _redact_json_value(block["json"], redactor)
+                if json_changed:
+                    updated_block = {**updated_block, "json": redacted_json}
+                    block_changed = True
+
+            changed = changed or block_changed
+            new_content.append(updated_block)
         else:
             new_content.append(block)
     return new_content, changed
+
+
+def _redact_json_value(value: object, redactor: _Redactor) -> tuple[object, bool]:
+    """Redact string leaves in a structured JSON value without mutating it."""
+    if isinstance(value, str):
+        redacted = redactor.redact(value)
+        return redacted, redacted != value
+    if isinstance(value, list):
+        items: list[object] = []
+        changed = False
+        for item in value:
+            redacted_item, item_changed = _redact_json_value(item, redactor)
+            items.append(redacted_item)
+            changed = changed or item_changed
+        return items, changed
+    if isinstance(value, dict):
+        result: dict[object, object] = {}
+        changed = False
+        for key, item in value.items():
+            redacted_key = redactor.redact(key) if isinstance(key, str) else key
+            redacted_item, item_changed = _redact_json_value(item, redactor)
+            result[redacted_key] = redacted_item
+            changed = changed or item_changed or redacted_key != key
+        return result, changed
+    return value, False
 
 
 class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
@@ -314,6 +497,7 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
 
     def __init__(self, config: PiiRedactionConfig) -> None:
         self._detectors = active_pii_detectors(config)
+        self._token_key = config.token_secret if config else None
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Declare the behaviour-affecting settings (middleware module guide)."""
@@ -325,13 +509,10 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
     # -- model-call boundary: genuine user messages ---------------------------
 
     def _process_request(self, request: ModelRequest) -> ModelRequest:
-        redactor = _Redactor(self._detectors)
+        redactor = _Redactor(self._detectors, self._token_key)
         messages = list(request.messages)
         state = getattr(request, "state", None) or {}
         summary = state.get("summary_text")
-        redactor.reserve(summary)
-        for message in messages:
-            redactor.reserve(message.content)
         redacted_summary = redactor.redact(summary) if isinstance(summary, str) else summary
         changed = False
         for index, msg in enumerate(messages):
@@ -350,11 +531,14 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
                 continue
             if not changed_msg:
                 continue
-            messages[index] = HumanMessage(
-                content=content,
-                id=msg.id,
-                name=msg.name,
-                additional_kwargs=dict(msg.additional_kwargs or {}),
+            messages[index] = msg.model_copy(
+                update={
+                    "content": _independent_copy(content, what="message content"),
+                    "additional_kwargs": dict(msg.additional_kwargs or {}),
+                    # model_copy is shallow, so the preserved metadata would
+                    # otherwise be the same dict as the original message's.
+                    "response_metadata": _independent_copy(dict(msg.response_metadata or {}), what="response_metadata"),
+                },
             )
             changed = True
         updates = {}
@@ -407,16 +591,13 @@ class PiiRedactionMiddleware(AgentMiddleware[AgentState]):
         spans the whole result, so placeholder numbering stays continuous
         across every ToolMessage the result carries.
         """
-        redactor = _Redactor(self._detectors)
+        redactor = _Redactor(self._detectors, self._token_key)
         if isinstance(result, ToolMessage):
             return self._redact_tool_message(result, redactor)
         update = getattr(result, "update", None)
         if isinstance(update, dict):
             messages = update.get("messages")
             if isinstance(messages, list) and any(isinstance(m, ToolMessage) for m in messages):
-                for message in messages:
-                    if isinstance(message, ToolMessage):
-                        redactor.reserve(message.content)
                 new_messages = [self._redact_tool_message(m, redactor) if isinstance(m, ToolMessage) else m for m in messages]
                 if new_messages != messages:
                     return dc_replace(result, update={**update, "messages": new_messages})

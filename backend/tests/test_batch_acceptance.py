@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from langchain_core.messages import AIMessage
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.paths import Paths
+from deerflow.config.prompt_overlay import PromptOverlay
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
@@ -104,16 +106,25 @@ async def _execute(env):
 async def test_tool_preserves_per_item_criteria_and_legacy_shape(env, monkeypatch):
     module = importlib.import_module("deerflow.tools.builtins.batch_task_tool")
     monkeypatch.setattr(module, "get_available_subagent_names", lambda **kwargs: ["general-purpose"])
-    monkeypatch.setattr(module, "get_subagent_config", lambda *args, **kwargs: SubagentConfig(name="general-purpose", description="Worker"))
+    monkeypatch.setattr(
+        module,
+        "get_subagent_config",
+        lambda *args, **kwargs: SubagentConfig(name="general-purpose", description="Worker", prompt_overlay=PromptOverlay(prepend="First", append="Last")),
+    )
     tools = {tool.name: tool for tool in bind_batch_tools(env.service)}
-    runtime = SimpleNamespace(state={}, context={"thread_id": "thread-1", "user_id": "user-1"}, config={"metadata": {}})
+    dispatch = AIMessage(content="", id="batch-dispatch", tool_calls=[{"name": "batch_task", "id": "c1", "args": {}}])
+    runtime = SimpleNamespace(state={"messages": [dispatch]}, context={"thread_id": "thread-1", "user_id": "user-1"}, config={"metadata": {}})
     command = await tools["batch_task"].coroutine(
         runtime=runtime, title="Batch", items=[BatchTaskItem(key="one", prompt="p", acceptance_criteria=["file:../outputs/report.md exists"]), BatchTaskItem(key="two", prompt="q")], subagent_type="general-purpose", tool_call_id="c1"
     )
-    batch_id = command.update["messages"][0].additional_kwargs["subagent_batch_id"]
+    result = command.update["messages"][0]
+    assert "subagent_batch_id" in result.additional_kwargs, result.content
+    batch_id = result.additional_kwargs["subagent_batch_id"]
     items = await env.repo.list_items(batch_id, user_id="user-1")
     assert items[0]["acceptance_criteria"] == ["file:../outputs/report.md exists"]
     assert items[1]["acceptance_criteria"] is None
+    await _execute(env)
+    assert env.calls[0]["config"].prompt_overlay.apply("core") == "First\n\ncore\n\nLast"
 
 
 @pytest.mark.asyncio
@@ -146,6 +157,55 @@ async def test_completed_batch_records_mixed_checks_and_exports_after_reopen(env
     assert rows[0]["acceptance_verdict"] == item["acceptance_verdict"]
     assert rows[0]["result"] == env.result.result
     assert output.read_text() == "Actual report"
+
+
+@pytest.mark.asyncio
+async def test_json_criterion_survives_batch_execution_and_storage(env):
+    """Batches share file admission and acceptance checks, storing execution status separately from syntax verdicts."""
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.json"
+    output.write_bytes(b'{"incomplete":')
+    batch = await _submit(env, ["file:../outputs/report.json json-valid"])
+    await _execute(env)
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_valid", True, False)
+    assert item["attempt"] == 1
+
+
+@pytest.mark.asyncio
+async def test_csv_header_criterion_survives_batch_execution_and_storage(env):
+    """CSV criteria use the same authorized batch lease and persisted verdict."""
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.csv"
+    output.write_bytes(b"id,other\n")
+    batch = await _submit(env, ['file:../outputs/report.csv csv-columns:["id","name"]'])
+    await _execute(env)
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_csv_columns", True, False)
+    assert item["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", [r"\ud800", r"\udfff", r"id\ud800"])
+async def test_surrogate_csv_criterion_preserves_completed_execution_after_reopen(env, column):
+    output = env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.csv"
+    output.write_bytes(b"id,name\n")
+    criterion = f'file:../outputs/report.csv csv-columns:["{column}"]'
+    batch = await _submit(env, [criterion])
+    await _execute(env)
+    repo = SubagentBatchRepository(get_session_factory())
+    item = (await repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    assert item["attempt"] == 1
+    assert item["acceptance_criteria"] == [criterion]
+    assert item["result_preview"] == env.result.result
+    leaf = item["acceptance_verdict"]["leaves"][0]
+    assert (leaf["checked"], leaf["holds"]) == (False, False)
+    json.dumps(item["acceptance_verdict"], ensure_ascii=False).encode("utf-8")
+    assert (await repo.get_batch(batch["id"], user_id="user-1"))["status"] == "completed"
+    assert await repo.claim_items(now=datetime.now(UTC) + timedelta(minutes=5), lease_owner="other", lease_seconds=60, limit=1) == []
 
 
 @pytest.mark.asyncio
@@ -376,3 +436,80 @@ async def test_only_effective_file_checks_request_sandbox_access(env, monkeypatc
     assert all(leaf["family"] == "undecidable" for leaf in verdict["leaves"])
     authorize.assert_not_awaited()
     acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow", [True, False])
+@pytest.mark.parametrize("exists", [True, False])
+async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, allow, exists):
+    """A provider constructible only on a running event loop must not turn
+    authorized metadata-only verdicts into UNVERIFIED (or leak them on deny):
+    the admission decision rides into the worker, which never reconstructs it."""
+    import sys
+    from types import ModuleType
+
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    provider_module = ModuleType("loop_affine_batch_test_provider")
+    constructed_on = []
+
+    class LoopAffineProvider:
+        name = "loop-affine"
+
+        def __init__(self):
+            self.loop = asyncio.get_running_loop()
+            constructed_on.append(self.loop)
+
+        def authorize(self, request):
+            return AuthzDecision(allow=allow)
+
+        async def aauthorize(self, request):
+            assert asyncio.get_running_loop() is self.loop
+            return AuthzDecision(allow=allow)
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return list(candidates)
+
+    provider_module.LoopAffineProvider = LoopAffineProvider
+    monkeypatch.setitem(sys.modules, provider_module.__name__, provider_module)
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.skills_config import SkillsConfig
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    config = AppConfig(
+        models=[ModelConfig(name="gpt-4", model="gpt-4", use="langchain_openai:ChatOpenAI")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        skills=SkillsConfig(path=str(skills_root)),
+        authorization=AuthorizationConfig(
+            enabled=True,
+            fail_closed=True,
+            default_role="user",
+            provider=AuthorizationProviderConfig(use=f"{provider_module.__name__}:LoopAffineProvider"),
+        ),
+    )
+    set_app_config(config)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    env.service._app_config = config
+    if exists:
+        (env.paths.sandbox_outputs_dir("thread-1", user_id="user-1") / "report.md").write_text("Actual report", encoding="utf-8")
+
+    batch = await _submit(env, ["file:../outputs/report.md exists"])
+    await _execute(env)
+    item = (await env.repo.list_items(batch["id"], user_id="user-1"))[0]
+    assert item["status"] == "succeeded"
+    # The admission decision is constructed on the owning loop. (The local
+    # provider's skills projection may also touch the provider; that existing
+    # path swallows its own failures and is not the acceptance gate.)
+    assert asyncio.get_running_loop() in constructed_on
+    if allow:
+        leaf = item["acceptance_verdict"]["leaves"][0]
+        assert (leaf["checked"], leaf["holds"]) == (True, exists)
+        if not exists:
+            assert leaf["detail"] == "file does not exist"
+    else:
+        assert item["acceptance_verdict"] is None
+    reset_app_config()

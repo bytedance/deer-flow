@@ -46,7 +46,7 @@ Run worker 把上述事件持久化到运行事件存储，类别为 `subagent`�
 | `subagent.step`  | `task_id`、`message_index`、`kind`（`ai` 或 `tool`）、`text`、`truncated`；助手步骤附 `tool_calls`，工具步骤附 `tool_name` |
 | `subagent.end`   | `task_id`、`status`（`completed` / `failed` / `cancelled` / `timed_out`）、`model_name`、`usage`、`result` 或 `error` 及其截断标记 |
 
-步骤文本最多 8,192 字符。事件按 25 条一批写入，`subagent.end` 立即刷盘；写入失败时重新缓冲等待下次重试，不会丢步骤。
+步骤文本最多 8,192 字符。事件按 25 条一批写入，`subagent.end` 立即刷盘。只有存储明确确认整批未提交时才重新缓冲重试（包括数据库提交前的暂时性故障和 JSONL I/O 失败后的成功回滚）。连续三次写入失败、结果不确定的异常或存储自身取消，会停止该次运行后续子 Agent 事件的持久化并释放待写负载。实时流继续，但刷新后的历史可能不完整。收尾日志记录未确认与跳过的事件数量，以及有数量上限的受影响任务 ID 样本；未确认批次可能已经写入，不能把其数量当作确定丢失的事件数。
 
 查询接口：
 
@@ -63,7 +63,7 @@ GET /api/threads/{thread_id}/runs/{run_id}/events?event_types=subagent.step&task
 | 键                            | 说明                                                    |
 | ----------------------------- | ------------------------------------------------------- |
 | `subagent_status`             | 五个终态之一                                            |
-| `subagent_stop_reason`        | `token_capped` / `turn_capped` / `loop_capped`，可缺省  |
+| `subagent_stop_reason`        | `token_capped` / `turn_capped` / `loop_capped` / `model_length_capped`，可缺省 |
 | `subagent_error`              | 非 `completed` 时的错误文本，最多 2,000 字符            |
 | `subagent_result_brief`       | `completed` 时的结果摘要，最多 2,000 字符               |
 | `subagent_result_sha256`      | 完整结果的 SHA-256                                      |
@@ -111,10 +111,13 @@ GET /api/threads/{thread_id}/token-usage?include_active=false
 | `POST /{batch_id}/pause`                  | 暂停                                                                  |
 | `POST /{batch_id}/resume`                 | 恢复                                                                  |
 | `POST /{batch_id}/cancel`                 | 取消；worker 未运行时返回 503                                         |
-| `POST /{batch_id}/items/{item_id}/retry`  | 重试单个条目，只接受 `failed` 状态，否则 409                          |
+| `POST /{batch_id}/items/{item_id}/retry`  | 重试单个 `failed` 条目；其他状态或批次已取消时返回 409                |
+| `GET /{batch_id}/items/{position}`        | 读取一个按所有者/线程授权的报告和已捕获证据快照                  |
 | `GET /{batch_id}/results.jsonl`           | 以 NDJSON 流式导出全部条目，含完整结果与验收结论                      |
 
 批次状态：`queued`、`running`、`paused` 为活跃，`completed`、`failed`、`cancelled` 为终态。条目状态：`pending` 为等待中，不计入活跃；`queued`、`leased`、`running` 为活跃，`succeeded`、`failed`、`cancelled` 为终态。批次结束时，若有失败条目且没有任何成功条目，批次记为 `failed`，否则为 `completed`。
+
+选中条目接口是浏览器审阅契约。`position` 是提交时固定的条目位置，响应包含已保存的报告、执行/验收字段，以及本次运行捕获并持久化的有界 `evidence` 快照。它不会返回原始 prompt 或执行规格，不会重新请求 provider；worker 停止时仍可读取。工作区批处理面板按需打开详情，普通条目轮询仍只返回预览。
 
 ## 扩展观察点
 

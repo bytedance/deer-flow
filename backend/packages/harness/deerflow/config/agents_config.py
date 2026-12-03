@@ -59,6 +59,21 @@ def _blank_to_none(value: str | None) -> str | None:
     return stripped or None
 
 
+DEFAULT_GITHUB_AUTHOR_ASSOCIATIONS: tuple[str, ...] = ("OWNER", "MEMBER", "COLLABORATOR")
+VALID_GITHUB_AUTHOR_ASSOCIATIONS: frozenset[str] = frozenset(
+    {
+        "OWNER",
+        "MEMBER",
+        "COLLABORATOR",
+        "CONTRIBUTOR",
+        "FIRST_TIME_CONTRIBUTOR",
+        "FIRST_TIMER",
+        "MANNEQUIN",
+        "NONE",
+    }
+)
+
+
 class GitHubTriggerConfig(BaseModel):
     """Per-event trigger filter inside a :class:`GitHubBinding`."""
 
@@ -69,9 +84,17 @@ class GitHubTriggerConfig(BaseModel):
     # If True, comment events only fire when the bot login is @-mentioned in
     # the comment body. Ignored on non-comment events.
     require_mention: bool = False
-    # GitHub logins whose events bypass require_mention. Lets a repo owner
-    # talk to the bot without typing the handle every time.
+    # GitHub logins explicitly authorized to trigger this agent. Case-insensitive.
     allow_authors: list[str] = Field(default_factory=list)
+    # Whether logins in allow_authors bypass require_mention. Defaults to True
+    # for backward compatibility; set to False to use allow_authors strictly as
+    # an authorization allowlist while still requiring an @mention.
+    allow_authors_bypass_mention: bool = True
+    # GitHub author_association values authorized to trigger this agent when
+    # the webhook sender is not listed in allow_authors. Defaults to
+    # repository owners, org members, and collaborators (fail-closed for
+    # external users). Set to [] to require an explicit allow_authors match.
+    allow_author_associations: list[str] = Field(default_factory=lambda: list(DEFAULT_GITHUB_AUTHOR_ASSOCIATIONS))
     # Override the global default bot mention login for this trigger only.
     # Useful when one agent answers as @bot-a and another as @bot-b. A
     # whitespace-only value is normalized to None (see ``_blank_to_none``) so
@@ -83,6 +106,34 @@ class GitHubTriggerConfig(BaseModel):
     @classmethod
     def _normalize_mention_login(cls, value: str | None) -> str | None:
         return _blank_to_none(value)
+
+    @field_validator("allow_authors", mode="before")
+    @classmethod
+    def _coerce_null_allow_authors(cls, value: object) -> object:
+        return [] if value is None else value
+
+    @field_validator("allow_authors")
+    @classmethod
+    def _normalize_allow_authors(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if stripped:
+                normalized.append(stripped)
+        return normalized
+
+    @field_validator("allow_author_associations")
+    @classmethod
+    def _normalize_allow_author_associations(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            association = entry.strip().upper()
+            if association not in VALID_GITHUB_AUTHOR_ASSOCIATIONS:
+                valid = ", ".join(sorted(VALID_GITHUB_AUTHOR_ASSOCIATIONS))
+                raise ValueError(f"Unknown GitHub author_association {entry!r}; expected one of: {valid}")
+            if association not in normalized:
+                normalized.append(association)
+        return normalized
 
 
 class GitHubBinding(BaseModel):
@@ -98,14 +149,7 @@ class GitHubBinding(BaseModel):
 class GitHubAgentConfig(BaseModel):
     """Top-level ``github:`` block on a custom agent's ``config.yaml``."""
 
-    # GitHub App installation id used to mint per-repo access tokens. The
-    # ``ChannelManager`` mints a 1h installation token from this and injects it
-    # into ``run_context["github_token"]``, which the ``bash`` tool exposes to
-    # the agent's sandbox as ``GH_TOKEN`` / ``GITHUB_TOKEN``. The agent then
-    # uses ``gh`` to read repo state, push branches, and post comments itself.
-    # None means no token is minted: the agent still runs but cannot push or
-    # post (effectively read-only via unauthenticated ``gh`` for public repos,
-    # or fully blind for private ones).
+    # Optional installation identifier retained for existing bindings and metadata.
     installation_id: int | None = None
     # GitHub App login this agent posts as (e.g. ``llm-gateway-ai`` for the
     # ``llm-gateway-ai[bot]`` App identity, without the ``[bot]`` suffix).
@@ -213,7 +257,8 @@ class AgentConfig(BaseModel):
     model: str | None = None
     tool_groups: list[str] | None = None
     # skills controls which skills are discoverable and may be activated by the
-    # agent. It does not activate their allowed-tools policies at construction:
+    # agent. allowed-tools is compatibility metadata only and never restricts
+    # tools:
     # - None (or omitted): load all enabled skills (default fallback behavior)
     # - [] (explicit empty list): disable all skills
     # - ["skill1", "skill2"]: load only the specified skills
@@ -271,11 +316,11 @@ MANAGED_AGENT_CONFIG_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def preserve_non_managed_fields(existing_cfg: AgentConfig) -> dict[str, object]:
+def preserve_non_managed_fields(existing_cfg: AgentConfig, *, new_tool_groups: list[str] | None = None) -> dict[str, object]:
     """Return every top-level field on ``existing_cfg`` not in :data:`MANAGED_AGENT_CONFIG_FIELDS`.
 
     Used by the two surfaces that rewrite a custom agent's ``config.yaml``
-    (the ``update_agent`` harness tool and the HTTP ``PATCH /api/agents/{name}``
+    (the ``update_agent`` harness tool and the HTTP ``PUT /api/agents/{name}``
     route) to carry forward any hand-authored field — currently ``github``,
     and any field added to :class:`AgentConfig` in the future — that the
     update API does not expose as an argument. Without this, operators who
@@ -286,8 +331,16 @@ def preserve_non_managed_fields(existing_cfg: AgentConfig) -> dict[str, object]:
     ``exclude_unset=True`` is recursive in Pydantic v2, so a sub-field the
     user did not write (and that defaulted to a Pydantic default) is not
     materialized into the dict — the file round-trips visually intact.
+
+    When ``new_tool_groups`` changes access to exclude knowledge, clear the
+    inherited knowledge default. Explicit update fields still take precedence
+    when callers merge this result with ``setdefault``. Omitted/None groups
+    never remove access, and unchanged groups do not migrate legacy configs.
     """
-    return existing_cfg.model_dump(exclude_unset=True, exclude=MANAGED_AGENT_CONFIG_FIELDS)
+    preserved = existing_cfg.model_dump(exclude_unset=True, exclude=MANAGED_AGENT_CONFIG_FIELDS)
+    if new_tool_groups is not None and new_tool_groups != existing_cfg.tool_groups and "knowledge" not in new_tool_groups and existing_cfg.knowledge_scope is not None:
+        preserved["knowledge_scope"] = None
+    return preserved
 
 
 def resolve_agent_dir(name: str, *, user_id: str | None = None) -> Path:
@@ -369,7 +422,11 @@ def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> st
         soul_path = get_paths().base_dir / SOUL_FILENAME
         if not soul_path.exists():
             return None
-        content = soul_path.read_text(encoding="utf-8").strip()
+        # ``utf-8-sig`` drops the BOM a Windows editor (Notepad, PowerShell 5.1)
+        # prepends. ``str.strip()`` does not remove U+FEFF, so reading this as
+        # plain ``utf-8`` would make the mark the first character of the text
+        # injected into the lead agent's system prompt.
+        content = soul_path.read_text(encoding="utf-8-sig").strip()
         return content or None
     from deerflow.persistence.agents import get_agent_store
 

@@ -18,6 +18,7 @@ import {
   intervalToSeconds,
   maxIntervalAmount,
   minIntervalAmount,
+  onceRunAtInstant,
   pad2,
   parseCron,
   secondsToInterval,
@@ -29,25 +30,30 @@ import {
   type CronPreset,
   type IntervalUnit,
   type ScheduleLocale,
+  type ScheduleSpec,
   type ScheduleType,
   type Weekday,
 } from "@/core/scheduled-tasks/cron";
+import { browserTimeZone } from "@/core/scheduled-tasks/format";
 
 export type ScheduleValue = {
   schedule_type: ScheduleType;
-  schedule_spec: { cron?: string; run_at?: string; every_seconds?: number };
+  schedule_spec: ScheduleSpec;
   timezone: string;
 };
 
-function parseInitialInterval(spec: { every_seconds?: number }): {
-  amount: number;
+function parseInitialInterval(initial: ScheduleValue): {
+  amount: number | null;
   unit: IntervalUnit;
 } {
-  const raw = spec.every_seconds;
+  const raw = initial.schedule_spec.every_seconds;
   if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
     return secondsToInterval(raw);
   }
-  return { amount: 60, unit: "minutes" };
+  return {
+    amount: initial.schedule_type === "interval" ? null : 60,
+    unit: "minutes",
+  };
 }
 
 const PRESETS: CronPreset[] = [
@@ -70,18 +76,6 @@ const FALLBACK_TIMEZONES = [
   "America/Los_Angeles",
 ];
 
-function detectBrowserTimezone(): string {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (typeof tz === "string" && tz.length > 0) {
-      return tz;
-    }
-  } catch {
-    // resolvedOptions unavailable
-  }
-  return "UTC";
-}
-
 function timezoneOptions(): string[] {
   const supported = (
     Intl as unknown as {
@@ -100,10 +94,13 @@ export function ScheduledTaskScheduleInput({
   initial,
   onChange,
   scheduleTypeLocked = false,
+  minIntervalSeconds,
 }: {
   initial: ScheduleValue;
   onChange: (value: ScheduleValue) => void;
   scheduleTypeLocked?: boolean;
+  /** Server floor for intervals (`/api/features`); the default when unknown. */
+  minIntervalSeconds?: number;
 }) {
   const { t, locale } = useI18n();
   const schedLocale: ScheduleLocale = locale.startsWith("zh") ? "zh" : "en";
@@ -112,18 +109,24 @@ export function ScheduledTaskScheduleInput({
   const [scheduleType, setScheduleType] = useState<ScheduleType>(
     initial.schedule_type,
   );
+  const initialCron =
+    initial.schedule_spec.cron ??
+    (initial.schedule_type === "cron" ? "" : "0 9 * * *");
   const [preset, setPreset] = useState<CronPreset>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").preset,
+    () => parseCron(initialCron).preset,
   );
   const [parts, setParts] = useState<CronParts>(
-    () => parseCron(initial.schedule_spec.cron ?? "0 9 * * *").parts,
+    () => parseCron(initialCron).parts,
   );
   const [timezone, setTimezone] = useState<string>(
-    () => initial.timezone || detectBrowserTimezone(),
+    () => initial.timezone || browserTimeZone(),
   );
   const [runAtLocal, setRunAtLocal] = useState<string>(
     initial.schedule_type === "once" && initial.schedule_spec.run_at
-      ? utcToZonedLocalInput(initial.schedule_spec.run_at, timezone)
+      ? utcToZonedLocalInput(
+          onceRunAtInstant(initial.schedule_spec.run_at, timezone),
+          timezone,
+        )
       : "",
   );
 
@@ -140,10 +143,10 @@ export function ScheduledTaskScheduleInput({
         }
       : null,
   );
-  const initialInterval = parseInitialInterval(initial.schedule_spec);
+  const initialInterval = parseInitialInterval(initial);
   const [intervalAmount, setIntervalAmount] = useState(initialInterval.amount);
   const [intervalAmountText, setIntervalAmountText] = useState(
-    String(initialInterval.amount),
+    initialInterval.amount === null ? "" : String(initialInterval.amount),
   );
   const [intervalUnit, setIntervalUnit] = useState<IntervalUnit>(
     initialInterval.unit,
@@ -178,11 +181,19 @@ export function ScheduledTaskScheduleInput({
       return;
     }
     if (scheduleType === "interval") {
+      if (intervalAmount === null) {
+        onChangeRef.current({
+          schedule_type: "interval",
+          schedule_spec: {},
+          timezone,
+        });
+        return;
+      }
       // Existing API-approved intervals may be below the default UI floor.
       // Preserve their cadence on edit/duplicate until the amount or unit is
       // explicitly changed; the server owns the configurable minimum.
       const amount = intervalEdited
-        ? clampIntervalAmount(intervalAmount, intervalUnit)
+        ? clampIntervalAmount(intervalAmount, intervalUnit, minIntervalSeconds)
         : intervalAmount;
       onChangeRef.current({
         schedule_type: "interval",
@@ -211,6 +222,7 @@ export function ScheduledTaskScheduleInput({
     intervalAmount,
     intervalUnit,
     intervalEdited,
+    minIntervalSeconds,
   ]);
 
   function updateParts(patch: Partial<CronParts>) {
@@ -226,8 +238,9 @@ export function ScheduledTaskScheduleInput({
       if (next === "monthly" && merged.dayOfMonth == null) {
         merged.dayOfMonth = 1;
       }
-      if (next === "custom" && !merged.raw) {
-        merged.raw = serializeCron("daily", prev);
+      if (next === "custom" && preset !== "custom") {
+        // Open the current schedule, not a daily fallback or an older draft.
+        merged.raw = serializeCron(preset, prev);
       }
       return merged;
     });
@@ -255,7 +268,7 @@ export function ScheduledTaskScheduleInput({
       preset,
       parts,
       runAtLocal,
-      intervalAmount,
+      intervalAmount: intervalAmount ?? undefined,
       intervalUnit,
       timezone,
     },
@@ -269,6 +282,7 @@ export function ScheduledTaskScheduleInput({
           <Button
             variant={scheduleType === "cron" ? "default" : "outline"}
             size="sm"
+            aria-pressed={scheduleType === "cron"}
             onClick={() => setScheduleType("cron")}
           >
             {labels.scheduleType.cron}
@@ -276,6 +290,7 @@ export function ScheduledTaskScheduleInput({
           <Button
             variant={scheduleType === "once" ? "default" : "outline"}
             size="sm"
+            aria-pressed={scheduleType === "once"}
             onClick={() => setScheduleType("once")}
           >
             {labels.scheduleType.once}
@@ -283,6 +298,7 @@ export function ScheduledTaskScheduleInput({
           <Button
             variant={scheduleType === "interval" ? "default" : "outline"}
             size="sm"
+            aria-pressed={scheduleType === "interval"}
             onClick={() => setScheduleType("interval")}
           >
             {labels.scheduleType.interval}
@@ -296,7 +312,11 @@ export function ScheduledTaskScheduleInput({
             value={preset}
             onValueChange={(v) => changePreset(v as CronPreset)}
           >
-            <SelectTrigger className="w-full" data-testid="schedule-preset">
+            <SelectTrigger
+              aria-label={labels.preset.label}
+              className="w-full"
+              data-testid="schedule-preset"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -391,7 +411,7 @@ export function ScheduledTaskScheduleInput({
         <div className="flex gap-2">
           <Input
             type="number"
-            min={minIntervalAmount(intervalUnit)}
+            min={minIntervalAmount(intervalUnit, minIntervalSeconds)}
             max={maxIntervalAmount(intervalUnit)}
             value={intervalAmountText}
             onChange={(e) => {
@@ -407,10 +427,15 @@ export function ScheduledTaskScheduleInput({
               setIntervalAmount(next);
             }}
             onBlur={() => {
-              if (!intervalEdited) return;
+              if (
+                !intervalEdited ||
+                (intervalAmount === null && !intervalAmountText)
+              )
+                return;
               const next = clampIntervalAmount(
                 Number(intervalAmountText),
                 intervalUnit,
+                minIntervalSeconds,
               );
               setIntervalAmount(next);
               setIntervalAmountText(String(next));
@@ -423,12 +448,18 @@ export function ScheduledTaskScheduleInput({
               const unit = value as IntervalUnit;
               setIntervalEdited(true);
               setIntervalUnit(unit);
-              const next = clampIntervalAmount(intervalAmount, unit);
+              if (intervalAmount === null) return;
+              const next = clampIntervalAmount(
+                intervalAmount,
+                unit,
+                minIntervalSeconds,
+              );
               setIntervalAmount(next);
               setIntervalAmountText(String(next));
             }}
           >
             <SelectTrigger
+              aria-label={labels.fields.intervalUnit}
               className="w-36"
               data-testid="schedule-interval-unit"
             >
@@ -458,7 +489,11 @@ export function ScheduledTaskScheduleInput({
       )}
 
       <Select value={timezone} onValueChange={setTimezone}>
-        <SelectTrigger className="w-full" data-testid="schedule-timezone">
+        <SelectTrigger
+          aria-label={labels.fields.timezone}
+          className="w-full"
+          data-testid="schedule-timezone"
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -479,16 +514,23 @@ export function ScheduledTaskScheduleInput({
         className="text-muted-foreground text-sm"
         data-testid="schedule-preview"
       >
-        {preview}
+        {scheduleType === "interval" && intervalAmount === null
+          ? labels.apiErrors.invalidSchedule
+          : preview}
       </div>
-      {scheduleType === "interval" && intervalUnit === "seconds" && (
-        <div
-          className="text-muted-foreground text-xs"
-          data-testid="schedule-interval-min-hint"
-        >
-          {labels.fields.intervalMinHint}
-        </div>
-      )}
+      {scheduleType === "interval" &&
+        (intervalUnit === "seconds" ||
+          minIntervalAmount(intervalUnit, minIntervalSeconds) > 1) && (
+          <div
+            className="text-muted-foreground text-xs"
+            data-testid="schedule-interval-min-hint"
+          >
+            {labels.fields.intervalMinHint.replace(
+              "{n}",
+              String(minIntervalAmount("seconds", minIntervalSeconds)),
+            )}
+          </div>
+        )}
     </div>
   );
 }

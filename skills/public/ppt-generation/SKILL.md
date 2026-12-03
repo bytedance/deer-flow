@@ -124,17 +124,14 @@ python /mnt/skills/public/image-generation/scripts/generate.py \
   --aspect-ratio 16:9
 ```
 
-4. **Continue for all remaining slides**, always referencing the previous slide:
+4. **Continue for all remaining slides**. Use the previous slide as a reference only after the script reports that it generated that slide. A failed attempt can leave an older image at the same path.
 
 ```bash
-# Slide 3 references slide 2
 python /mnt/skills/public/image-generation/scripts/generate.py \
   --prompt-file /mnt/user-data/workspace/slide-03-prompt.json \
   --reference-images /mnt/user-data/outputs/slide-02.jpg \
   --output-file /mnt/user-data/outputs/slide-03.jpg \
-  --aspect-ratio 16:9
-
-# Slide 4 references slide 3
+  --aspect-ratio 16:9 &&
 python /mnt/skills/public/image-generation/scripts/generate.py \
   --prompt-file /mnt/user-data/workspace/slide-04-prompt.json \
   --reference-images /mnt/user-data/outputs/slide-03.jpg \
@@ -145,6 +142,10 @@ python /mnt/skills/public/image-generation/scripts/generate.py \
 ### Step 4: Compose PPT
 
 After all slide images are generated, call the composition script:
+
+Photos with EXIF orientation metadata are rotated or mirrored before sizing and embedding, preserving their displayed orientation in the presentation.
+
+Transparent slide images retain their alpha channel in the presentation. Opaque images are embedded as JPEG as before.
 
 ```bash
 python /mnt/skills/public/ppt-generation/scripts/generate.py \
@@ -158,6 +159,10 @@ Parameters:
 - `--plan-file`: Absolute path to the presentation plan JSON file (required)
 - `--slide-images`: Absolute paths to slide images in order (required, space-separated)
 - `--output-file`: Absolute path to output PPTX file (required)
+
+If a slide image is missing, the plan cannot be read, or composition fails,
+the command writes the diagnostic to stderr and exits with status 1 instead of
+reporting success.
 
 [!NOTE]
 Do NOT read the python file, just call it with the parameters.

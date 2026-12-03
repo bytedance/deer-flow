@@ -27,7 +27,9 @@ Services started:
 | Frontend    | 3000 | Next.js UI               |
 | nginx       | 2026 | Unified reverse proxy    |
 
-Access the app at **http://localhost:2026**.
+Open the workspace at [http://localhost:2026/workspace](http://localhost:2026/workspace).
+If you see the DeerFlow landing page at `http://localhost:2026`, go to `/workspace`
+to enter the app.
 
   </Tabs.Tab>
   <Tabs.Tab>
@@ -74,7 +76,9 @@ docker compose -f docker/docker-compose-dev.yaml up --build
 
 Services: nginx, frontend, gateway, and optionally provisioner (for K8s-managed sandboxes).
 
-Access the app at **http://localhost:2026**.
+Open the workspace at [http://localhost:2026/workspace](http://localhost:2026/workspace).
+If you see the DeerFlow landing page at `http://localhost:2026`, go to `/workspace`
+to enter the app. Complete initial setup at `/setup` or sign in if prompted.
 
 ### Environment variables
 
@@ -97,14 +101,12 @@ The `docker-compose*.yaml` files include an `env_file: ../.env` directive that l
 
 ### Data persistence
 
-Thread data is stored in `backend/.deer-flow/threads/`. In Docker deployments, this directory is bind-mounted into the gateway container.
+Both bundled Compose stacks use `/app/backend/.deer-flow` as the Gateway's runtime directory. The host path depends on how you start the stack.
 
-To avoid data loss when containers are recreated:
+- With development Compose (`make docker-start`), the checkout's `backend/` directory is bind-mounted at `/app/backend/`, so runtime files are under `backend/.deer-flow/` on the host.
+- With production Compose (`make up`), the host directory selected by `DEER_FLOW_HOME` is bind-mounted at `/app/backend/.deer-flow`. The launcher defaults to the checkout's `backend/.deer-flow/`. To use a different location, pass an absolute, writable host path in the shell, for example `DEER_FLOW_HOME=/srv/deer-flow-data make up`.
 
-1. Set `DEER_FLOW_ROOT` to the absolute repo root path (or a stable host path).
-2. Verify the `threads/` and `skills/` directories are mounted correctly.
-
-For production, use a named volume or a Persistent Volume Claim (PVC) instead of a host bind-mount.
+Keep and back up the entire host runtime directory. It contains user-scoped thread files under `users/<user-id>/threads/` and legacy thread files under `threads/`.
 
 ## Production deployment considerations
 
@@ -115,6 +117,7 @@ For production, use a named volume or a Persistent Volume Claim (PVC) instead of
 | `LocalSandboxProvider`                 | Single-user, trusted local workflows       |
 | `AioSandboxProvider` (Docker)          | Multi-user, moderate isolation requirement |
 | `E2BSandboxProvider` (e2b cloud)       | Hosted/serverless, no Docker/K8s ops, instant Jupyter |
+| `VeFaaSSandboxProvider` ([BytePlus veFaaS](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)) | Serverless AIO cloud sandbox with prewarm, pause/resume, snapshots, and TOS mounts |
 | `AioSandboxProvider` + K8s Provisioner | Production, strong isolation, multi-user   |
 
 For any deployment with more than one concurrent user, use a container-based sandbox to prevent users from interfering with each other's execution environments.
@@ -144,6 +147,19 @@ run_events:
 ```
 
 Keep SQLite deployments to local, single-node, or short-lived evaluation environments.
+
+### Running more than one Gateway replica
+
+The Helm chart ships `gateway.replicas: 1`. Raising it is supported for the web and API path once every replica shares Postgres and Redis. The chart's default `config` already sets what the Gateway's startup gate checks:
+
+- `database.backend: postgres`, with the `checkpointer` section pointing at the same database
+- `run_events.backend: db`, so message history and delivery receipts are shared
+- `run_ownership.heartbeat_enabled: true`, so a starting Pod only reclaims runs whose owner is really gone
+- `stream_bridge.type: redis`, so SSE streams and reconnects work from any Pod (sandbox ownership leases are inferred from it)
+
+The chart exports `DEER_FLOW_MULTI_INSTANCE=true` when `gateway.replicas > 1`, and the Gateway refuses to start if any of these is missing. If you scale with `kubectl scale` or an HPA instead of `gateway.replicas`, set `gateway.multiInstance: true` first so the declaration, the PodDisruptionBudget and the required shared `AUTH_JWT_SECRET` do not keep their single-replica rendering (the PodDisruptionBudget then blocks node drains of the single Pod until the scale-up happens; disable it with `gateway.podDisruptionBudget.enabled: false` for that interim if needed). On multi-node clusters also set `persistence.home.accessMode: ReadWriteMany` (uploads, outputs, memory and `extensions_config.json` live on that volume; MCP and skill changes made through one Pod are then visible to the others on their next request) and `agent_storage.backend: db` so custom agents are visible on every Pod.
+
+IM channels work on several replicas through `channels.leader_lease` in `config` (default `auto`): one Pod holds each platform connection, and when it dies another Pod takes over within `lease_seconds + grace_seconds` plus one renewal interval (50 seconds by default). The startup gate refuses `enabled: false` while channels are enabled. Channel credentials saved from the web UI on any Pod are stored encrypted in the database and reach the Pod holding that platform within one renewal interval; a takeover loses the IM replies the old Pod was still delivering, although the runs themselves finish and their threads stay readable in the web UI. Still single-instance: the WeChat QR login and browser tools. Keep one replica while those are enabled.
 
 ### K8s Provisioner setup
 
@@ -210,17 +226,13 @@ openssl rand -base64 32
 
 ## Deployment verification
 
-After starting, verify the deployment:
+From the host, check Gateway readiness through the nginx address you use for the workspace. The example uses the default `localhost:2026`. If you changed the Compose port, use the host port reported by `docker port deer-flow-nginx 2026/tcp`.
 
 ```bash
-# Check Gateway health
-curl http://localhost:8001/health
-
-# List configured models (through nginx)
-curl http://localhost:2026/api/models
+curl -i http://localhost:2026/health/ready
 ```
 
-A working deployment returns a `200` response from each endpoint. The `/api/models` call returns the list of models from your `config.yaml`.
+A ready Gateway returns HTTP 200 and `"status": "ready"`. HTTP 503 with `"status": "degraded"` means a required dependency check failed. This endpoint is public. Listing models at `/api/models` requires credentials when authentication is enabled.
 
 <Cards num={2}>
   <Cards.Card title="Configuration" href="/docs/application/configuration" />

@@ -13,10 +13,13 @@ from contextlib import contextmanager
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from deerflow.config.runtime_paths import existing_project_file
+from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config.file_signature import ConfigSignature, get_config_signature, read_config_with_signature
+from deerflow.config.runtime_paths import existing_project_file, project_root
 from deerflow.constants import (
     DEFAULT_MCP_SESSION_INIT_TIMEOUT,
     MCP_TASK_NAME_MAX_LENGTH,
@@ -198,9 +201,54 @@ class McpOAuthConfig(BaseModel):
     token_type_field: str = Field(default="token_type", description="Field name containing token type in token response")
     expires_in_field: str = Field(default="expires_in", description="Field name containing expiry (seconds) in token response")
     default_token_type: str = Field(default="Bearer", description="Default token type when missing in token response")
-    refresh_skew_seconds: int = Field(default=60, description="Refresh token this many seconds before expiry")
+    refresh_skew_seconds: int = Field(
+        default=60,
+        ge=0,
+        description="Refresh token this many seconds before expiry",
+    )
+
+    @field_validator("refresh_skew_seconds", mode="before")
+    @classmethod
+    def _reject_boolean_refresh_skew(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
+
     extra_token_params: dict[str, str] = Field(default_factory=dict, description="Additional form params sent to token endpoint")
     model_config = ConfigDict(extra="allow")
+
+
+MCP_USER_OAUTH_CALLBACK_PATH = "/api/mcp/user-oauth/callback"
+
+
+def _browser_oauth_url(value: str, *, callback: bool = False, issuer: bool = False) -> str:
+    """Validate configuration shape here; IP/egress policy is checked again at dispatch."""
+    parts = urlsplit(value)
+    _ = parts.port  # Reject malformed ports before publishing config.
+    loopback_callback = callback and parts.hostname in {"localhost", "127.0.0.1", "::1"} and parts.scheme == "http"
+    if not parts.hostname or (parts.scheme != "https" and not loopback_callback) or parts.username is not None or parts.password is not None or "#" in value or any(c.isspace() for c in value) or "\\" in value:
+        raise ValueError("Invalid MCP browser OAuth URL; HTTPS is required except for a loopback callback")
+    if (issuer or callback) and "?" in value or callback and parts.path != MCP_USER_OAUTH_CALLBACK_PATH:
+        raise ValueError("Invalid MCP OAuth issuer or registered callback URI")
+    return value
+
+
+class McpUserOAuthConfig(BaseModel):
+    """Pre-registered OAuth client for delegated browser connections."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    client_id: str = Field(min_length=1)
+    client_secret: str | None = Field(default=None, repr=False)
+    issuer: str
+    redirect_uri: str
+    scope: str | None = None
+    allow_private_addresses: bool = False
+    grant_revision: str = Field(default="1", min_length=1)
+
+    @field_validator("issuer", "redirect_uri")
+    @classmethod
+    def _validate_oauth_urls(cls, value: str, info: ValidationInfo) -> str:
+        return _browser_oauth_url(value, issuer=info.field_name == "issuer", callback=info.field_name == "redirect_uri")
 
 
 class McpServerConfig(BaseModel):
@@ -215,6 +263,8 @@ class McpServerConfig(BaseModel):
     url: str | None = Field(default=None, description="URL of the MCP server (for sse or http type)")
     headers: dict[str, str] = Field(default_factory=dict, description="HTTP headers to send (for sse or http type)")
     oauth: McpOAuthConfig | None = Field(default=None, description="OAuth configuration (for sse or http type)")
+    agent_auth: bool = Field(default=False, description="Require an administrator-granted agent identity for calls to this deployment HTTP server")
+    user_oauth: McpUserOAuthConfig | None = Field(default=None, description="Browser-based OAuth for the caller of a deployment HTTP server")
     user_auth: McpUserScopedAuthConfig | None = Field(
         default=None,
         description="Per-user credential injection (for sse or http type): map DeerFlow user ids to per-user credential header values",
@@ -232,10 +282,14 @@ class McpServerConfig(BaseModel):
     )
     tool_call_timeout: float | None = Field(
         default=None,
+        gt=0,
+        allow_inf_nan=False,
         description=("Timeout in seconds for individual stdio MCP tool calls and durable-task calls on every transport. Other HTTP/SSE tools use transport-level timeouts. None means no call-level timeout."),
     )
     session_init_timeout: float | None = Field(
         default=DEFAULT_MCP_SESSION_INIT_TIMEOUT,
+        gt=0,
+        allow_inf_nan=False,
         description=(
             "Timeout in seconds for MCP server bring-up: tool discovery (subprocess spawn + initialize + tools/list) "
             "and persistent stdio session initialization, plus ephemeral HTTP/SSE durable-task session "
@@ -243,11 +297,43 @@ class McpServerConfig(BaseModel):
             "construction or the task poller indefinitely. None means no timeout."
         ),
     )
+
+    @field_validator("tool_call_timeout", "session_init_timeout", mode="before")
+    @classmethod
+    def _reject_boolean_mcp_timeouts(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="a number")
+
     task_toolsets: list[McpTaskToolsetConfig] = Field(
         default_factory=list,
         description="Ordinary submit/status/cancel tool groups managed by the durable MCP task runtime",
     )
     model_config = ConfigDict(extra="allow")
+
+    @model_validator(mode="after")
+    def _validate_agent_credentials(self) -> "McpServerConfig":
+        if self.uses_browser_oauth:
+            if self.type != "http" or not self.url or self.task_toolsets:
+                raise ValueError("user_oauth requires Streamable HTTP without durable task toolsets")
+            _browser_oauth_url(self.url)
+            if self.agent_auth or (self.user_auth and self.user_auth.enabled) or (self.oauth and self.oauth.enabled):
+                raise ValueError("user_oauth is mutually exclusive with other MCP credential modes")
+            if any(name.lower() == "authorization" for name in self.headers):
+                raise ValueError("user_oauth conflicts with a static Authorization header")
+            if self.headers_from_context and self.headers_from_context.enabled and any(name.lower() == "authorization" for name in self.headers_from_context.headers):
+                raise ValueError("user_oauth conflicts with headers_from_context for Authorization")
+        if self.agent_auth:
+            if self.type != "http":
+                raise ValueError("agent_auth requires an HTTP MCP server")
+            if self.user_auth is not None and self.user_auth.enabled:
+                raise ValueError("agent_auth and user_auth are mutually exclusive")
+            context_headers = self.headers_from_context
+            if context_headers is not None and context_headers.enabled and any(name.lower() == "authorization" for name in context_headers.headers):
+                raise ValueError("agent_auth conflicts with headers_from_context for Authorization")
+        return self
+
+    @property
+    def uses_browser_oauth(self) -> bool:
+        return self.user_oauth is not None and self.user_oauth.enabled
 
     @field_validator("headers")
     @classmethod
@@ -347,6 +433,10 @@ class ConfiguredMiddlewareSpec(BaseModel):
         default_factory=dict,
         description=("Keyword arguments passed to the middleware constructor. Values must be JSON types (object, array, string, number, boolean, or null); YAML dates and timestamps are coerced to ISO strings so they match JSON."),
     )
+    apply_to: Literal["both", "lead", "subagent"] = Field(
+        default="both",
+        description="Agent chain that loads this middleware. Omitted scope preserves both chains.",
+    )
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     @field_validator("class_path")
@@ -378,7 +468,7 @@ class ExtensionsConfig(BaseModel):
         description=(
             "AgentMiddleware entries loaded into the lead-agent and subagent middleware chains. "
             "Each entry is a 'module.path:ClassName' string or an object with 'class' and optional "
-            "'kwargs'. kwargs values must be JSON types; YAML dates and timestamps are coerced to "
+            "'kwargs' and 'apply_to' (both, lead, or subagent; default both). kwargs values must be JSON types; YAML dates and timestamps are coerced to "
             "ISO strings."
         ),
     )
@@ -494,6 +584,18 @@ class ExtensionsConfig(BaseModel):
             return None
 
     @classmethod
+    def default_config_path(cls) -> Path:
+        """Where a writer creates ``extensions_config.json`` when none resolves.
+
+        The project root is the first location the fallback search of
+        :meth:`resolve_config_path` checks, so a file created here is the one
+        the next resolution — and every other writer — reads back. Only for
+        writers that create the file after ``resolve_config_path()`` returned
+        ``None``; the explicit and env-var modes never reach it.
+        """
+        return project_root() / "extensions_config.json"
+
+    @classmethod
     def from_file(cls, config_path: str | None = None) -> "ExtensionsConfig":
         """Load extensions config from JSON file.
 
@@ -513,11 +615,16 @@ class ExtensionsConfig(BaseModel):
             # Return empty config if extensions config file is not found
             return cls(mcp_servers={}, skills={})
 
+        return cls._from_path_with_signature(resolved_path)[0]
+
+    @classmethod
+    def _from_path_with_signature(cls, resolved_path: Path) -> tuple["ExtensionsConfig", ConfigSignature]:
+        """Parse the exact bytes whose signature the singleton will record."""
         try:
-            with open(resolved_path, encoding="utf-8") as f:
-                config_data = json.load(f)
+            data, signature = read_config_with_signature(resolved_path)
+            config_data = json.loads(data.decode("utf-8-sig"))
             config_data = cls.resolve_env_variables(config_data)
-            return cls.model_validate(config_data)
+            return cls.model_validate(config_data), signature
         except json.JSONDecodeError as e:
             raise ValueError(f"Extensions config file at {resolved_path} is not valid JSON: {e}") from e
         except Exception as e:
@@ -565,6 +672,10 @@ class ExtensionsConfig(BaseModel):
         """
         return {name: config for name, config in self.mcp_servers.items() if config.enabled}
 
+    def get_discoverable_mcp_servers(self) -> dict[str, McpServerConfig]:
+        """Return servers that can be discovered without a user's browser grant."""
+        return {name: server for name, server in self.get_enabled_mcp_servers().items() if not server.uses_browser_oauth}
+
     def is_skill_enabled(self, skill_name: str, skill_category: str) -> bool:
         """Check if a skill is enabled.
 
@@ -587,7 +698,38 @@ class ExtensionsConfig(BaseModel):
         return skill_config.enabled
 
 
+# Process-wide cache of the parsed ``extensions_config.json``. The file is
+# edited at runtime (MCP and skill updates through the Gateway API or
+# ``DeerFlowClient``), and in a multi-worker or multi-instance deployment the
+# process that writes it is usually not the one that later reads it: every
+# Gateway process shares one ``extensions_config.json`` on the same volume.
+# Writers reload their own process explicitly; every other process has to
+# notice the change by itself. ``get_extensions_config()`` therefore
+# revalidates the cached instance against the resolved path and the file's
+# ``(mtime, size, sha256)`` signature, the same freshness contract
+# ``get_app_config()`` applies to ``config.yaml`` and ``deerflow.mcp.cache``
+# applies to its tools cache. The local-bash absolute path allowlist is
+# derived from this cache, so a stale copy is a security drift between
+# replicas, not merely a stale tool list.
 _extensions_config: ExtensionsConfig | None = None
+_extensions_config_path: Path | None = None
+_extensions_config_signature: ConfigSignature | None = None
+_extensions_config_is_custom = False
+# The explicit ``config_path`` the cached revision was loaded from, when
+# ``reload_extensions_config(config_path=...)`` chose a file that default
+# resolution would not. The probe and later reloads follow that file until
+# ``reset_extensions_config()`` or an argument-less reload; probing the
+# default resolution instead would either flip the cache back to the default
+# file or pin a stale copy of the explicit one.
+_extensions_config_source: str | None = None
+# ``(path, signature)`` of the on-disk revision that most recently could not
+# be loaded after a successful load (file gone, truncated or invalid). The
+# cache keeps serving the last-known-good configuration and warns once per
+# such revision rather than on every call.
+_extensions_config_rejected: tuple[Path | None, ConfigSignature | None] | None = None
+# Serializes probe-compare-reload so two concurrent reloads cannot leave the
+# cache holding one revision's content under another revision's signature.
+_extensions_config_lock = threading.Lock()
 
 
 def _fsync_directory_best_effort(directory: Path) -> None:
@@ -710,7 +852,7 @@ def read_raw_extensions_config(path: Path) -> dict[str, Any]:
     that message omits the path so API callers can surface it as-is.
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             raw_data = json.load(f)
     except json.JSONDecodeError as e:
         raise ValueError(f"Extensions configuration is not valid JSON: {e.msg} at line {e.lineno} column {e.colno}") from e
@@ -740,19 +882,126 @@ def set_raw_skill_enabled(raw_data: dict[str, Any], skill_name: str, enabled: bo
         skills[skill_name] = {"enabled": enabled}
 
 
+def _probe_extensions_config_state() -> tuple[Path | None, ConfigSignature | None]:
+    """Return the currently resolved config path and its content signature.
+
+    Only used once a configuration has been loaded. The explicit path the
+    cache was reloaded from, if any, takes precedence over default
+    resolution. An explicit path or ``DEER_FLOW_EXTENSIONS_CONFIG_PATH`` that
+    no longer exists makes
+    ``resolve_config_path`` raise; for a loaded cache that means "no usable
+    file right now" and is reported as ``(None, None)`` so the caller keeps
+    the last-known-good configuration instead of failing a hot path. The
+    first load does not use this probe and still raises for a missing
+    explicit file.
+    """
+    try:
+        path = ExtensionsConfig.resolve_config_path(_extensions_config_source)
+    except FileNotFoundError:
+        return None, None
+    if path is None:
+        return None, None
+    return path, get_config_signature(path)
+
+
+def _load_and_cache_extensions_config(config_path: str | None = None) -> ExtensionsConfig:
+    """Load the config from disk and record the revision it came from.
+
+    The caller holds ``_extensions_config_lock``. Parsing and the recorded
+    digest use one read, so a competing edit or backup restore cannot leave
+    one revision cached under another revision's signature.
+    """
+    global _extensions_config, _extensions_config_path, _extensions_config_signature
+    global _extensions_config_is_custom, _extensions_config_source, _extensions_config_rejected
+
+    resolved_path = ExtensionsConfig.resolve_config_path(config_path)
+    if resolved_path is None:
+        loaded, signature = ExtensionsConfig(), None
+    else:
+        loaded, signature = ExtensionsConfig._from_path_with_signature(resolved_path)
+    _extensions_config = loaded
+    _extensions_config_path = resolved_path
+    _extensions_config_signature = signature
+    _extensions_config_is_custom = False
+    _extensions_config_source = config_path or None
+    _extensions_config_rejected = None
+    return loaded
+
+
+def _describe_load_failure(exc: BaseException) -> str:
+    """Name the failure without its message.
+
+    ``from_file`` resolves ``$VAR`` placeholders before validation, so a
+    validation message can embed resolved credentials; only exception types
+    are safe to log.
+    """
+    cause = exc.__cause__
+    if cause is None:
+        return type(exc).__name__
+    return f"{type(exc).__name__} from {type(cause).__name__}"
+
+
+def _keep_last_known_good(current_path: Path | None, current_signature: ConfigSignature | None, message: str, *args: object) -> None:
+    """Warn once per unusable on-disk revision; the caller keeps the cache."""
+    global _extensions_config_rejected
+
+    rejected = (current_path, current_signature)
+    if _extensions_config_rejected == rejected:
+        return
+    _extensions_config_rejected = rejected
+    logger.warning(message + "; keeping the previously loaded configuration", *args)
+
+
 def get_extensions_config() -> ExtensionsConfig:
     """Get the extensions config instance.
 
-    Returns a cached singleton instance. Use `reload_extensions_config()` to reload
-    from file, or `reset_extensions_config()` to clear the cache.
+    Returns a cached singleton instance and reloads it when the resolved
+    config file path or the file's content signature changes, so a write made
+    by another Gateway worker or instance that shares the file is visible on
+    the next call without an explicit reload. An instance injected with
+    `set_extensions_config()` is pinned until `reload_extensions_config()` or
+    `reset_extensions_config()`.
+
+    Once a configuration has been loaded, a revision that cannot be loaded
+    (the file vanished, or it is truncated or invalid, for example midway
+    through the non-atomic overwrite fallback of
+    :func:`atomic_write_extensions_config`) keeps the last-known-good
+    configuration and is logged once. The first load still raises, so a
+    broken configuration at startup stays loud.
 
     Returns:
         The cached ExtensionsConfig instance.
     """
-    global _extensions_config
-    if _extensions_config is None:
-        _extensions_config = ExtensionsConfig.from_file()
-    return _extensions_config
+    global _extensions_config, _extensions_config_path, _extensions_config_signature, _extensions_config_rejected
+
+    with _extensions_config_lock:
+        if _extensions_config is None:
+            return _load_and_cache_extensions_config()
+        if _extensions_config_is_custom:
+            return _extensions_config
+
+        current_path, current_signature = _probe_extensions_config_state()
+        if current_path == _extensions_config_path and current_signature == _extensions_config_signature:
+            return _extensions_config
+
+        if current_path is None:
+            _keep_last_known_good(current_path, current_signature, "Extensions config at %s is no longer available", _extensions_config_path)
+            return _extensions_config
+
+        try:
+            # Parse the probed file: a second search could publish an empty
+            # config if that file disappeared before parsing.
+            loaded, loaded_signature = ExtensionsConfig._from_path_with_signature(current_path)
+        except Exception as exc:
+            _keep_last_known_good(current_path, current_signature, "Extensions config at %s changed but could not be loaded (%s)", current_path, _describe_load_failure(exc))
+            return _extensions_config
+
+        logger.info("Extensions config at %s changed on disk; reloaded", current_path)
+        _extensions_config = loaded
+        _extensions_config_path = current_path
+        _extensions_config_signature = loaded_signature
+        _extensions_config_rejected = None
+        return loaded
 
 
 #: Serializes read-modify-write cycles on ``extensions_config.json`` across every
@@ -825,12 +1074,17 @@ def reload_extensions_config(config_path: str | None = None) -> ExtensionsConfig
         config_path: Optional path to extensions config file. If not provided,
                      uses the default resolution strategy.
 
+    The loaded revision is recorded, so a following `get_extensions_config()`
+    does not reload it again. When *config_path* is given, the cache keeps
+    following that file (its later edits are picked up and default
+    resolution is not consulted) until `reset_extensions_config()` or an
+    argument-less reload.
+
     Returns:
         The newly loaded ExtensionsConfig instance.
     """
-    global _extensions_config
-    _extensions_config = ExtensionsConfig.from_file(config_path)
-    return _extensions_config
+    with _extensions_config_lock:
+        return _load_and_cache_extensions_config(config_path)
 
 
 def reset_extensions_config() -> None:
@@ -840,17 +1094,35 @@ def reset_extensions_config() -> None:
     `get_extensions_config()` to reload from file. Useful for testing
     or when switching between different configurations.
     """
-    global _extensions_config
-    _extensions_config = None
+    global _extensions_config, _extensions_config_path, _extensions_config_signature
+    global _extensions_config_is_custom, _extensions_config_source, _extensions_config_rejected
+
+    with _extensions_config_lock:
+        _extensions_config = None
+        _extensions_config_path = None
+        _extensions_config_signature = None
+        _extensions_config_is_custom = False
+        _extensions_config_source = None
+        _extensions_config_rejected = None
 
 
 def set_extensions_config(config: ExtensionsConfig) -> None:
     """Set a custom extensions config instance.
 
-    This allows injecting a custom or mock config for testing purposes.
+    This allows injecting a custom or mock config for testing purposes. The
+    instance is pinned: `get_extensions_config()` returns it without consulting
+    the file until `reload_extensions_config()` or `reset_extensions_config()`.
 
     Args:
         config: The ExtensionsConfig instance to use.
     """
-    global _extensions_config
-    _extensions_config = config
+    global _extensions_config, _extensions_config_path, _extensions_config_signature
+    global _extensions_config_is_custom, _extensions_config_source, _extensions_config_rejected
+
+    with _extensions_config_lock:
+        _extensions_config = config
+        _extensions_config_path = None
+        _extensions_config_signature = None
+        _extensions_config_is_custom = True
+        _extensions_config_source = None
+        _extensions_config_rejected = None

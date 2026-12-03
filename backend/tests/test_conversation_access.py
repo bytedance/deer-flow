@@ -9,10 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from langchain_core.messages import HumanMessage
 from langgraph.store.memory import InMemoryStore
 from pydantic import ValidationError
+from starlette.datastructures import URL
 
 from app.gateway.authz import AuthContext
 from app.gateway.run_models import RunCreateRequest
@@ -33,7 +34,8 @@ def _setup(*, user_id="alice", permissions=("runs:read",), enabled=True, tool_ou
         }
     )
     user = SimpleNamespace(id=user_id, system_role="admin")
-    request = SimpleNamespace(state=SimpleNamespace(auth=AuthContext(user, list(permissions))), url="https://deerflow.example/api/threads/current/runs")
+    request = Request({"type": "http", "method": "POST", "scheme": "https", "server": ("deerflow.example", 443), "path": "/api/threads/current/runs", "headers": [(b"host", b"deerflow.example")]})
+    request.state.auth = AuthContext(user, list(permissions))
     events = MemoryRunEventStore()
     threads = MemoryThreadMetaStore(InMemoryStore())
     manager = AsyncMock()
@@ -94,6 +96,37 @@ def test_missing_auth_context_does_not_grant_access():
     assert exc.value.status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_scheduled_reader_uses_explicit_owner_without_http_authority():
+    from app.gateway.conversation_access import prepare_scheduled_conversation_reader
+
+    _, events, threads, manager, _ = _setup()
+    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "tools": [{"name": "read_conversation", "group": "conversation", "use": "deerflow.tools.conversation:read_conversation"}]})
+    context = SimpleNamespace(event_store=events, thread_store=threads)
+    await threads.create("owned", user_id="alice")
+    await threads.create("foreign", user_id="bob")
+    await threads.create("shared", user_id=None)
+    await _put(events, "previous report", thread="owned")
+    reader, ids = prepare_scheduled_conversation_reader(["owned", "foreign", "shared"], owner_user_id="alice", run_context=context, run_manager=manager, app_config=config)
+    assert ids == ("owned", "foreign", "shared")
+    assert json.loads(await reader(thread_id="owned"))["messages"][0]["text"] == "previous report"
+    for target in ("foreign", "shared", "unlisted"):
+        assert json.loads(await reader(thread_id=target))["status"] == "unavailable"
+    await threads.delete("owned", user_id="alice")
+    assert json.loads(await reader(thread_id="owned"))["status"] == "unavailable"
+    config.tools = []
+    assert prepare_scheduled_conversation_reader(["owned"], owner_user_id="alice", run_context=context, run_manager=manager, app_config=config) is None
+
+
+def test_scheduled_reader_rejects_urls_and_missing_owner():
+    from app.gateway.conversation_access import prepare_scheduled_conversation_reader
+
+    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "tools": [{"name": "read_conversation", "group": "conversation", "use": "deerflow.tools.conversation:read_conversation"}]})
+    for references, owner in ((["https://example.com/workspace/chats/source"], "alice"), (["source"], "")):
+        with pytest.raises(ValueError):
+            prepare_scheduled_conversation_reader(references, owner_user_id=owner, run_context=SimpleNamespace(), run_manager=AsyncMock(), app_config=config)
+
+
 def test_reader_pages_visible_text_and_keeps_source_unchanged():
     async def exercise():
         prepare, events, threads, manager, _ = _setup()
@@ -113,6 +146,31 @@ def test_reader_pages_visible_text_and_keeps_source_unchanged():
         assert [m["text"] for m in older["messages"]] == ["requirements"]
         assert older["next_cursor"] is None
         assert before == await events.list_messages("source")
+
+    asyncio.run(exercise())
+
+
+def test_reader_skips_malformed_optional_metadata_without_losing_the_page(caplog):
+    async def exercise():
+        prepare, events, threads, manager, _ = _setup()
+        await threads.create("source", user_id="alice")
+        await _put(events, "valid before")
+        malformed = await events.put(
+            thread_id="source",
+            run_id="run-2",
+            category="message",
+            event_type="llm.ai.response",
+            content={"type": "ai", "id": "malformed", "content": "valid after", "additional_kwargs": "legacy"},
+            metadata=["legacy metadata"],
+        )
+        reader, _ = prepare(["source"])
+        with caplog.at_level("WARNING", logger="app.gateway.conversation_access"):
+            page = json.loads(await reader(thread_id="source", cursor=None, limit=20))
+        assert page["status"] == "ok"
+        assert [message["text"] for message in page["messages"]] == ["valid before", "valid after"]
+        assert malformed is not None
+        assert any("thread source" in record.message and "row seq 2" in record.message for record in caplog.records)
+        assert any("additional_kwargs" in record.message and "thread source" in record.message and "row seq 2" in record.message for record in caplog.records)
 
     asyncio.run(exercise())
 
@@ -159,7 +217,7 @@ def test_missing_transcript_is_reported_without_checkpoint_reconstruction():
 
 
 def test_start_run_installs_fresh_capability_without_persisting_it(monkeypatch):
-    from test_gateway_services import _make_start_run_persistence_context
+    from test_gateway_services import _make_start_run_persistence_context, _seed_generic_resume_checkpoint
 
     from app.gateway import services
     from deerflow.config.app_config import reset_app_config, set_app_config
@@ -171,7 +229,7 @@ def test_start_run_installs_fresh_capability_without_persisting_it(monkeypatch):
         request.state.user = user
         request.state.auth = AuthContext(user, ["runs:create", "runs:read"])
         request.state.auth_source = "session"
-        request.url = "https://deerflow.example/api/threads/current/runs"
+        request.url = URL("https://deerflow.example/api/threads/current/runs")
         await threads.create("source", user_id="alice")
         captured = []
 
@@ -189,12 +247,18 @@ def test_start_run_installs_fresh_capability_without_persisting_it(monkeypatch):
         second = await services.start_run(RunCreateRequest(input={"messages": [{"role": "user", "content": 'Quoted text: "read source"'}]}), "later", request)
         await second.task
         assert captured[1]["ctx"].conversation_reader is None
+        await _seed_generic_resume_checkpoint(request.app.state.checkpointer, "resume")
         resumed = await services.start_run(RunCreateRequest(command={"resume": "source"}), "resume", request)
         await resumed.task
         assert captured[2]["ctx"].conversation_reader is None
         empty = await services.start_run(RunCreateRequest(input={"messages": None}, conversation_references=["source"]), "empty-input", request)
         await empty.task
         assert callable(captured[3]["ctx"].conversation_reader)
+        static_resume = await services.start_run(RunCreateRequest(input=None, conversation_references=["source"]), "static-resume", request)
+        await static_resume.task
+        assert callable(captured[4]["ctx"].conversation_reader)
+        assert captured[4]["graph_input"] is None
+        assert static_resume.kwargs["input"] is None
         with pytest.raises(HTTPException) as invalid:
             await services.start_run(RunCreateRequest(input={"messages": "bad input"}, conversation_references=["source"]), "invalid-input", request)
         assert invalid.value.status_code == 422

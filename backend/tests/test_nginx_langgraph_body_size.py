@@ -31,74 +31,27 @@ used by ``make dev``, and the Kubernetes/Helm ConfigMap template.
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
+from support.nginx_conf import NGINX_CONFIGS
+from support.nginx_conf import extract_location_block as _extract_location_block
+from support.nginx_conf import multipart_body_size_floor as _multipart_body_size_floor
+from support.nginx_conf import parse_body_size_bytes as _parse_body_size_bytes
+from support.nginx_conf import parse_read_timeout_seconds as _parse_read_timeout_seconds
+from support.nginx_conf import read_config as _read
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-NGINX_CONFIGS = (
-    "docker/nginx/nginx.conf",
-    "docker/nginx/nginx.local.conf",
-    "deploy/helm/deer-flow/templates/configmap-nginx.yaml",
-)
+from app.gateway.routers.uploads import DEFAULT_MAX_FILES, DEFAULT_MAX_TOTAL_SIZE
 
 # Text prompts never carry binary file attachments (those go through the
 # dedicated uploads route), so the ceiling here is intentionally well below
-# the uploads route's 100M -- generous for even a very long pasted document,
+# the uploads route's ceiling -- generous for even a very long pasted document,
 # while avoiding needlessly letting one chat request force Gateway to buffer
 # and JSON-parse an arbitrarily large body in memory.
 _MIN_EXPECTED_BODY_SIZE_BYTES = 5 * 1024 * 1024
 _MAX_EXPECTED_BODY_SIZE_BYTES = 100 * 1024 * 1024
 
-_SIZE_MULTIPLIERS = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
-
 # The read timeout /api/langgraph/ already allows for a model-bound request.
 _MIN_BLOCKING_READ_TIMEOUT_SECONDS = 600
-
-_DURATION_MULTIPLIERS = {"": 1, "s": 1, "m": 60, "h": 3600}
-
-
-def _read(path: str) -> str:
-    return (REPO_ROOT / path).read_text(encoding="utf-8")
-
-
-def _extract_location_block(content: str, location_selector: str) -> str:
-    """Extract a single nginx ``location <location_selector> { ... }`` block
-    by brace-depth matching, so assertions target only that location and
-    can't be satisfied by a directive that merely appears elsewhere in the
-    file (e.g. the neighboring uploads location, which already has both
-    settings and must not make the langgraph-route assertions pass by
-    accident)."""
-    marker = re.compile(r"location\s+" + re.escape(location_selector) + r"\s*\{")
-    match = marker.search(content)
-    assert match, f"could not find `location {location_selector}` block"
-
-    start = match.end() - 1  # index of the opening brace
-    depth = 0
-    for i, ch in enumerate(content[start:], start=start):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return content[start : i + 1]
-
-    raise AssertionError(f"unbalanced braces in `location {location_selector}` block")
-
-
-def _parse_body_size_bytes(block: str) -> int:
-    match = re.search(r"client_max_body_size\s+(\d+)\s*([mMkKgG]?)\s*;", block)
-    assert match, "client_max_body_size value not found or not parseable"
-    value, unit = match.groups()
-    return int(value) * _SIZE_MULTIPLIERS[unit.lower()]
-
-
-def _parse_read_timeout_seconds(block: str) -> int:
-    # Anchored to the start of a line so a commented-out directive does not count.
-    match = re.search(r"^\s*proxy_read_timeout\s+(\d+)([smh]?)\s*;", block, re.M)
-    assert match, "no active proxy_read_timeout directive"
-    value, unit = match.groups()
-    return int(value) * _DURATION_MULTIPLIERS[unit]
 
 
 @pytest.mark.parametrize("path", NGINX_CONFIGS)
@@ -125,7 +78,7 @@ def test_langgraph_route_raises_body_size_limit_for_text_prompts(path):
         f"{path}: /api/langgraph/ client_max_body_size is {size_bytes} bytes, "
         f"expected between {_MIN_EXPECTED_BODY_SIZE_BYTES} and "
         f"{_MAX_EXPECTED_BODY_SIZE_BYTES} bytes -- comfortably above nginx's 1m "
-        "default (the actual bug) but below the uploads route's 100M, since "
+        "default (the actual bug) but below the uploads route's ceiling, since "
         "this route only ever carries JSON chat text, never binary files"
     )
 
@@ -135,12 +88,47 @@ def test_uploads_route_still_has_its_own_body_size_settings(path):
     """Non-regression guard: confirms the extraction helper is precise (the
     uploads location has both directives with its own, larger value) and that
     fixing the langgraph route does not accidentally touch the upload route's
-    existing configuration."""
+    existing configuration.
+
+    Gateway's 100 MiB default counts file bytes only. Multipart headers and
+    boundaries add framing overhead, so nginx must admit strictly more than
+    that total or a valid request is rejected with a bare 413."""
     content = _read(path)
     block = _extract_location_block(content, r"~ ^/api/threads/[^/]+/uploads")
 
-    assert "client_max_body_size 100M;" in block
+    size_bytes = _parse_body_size_bytes(block)
+    required_bytes = _multipart_body_size_floor(DEFAULT_MAX_TOTAL_SIZE, DEFAULT_MAX_FILES)
+    assert size_bytes > required_bytes, (
+        f"{path}: uploads client_max_body_size is {size_bytes} bytes but a representative multipart request with Gateway's {DEFAULT_MAX_TOTAL_SIZE} bytes of content needs more than {required_bytes} bytes; nginx would 413"
+    )
     assert "proxy_request_buffering off;" in block
+
+
+def _matching_thread_location(content: str, request_path: str) -> str:
+    for pattern in re.findall(r"^\s*location ~ (\S+) \{", content, re.M):
+        if re.match(pattern, request_path):
+            return _extract_location_block(content, f"~ {pattern}")
+    raise AssertionError(f"no regex location matched {request_path}")
+
+
+@pytest.mark.parametrize("path", NGINX_CONFIGS)
+def test_run_input_submission_allows_multipart_framing(path):
+    content = _read(path)
+    block = _matching_thread_location(content, "/api/threads/t/runs/r/inputs")
+
+    assert _parse_body_size_bytes(block) == 101 * 1024**2
+    assert "proxy_request_buffering off;" in block
+
+
+@pytest.mark.parametrize("path", NGINX_CONFIGS)
+def test_run_input_submission_preserves_threads_read_timeout(path):
+    content = _read(path)
+    block = _matching_thread_location(content, "/api/threads/t/runs/r/inputs")
+    generic = _extract_location_block(content, "~ ^/api/threads")
+
+    assert _parse_read_timeout_seconds(block) >= _parse_read_timeout_seconds(generic)
+    assert _matching_thread_location(content, "/api/threads/t/runs/r/inputs/i/retry") == generic
+    assert _matching_thread_location(content, "/api/threads/t/runs/r/inputs/i") == generic
 
 
 @pytest.mark.parametrize("path", NGINX_CONFIGS)

@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from deerflow.utils.llm_text import (
     extract_response_text,
+    strip_leading_think_blocks,
     strip_markdown_code_fence,
     strip_think_blocks,
 )
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+@pytest.mark.parametrize("tag", ['<think note=">"/>', "<think note='>'/>", '<THINK note="a > b" />'])
+def test_self_closing_think_attributes_preserve_answer(cleaner, tag):
+    assert cleaner(tag + '{"answer":"yes"}') == '{"answer":"yes"}'
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+def test_quoted_slash_angle_is_not_a_self_closing_tag(cleaner):
+    assert cleaner('<think note="/>">reasoning</think>answer') == "answer"
+
+
+@pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])
+def test_many_quoted_delimiters_in_empty_think_tag(cleaner):
+    assert cleaner('<think note="' + ">" * 100000 + '"/>answer') == "answer"
+
 
 # ---------------------------------------------------------------------------
 # strip_think_blocks
@@ -65,13 +87,39 @@ def test_strip_think_blocks_removes_complete_and_keeps_dangling_when_disabled() 
     assert result == "keep<think>trunc"
 
 
+def test_strip_think_blocks_does_not_treat_junk_close_prefix_as_closing_tag() -> None:
+    text = "a<think>x</thinky>b"
+    assert strip_think_blocks(text) == "a"
+    assert strip_think_blocks(text, truncate_unclosed=False) == text
+
+
+def test_strip_think_blocks_accepts_multiline_whitespace_before_close() -> None:
+    assert strip_think_blocks("<THINK>x</THINK\n >ok") == "ok"
+
+
+def test_strip_think_blocks_consumes_multiple_opens_through_first_close() -> None:
+    assert strip_think_blocks("<think>a<think>b</think>c") == "c"
+
+
+@pytest.mark.parametrize("tag", ["<think>", "<think"])
+@pytest.mark.parametrize("truncate_unclosed", [True, False])
+def test_strip_think_blocks_handles_many_unclosed_tags_in_bounded_time(tag: str, truncate_unclosed: bool) -> None:
+    text = "answer" + tag * 12_000
+    expected = "answer" if tag.endswith(">") and truncate_unclosed else text
+    start = time.perf_counter()
+    assert strip_think_blocks(text, truncate_unclosed=truncate_unclosed) == expected
+    assert time.perf_counter() - start < 1.0
+
+
 # ---------------------------------------------------------------------------
 # strip_markdown_code_fence
 # ---------------------------------------------------------------------------
 
 
-def test_strip_markdown_code_fence_unwraps_language_fence() -> None:
-    assert strip_markdown_code_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+def test_strip_markdown_code_fence_unwraps_language_fence(line_ending: str) -> None:
+    payload = '{"a": 1, "text": "first\u0085second\u2028third\u2029last"}'
+    assert strip_markdown_code_fence(f"```json{line_ending}{payload}{line_ending}```") == payload
 
 
 def test_strip_markdown_code_fence_unwraps_bare_fence() -> None:
@@ -142,6 +190,17 @@ def test_extract_response_text_mixes_string_and_dict_blocks() -> None:
 def test_extract_response_text_skips_blocks_with_non_string_text() -> None:
     content = [{"type": "text", "text": 123}, {"type": "text", "text": "ok"}]
     assert extract_response_text(content) == "ok"
+
+
+@pytest.mark.parametrize("block_type", [[], {}, ["text"], {"type": "text"}, None, False, 0, "image"])
+def test_extract_response_text_skips_invalid_types_and_preserves_text(block_type: object) -> None:
+    content = [
+        "intro",
+        {"type": block_type, "text": "ignored"},
+        {"type": "text", "text": "body"},
+        {"type": "output_text", "text": "ending"},
+    ]
+    assert extract_response_text(content) == "intro\nbody\nending"
 
 
 def test_extract_response_text_returns_empty_for_empty_list() -> None:

@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-import errno
 import logging
 import posixpath
 import re
 import shlex
 import threading
+import time
+from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
+from deerflow.sandbox.download import download_limit, read_download_stream
+from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
-from deerflow.sandbox.search import GrepMatch, path_matches, should_ignore_path, truncate_line
+from deerflow.sandbox.search import GrepMatch, is_user_data_path, path_matches, should_ignore_path_under_root, truncate_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -26,7 +30,6 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL_ERROR_NAMES = frozenset({"SandboxUnhealthyException"})
 _COMMAND_TTL_GRACE = timedelta(seconds=30)
-_MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024
 
 
 def _exception_chain(error: BaseException):
@@ -78,16 +81,36 @@ def execution_stdout(execution: Any) -> str:
 
 def format_execution(execution: Any) -> str:
     """Combine stdout, result text, and stderr using DeerFlow's string contract."""
-    output = execution_stdout(execution)
-    result = _join_event_text(item.text for item in getattr(execution, "result", []) if getattr(item, "text", None) is not None)
-    output = _append_output(output, result)
-    stderr = _join_event_text(message.text for message in getattr(getattr(execution, "logs", None), "stderr", []))
-    output = _append_output(output, stderr)
+    output = execution_body(execution)
     error = getattr(execution, "error", None)
     if error is not None:
         detail = f"{getattr(error, 'name', type(error).__name__)}: {getattr(error, 'value', error)}"
         output = _append_output(output, detail)
     return output
+
+
+def execution_body(execution: Any) -> str:
+    """Combine the command's own stdout, result text and stderr.
+
+    Excludes the error detail so a caller that reports the failure itself (the
+    timeout branch) can present the partial output without a second, rawer copy
+    of the same failure underneath it.
+    """
+    output = execution_stdout(execution)
+    result = _join_event_text(item.text for item in getattr(execution, "result", []) if getattr(item, "text", None) is not None)
+    output = _append_output(output, result)
+    stderr = _join_event_text(message.text for message in getattr(getattr(execution, "logs", None), "stderr", []))
+    return _append_output(output, stderr)
+
+
+def _is_timeout_execution(execution: Any, exit_code: int | None) -> bool:
+    """Recognize an explicit command deadline, not an ambiguous signal kill.
+
+    The SDK leaves exit_code unset when the error value is nonnumeric. A
+    bare -1 only indicates signal termination and cannot prove a timeout.
+    """
+    error = getattr(execution, "error", None)
+    return exit_code is None and getattr(error, "name", None) == "CommandExecError" and getattr(error, "value", None) == "context deadline exceeded"
 
 
 class OpenSandboxSandbox(Sandbox):
@@ -96,6 +119,7 @@ class OpenSandboxSandbox(Sandbox):
     #: Every call is a fresh ``run_command`` execution — no shell state
     #: survives into the next command.
     persistent_shell_sessions = False
+    artifact_root = "/mnt/user-data"
 
     def __init__(
         self,
@@ -203,7 +227,12 @@ class OpenSandboxSandbox(Sandbox):
         self._note_failure(failure, api_not_found_is_terminal=True)
         raise failure
 
-    def _file_op(self, operation):
+    def _file_op(self, operation, *, missing_path: str | None = None):
+        """Run a file API call, renewing the sandbox first when it has a server-side timeout.
+
+        With ``missing_path``, a not-found answer from the operation itself raises FileNotFoundError (LocalSandbox's
+        contract). A failed renewal keeps its own error even when it is a 404: the sandbox is gone, not the file.
+        """
         with self._operation_lock:
             with self._state_lock:
                 if self._closed:
@@ -221,6 +250,8 @@ class OpenSandboxSandbox(Sandbox):
                     failure = exc
                     renewal_failed = False
         self._note_failure(failure, api_not_found_is_terminal=renewal_failed)
+        if missing_path is not None and not renewal_failed and _is_not_found(failure):
+            raise FileNotFoundError(f"File not found: {missing_path}") from failure
         raise failure
 
     @staticmethod
@@ -251,8 +282,15 @@ class OpenSandboxSandbox(Sandbox):
         except Exception as exc:
             logger.error("Failed to execute command in OpenSandbox %s: %s", self.id, exc)
             return f"Error: {exc}"
-        output = format_execution(execution)
         exit_code = getattr(execution, "exit_code", None)
+        # Command deadlines arrive as execution error events, not builtin
+        # TimeoutError. Normalize only the explicit deadline result; transport
+        # errors, launch failures and signal-only exits keep their own details.
+        if _is_timeout_execution(execution, exit_code):
+            body = execution_body(execution)
+            message = "Error: command timed out\nExit Code: 124"
+            return f"{body}\n{message}" if body else message
+        output = format_execution(execution)
         if exit_code is None:
             detail = output or "no completion or error event"
             return f"Error: OpenSandbox command completed without an exit code: {detail}"
@@ -265,15 +303,23 @@ class OpenSandboxSandbox(Sandbox):
     def read_file(self, path: str, start_line: int | None = None, end_line: int | None = None) -> str:
         resolved = self._resolve_path(path)
         try:
-            content = self._file_op(lambda files: files.read_file(resolved))
+            content = self._file_op(lambda files: files.read_file(resolved), missing_path=path)
+        except FileNotFoundError as exc:
+            # Same contract as LocalSandbox: callers tell "missing" from "unreadable" by the exception type
+            # (read_file reports not_found, the read-before-write gate lets write_file create the file).
+            # A missing file is an expected answer, not an error to log.
+            logger.debug("OpenSandbox file %s not found: %s", resolved, exc.__cause__)
+            raise
         except Exception as exc:
             logger.error("Failed to read OpenSandbox file %s: %s", resolved, exc)
             return f"Error: {exc}"
         if start_line is None and end_line is None:
             return content or ""
-        lines = (content or "").splitlines()
-        start = start_line or 1
-        end = end_line if end_line is not None else len(lines)
+        lines = split_file_lines(content or "")
+        # Clamp like LocalSandbox.read_file: a negative start would otherwise
+        # wrap around through Python's negative-index slicing.
+        start = max(start_line or 1, 1)
+        end = max(end_line, 0) if end_line is not None else len(lines)
         return "\n".join(lines[start - 1 : end])
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
@@ -283,10 +329,8 @@ class OpenSandboxSandbox(Sandbox):
             return
         with self._append_lock:
             try:
-                previous = self._file_op(lambda files: files.read_bytes(resolved))
-            except Exception as exc:
-                if not _is_not_found(exc):
-                    raise
+                previous = self._file_op(lambda files: files.read_bytes(resolved), missing_path=path)
+            except FileNotFoundError:
                 previous = b""
             data = previous + content.encode("utf-8")
             self._file_op(lambda files: files.write_file(resolved, data, mode=644))
@@ -295,24 +339,37 @@ class OpenSandboxSandbox(Sandbox):
         resolved = self._resolve_path(path)
         self._file_op(lambda files: files.write_file(resolved, content, mode=644))
 
-    def download_file(self, path: str) -> bytes:
+    def _upload_skill_file(self, path: str, content: bytes, *, executable: bool) -> None:
+        resolved = self._resolve_path(path)
+        if resolved != path:
+            raise ValueError("OpenSandbox skill path contains a non-portable separator")
+        self._file_op(lambda files: files.write_file(resolved, content, mode=755 if executable else 644))
+
+    def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        return self._download_file_bounded(path, max_bytes=download_limit(max_bytes, _MAX_DOWNLOAD_SIZE))
+
+    def _download_file_bounded(self, path: str, *, max_bytes: int, deadline: float | None = None) -> bytes:
+        """Use the native streaming transport with the release pass's remaining budget."""
         resolved = self._resolve_download_path(path)
 
         def read_bounded(files) -> bytes:
-            chunks: list[bytes] = []
-            total = 0
             stream = files.read_bytes_stream(resolved)
-            try:
-                for chunk in stream:
-                    total += len(chunk)
-                    if total > _MAX_DOWNLOAD_SIZE:
-                        raise OSError(errno.EFBIG, f"File exceeds maximum download size of {_MAX_DOWNLOAD_SIZE} bytes", path)
-                    chunks.append(chunk)
-            finally:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    close()
-            return b"".join(chunks)
+            if deadline is None:
+                return read_download_stream(stream, max_bytes, path)
+
+            def timed_chunks():
+                try:
+                    for chunk in stream:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("OpenSandbox output synchronization timed out")
+                        yield chunk
+                finally:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        with suppress(Exception):
+                            close()
+
+            return read_download_stream(timed_chunks(), max_bytes, path)
 
         try:
             return self._file_op(read_bounded)
@@ -326,7 +383,8 @@ class OpenSandboxSandbox(Sandbox):
         if depth < 0:
             raise ValueError("max_depth must be non-negative")
         resolved = self._resolve_path(path)
-        execution = self._run(remote_list_dir_command(resolved, depth))
+        user_data = is_user_data_path(resolved)
+        execution = self._run(remote_list_dir_command(resolved, depth, user_data=user_data))
         error = getattr(execution, "error", None)
         if error is not None:
             detail = f"{getattr(error, 'name', type(error).__name__)}: {getattr(error, 'value', error)}"
@@ -335,6 +393,7 @@ class OpenSandboxSandbox(Sandbox):
             execution_stdout(execution),
             resolved,
             pipeline_exit_code=getattr(execution, "exit_code", None),
+            user_data=user_data,
         )
 
     def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200) -> tuple[list[str], bool]:
@@ -353,9 +412,11 @@ class OpenSandboxSandbox(Sandbox):
         matches: list[str] = []
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
-        for entry in output.text.splitlines():
+        user_data = is_user_data_path(root)
+        # Records are LF-delimited; other splitlines() boundaries can be path characters.
+        for entry in output.text.split("\n"):
             # Do NOT strip: trailing whitespace can be part of the filename.
-            if not entry or (entry != root and not entry.startswith(root_prefix)) or should_ignore_path(entry):
+            if not entry or (entry != root and not entry.startswith(root_prefix)) or should_ignore_path_under_root(entry, root, glob=pattern, user_data=user_data):
                 continue
             relative = entry[len(root) :].lstrip("/")
             if relative and path_matches(pattern, relative):
@@ -406,15 +467,17 @@ class OpenSandboxSandbox(Sandbox):
 
         root = resolved.rstrip("/") or "/"
         root_prefix = root if root == "/" else f"{root}/"
+        user_data = is_user_data_path(root)
         matches: list[GrepMatch] = []
         seen_positions: set[tuple[str, int]] = set()
-        for raw in output.text.splitlines():
+        # Keep non-LF separators inside filenames and matched text intact.
+        for raw in output.text.split("\n"):
             try:
                 file_path, line_number_text, line = raw.split(":", 2)
                 line_number = int(line_number_text)
             except ValueError:
                 continue
-            if should_ignore_path(file_path):
+            if should_ignore_path_under_root(file_path, root, glob=glob, user_data=user_data):
                 continue
             if glob is not None:
                 if file_path != root and not file_path.startswith(root_prefix):
