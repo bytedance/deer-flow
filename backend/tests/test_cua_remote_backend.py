@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from deerflow.community.cua import remote_backend as remote_backend_module
-from deerflow.community.cua.driver_calls import MAX_FRAME_BYTES, REQUIRED_DRIVER_TOOLS
+from deerflow.community.cua.driver_calls import ALLOWED_DRIVER_TOOLS, MAX_FRAME_BYTES, REQUIRED_DRIVER_TOOLS
 from deerflow.community.cua.remote_backend import CuaRemoteBackend, normalize_remote_target_id
 from deerflow.computer.backend import ActionRequest, HumanInputEvent, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
@@ -964,5 +964,177 @@ async def test_r2_slow_drip_health_body_exceeding_timeout_fails_and_closes_clien
         assert health_stream.closed is True
         assert mcp_called is False
         assert backend._client is None
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_open_follows_tools_list_pagination_for_required_and_stream_tools():
+    seen_cursors: list[str | None] = []
+    required_sorted = sorted(REQUIRED_DRIVER_TOOLS)
+    page1_tools = required_sorted[:-2]
+    page2_tools = required_sorted[-2:]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(req.content.decode("utf-8"))
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            params = body.get("params") or {}
+            cursor = params.get("cursor")
+            seen_cursors.append(cursor)
+            if cursor is None:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": n} for n in page1_tools], "nextCursor": "page-2"}},
+                )
+            if cursor == "page-2":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": n} for n in page2_tools], "nextCursor": "page-3"}},
+                )
+            if cursor == "page-3":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "get_desktop_state"}]}},
+                )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-paginated",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        assert seen_cursors == [None, "page-2", "page-3"]
+        assert backend.capabilities.stream is True
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_open_rejects_cyclic_tools_list_next_cursor():
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(req.content.decode("utf-8"))
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "list_windows"}], "nextCursor": "loop-cursor"}},
+            )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-cyclic",
+        transport=httpx.MockTransport(_handler),
+    )
+    with pytest.raises(ComputerError) as exc_info:
+        await backend.open()
+    assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+    assert backend._client is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_format", ["object_text", "array_text"])
+async def test_mcp_2025_03_26_json_text_list_windows_and_window_state(list_format: str):
+    """Servers returning MCP 2025-03-26 JSON text without structuredContent must populate window PIDs and observe/act cleanly."""
+    windows_payload = [{"window_id": 101, "pid": 4242, "app_name": "Editor", "title": "Draft.md"}]
+    list_text = json.dumps({"windows": windows_payload}) if list_format == "object_text" else json.dumps(windows_payload)
+    seen_window_calls: list[dict[str, object]] = []
+    observe_count = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal observe_count
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(req.content.decode("utf-8"))
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": n} for n in sorted(ALLOWED_DRIVER_TOOLS)]}})
+        if method == "tools/call":
+            tool_name = body["params"]["name"]
+            args = body["params"]["arguments"]
+            if tool_name == "list_windows":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": list_text}]}},
+                )
+            if tool_name == "get_window_state":
+                observe_count += 1
+                seen_window_calls.append(args)
+                if observe_count == 1:
+                    window_text = json.dumps({"tree_markdown": "[0] Document 'Hello'", "snapshot_id": "s_text_1", "returned_element_count": 1})
+                else:
+                    # Arbitrary JSON displayed in the window (without driver schema keys) must remain plain screen text.
+                    window_text = json.dumps({"user": "alice", "amount": 42})
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": window_text}]}},
+                )
+            if tool_name == "type_text":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"effect": "confirmed"})}]}},
+                )
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-text-json",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        listed = await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert listed.kind == "windows"
+        assert 'window_id=101 pid=4242 app="Editor" title="Draft.md"' in listed.text
+
+        win_obs = await backend.observe(ObserveRequest(101, None, False, False, 250, 1280))
+        assert win_obs.kind == "window"
+        assert win_obs.text == "[0] Document 'Hello'"
+        assert win_obs.backend_ref == "s_text_1"
+        assert seen_window_calls == [
+            {
+                "pid": 4242,
+                "window_id": 101,
+                "tree_format": "markdown",
+                "include_accessibility_tree": True,
+                "include_screenshot": False,
+                "max_elements": 250,
+            }
+        ]
+
+        plain_json_obs = await backend.observe(ObserveRequest(101, None, False, False, 250, 1280))
+        assert plain_json_obs.text == '{"user": "alice", "amount": 42}'
+        assert plain_json_obs.backend_ref is None
+
+        outcome = await backend.act(ActionRequest(kind="type", window_id=101, backend_ref="s_text_1", element_index=0, text="hi"))
+        assert outcome.effect == "confirmed"
     finally:
         await backend.close()

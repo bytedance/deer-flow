@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from langchain.tools import BaseTool, InjectedToolCallId, tool
+from langchain_core.messages import ToolMessage
 from pydantic import Field
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
@@ -26,7 +27,10 @@ from deerflow.community.cua.status import computer_setup_status as get_setup_sta
 from deerflow.community.cua.status import readiness_blockers
 from deerflow.computer.backend import ActionRequest, ComputerBackend, ObserveRequest
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
-from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+from deerflow.computer.middleware import (
+    COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
+    COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY,
+)
 from deerflow.computer.policy import COMPUTER_TOOL_GROUP, local_driver_refusal, registration_blockers
 from deerflow.computer.session import (
     ComputerLease,
@@ -43,16 +47,23 @@ logger = logging.getLogger(__name__)
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 _LOCAL_REFUSAL_CODES = frozenset({"LOCAL_PRODUCTION", "LOCAL_MULTI_USER", "MULTI_PROCESS"})
+_ACTION_OUTCOME_UNKNOWN_MESSAGE = (
+    "The desktop backend timed out or became unavailable while performing the action, "
+    "so its outcome is unknown and it may have already been applied. "
+    "Call computer_observe to inspect the current desktop state before deciding whether to retry."
+)
 
 
 def _create_backend(config: object, cfg: ComputerUseConfig, lease: ComputerLease) -> ComputerBackend:
     return create_computer_backend(cfg, lease, config=config)
 
 
-def _error_json(err: ComputerError) -> str:
+def _error_json(err: ComputerError, *, outcome_unknown: bool = False) -> str:
     payload: dict[str, Any] = {"error": err.message, "code": err.code.value}
     if err.controller:
         payload["controller"] = err.controller
+    if outcome_unknown:
+        payload["outcome_unknown"] = True
     return json.dumps(payload)
 
 
@@ -218,7 +229,7 @@ def build_computer_tools(
         query: Annotated[str | None, Field(max_length=200)] = None,
         since: Literal["latest"] | None = None,
         include_screenshot: bool = False,
-    ) -> str:
+    ) -> ToolMessage:
         """List windows or capture a window accessibility tree and optional screenshot. Call computer tools one at a time.
 
         Args:
@@ -282,22 +293,35 @@ def build_computer_tools(
                     created_at=manager._clock(),
                 )
                 manager.record_observation(key, session, stored)
-                return json.dumps(
-                    {
-                        "snapshot_id": stored.snapshot_id,
-                        "kind": stored.kind,
-                        "window_id": stored.window_id,
-                        "element_count": observation.element_count,
-                        "elements_addressable": stored.kind == "window" and stored.backend_ref is not None,
-                        "truncated": stored.truncated,
-                        "screenshot": screenshot_state,
-                    }
+                return ToolMessage(
+                    content=json.dumps(
+                        {
+                            "snapshot_id": stored.snapshot_id,
+                            "kind": stored.kind,
+                            "window_id": stored.window_id,
+                            "element_count": observation.element_count,
+                            "elements_addressable": stored.kind == "window" and stored.backend_ref is not None,
+                            "truncated": stored.truncated,
+                            "screenshot": screenshot_state,
+                        }
+                    ),
+                    tool_call_id=tool_call_id,
+                    name="computer_observe",
+                    additional_kwargs={COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY: stored.snapshot_id},
                 )
         except ComputerError as err:
-            return _error_json(err)
+            return ToolMessage(
+                content=_error_json(err),
+                tool_call_id=tool_call_id,
+                name="computer_observe",
+            )
         except Exception:
             logger.exception("computer_observe failed unexpectedly")
-            return _internal_error_json()
+            return ToolMessage(
+                content=_internal_error_json(),
+                tool_call_id=tool_call_id,
+                name="computer_observe",
+            )
 
     async def _run_action(
         runtime: Runtime,
@@ -316,7 +340,26 @@ def build_computer_tools(
                 if snap is None or snapshot_id != snap.snapshot_id or snap.epoch != session.controller.epoch:
                     raise ComputerError(ComputerErrorCode.STALE_SNAPSHOT)
                 action_req = build_request(snap)
-                outcome = await session.backend.act(action_req)
+                try:
+                    outcome = await session.backend.act(action_req)
+                except ComputerError as err:
+                    if err.code is ComputerErrorCode.BACKEND_UNAVAILABLE:
+                        session.controller.invalidate()
+                        return _error_json(
+                            ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE, _ACTION_OUTCOME_UNKNOWN_MESSAGE),
+                            outcome_unknown=True,
+                        )
+                    raise
+                except Exception:
+                    session.controller.invalidate()
+                    logger.exception("computer action failed unexpectedly")
+                    return _error_json(
+                        ComputerError(ComputerErrorCode.INTERNAL, _ACTION_OUTCOME_UNKNOWN_MESSAGE),
+                        outcome_unknown=True,
+                    )
+                except BaseException:
+                    session.controller.invalidate()
+                    raise
                 manager.touch(key, session)
                 return json.dumps(
                     {

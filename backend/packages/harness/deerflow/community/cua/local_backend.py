@@ -26,6 +26,7 @@ from deerflow.community.cua.driver_calls import (
     REQUIRED_DRIVER_TOOLS,
     CuaDriverBackend,
     DriverCallResult,
+    extract_windows_list,
     map_driver_error_code,
 )
 from deerflow.community.cua.installer import cua_driver_root, load_cua_driver_sdk
@@ -683,7 +684,7 @@ class CuaLocalDriverBackend(CuaDriverBackend):
                 logger.debug("Skipping local list_windows for one PID due to %s", exc.code.value)
                 continue
 
-            windows = result.structured.get("windows")
+            windows = extract_windows_list(result)
             if isinstance(windows, list):
                 for entry in windows:
                     if not isinstance(entry, Mapping):

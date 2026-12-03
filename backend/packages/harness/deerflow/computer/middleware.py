@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 COMPUTER_OBSERVATION_MESSAGE_ID_PREFIX = "computer-observation-context:"
 COMPUTER_OBSERVATION_MARKER_KEY = "deerflow_computer_observation_context"
+COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY = "deerflow_computer_observation_snapshot_id"
 COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY = "deerflow_computer_takeover_builtin"
 MAX_INJECTED_IMAGE_BASE64_BYTES = 12 * 1024 * 1024
 
@@ -87,9 +88,13 @@ class ComputerObservationMiddleware(AgentMiddleware):
     def _extract_observe_snapshot_id(message: ToolMessage) -> str | None:
         if getattr(message, "status", None) == "error":
             return None
-        tool_meta = (getattr(message, "additional_kwargs", None) or {}).get(TOOL_META_KEY)
+        additional_kwargs = getattr(message, "additional_kwargs", None) or {}
+        tool_meta = additional_kwargs.get(TOOL_META_KEY)
         if isinstance(tool_meta, Mapping) and tool_meta.get("status") not in (None, "success"):
             return None
+        meta_snapshot_id = additional_kwargs.get(COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY)
+        if isinstance(meta_snapshot_id, str) and meta_snapshot_id:
+            return meta_snapshot_id
         raw_content = message.content
         if isinstance(raw_content, str):
             raw_text = raw_content
@@ -122,6 +127,65 @@ class ComputerObservationMiddleware(AgentMiddleware):
         if isinstance(snapshot_id, str) and snapshot_id:
             return snapshot_id
         return None
+
+    @classmethod
+    def _stamp_observe_message(cls, message: ToolMessage) -> ToolMessage:
+        additional_kwargs = getattr(message, "additional_kwargs", None) or {}
+        existing = additional_kwargs.get(COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY)
+        if isinstance(existing, str) and existing:
+            return message
+        snapshot_id = cls._extract_observe_snapshot_id(message)
+        if snapshot_id is None:
+            return message
+        return message.model_copy(
+            update={
+                "additional_kwargs": {
+                    **additional_kwargs,
+                    COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY: snapshot_id,
+                }
+            }
+        )
+
+    @classmethod
+    def _stamp_observe_result(
+        cls,
+        result: ToolMessage | Command,
+        tool_name: object,
+    ) -> ToolMessage | Command:
+        if tool_name != "computer_observe":
+            return result
+        if isinstance(result, ToolMessage):
+            return cls._stamp_observe_message(result)
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            messages = result.update.get("messages")
+            if isinstance(messages, list):
+                updated_messages = [cls._stamp_observe_message(msg) if isinstance(msg, ToolMessage) else msg for msg in messages]
+                if any(new_msg is not old_msg for new_msg, old_msg in zip(updated_messages, messages, strict=True)):
+                    return Command(
+                        graph=result.graph,
+                        update={**result.update, "messages": updated_messages},
+                        resume=result.resume,
+                        goto=result.goto,
+                    )
+        return result
+
+    @override
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command],
+    ) -> ToolMessage | Command:
+        tool_name = request.tool_call.get("name") if isinstance(request.tool_call, Mapping) else None
+        return self._stamp_observe_result(handler(request), tool_name)
+
+    @override
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
+    ) -> ToolMessage | Command:
+        tool_name = request.tool_call.get("name") if isinstance(request.tool_call, Mapping) else None
+        return self._stamp_observe_result(await handler(request), tool_name)
 
     @classmethod
     def _current_observe_snapshot_ids(cls, messages: list[AnyMessage]) -> dict[str, str]:

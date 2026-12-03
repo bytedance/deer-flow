@@ -19,6 +19,7 @@ from deerflow.community.cua.installer import PINNED_CUA_DRIVER_VERSION, WheelAss
 from deerflow.community.cua.local_backend import CuaLocalDriverBackend
 from deerflow.community.cua.tools import build_computer_tools
 from deerflow.computer import reset_computer_session_manager
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config import paths as paths_module
 from deerflow.config.app_config import AppConfig
 from deerflow.config.computer_use_config import ComputerLocalAppGrant, ComputerLocalDriverConfig, ComputerUseConfig
@@ -190,8 +191,10 @@ async def test_computer_tools_and_local_backend_do_not_block_event_loop(
     assert start_res["status"] == "started"
 
     # 4. computer_observe (resolves local allowed PIDs off-loop via asyncio.to_thread)
-    observe_res = json.loads(await tools["computer_observe"].coroutine(runtime=runtime, tool_call_id="tc-bio-obs"))
+    observe_msg = await tools["computer_observe"].coroutine(runtime=runtime, tool_call_id="tc-bio-obs")
+    observe_res = json.loads(observe_msg.content)
     assert observe_res["kind"] == "windows"
+    assert observe_msg.additional_kwargs[COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY] == observe_res["snapshot_id"]
 
     close_res = json.loads(await tools["computer_session_close"].coroutine(runtime=runtime))
     assert close_res == {"closed": True}

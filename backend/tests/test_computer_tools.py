@@ -20,6 +20,7 @@ from deerflow.computer import session as session_module
 from deerflow.computer.backend import Frame, Observation
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.fake import FakeComputerBackend
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.computer.session import ComputerSessionManager, session_key_from_context
 from deerflow.config import paths as paths_module
 from deerflow.config.app_config import AppConfig
@@ -121,6 +122,16 @@ def _make_config(
 
 def _by_name(tools: list[Any]) -> dict[str, Any]:
     return {tool_obj.name: tool_obj for tool_obj in tools}
+
+
+def _observe_json(result: ToolMessage | str) -> dict[str, Any]:
+    assert isinstance(result, ToolMessage)
+    parsed = json.loads(result.content)
+    if "snapshot_id" in parsed:
+        assert result.additional_kwargs.get(COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY) == parsed["snapshot_id"]
+    else:
+        assert COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY not in (result.additional_kwargs or {})
+    return parsed
 
 
 def test_build_computer_tools_four_tiers_and_install_gating(monkeypatch: pytest.MonkeyPatch):
@@ -291,18 +302,19 @@ async def test_observe_never_leaks_sentinels_into_tool_message_or_share_and_resp
     tools_vision = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
     await tools_vision["computer_session_start"].coroutine(runtime=rt)
 
-    raw_result = await tools_vision["computer_observe"].coroutine(
+    tool_msg = await tools_vision["computer_observe"].coroutine(
         runtime=rt,
         tool_call_id="tc_obs_1",
         window_id=7,
         include_screenshot=True,
     )
-    parsed = json.loads(raw_result)
+    parsed = _observe_json(tool_msg)
+    raw_result = tool_msg.content
+    assert isinstance(raw_result, str)
     assert parsed["kind"] == "window"
     assert parsed["screenshot"] == "attached"
     assert parsed["elements_addressable"] is True
 
-    tool_msg = ToolMessage(content=raw_result, tool_call_id="tc_obs_1", name="computer_observe")
     dumped_json = tool_msg.model_dump_json()
     projected = project_message(tool_msg.model_dump(), 0)
     projected_str = json.dumps(projected)
@@ -327,7 +339,7 @@ async def test_observe_never_leaks_sentinels_into_tool_message_or_share_and_resp
         window_id=7,
         include_screenshot=True,
     )
-    assert json.loads(raw_nv)["screenshot"] == "unavailable_model"
+    assert _observe_json(raw_nv)["screenshot"] == "unavailable_model"
     observe_calls = [req for name, req in fake_backend.calls if name == "observe"]
     assert observe_calls[-1].include_screenshot is False
 
@@ -368,7 +380,7 @@ async def test_actions_validation_concurrency_takeover_invalidation_scroll_and_c
 
     # Start with observe_only scope -> action denied
     await tools["computer_session_start"].coroutine(runtime=rt, scope="observe_only")
-    obs1 = json.loads(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc1", window_id=5))
+    obs1 = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc1", window_id=5))
     res_scope = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs1["snapshot_id"], element_index=0))
     assert res_scope["code"] == "SCOPE_DENIED"
 
@@ -388,7 +400,7 @@ async def test_actions_validation_concurrency_takeover_invalidation_scroll_and_c
     assert res_stale["code"] == "STALE_SNAPSHOT"
 
     # Observe with screenshot and addressable elements
-    obs2 = json.loads(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc2", window_id=5, include_screenshot=True))
+    obs2 = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc2", window_id=5, include_screenshot=True))
     snap2 = obs2["snapshot_id"]
 
     # Scroll three target forms: element, pixel, whole window
@@ -515,7 +527,7 @@ async def test_non_interactive_run_cannot_reuse_active_interactive_lease_even_wi
     interactive_rt = _make_runtime()
     tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
     await tools["computer_session_start"].coroutine(runtime=interactive_rt)
-    obs_res = json.loads(await tools["computer_observe"].coroutine(runtime=interactive_rt, tool_call_id="tc_ok", window_id=9))
+    obs_res = _observe_json(await tools["computer_observe"].coroutine(runtime=interactive_rt, tool_call_id="tc_ok", window_id=9))
     snap_id = obs_res["snapshot_id"]
 
     # (a) assemble_lead_agent omits all computer_* tools for non-interactive runs
@@ -620,7 +632,7 @@ async def test_observe_records_pre_observe_epoch_when_invalidated_mid_flight(mon
     tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
     await tools["computer_session_start"].coroutine(runtime=rt)
 
-    obs_res = json.loads(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_mid", window_id=3))
+    obs_res = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_mid", window_id=3))
     session = manager.peek(key)
     assert session is not None
     assert session.controller.epoch == 1
@@ -742,7 +754,7 @@ async def test_observe_discards_in_flight_result_when_expiry_timer_or_close_ends
     assert manager.peek(key) is None
     release_event.set()
 
-    res_expired = json.loads(await observe_task)
+    res_expired = _observe_json(await observe_task)
     assert res_expired["code"] == "LEASE_EXPIRED"
     assert "snapshot_id" not in res_expired
     assert detached_session.window_snapshot is None
@@ -778,9 +790,159 @@ async def test_observe_discards_in_flight_result_when_expiry_timer_or_close_ends
     await manager.close(key)
     release_event2.set()
 
-    res_closed = json.loads(await observe_task2)
+    res_closed = _observe_json(await observe_task2)
     assert res_closed["code"] == "NO_SESSION"
     assert "snapshot_id" not in res_closed
     assert detached_session2.window_snapshot is None
     assert list(detached_session2.frames) == []
     await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_action_timeout_invalidates_snapshot_and_blocks_blind_retry(monkeypatch: pytest.MonkeyPatch):
+    import httpx
+
+    from deerflow.community.cua.driver_calls import ALLOWED_DRIVER_TOOLS
+    from deerflow.community.cua.remote_backend import CuaRemoteBackend
+
+    editor_buffer: list[str] = []
+    type_attempts = 0
+
+    class _DelayedResponseStream(httpx.AsyncByteStream):
+        def __init__(self, body: bytes, delay: float) -> None:
+            self._body = body
+            self._delay = delay
+
+        async def __aiter__(self):
+            await asyncio.sleep(self._delay)
+            yield self._body
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal type_attempts
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2025-03-26"}})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": name} for name in sorted(ALLOWED_DRIVER_TOOLS)]}})
+        if method == "tools/call":
+            params = body["params"]
+            tool_name = params["name"]
+            if tool_name == "list_windows":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [],
+                            "structuredContent": {"windows": [{"window_id": 101, "pid": 42, "app_name": "Editor", "title": "Draft"}]},
+                        },
+                    },
+                )
+            if tool_name == "get_window_state":
+                text = "".join(editor_buffer)
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [],
+                            "structuredContent": {
+                                "tree_markdown": f"[0] TextArea value={text!r}",
+                                "snapshot_id": f"s{len(editor_buffer) + 1}",
+                                "returned_element_count": 1,
+                            },
+                        },
+                    },
+                )
+            if tool_name == "type_text":
+                type_attempts += 1
+                # Simulated editor applies the write before the response stalls past timeout.
+                editor_buffer.append(params["arguments"]["text"])
+                payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"content": [], "structuredContent": {"effect": "confirmed"}}}).encode("utf-8")
+                if type_attempts == 1:
+                    return httpx.Response(200, headers={"content-type": "application/json"}, stream=_DelayedResponseStream(payload, delay=0.5))
+                return httpx.Response(200, content=payload, headers={"content-type": "application/json"})
+        return httpx.Response(404)
+
+    cfg = _make_config()
+    cfg.computer_use.remote.timeout_seconds = 0.1
+    remote_backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=0.1,
+        session_label="df-write-timeout",
+        transport=httpx.MockTransport(_handler),
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: remote_backend)
+    rt = _make_runtime()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=False, groups=None))
+    await tools["computer_session_start"].coroutine(runtime=rt, scope="full")
+
+    obs1 = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_obs_1", window_id=101))
+    snap1 = obs1["snapshot_id"]
+
+    # First write applies "Hello" remotely but times out before response arrives.
+    timed_out = json.loads(await tools["computer_type"].coroutine(runtime=rt, snapshot_id=snap1, text="Hello", element_index=0))
+    assert timed_out["code"] == "BACKEND_UNAVAILABLE"
+    assert timed_out["outcome_unknown"] is True
+    assert "unknown" in timed_out["error"].lower()
+    assert "computer_observe" in timed_out["error"]
+    assert "".join(editor_buffer) == "Hello"
+
+    # Blindly retrying with snap1 must fail locally with STALE_SNAPSHOT instead of producing "HelloHello".
+    retry_stale = json.loads(await tools["computer_type"].coroutine(runtime=rt, snapshot_id=snap1, text="Hello", element_index=0))
+    assert retry_stale["code"] == "STALE_SNAPSHOT"
+    assert type_attempts == 1
+    assert "".join(editor_buffer) == "Hello"
+
+    # A fresh observation restores a valid snapshot and reveals the editor already contains "Hello".
+    obs2 = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_obs_2", window_id=101))
+    snap2 = obs2["snapshot_id"]
+    assert snap2 != snap1
+    session = get_computer_session_manager().peek(session_key_from_context(rt))
+    assert session is not None and session.window_snapshot is not None
+    assert "value='Hello'" in session.window_snapshot.text
+
+    # Subsequent write with the fresh snapshot succeeds.
+    ok_res = json.loads(await tools["computer_type"].coroutine(runtime=rt, snapshot_id=snap2, text=" world", element_index=0))
+    assert ok_res["status"] == "ok"
+    assert "".join(editor_buffer) == "Hello world"
+    await get_computer_session_manager().close_all()
+
+
+@pytest.mark.asyncio
+async def test_action_unexpected_exception_also_invalidates_snapshot(monkeypatch: pytest.MonkeyPatch):
+    class _ExplodingActionBackend(FakeComputerBackend):
+        async def act(self, request):
+            raise RuntimeError("transport broke mid-write")
+
+    cfg = _make_config()
+    backend = _ExplodingActionBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(kind="window", text="[0] Save", element_count=1, truncated=False, frame=None, window_id=9, backend_ref="s1"),
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: backend)
+    rt = _make_runtime()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=False, groups=None))
+    await tools["computer_session_start"].coroutine(runtime=rt, scope="full")
+
+    obs = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_obs_err", window_id=9))
+    err_res = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs["snapshot_id"], element_index=0))
+    assert err_res["code"] == "INTERNAL"
+    assert err_res["outcome_unknown"] is True
+    assert "computer_observe" in err_res["error"]
+
+    retry_res = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs["snapshot_id"], element_index=0))
+    assert retry_res["code"] == "STALE_SNAPSHOT"
+    await get_computer_session_manager().close_all()

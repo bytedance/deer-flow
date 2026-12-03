@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 _MAX_FRAME_B64_CHARS = ((MAX_FRAME_BYTES + 2) // 3) * 4
 _HANDSHAKE_OPTIONAL_STATUSES = frozenset({400, 404, 405})
+_MAX_TOOLS_LIST_PAGES = 32
 
 
 def normalize_remote_target_id(base_url: str) -> str:
@@ -328,6 +329,36 @@ class CuaRemoteBackend(CuaDriverBackend):
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
         self._handshaked_labels.add(label)
 
+    async def _list_all_tool_names(self) -> set[str]:
+        tool_names: set[str] = set()
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                for _ in range(_MAX_TOOLS_LIST_PAGES):
+                    params = {"cursor": cursor} if cursor is not None else None
+                    listed = await self._rpc(self._agent_label, "tools/list", params)
+                    if not isinstance(listed, Mapping):
+                        return tool_names
+                    tools_raw = listed.get("tools")
+                    if isinstance(tools_raw, list):
+                        for entry in tools_raw:
+                            if isinstance(entry, Mapping) and isinstance(entry.get("name"), str):
+                                tool_names.add(entry["name"])
+                    next_cursor = listed.get("nextCursor")
+                    if not isinstance(next_cursor, str) or not next_cursor:
+                        return tool_names
+                    if next_cursor in seen_cursors:
+                        logger.warning("Remote Cua tools/list returned a repeated nextCursor")
+                        raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                logger.warning("Remote Cua tools/list exceeded %d pages", _MAX_TOOLS_LIST_PAGES)
+                raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
+        except TimeoutError:
+            logger.warning("Remote Cua tools/list pagination timed out")
+            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+
     async def open(self) -> None:
         self._client = await asyncio.to_thread(self._build_client)
         try:
@@ -342,9 +373,7 @@ class CuaRemoteBackend(CuaDriverBackend):
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
 
             await self._ensure_handshaked(self._agent_label)
-            listed = await self._rpc(self._agent_label, "tools/list", None)
-            tools_raw = listed.get("tools") if isinstance(listed, Mapping) else None
-            tool_names = {entry.get("name") for entry in (tools_raw if isinstance(tools_raw, list) else []) if isinstance(entry, Mapping) and isinstance(entry.get("name"), str)}
+            tool_names = await self._list_all_tool_names()
             if not REQUIRED_DRIVER_TOOLS.issubset(tool_names):
                 raise ComputerError(ComputerErrorCode.BACKEND_INCOMPATIBLE)
             self._capabilities = BackendCapabilities(

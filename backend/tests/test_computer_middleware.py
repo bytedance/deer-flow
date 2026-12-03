@@ -23,6 +23,7 @@ from deerflow.computer.fake import FakeComputerBackend
 from deerflow.computer.middleware import (
     COMPUTER_OBSERVATION_MARKER_KEY,
     COMPUTER_OBSERVATION_MESSAGE_ID_PREFIX,
+    COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
     COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY,
     MAX_INJECTED_IMAGE_BASE64_BYTES,
     ComputerObservationMiddleware,
@@ -1616,3 +1617,210 @@ async def test_reused_tool_call_id_window_list_does_not_reinject_stale_window_an
     assert len(images) == 2
     assert base64.b64encode(b"PNG_FRAME_TWO").decode("ascii") in images[0]["image_url"]["url"]
     assert base64.b64encode(b"PNG_FRAME_ONE").decode("ascii") in images[1]["image_url"]["url"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("middleware_order", ["budget_outer", "obs_outer"])
+async def test_computer_observe_snapshot_id_survives_tool_output_truncation_in_langgraph(
+    monkeypatch: pytest.MonkeyPatch,
+    middleware_order: str,
+):
+    """Tool-output truncation (e.g. fallback_max_chars=128) must not break observation injection."""
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.community.cua import tools as cua_tools_module
+    from deerflow.computer.backend import Observation
+    from deerflow.config.tool_output_config import ToolOutputConfig
+
+    reset_computer_session_manager()
+    cfg = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        hitl_approval=HitlApprovalConfig(enabled=True, always_ask_tools=["computer_session_start"]),
+        computer_use=ComputerUseConfig(
+            enabled=True,
+            backend="remote_cua",
+            remote=ComputerRemoteConfig(base_url="https://desktop.internal:3211"),
+            observation=ComputerObservationConfig(max_frames=2),
+        ),
+    )
+    fake_backend = FakeComputerBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(
+                kind="window",
+                text="[0] TextArea 'Quarterly Report'",
+                element_count=1,
+                truncated=False,
+                frame=Frame(data=b"PNG_TRUNCATED_TEST", mime_type="image/png", width=64, height=64),
+                window_id=101,
+                backend_ref="s_trunc_1",
+            ),
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: fake_backend)
+    tools = {t.name: t for t in build_computer_tools(cfg, accepts_images=True, groups=None)}
+    key = ComputerSessionKey("u1", "t1", "inc-1")
+    manager = get_computer_session_manager()
+    await manager.start(
+        key=key,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=900,
+        idle_timeout_seconds=900,
+        backend_factory=lambda _lease: fake_backend,
+    )
+
+    seen_requests: list[list[object]] = []
+
+    class _Model(GenericFakeChatModel):
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_requests.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = _Model(
+        messages=iter(
+            [
+                # Turn 1: successful computer_observe whose receipt JSON (>128 chars) gets truncated
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {"window_id": 101, "include_screenshot": True}, "type": "tool_call"}],
+                ),
+                # Turn 2: failed computer_observe reusing call_0 must NOT inject stale observation
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {"query": "invalid_without_window"}, "type": "tool_call"}],
+                ),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    budget_mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(fallback_max_chars=128))
+    obs_mw = ComputerObservationMiddleware(supports_vision=True, max_frames=2)
+    err_mw = ToolErrorHandlingMiddleware()
+    middlewares = [budget_mw, err_mw, obs_mw] if middleware_order == "budget_outer" else [obs_mw, budget_mw, err_mw]
+
+    graph = create_agent(model=model, tools=[tools["computer_observe"]], middleware=middlewares)
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    try:
+        out = await graph.ainvoke(
+            {"messages": [HumanMessage(content="inspect the editor")]},
+            config={"configurable": {"thread_id": "t1"}},
+            context=ctx,
+        )
+        assert out["messages"][-1].content == "done"
+        assert len(seen_requests) == 3
+
+        # Confirm the successful ToolMessage content was actually truncated into invalid JSON
+        first_tool_msg = next(m for m in out["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "call_0")
+        assert isinstance(first_tool_msg.content, str)
+        assert len(first_tool_msg.content) <= 128 or "truncated" in first_tool_msg.content.lower()
+        with pytest.raises(ValueError):
+            json.loads(first_tool_msg.content)
+        assert isinstance(first_tool_msg.additional_kwargs.get(COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY), str)
+
+        # Next model call (index 1) must still receive the window's accessibility text and screenshot
+        obs_messages_turn1 = [m for m in seen_requests[1] if isinstance(m, HumanMessage) and m.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True]
+        assert len(obs_messages_turn1) == 1
+        turn1_text = "\n".join(_text_blocks(obs_messages_turn1[0]))
+        assert "[0] TextArea 'Quarterly Report'" in turn1_text
+        assert first_tool_msg.additional_kwargs[COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY] in turn1_text
+        turn1_images = _image_blocks(obs_messages_turn1[0])
+        assert len(turn1_images) == 1
+        assert base64.b64encode(b"PNG_TRUNCATED_TEST").decode("ascii") in turn1_images[0]["image_url"]["url"]
+
+        # Failed second observe reusing call_0 must NOT inject the stale observation
+        obs_messages_turn2 = [m for m in seen_requests[2] if isinstance(m, HumanMessage) and m.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True]
+        assert obs_messages_turn2 == []
+    finally:
+        await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_computer_observation_middleware_stamps_string_observe_tool_before_budget_truncation():
+    """Even a plain string-returning computer_observe tool gets metadata stamped before outer budget truncation."""
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.tool_output_config import ToolOutputConfig
+
+    reset_computer_session_manager()
+    manager = get_computer_session_manager()
+    key = ComputerSessionKey("u1", "t1", "inc-1")
+    session, _ = await manager.start(
+        key=key,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=900,
+        idle_timeout_seconds=900,
+        backend_factory=lambda _lease: FakeComputerBackend(),
+    )
+
+    @tool("computer_observe")
+    def fake_str_observe(window_id: int) -> str:
+        """Return a >128 char JSON receipt as a plain string."""
+        obs = StoredObservation(
+            snapshot_id="obs_str_stamped",
+            tool_call_id="tc_str_1",
+            kind="window",
+            text="[0] Editor Body Hello",
+            truncated=False,
+            frame=None,
+            window_id=window_id,
+            backend_ref="s_str_1",
+            epoch=session.controller.epoch,
+            created_at=1.0,
+        )
+        session.record(obs)
+        return json.dumps(
+            {
+                "snapshot_id": obs.snapshot_id,
+                "kind": "window",
+                "window_id": window_id,
+                "element_count": 1,
+                "elements_addressable": True,
+                "truncated": False,
+                "screenshot": "not_requested",
+            }
+        )
+
+    seen_requests: list[list[object]] = []
+
+    class _Model(GenericFakeChatModel):
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_requests.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = _Model(
+        messages=iter(
+            [
+                AIMessage(content="", tool_calls=[{"id": "tc_str_1", "name": "computer_observe", "args": {"window_id": 7}, "type": "tool_call"}]),
+                AIMessage(content="ok"),
+            ]
+        )
+    )
+    graph = create_agent(
+        model=model,
+        tools=[fake_str_observe],
+        middleware=[
+            ToolOutputBudgetMiddleware(config=ToolOutputConfig(fallback_max_chars=128)),
+            ComputerObservationMiddleware(supports_vision=False),
+        ],
+    )
+    ctx = {"user_id": "u1", "thread_id": "t1", THREAD_INCARNATION_CONTEXT_KEY: "inc-1"}
+    try:
+        out = await graph.ainvoke(
+            {"messages": [HumanMessage(content="check")]},
+            config={"configurable": {"thread_id": "t1"}},
+            context=ctx,
+        )
+        assert out["messages"][-1].content == "ok"
+        obs_messages = [m for m in seen_requests[1] if isinstance(m, HumanMessage) and m.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True]
+        assert len(obs_messages) == 1
+        assert "[0] Editor Body Hello" in "\n".join(_text_blocks(obs_messages[0]))
+    finally:
+        await manager.close_all()

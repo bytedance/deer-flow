@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import struct
 from abc import abstractmethod
@@ -56,6 +57,18 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _MAX_WINDOWS = 100
 _MAX_TITLE_CHARS = 120
 MAX_FRAME_BYTES = 8 * 1024 * 1024
+_WINDOW_STATE_STRUCTURED_KEYS = frozenset(
+    {
+        "tree_markdown",
+        "tree_diff",
+        "snapshot_id",
+        "since_status",
+        "returned_element_count",
+        "screenshot_width",
+        "screenshot_height",
+    }
+)
+_ACTION_STRUCTURED_KEYS = frozenset({"effect", "status", "action", "code", "refusal", "error"})
 
 
 @dataclass(frozen=True)
@@ -73,6 +86,45 @@ def _is_int(value: object) -> bool:
 
 def _non_empty_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _effective_structured(
+    result: DriverCallResult,
+    *,
+    expected_keys: frozenset[str],
+) -> Mapping[str, Any]:
+    if result.structured:
+        return result.structured
+    text = result.text.strip()
+    if not text or not text.startswith("{"):
+        return result.structured
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return result.structured
+    if isinstance(parsed, Mapping) and any(key in parsed for key in expected_keys):
+        return parsed
+    return result.structured
+
+
+def extract_windows_list(result: DriverCallResult) -> list[Any] | None:
+    """Extract window records from structuredContent or MCP 2025-03-26 JSON text."""
+    windows = result.structured.get("windows")
+    if isinstance(windows, list):
+        return windows
+    text = result.text.strip()
+    if not text or text[0] not in "{[":
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(parsed, Mapping):
+        parsed_windows = parsed.get("windows")
+        return parsed_windows if isinstance(parsed_windows, list) else None
+    if isinstance(parsed, list) and all(isinstance(entry, Mapping) for entry in parsed):
+        return parsed
+    return None
 
 
 def _extract_mapping_error_code(mapping: Mapping[str, Any]) -> str | None:
@@ -111,10 +163,11 @@ def extract_upstream_error_code(result: DriverCallResult) -> str | None:
     direct = _non_empty_str(result.error_code)
     if direct is not None:
         return direct
-    top_code = _extract_mapping_error_code(result.structured)
+    structured = _effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS)
+    top_code = _extract_mapping_error_code(structured)
     if top_code is not None:
         return top_code
-    action = result.structured.get("action")
+    action = structured.get("action")
     if isinstance(action, Mapping):
         return _extract_mapping_error_code(action)
     return None
@@ -177,7 +230,8 @@ class CuaDriverBackend(ComputerBackend):
         if tool not in ALLOWED_DRIVER_TOOLS:
             raise ComputerError(ComputerErrorCode.INTERNAL)
         result = await self._call(tool, arguments, viewer=viewer)
-        if result.is_error or _is_refused(result.structured):
+        effective = _effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS)
+        if result.is_error or _is_refused(effective):
             code = extract_upstream_error_code(result)
             raise ComputerError(map_driver_error_code(code, is_action=is_action))
         return result
@@ -202,7 +256,7 @@ class CuaDriverBackend(ComputerBackend):
 
     async def _list_windows_observation(self) -> Observation:
         result = await self._invoke("list_windows", {}, viewer=False, is_action=False)
-        windows = result.structured.get("windows")
+        windows = extract_windows_list(result)
         if isinstance(windows, list):
             lines = self._update_window_pids(windows)
             return Observation(
@@ -256,7 +310,7 @@ class CuaDriverBackend(ComputerBackend):
             arguments["max_image_dimension"] = request.max_image_dimension
 
         result = await self._invoke("get_window_state", arguments, viewer=False, is_action=False)
-        structured = result.structured
+        structured = _effective_structured(result, expected_keys=_WINDOW_STATE_STRUCTURED_KEYS)
         raw_tree = structured.get("tree_markdown")
         raw_diff = structured.get("tree_diff")
         since_status = structured.get("since_status")
@@ -324,7 +378,7 @@ class CuaDriverBackend(ComputerBackend):
                     },
                     is_action=True,
                 )
-            return self._parse_effect(result.structured)
+            return self._parse_effect(_effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS))
 
         if request.kind == "type":
             if request.element_index is not None:
@@ -337,7 +391,7 @@ class CuaDriverBackend(ComputerBackend):
                     {"text": request.text, **self._window_target_args(pid, request.window_id)},
                     is_action=True,
                 )
-            return self._parse_effect(result.structured)
+            return self._parse_effect(_effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS))
 
         if request.kind == "key":
             pid = await self._resolve_window_pid(request.window_id)
@@ -350,7 +404,7 @@ class CuaDriverBackend(ComputerBackend):
                 },
                 is_action=True,
             )
-            return self._parse_effect(result.structured)
+            return self._parse_effect(_effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS))
 
         if request.kind == "scroll":
             args: dict[str, Any] = {
@@ -367,7 +421,7 @@ class CuaDriverBackend(ComputerBackend):
                     args["x"] = request.x
                     args["y"] = request.y
             result = await self._invoke("scroll", args, is_action=True)
-            return self._parse_effect(result.structured)
+            return self._parse_effect(_effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS))
 
         if request.kind == "drag":
             pid = await self._resolve_window_pid(request.window_id)
@@ -382,7 +436,7 @@ class CuaDriverBackend(ComputerBackend):
                 },
                 is_action=True,
             )
-            return self._parse_effect(result.structured)
+            return self._parse_effect(_effective_structured(result, expected_keys=_ACTION_STRUCTURED_KEYS))
 
         raise ComputerError(ComputerErrorCode.INTERNAL)
 
@@ -395,7 +449,10 @@ class CuaDriverBackend(ComputerBackend):
         )
         if not result.images:
             raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
-        frame = enrich_frame_dimensions(result.images[0], result.structured)
+        frame = enrich_frame_dimensions(
+            result.images[0],
+            _effective_structured(result, expected_keys=_WINDOW_STATE_STRUCTURED_KEYS),
+        )
         if len(frame.data) > MAX_FRAME_BYTES:
             raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
         return frame
