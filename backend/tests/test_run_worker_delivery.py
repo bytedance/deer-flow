@@ -1060,9 +1060,11 @@ async def test_paused_metadata_is_not_written_after_ownership_loss():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stop_reason", ["token_capped", "loop_capped"])
-@pytest.mark.parametrize("failure", ["sandbox_cleanup", "stream", "recursion_limit", "provider_fallback"])
-async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, stop_reason, failure):
+@pytest.mark.parametrize("failure", ["sandbox_cleanup", "stream", "recursion_limit", "provider_fallback", "provider_fallback_cleanup"])
+async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, caplog, stop_reason, failure):
     from langgraph.errors import GraphRecursionError
+
+    from deerflow.sandbox.exceptions import SandboxNotFoundError
 
     run_store = MemoryRunStore()
     run_manager = RunManager(store=run_store)
@@ -1070,11 +1072,12 @@ async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, 
     event_store = MemoryRunEventStore()
     cleanup_attempts = []
     completion_outcomes = []
+    provider_fallback = failure in {"provider_fallback", "provider_fallback_cleanup"}
 
     async def stop_sandbox(_context):
         cleanup_attempts.append(True)
-        if failure == "sandbox_cleanup" and len(cleanup_attempts) == 1:
-            raise RuntimeError("sandbox disappeared during cleanup")
+        if failure in {"sandbox_cleanup", "provider_fallback_cleanup"} and len(cleanup_attempts) == 1:
+            raise SandboxNotFoundError("sandbox disappeared during cleanup")
 
     async def on_run_completed(completed):
         completion_outcomes.append((completed.status, completed.stop_reason))
@@ -1082,7 +1085,7 @@ async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, 
     class GuardedAgent:
         async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
             config["configurable"]["__pregel_runtime"].context["stop_reason"] = stop_reason
-            if failure == "provider_fallback":
+            if provider_fallback:
                 yield {"messages": [AIMessage(content="Provider unavailable.", additional_kwargs={"deerflow_error_fallback": True})]}
                 return
             yield {"messages": [AIMessage(content="The guard stopped the run.")]}
@@ -1102,10 +1105,14 @@ async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, 
         config={},
     )
 
-    assert len(cleanup_attempts) == (2 if failure == "sandbox_cleanup" else 1)
     row = await run_store.get(record.run_id)
     assert row["status"] == "error"
     assert row["stop_reason"] == stop_reason
+    if provider_fallback:
+        assert row["error"] == "Provider unavailable."
+    if failure == "provider_fallback_cleanup":
+        assert "Failed to stop commands after provider fallback" in caplog.text
+    assert len(cleanup_attempts) == (2 if failure == "sandbox_cleanup" else 1)
     assert completion_outcomes == [(RunStatus.error, stop_reason)]
 
 

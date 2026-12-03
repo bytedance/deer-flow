@@ -718,12 +718,10 @@ async def test_source_suppression_failure_does_not_skip_goal_cleanup(batch_host,
         continuation={**batch["continuation"], "goal": goal},
     )
 
-    async def fail_suppression(run_id):
-        assert run_id == batch["run_id"]
-        raise OSError("source suppression write failed")
-
+    fail_suppression = AsyncMock(side_effect=OSError("source suppression write failed"))
     monkeypatch.setattr(repo, "suppress_run_continuations", fail_suppression)
     await controller.source_finished(SimpleNamespace(run_id=batch["run_id"], thread_id=thread_id, status="error", stop_reason=None))
+    fail_suppression.assert_awaited_once_with(batch["run_id"])
 
     current = await repo.get_batch(earlier["id"], user_id=owner)
     assert current["continuation_status"] == "suppressed"

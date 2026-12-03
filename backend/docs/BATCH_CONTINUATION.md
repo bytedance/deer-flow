@@ -40,10 +40,11 @@ reply.
 
 A source Run interruption, user rollback, or token or loop hard stop cancels
 batches whose follow-up is pending or dispatching. A later cleanup or delivery
-error preserves an existing hard stop. The worker stops sandbox commands on a
-token or loop hard stop even when it finishes with a provider fallback. Use the
-batch's cancellation control to stop an ordinary batch or cancel any eligible
-batch directly.
+error preserves an existing hard stop. When a token or loop hard stop ends with
+a provider fallback, the worker attempts to stop sandbox commands. If that
+cleanup fails, the worker logs the failure and retains the provider error and
+hard-stop reason. Use the batch's cancellation control to stop an ordinary
+batch or cancel any eligible batch directly.
 
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
