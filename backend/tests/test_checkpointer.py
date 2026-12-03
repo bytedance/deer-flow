@@ -234,7 +234,9 @@ class TestHarnessPackaging:
 
         requirements = {Requirement(dependency).name: Requirement(dependency) for dependency in data["project"]["dependencies"]}
         assert "requests" in requirements, "requests must be a direct harness dependency"
-        assert requirements["requests"].specifier.contains("2.28.0"), "the declared lower bound must admit the version the sandbox backend is tested against"
+        specifier = requirements["requests"].specifier
+        assert any(spec.operator in (">=", "==", "~=") for spec in specifier), "requests must declare a lower bound, not a bare requirement"
+        assert specifier.contains("2.33.1"), "the declared floor must admit the version the lockfile resolves and the tests run against"
 
     def test_postgres_missing_dependency_messages_recommend_package_extra(self):
         assert "deerflow-harness[postgres]" in POSTGRES_INSTALL
