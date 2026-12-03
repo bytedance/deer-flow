@@ -36,9 +36,9 @@ InstanceProbe = Literal["ready", "gone", "replaced", "stopped", "incompatible", 
 
 def compare_generation(expected: SandboxInfo, observed_id: object) -> InstanceProbe | None:
     """Only compare immutable generations. A missing identifier cannot attest continuity."""
-    if not expected.container_id or not isinstance(observed_id, str) or not observed_id.strip():
+    if not expected.generation or not isinstance(observed_id, str) or not observed_id.strip():
         return "unknown"
-    return None if expected.container_id == observed_id else "replaced"
+    return None if expected.generation == observed_id else "replaced"
 
 
 def probe_endpoint(info: SandboxInfo) -> InstanceProbe:

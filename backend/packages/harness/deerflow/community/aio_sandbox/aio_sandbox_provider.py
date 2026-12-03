@@ -821,7 +821,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 return False
             try:
                 with self._held_teardown_lease(info.sandbox_id):
-                    self._backend.destroy(info)
+                    self._destroy_discovered_instance(info)
             except Exception as e:
                 logger.warning("Failed to replace sandbox %s with incompatible provisioning policy: %s", info.sandbox_id, e)
                 return False
@@ -1326,6 +1326,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
     @property
     def _uses_docker(self) -> bool:
         return isinstance(self._backend, LocalContainerBackend) and self._backend.runtime == "docker"
+
+    def _destroy_discovered_instance(self, info: SandboxInfo) -> None:
+        if isinstance(self._backend, LocalContainerBackend) and self._backend.runtime == "container":
+            # Legacy Apple fences block admission by name. Only a fence recording the
+            # launch label can authorize stopping a rediscovered container under that name.
+            if not info.apple_generation or not self._quarantine_store().contains_generation(info):
+                raise SandboxRecoveryDeferredError(info.sandbox_id, "could not identify the quarantined Apple container")
+        self._backend.destroy(info)
 
     def _pending_docker_teardowns(self, sandbox_id: str) -> list[DockerTeardownTarget]:
         if not self._uses_docker:
@@ -2276,7 +2284,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             remove_runtime = status == "stopped" or (status == "ready" and destroy_ready) or (status == "incompatible" and (destroy_ready or destroy_incompatible))
             if not remove_runtime and status not in ("gone", "replaced"):
                 self._defer_probe(info, "runtime changed during teardown")
-            if remove_runtime and not info.container_id:
+            if remove_runtime and not info.generation:
                 self._defer_probe(info, "could not identify the physical runtime")
             with self._lock:
                 client = self._sandboxes.get(sandbox_id)
@@ -2767,7 +2775,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # Inspection recovers runtime identity, but replacement
                 # cleanup must also remove its previous policy resources.
                 current.requires_replacement = True
-                self._backend.destroy(current)
+                self._destroy_discovered_instance(current)
             # DELETE acceptance cannot prove the Pod/container vanished.
             # Also recheck when it disappeared between our observations.
             if self._backend.is_absent(sandbox_id) is not True:

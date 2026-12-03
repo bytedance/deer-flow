@@ -113,6 +113,13 @@ again. A confirmed exit or disappearance allows AIO to reclaim or create a
 sandbox. A late release from the old client affects only that instance, even
 when the replacement has the same sandbox ID.
 
+On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
+`deerflow.generation` label on each launch. After a connection failure, it checks
+that the same labelled instance owns the published API port before and after the
+health request. A same-name replacement gets a fresh client. Sandboxes created
+before launch labels were introduced can require operator inspection after a
+failure. Keep the label unique to each launch when recreating a sandbox manually.
+
 If verification is inconclusive, acquisition reports a retryable error and
 preserves the remote resource. Examples include an unreachable Docker daemon,
 a Pod in transition, and a missing Kubernetes Service for a Pod that still

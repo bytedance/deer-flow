@@ -1949,7 +1949,6 @@ def test_inspect_runtime_observes_docker_generation_without_health_or_port(monke
 
     monkeypatch.setattr("subprocess.run", inspect)
     monkeypatch.setattr(backend, "_is_container_running", lambda *_args: pytest.fail("runtime inspection must not require running"))
-    monkeypatch.setattr(backend, "_get_container_port", lambda *_args: pytest.fail("runtime inspection must not require a port"))
     monkeypatch.setattr(local_backend_module, "wait_for_sandbox_ready", lambda *_args, **_kwargs: pytest.fail("runtime inspection must not require health"))
 
     info = backend.inspect_runtime("existing")
@@ -2033,6 +2032,69 @@ def test_inspect_runtime_keeps_apple_resource_with_unknown_generation(monkeypatc
     assert info.container_name == "sandbox-existing"
     assert info.container_id is None
     assert backend.is_absent("existing") is False
+
+    entry["id"] = "sandbox-other"
+    with pytest.raises(RuntimeError, match="conflicting names"):
+        backend.inspect_runtime("existing")
+
+
+@pytest.mark.parametrize(
+    ("status", "label", "ports", "expected"),
+    [
+        ("running", "a" * 32, [{"proto": "tcp", "containerPort": 8080, "hostPort": 18080}], "ready"),
+        ({"state": "running"}, "a" * 32, [{"proto": "tcp", "containerPort": 8079, "hostPort": 18079, "count": 2}], "ready"),
+        ({"state": "stopped"}, "a" * 32, [], "unknown"),
+        ("running", "sandbox-test", [], "unknown"),
+        ("running", "a" * 32, [{"proto": "udp", "containerPort": 8080, "hostPort": 18080}], "unknown"),
+        ("running", "a" * 32, [{"proto": "tcp", "containerPort": 8080, "hostPort": 19090}], "unknown"),
+    ],
+)
+def test_apple_probe_requires_the_original_instance_to_own_the_api_port(monkeypatch, status, label, ports, expected):
+    backend = _backend_for_inspect_tests()
+    backend._runtime = "container"
+    info = SandboxInfo("test", "http://localhost:18080", container_name="sandbox-test", apple_generation="a" * 32)
+    config = {"id": info.container_name, "labels": {"deerflow.generation": label}, "publishedPorts": ports}
+
+    def inspect(cmd, **_kwargs):
+        assert cmd == ["container", "inspect", info.container_name]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"configuration": config, "status": status}]), "")
+
+    endpoints = []
+
+    def ready(ref):
+        endpoints.append(ref)
+        return "ready"
+
+    monkeypatch.setattr("subprocess.run", inspect)
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", ready)
+    assert backend.probe_instance(SandboxInfo.from_dict(info.to_dict())) == expected
+    assert endpoints == ([info] if expected == "ready" else [])
+
+
+def test_apple_discovery_detects_replacement_during_readiness(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    backend._runtime = "container"
+    name = "sandbox-existing"
+    labels = {"deerflow.generation": "a" * 32}
+    config = {"id": name, "labels": labels, "publishedPorts": [{"proto": "tcp", "containerPort": 8080, "hostPort": 18080}]}
+
+    def inspect(cmd, **_kwargs):
+        assert cmd == ["container", "inspect", name]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"configuration": config, "status": "running"}]), "")
+
+    def replace_during_readiness(*_args, **_kwargs):
+        labels["deerflow.generation"] = "b" * 32
+        return True
+
+    monkeypatch.setattr("subprocess.run", inspect)
+    legacy = SandboxInfo.from_dict({"sandbox_id": "existing", "sandbox_url": "http://localhost:18080", "container_name": name, "container_id": name})
+    assert not backend.is_alive(legacy)
+    assert backend.probe_instance(legacy) == "unknown"
+
+    monkeypatch.setattr(local_backend_module, "wait_for_sandbox_ready", replace_during_readiness)
+    assert backend.discover("existing") is None
+    assert labels["deerflow.generation"] == "b" * 32
+    assert backend.discover("existing").apple_generation == "b" * 32
 
 
 def test_explicit_docker_teardown_stops_and_confirms_only_the_acquired_id(monkeypatch):

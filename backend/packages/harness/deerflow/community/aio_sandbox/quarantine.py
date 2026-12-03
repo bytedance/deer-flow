@@ -177,20 +177,27 @@ class SandboxQuarantine:
     def mark(self, info: SandboxInfo) -> None:
         directory = self._directory(info)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        generation = self._key(info.container_id) if info.container_id else "unknown"
+        generation = self._key(info.generation) if info.generation else "unknown"
         # Empty records are atomic and idempotent: a process dying during the
         # write still leaves a fence, never partially parsed metadata.
         with (directory / generation).open("ab") as record:
             os.fsync(record.fileno())
 
+    def contains_generation(self, info: SandboxInfo) -> bool:
+        """Return true only for an explicit record of this generation."""
+        return bool(info.generation and self._exists(self._directory(info) / self._key(info.generation)))
+
     def contains(self, info: SandboxInfo) -> bool:
         directory = self._directory(info)
         if not self._exists(directory):
             return False
-        if not info.container_id:
+        if not info.generation:
             # Version skew must not allow discovery to forget the generation.
             return True
-        if self._exists(directory / "unknown") or self._exists(directory / self._key(info.container_id)):
+        if self._exists(directory / "unknown") or self.contains_generation(info):
+            return True
+        # Older Apple launches recorded the CLI's reusable name as their ID.
+        if info.apple_generation and info.container_name and self._exists(directory / self._key(info.container_name)):
             return True
         # Crash residue: mark() died between mkdir and record creation, so the
         # queried generation may be the unrecorded one. Fail closed. A directory
@@ -216,9 +223,10 @@ class SandboxQuarantine:
         directory = self._directory(current)
         if not self._exists(directory):
             return
-        keep = self._key(current.container_id) if current.container_id else None
+        keep = self._key(current.generation) if current.generation else None
+        legacy_name = self._key(current.container_name) if current.apple_generation and current.container_name else None
         for record in self._records(directory):
-            if record.name == "unknown" or (keep is not None and record.name == keep):
+            if record.name in ("unknown", keep, legacy_name):
                 continue
             self._drop(record)
         try:

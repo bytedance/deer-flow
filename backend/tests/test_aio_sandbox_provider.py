@@ -3293,30 +3293,185 @@ def test_acquire_keeps_cached_sandbox_when_health_check_errors(tmp_path):
     assert provider._sandboxes["sandbox-transient"] is sandbox
 
 
-def test_file_operation_failure_suspends_cached_client_until_confirmed_ready(failure_recovery_lifecycle, monkeypatch):
+@pytest.fixture
+def apple_recovery(failure_recovery_lifecycle, monkeypatch):
+    import requests
+
+    from deerflow.community.aio_sandbox import local_backend
+
+    provider, _, _, initial = failure_recovery_lifecycle
+    provider._remove_tracked_sandbox(initial.sandbox_id)
+    monkeypatch.setattr(local_backend.LocalContainerBackend, "_detect_runtime", lambda _self: "container")
+    monkeypatch.setattr(local_backend, "get_free_port", lambda start_port: start_port)
+    monkeypatch.setattr(local_backend, "release_port", lambda _port: None)
+    provider._backend = local_backend.LocalContainerBackend(image="aio-test", base_port=18080, container_prefix="test", config_mounts=[], environment={})
+    name = f"test-{initial.sandbox_id}"
+    # Apple Container 1.x emits the user-selected name in both id fields.
+    configuration = {
+        "id": name,
+        "creationDate": "2026-06-01T12:00:00Z",
+    }
+    entry = {"id": name, "configuration": configuration, "status": {"state": "running", "networks": []}}
+    present = False
+    stopped = []
+
+    def container(cmd, **_kwargs):
+        nonlocal present
+        if cmd[:2] == ["container", "run"]:
+            assert cmd[cmd.index("--name") + 1] == name
+            present = True
+            host, guest = cmd[cmd.index("-p") + 1].split(":")
+            configuration["publishedPorts"] = [{"hostPort": int(host), "containerPort": int(guest), "proto": "tcp", "count": 1}]
+            configuration["labels"] = dict(value.split("=", 1) for arg, value in zip(cmd, cmd[1:], strict=False) if arg == "--label")
+            return subprocess.CompletedProcess(cmd, 0, name + "\n", "")
+        if cmd == ["container", "stop", name]:
+            assert present
+            stopped.append(configuration["labels"].get("deerflow.generation"))
+            present = False
+            return subprocess.CompletedProcess(cmd, 0, name + "\n", "")
+        assert cmd == ["container", "inspect", name]
+        if not present:
+            return subprocess.CompletedProcess(cmd, 1, "", f'Error: notFound: "container not found: {name}"')
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([entry]), "")
+
+    monkeypatch.setattr(subprocess, "run", container)
+    health = MagicMock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(requests.Session, "get", health)
+    info = provider._backend.create("thread-failure-recovery", initial.sandbox_id)
+    return provider, info, configuration, health, stopped
+
+
+def test_apple_file_operation_failure_suspends_cached_client_until_confirmed_ready(apple_recovery, monkeypatch):
     from agent_sandbox import Sandbox as RealClient
 
     import deerflow.community.aio_sandbox.aio_sandbox as client_module
+    import deerflow.community.aio_sandbox.aio_sandbox_provider as provider_module
 
-    provider, _, _, info = failure_recovery_lifecycle
+    provider, info, _, health, _ = apple_recovery
+    clock = 100.0
+    monkeypatch.setattr(provider_module, "time", SimpleNamespace(monotonic=lambda: clock, time=time.time))
     calls = []
 
     def route(request):
         calls.append(request.url.path)
-        raise httpx.ConnectError("connection refused", request=request)
+        if len(calls) == 1:
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=b"next read")
 
     with httpx.Client(transport=httpx.MockTransport(route)) as http:
         monkeypatch.setattr(client_module, "AioSandboxClient", lambda **kwargs: RealClient(**{**kwargs, "httpx_client": http}))
         provider._register_created_sandbox("thread-failure-recovery", info.sandbox_id, info, user_id="alice")
         ref = provider.acquire_instance("thread-failure-recovery", user_id="alice")
-        provider._backend.probe_instance = MagicMock(return_value="ready")
         assert ref.sandbox.read_file("/mnt/user-data/workspace/report").startswith("Error:")
         assert calls == ["/v1/file/download"]
         assert provider.get_scoped(ref.sandbox_id, thread_id="thread-failure-recovery", user_id="alice") is None
-        provider._backend.probe_instance.assert_not_called()
-        assert provider.acquire_instance("thread-failure-recovery", user_id="alice") == ref
-        provider._backend.probe_instance.assert_called_once_with(info)
+        health.return_value.status_code = 503
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        clock += 2.0
+        health.return_value.status_code = 200
+        recovered = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+        assert recovered == ref
+        assert [call.args for call in health.call_args_list] == [(f"{info.sandbox_url}/v1/sandbox",)] * 2
+        assert calls == ["/v1/file/download"]
+        assert recovered.sandbox.read_file("/mnt/user-data/workspace/report") == "next read"
+        assert calls == ["/v1/file/download"] * 2
         provider.release_instance(ref)
+
+
+@pytest.mark.parametrize("during_health_request", [False, True], ids=["before-probe", "during-health-request"])
+def test_apple_recovery_retires_client_on_same_name_replacement(apple_recovery, during_health_request):
+    provider, info, _, health, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._register_created_sandbox(thread, info.sandbox_id, info, user_id="alice")
+    original = provider.acquire_instance(thread, user_id="alice")
+    provider.report_failure(original, SandboxFailureEvidence.SUSPECT)
+
+    # A peer recreates the container with the same name, port and creation second.
+    if during_health_request:
+
+        def replace_before_reply(*_args, **_kwargs):
+            provider._backend.create(thread, info.sandbox_id)
+            health.side_effect = None
+            return health.return_value
+
+        health.side_effect = replace_before_reply
+    else:
+        provider._backend.create(thread, info.sandbox_id)
+
+    new = provider.acquire_instance(thread, user_id="alice")
+    assert new.sandbox_id == original.sandbox_id and new.sandbox is not original.sandbox
+    # Discovery always checks the new endpoint. The old probe may reach it only
+    # when the peer hasn't replaced the container at the time of its first inspect.
+    assert health.call_count == (2 if during_health_request else 1)
+    provider.report_failure(original, SandboxFailureEvidence.GONE)
+    provider.release_instance(original)
+    assert provider.get(new.sandbox_id) is new.sandbox
+    provider.report_failure(new, SandboxFailureEvidence.SUSPECT)
+    assert provider.acquire_instance(thread, user_id="alice") == new
+    assert not stopped
+
+
+def test_apple_recovery_defers_without_generation_evidence(apple_recovery):
+    provider, info, configuration, health, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._register_created_sandbox(thread, info.sandbox_id, info, user_id="alice")
+    original = provider.acquire_instance(thread, user_id="alice")
+    provider.report_failure(original, SandboxFailureEvidence.SUSPECT)
+
+    configuration["labels"] = {}
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.acquire_instance(thread, user_id="alice")
+    assert provider.get(original.sandbox_id) is None
+    health.assert_not_called()
+    assert not stopped
+
+
+def test_apple_quarantine_allows_discovery_of_same_name_replacement(apple_recovery):
+    provider, old, _, _, stopped = apple_recovery
+    thread = "thread-failure-recovery"
+    provider._quarantine_store().mark(old)
+    replacement = provider._backend.create(thread, old.sandbox_id)
+
+    ref = provider.acquire_instance(thread, user_id="alice")
+    assert provider._sandbox_infos[ref.sandbox_id].apple_generation == replacement.apple_generation
+    assert not stopped
+
+
+@pytest.mark.parametrize("legacy_record", ["name", "unknown"])
+@pytest.mark.parametrize("discoverable", [True, False], ids=["discovery", "retry"])
+def test_apple_legacy_quarantine_never_authorizes_stop(apple_recovery, legacy_record, discoverable):
+    from deerflow.community.aio_sandbox.aio_sandbox_provider import SandboxPolicyReplacementDeferredError
+
+    provider, current, configuration, _, stopped = apple_recovery
+    store = provider._quarantine_store()
+    legacy = type(current)(current.sandbox_id, "", container_id=current.container_name if legacy_record == "name" else None)
+    store.mark(legacy)
+    if not discoverable:
+        configuration["publishedPorts"] = []  # No usable endpoint. Creation retries the persisted cleanup.
+
+    error = SandboxPolicyReplacementDeferredError if discoverable else SandboxRecoveryDeferredError
+    with pytest.raises(error):
+        provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert not stopped
+    assert store.contains(current) and store.contains(legacy)
+    assert provider.get(current.sandbox_id) is None
+
+
+@pytest.mark.parametrize("discoverable", [True, False], ids=["discovery", "retry"])
+def test_apple_quarantine_recycles_exact_labeled_generation(apple_recovery, monkeypatch, discoverable):
+    provider, current, configuration, _, stopped = apple_recovery
+    store = provider._quarantine_store()
+    store.mark(current)
+    monkeypatch.setattr(provider, "_get_extra_mounts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(type(provider), "_lark_integration_active", staticmethod(lambda *_args: False))
+    if not discoverable:
+        configuration["publishedPorts"] = []
+
+    ref = provider.acquire_instance("thread-failure-recovery", user_id="alice")
+    assert stopped == [current.apple_generation]
+    assert not store.contains(current)
+    assert provider._sandbox_infos[ref.sandbox_id].apple_generation != current.apple_generation
 
 
 def test_new_failure_during_ready_probe_is_preserved(failure_recovery_lifecycle):

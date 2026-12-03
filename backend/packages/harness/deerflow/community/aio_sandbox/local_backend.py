@@ -27,12 +27,13 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from deerflow.utils.network import get_free_port, release_port
 
 from .backend import InstanceProbe, SandboxBackend, compare_generation, probe_endpoint, wait_for_sandbox_ready
 from .network_proxy import RELAY_AUTH_HEADER, RELAY_TOKEN_ENV
-from .sandbox_info import SandboxInfo
+from .sandbox_info import SandboxInfo, apple_launch_generation
 
 if TYPE_CHECKING:
     from .quarantine import DockerTeardownTarget
@@ -40,6 +41,37 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
+_APPLE_GENERATION_LABEL = "deerflow.generation"
+
+
+@dataclass(frozen=True)
+class _AppleContainerInspection:
+    generation: str | None
+    state: str | None
+    host_port: int | None
+
+    @classmethod
+    def from_entry(cls, entry: dict) -> _AppleContainerInspection:
+        # _inspect_container_entries has verified configuration.id against the requested name.
+        config = entry["configuration"]
+        labels = config.get("labels")
+        token = labels.get(_APPLE_GENERATION_LABEL) if isinstance(labels, dict) else None
+        status = entry.get("status")
+        state = status.get("state") if isinstance(status, dict) else status  # Apple 1.x / 0.x
+        ports: set[int] = set()
+        bindings = config.get("publishedPorts")
+        for binding in bindings if isinstance(bindings, list) else []:
+            if not isinstance(binding, dict) or binding.get("proto") != "tcp":
+                continue
+            guest = binding.get("containerPort")
+            host = binding.get("hostPort")
+            count = binding.get("count", 1)
+            if not all(type(n) is int and 0 < n <= 65535 for n in (guest, host, count)):
+                continue
+            offset = 8080 - guest
+            if 0 <= offset < count and max(host, guest) + count - 1 <= 65535:
+                ports.add(host + offset)
+        return cls(apple_launch_generation(token), state, ports.pop() if len(ports) == 1 else None)
 
 
 def _parse_bash_capacity(config: dict) -> int:
@@ -1014,6 +1046,7 @@ class LocalContainerBackend(SandboxBackend):
         # so a reactive fallback here ensures we always make progress.
         _next_start = self._base_port
         container_id: str | None = None
+        apple_generation: str | None = None
         relay_token: str | None = None
         port: int = 0
         for _attempt in range(10):
@@ -1025,12 +1058,17 @@ class LocalContainerBackend(SandboxBackend):
                 self._unknown_cleanup_ports.setdefault(sandbox_id, {})[port] = token
             try:
                 if self._network_mode == "open":
+                    if self._runtime == "container":
+                        apple_generation = secrets.token_hex(16)
+                        labels = {_APPLE_GENERATION_LABEL: apple_generation}
+                    else:
+                        labels = self._sandbox_labels(sandbox_id)
                     container_id = self._start_container(
                         container_name,
                         port,
                         extra_mounts,
                         config_mount_exclusion_root=config_mount_exclusion_root,
-                        labels=self._sandbox_labels(sandbox_id),
+                        labels=labels,
                         on_spawn_failure=partial(self._release_startup_port, sandbox_id, port, token),
                     )
                 else:
@@ -1044,11 +1082,12 @@ class LocalContainerBackend(SandboxBackend):
                         relay_token=relay_token,
                         proxy_state=proxy_state,
                     )
-                if container_id and self._runtime == "docker":
+                generation = apple_generation or container_id
+                if generation:
                     with self._pending_cleanup_ports_lock:
                         if self._unknown_cleanup_ports.get(sandbox_id, {}).get(port) is token:
                             self._forget_unknown_cleanup_port(sandbox_id, port)
-                            self._pending_cleanup_ports[container_id] = (sandbox_id, port)
+                            self._pending_cleanup_ports[generation] = (sandbox_id, port)
                 break
             except _ExistingRestrictedSandbox as exc:
                 if proxy_state is not None:
@@ -1098,6 +1137,7 @@ class LocalContainerBackend(SandboxBackend):
             sandbox_url=f"http://{sandbox_host}:{port}",
             container_name=container_name,
             container_id=container_id,
+            apple_generation=apple_generation,
             request_headers={RELAY_AUTH_HEADER: relay_token} if relay_token is not None else {},
         )
 
@@ -1518,10 +1558,20 @@ class LocalContainerBackend(SandboxBackend):
 
     def destroy(self, info: SandboxInfo) -> None:
         """Stop the container and release its port."""
-        from urllib.parse import urlparse
+        if self._runtime == "container" and info.apple_generation:
+            name = f"{self._container_prefix}-{info.sandbox_id}"
+            current = self._inspect_apple_container(name)
+            if current is not None:
+                identity = compare_generation(info, current.generation)
+                if identity == "unknown":
+                    raise RuntimeError(f"Could not verify the generation of Apple container {name}")
+                if identity is None:
+                    self._stop_container(name)
+            self._release_generation_port(info.sandbox_id, info.apple_generation)
+            return
 
         try:
-            port = urlparse(info.sandbox_url).port
+            port = urlsplit(info.sandbox_url).port
         except (TypeError, ValueError):
             port = None
         generation = info.container_id if self._runtime == "docker" else None
@@ -1604,8 +1654,9 @@ class LocalContainerBackend(SandboxBackend):
 
     def retire_replaced_instance(self, info: SandboxInfo) -> None:
         # Names, sidecars and networks may now belong to the replacement.
-        if info.container_id:
-            self._release_generation_port(info.sandbox_id, info.container_id)
+        generation = info.generation
+        if generation:
+            self._release_generation_port(info.sandbox_id, generation)
 
     def _release_generation_port(self, sandbox_id: str, container_id: str) -> None:
         with self._pending_cleanup_ports_lock:
@@ -1617,6 +1668,8 @@ class LocalContainerBackend(SandboxBackend):
     def is_alive(self, info: SandboxInfo) -> bool:
         """Check if the container is still running (lightweight, no HTTP)."""
         if info.container_name:
+            if self._runtime == "container":
+                return bool(info.apple_generation) and self._is_container_running(info.container_name, apple_generation=info.apple_generation)
             if not self._is_container_running(info.container_name):
                 return False
             if self._network_mode != "open":
@@ -1625,15 +1678,38 @@ class LocalContainerBackend(SandboxBackend):
             return True
         return False
 
+    def _verify_apple_endpoint_owner(self, name: str, info: SandboxInfo) -> InstanceProbe | None:
+        current = self._inspect_apple_container(name)
+        if current is None:
+            return "gone"
+        # Older metadata stored the CLI name in container_id; it cannot attest a launch.
+        if info.apple_generation is None:
+            return "unknown"
+        identity = compare_generation(info, current.generation)
+        if identity is not None:
+            return identity
+        # Apple stop addresses a reusable name. A stopped state cannot authorize recovery teardown.
+        if current.state != "running" or current.host_port is None or current.host_port != urlsplit(info.sandbox_url).port:
+            return "unknown"
+        return None
+
     def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
         name = f"{self._container_prefix}-{info.sandbox_id}"
+        if self._runtime == "container":
+            identity = self._verify_apple_endpoint_owner(name, info)
+            if identity is not None:
+                return identity
+            if probe_endpoint(info) != "ready":
+                return "unknown"
+            # Another instance can take the same name and port during the HTTP request.
+            return self._verify_apple_endpoint_owner(name, info) or "ready"
         proxy_name, _ = self._resource_names(info.sandbox_id)
         names = [name] if self._network_mode == "open" else [name, proxy_name]
         entries = self._inspect_container_entries(names, timeout=5)
         entry = entries.get(name)
         if entry is None:
             return "gone"
-        identity = compare_generation(info, entry.get("Id") if self._runtime == "docker" else None)
+        identity = compare_generation(info, entry.get("Id"))
         if identity is not None:
             return identity
         state = entry.get("State")
@@ -1668,8 +1744,8 @@ class LocalContainerBackend(SandboxBackend):
         """Inspect resource identity without requiring a running, healthy sandbox.
 
         Only an exact runtime missing-resource response returns None. Docker's
-        immutable ID fences teardown by generation; Apple Container exposes a
-        caller-selected logical ID instead, so its generation stays unknown.
+        immutable ID can address teardown. On Apple Container only the reusable
+        name can address teardown, even when a launch label identifies the instance.
         """
         name = f"{self._container_prefix}-{sandbox_id}"
         entry = self._inspect_container_entries([name], timeout=5).get(name)
@@ -1702,6 +1778,7 @@ class LocalContainerBackend(SandboxBackend):
             sandbox_url=f"http://{sandbox_host}:{host_port}" if host_port else "",
             container_name=name,
             container_id=container_id,
+            apple_generation=_AppleContainerInspection.from_entry(entry).generation if self._runtime == "container" else None,
             created_at=_parse_docker_timestamp(entry.get("Created", "")),
         )
 
@@ -1728,8 +1805,13 @@ class LocalContainerBackend(SandboxBackend):
         """
         container_name = f"{self._container_prefix}-{sandbox_id}"
 
+        apple: _AppleContainerInspection | None = None
         try:
-            running = self._is_container_running(container_name)
+            if self._runtime == "container":
+                apple = self._inspect_apple_container(container_name)
+                running = apple is not None and apple.state == "running"
+            else:
+                running = self._is_container_running(container_name)
         except RuntimeError as e:
             logger.warning(f"Could not verify container {container_name} during discovery; not adopting it: {e}")
             return None
@@ -1806,9 +1888,10 @@ class LocalContainerBackend(SandboxBackend):
         elif sandbox_inspection is not None:
             port = sandbox_inspection.host_port
         else:
-            # Apple Container is supported only in open mode and does not use
-            # Docker labels, so retain its native port-discovery path.
-            port = self._get_container_port(container_name)
+            # Read the generation and its published port from the same Apple snapshot.
+            if apple is None or apple.generation is None or apple.host_port is None:
+                return None
+            port = apple.host_port
         if port is None:
             return SandboxInfo(
                 sandbox_id=sandbox_id,
@@ -1824,12 +1907,15 @@ class LocalContainerBackend(SandboxBackend):
         readiness_kwargs = {"headers": request_headers} if request_headers else {}
         if not wait_for_sandbox_ready(sandbox_url, timeout=5, **readiness_kwargs):
             return None
+        if apple is not None and self._inspect_apple_container(container_name) != apple:
+            return None
 
         return SandboxInfo(
             sandbox_id=sandbox_id,
             sandbox_url=sandbox_url,
             container_name=container_name,
             container_id=sandbox_inspection.container_id if sandbox_inspection else None,
+            apple_generation=apple.generation if apple else None,
             created_at=created_at,
             request_headers=request_headers,
         )
@@ -2188,10 +2274,12 @@ class LocalContainerBackend(SandboxBackend):
             else:
                 if self._runtime == "docker" or not runtime_identity:
                     raw_name = entry.get("Name")
+                    name = raw_name.lstrip("/") if isinstance(raw_name, str) else ""
                 else:
                     config = entry.get("configuration")
-                    raw_name = config.get("id") if isinstance(config, dict) else None
-                name = raw_name.lstrip("/") if isinstance(raw_name, str) else ""
+                    name = config.get("id") if isinstance(config, dict) else None
+                    if entry.get("id", name) != name:
+                        raise RuntimeError("Apple Container inspection returned conflicting names")
             if not isinstance(name, str) or name not in requested or name in entries or name in missing:
                 raise RuntimeError("Container inspection returned an unexpected or duplicate resource")
             entries[name] = entry
@@ -2429,7 +2517,7 @@ class LocalContainerBackend(SandboxBackend):
             cmd.extend(["-p", port_mapping])
         cmd.extend(["--name", container_name])
 
-        if labels and self._runtime == "docker":
+        if labels:
             for key, value in labels.items():
                 cmd.extend(["--label", f"{key}={value}"])
 
@@ -2533,7 +2621,11 @@ class LocalContainerBackend(SandboxBackend):
             if not _is_no_such_container_error(e.stderr or "", container_id):
                 raise
 
-    def _is_container_running(self, container_name: str) -> bool:
+    def _inspect_apple_container(self, name: str) -> _AppleContainerInspection | None:
+        entry = self._inspect_container_entries([name], timeout=5).get(name)
+        return _AppleContainerInspection.from_entry(entry) if entry is not None else None
+
+    def _is_container_running(self, container_name: str, *, apple_generation: str | None = None) -> bool:
         """Check if a named container is currently running.
 
         This enables cross-process container discovery — any process can detect
@@ -2546,6 +2638,9 @@ class LocalContainerBackend(SandboxBackend):
                 destroy healthy containers during transient Docker/Container
                 daemon failures.
         """
+        if self._runtime == "container":
+            current = self._inspect_apple_container(container_name)
+            return current is not None and current.state == "running" and (apple_generation is None or current.generation == apple_generation)
         try:
             result = subprocess.run(
                 [self._runtime, "inspect", "-f", "{{.State.Running}}", container_name],
@@ -2563,29 +2658,3 @@ class LocalContainerBackend(SandboxBackend):
         if _is_no_such_container_error(result.stderr, container_name):
             return False
         raise RuntimeError(f"Failed to inspect container {container_name}: {result.stderr.strip()}")
-
-    def _get_container_port(self, container_name: str) -> int | None:
-        """Get the host port of a running container.
-
-        Args:
-            container_name: The container name to inspect.
-
-        Returns:
-            The host port mapped to container port 8080, or None if not found.
-        """
-        try:
-            result = subprocess.run(
-                [self._runtime, "port", container_name, "8080"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                # Output format: "0.0.0.0:PORT" or ":::PORT"
-                port_str = result.stdout.strip().split(":")[-1]
-                return int(port_str)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
-            pass
-        return None
