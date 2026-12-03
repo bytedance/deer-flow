@@ -8,16 +8,127 @@ sandbox id without inheriting the old instance's fence.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import json
 import os
+import re
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from deerflow.utils.atomic_write import publish_bytes_atomically
+from deerflow.utils.file_lock import exclusive_file_lock
+
 from .sandbox_info import SandboxInfo
+
+
+@dataclass(frozen=True)
+class DockerTeardownTarget:
+    """The immutable Docker resources that one explicit cleanup may remove."""
+
+    sandbox_id: str
+    container_id: str
+    proxy_id: str | None = None
+    network_ids: tuple[str, ...] = ()
+    resources_captured: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.network_ids, tuple) or type(self.resources_captured) is not bool:
+            raise ValueError("Invalid Docker teardown resource snapshot")
+        if not isinstance(self.sandbox_id, str) or not self.sandbox_id.strip():
+            raise ValueError("Docker teardown requires a sandbox ID")
+        ids = (self.container_id, *self.network_ids)
+        if self.proxy_id is not None:
+            ids += (self.proxy_id,)
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in ids):
+            raise ValueError("Docker teardown requires full physical resource IDs")
+        if not self.resources_captured and (self.proxy_id or self.network_ids):
+            raise ValueError("Uncaptured Docker teardown target contains auxiliary resource IDs")
 
 
 class SandboxQuarantine:
     def __init__(self, root: Path, scope: str):
         self._root = root / self._key(scope)
+        self._docker_intents = self._root / "docker-teardown"
+
+    def _teardown_path(self, target: DockerTeardownTarget) -> Path:
+        return self._docker_intents / self._key(target.sandbox_id) / (self._key(target.container_id) + ".json")
+
+    def _read_teardown(self, path: Path) -> DockerTeardownTarget:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data["network_ids"], list):
+            raise ValueError("Invalid Docker teardown network IDs")
+        data["network_ids"] = tuple(data["network_ids"])
+        target = DockerTeardownTarget(**data)
+        if self._teardown_path(target) != path:
+            raise ValueError(f"Docker teardown target does not match its record: {path.name}")
+        return target
+
+    def pending_teardowns(self, sandbox_id: str | None = None) -> list[DockerTeardownTarget]:
+        """Read explicit Docker targets, independently of wildcard admission fences."""
+        directories = [self._docker_intents / self._key(sandbox_id)] if sandbox_id is not None else self._records(self._docker_intents)
+        targets = []
+        for directory in directories:
+            for path in self._records(directory):
+                if path.suffix == ".json":
+                    try:
+                        target = self._read_teardown(path)
+                    except FileNotFoundError:
+                        continue  # A peer completed this intent after the listing.
+                    if sandbox_id is not None and target.sandbox_id != sandbox_id:
+                        raise ValueError("Conflicting Docker teardown scope")
+                    targets.append(target)
+        return targets
+
+    def save_teardown(self, target: DockerTeardownTarget) -> DockerTeardownTarget:
+        """Record the target before Docker I/O; the first complete resource snapshot wins."""
+        path = self._teardown_path(target)
+        self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with exclusive_file_lock(self._root / "docker-teardown.lock"):
+            try:
+                saved = self._read_teardown(path)
+            except FileNotFoundError:
+                saved = None
+            if saved is not None and (saved.sandbox_id, saved.container_id) != (target.sandbox_id, target.container_id):
+                raise ValueError("Conflicting Docker teardown target")
+            if saved is None or (target.resources_captured and not saved.resources_captured):
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                publish_bytes_atomically(path, json.dumps(asdict(target)).encode(), temporary_prefix=".intent-")
+            else:
+                target = saved
+            # The data file is fsynced before rename. Commit the directory
+            # entries as well before allowing the caller to mutate Docker.
+            if os.name != "nt":
+                for directory in (path.parent, self._docker_intents, self._root, self._root.parent):
+                    fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            return target
+
+    def retire_teardown(self, target: DockerTeardownTarget) -> None:
+        """Drop only this proved-absent generation's fence and explicit intent."""
+        path = self._teardown_path(target)
+        self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with exclusive_file_lock(self._root / "docker-teardown.lock"):
+            directory = self._root / self._key(target.sandbox_id)
+            try:
+                (directory / self._key(target.container_id)).unlink()
+            except FileNotFoundError:
+                pass  # An empty legacy directory can itself be an unknown fence.
+            else:
+                self._prune_empty_directory(directory)
+            self._drop(path)
+            self._prune_empty_directory(path.parent)
+
+    @staticmethod
+    def _prune_empty_directory(directory: Path) -> None:
+        try:
+            directory.rmdir()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
     @staticmethod
     def _key(value: str) -> str:

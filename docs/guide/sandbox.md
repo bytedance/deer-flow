@@ -94,6 +94,18 @@ reports failure and can be retried; retries verify the runtime identity and abse
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
 
+For local Docker, explicit `destroy` and `shutdown` can clean up a container
+even when `GET /v1/sandbox` times out. The provider records the full container
+ID before issuing a stop and confirms its removal through Docker. Restricted
+sandboxes also record the physical IDs of their proxy and networks. An
+inconclusive Docker response leaves the cleanup pending. A retry uses the
+recorded IDs, and a partial shutdown retries its original targets.
+
+If a caller may repeat `destroy` after the original cleanup has already
+completed, pass `expected_container_id` with the original full Docker ID.
+Once the pending record has been cleared, a fresh `destroy(sandbox_id)`
+targets the currently tracked container, which may be a replacement.
+
 After an AIO command or file request loses its connection, new tool calls stop
 borrowing that client. The next acquisition for the same user and thread checks
 the runtime identity and its endpoint. A healthy runtime can serve the thread

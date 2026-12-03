@@ -22,16 +22,20 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from deerflow.utils.network import get_free_port, release_port
 
 from .backend import InstanceProbe, SandboxBackend, compare_generation, probe_endpoint, wait_for_sandbox_ready
 from .network_proxy import RELAY_AUTH_HEADER, RELAY_TOKEN_ENV
 from .sandbox_info import SandboxInfo
+
+if TYPE_CHECKING:
+    from .quarantine import DockerTeardownTarget
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +82,7 @@ class _NetworkInspection:
     internal: bool
     labels: dict[str, str]
     options: dict[str, str]
+    network_id: str | None = None
 
 
 def _parse_docker_timestamp(raw: str) -> float:
@@ -630,6 +635,7 @@ class LocalContainerBackend(SandboxBackend):
     # SIGKILL escalation (10s for docker/podman), so this only fires when the
     # daemon itself is wedged rather than truncating a slow-but-progressing stop.
     _STOP_TIMEOUT_SECONDS = 120.0
+    _REMOVAL_CONFIRM_TIMEOUT = 2.0
 
     def __init__(
         self,
@@ -826,6 +832,7 @@ class LocalContainerBackend(SandboxBackend):
                 internal=entry.get("Internal") is True,
                 labels={str(key): str(value) for key, value in (entry.get("Labels") or {}).items()},
                 options={str(key): str(value) for key, value in (entry.get("Options") or {}).items()},
+                network_id=entry.get("Id"),
             )
         except (IndexError, TypeError, AttributeError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"Docker returned invalid inspection data for restricted sandbox network {network_name}") from exc
@@ -1372,6 +1379,143 @@ class LocalContainerBackend(SandboxBackend):
         if copied.returncode != 0:
             raise RuntimeError(f"Failed to install sandbox network proxy: {(copied.stderr or b'').decode(errors='replace').strip()}")
 
+    def _docker_generation_entry(self, target: DockerTeardownTarget) -> dict | None:
+        """Inspect the originally acquired physical container, including after name reuse."""
+        if self._runtime != "docker":
+            raise RuntimeError("Physical container teardown requires Docker")
+        entry = self._inspect_container_entries([target.container_id], timeout=5, by_id=True).get(target.container_id)
+        if entry is not None and entry.get("Name") != f"/{self._container_prefix}-{target.sandbox_id}":
+            raise RuntimeError("Docker teardown target no longer has its managed container name")
+        return entry
+
+    def generation_absent(self, target: DockerTeardownTarget) -> bool:
+        return self._docker_generation_entry(target) is None
+
+    def teardown_complete(self, target: DockerTeardownTarget) -> bool:
+        """Read-only proof that the original container and its captured resources are gone."""
+        if not self.generation_absent(target):
+            return False
+        if not target.resources_captured:
+            self.capture_docker_resources(target)
+        if target.proxy_id and self._inspect_container_entries([target.proxy_id], by_id=True):
+            return False
+        return all(self._inspect_network(network_id) is None for network_id in target.network_ids)
+
+    def capture_docker_resources(self, target: DockerTeardownTarget) -> DockerTeardownTarget:
+        """Bind restricted resources to the original container before any destructive I/O."""
+        main = self._docker_generation_entry(target)
+        if main is None:
+            # Without the main container an auxiliary's logical name alone is
+            # ambiguous. Any remaining resources must be proven to belong to B.
+            proxy_name, network_name = self._resource_names(target.sandbox_id)
+            main_name = f"{self._container_prefix}-{target.sandbox_id}"
+            entries = self._inspect_container_entries([main_name, proxy_name], timeout=5)
+            networks = [self._inspect_network(name) for name in (network_name, self._egress_network_name(target.sandbox_id))]
+            proxy = entries.get(proxy_name)
+            if proxy is not None or any(networks):
+                successor = entries.get(main_name)
+                if successor is None or successor.get("Id") == target.container_id:
+                    raise RuntimeError("Cannot attribute remaining Docker network resources to the absent container")
+                # This is read-only. Never add the successor's IDs to A's journal.
+                successor_target = replace(target, container_id=successor.get("Id"))
+                owned = self._capture_present_resources(successor_target, successor)
+                if (proxy is not None and owned.proxy_id != proxy.get("Id")) or {net.network_id for net in networks if net} != set(owned.network_ids):
+                    raise RuntimeError("Cannot attribute remaining Docker network resources to the replacement")
+            return replace(target, resources_captured=True)
+        return self._capture_present_resources(target, main)
+
+    def _capture_present_resources(self, target: DockerTeardownTarget, main: dict) -> DockerTeardownTarget:
+        labels = main["Config"]["Labels"] or {}
+        if labels.keys() & {"deerflow.role", "deerflow.sandbox_id", "deerflow.network_mode"}:
+            if labels.get("deerflow.sandbox_id") != target.sandbox_id or labels.get("deerflow.role") != "sandbox":
+                raise RuntimeError("Cannot verify the managed Docker sandbox identity")
+            mode = labels.get("deerflow.network_mode")
+        else:
+            mode = "open"  # Older open sandboxes have no DeerFlow labels.
+        if mode == "open":
+            return replace(target, resources_captured=True)
+        if mode not in {"allowlist", "isolated"}:
+            raise RuntimeError("Cannot verify the Docker sandbox network mode")
+
+        proxy_name, network_name = self._resource_names(target.sandbox_id)
+        egress_name = self._egress_network_name(target.sandbox_id)
+        proxy = self._inspect_container_entries([proxy_name], timeout=5).get(proxy_name)
+        internal_id = self._attached_network_id(main, network_name)
+        network_ids = [internal_id]
+        proxy_id = None
+        if proxy is None:
+            if self._inspect_network(egress_name) is not None:
+                raise RuntimeError("Cannot attribute an egress network without its attached Docker proxy")
+        else:
+            proxy_labels = proxy["Config"]["Labels"] or {}
+            if proxy_labels.get("deerflow.sandbox_id") != target.sandbox_id or proxy_labels.get("deerflow.role") != "network-proxy" or self._attached_network_id(proxy, network_name) != internal_id:
+                raise RuntimeError("Cannot verify the Docker proxy belongs to the original sandbox network")
+            proxy_id = proxy.get("Id")
+            if not isinstance(proxy_id, str) or not re.fullmatch(r"[0-9a-f]{64}", proxy_id):
+                raise RuntimeError("Docker did not attest the network proxy ID")
+            network_ids.append(self._attached_network_id(proxy, egress_name))
+
+        for network_id, role in zip(network_ids, ("network", "egress-network"), strict=False):
+            network = self._inspect_network(network_id)
+            if network is None or network.network_id != network_id or network.labels.get("deerflow.sandbox_id") != target.sandbox_id or network.labels.get("deerflow.role") != role:
+                raise RuntimeError("Cannot verify ownership of the attached Docker network")
+        if self.generation_absent(target):
+            raise RuntimeError("Original Docker container disappeared while capturing network resources")
+        return replace(target, proxy_id=proxy_id, network_ids=tuple(network_ids), resources_captured=True)
+
+    @staticmethod
+    def _attached_network_id(entry: dict, name: str) -> str:
+        attachment = (entry["NetworkSettings"]["Networks"] or {}).get(name) or {}
+        network_id = attachment.get("NetworkID")
+        if not isinstance(network_id, str) or not re.fullmatch(r"[0-9a-f]{64}", network_id):
+            raise RuntimeError(f"Docker did not attest the attached network ID for {name}")
+        return network_id
+
+    def destroy_generation(self, target: DockerTeardownTarget) -> None:
+        """Finish a captured Docker cleanup by immutable IDs under the provider's lease."""
+        if not target.resources_captured:
+            raise RuntimeError("Docker teardown resources must be captured before stopping the container")
+        main = self._docker_generation_entry(target)
+        port_holder = main
+        proxy = None
+        if target.proxy_id:
+            proxy = self._inspect_container_entries([target.proxy_id], by_id=True).get(target.proxy_id)
+            if proxy is not None:
+                if main is None:
+                    # A still-running replacement might share the original private
+                    # network and proxy. Docker protects attached networks from rm,
+                    # but stopping their proxy would cut off that replacement.
+                    main_name = f"{self._container_prefix}-{target.sandbox_id}"
+                    replacement = self._inspect_container_entries([main_name], timeout=5).get(main_name)
+                    if replacement is not None:
+                        networks = replacement["NetworkSettings"]["Networks"]
+                        if not networks or any(self._attached_network_id(replacement, name) in target.network_ids for name in networks):
+                            raise RuntimeError("Cannot verify that the replacement is independent of the captured Docker proxy")
+                port_holder = proxy
+        # Claim only a reservation this process made for the port Docker
+        # actually bound to the original generation. Its startup receipt may
+        # still be in flight. A late receipt must not release the port twice.
+        if port_holder is not None:
+            port = _extract_host_port(port_holder, 8080, include_stopped=True)
+            with self._pending_cleanup_ports_lock:
+                if port and port in self._unknown_cleanup_ports.get(target.sandbox_id, {}):
+                    self._forget_unknown_cleanup_port(target.sandbox_id, port)
+                    self._pending_cleanup_ports[target.container_id] = (target.sandbox_id, port)
+        if target.proxy_id and proxy is not None:
+            self._remove_proxy_container(target.proxy_id)
+        if main is not None:
+            self._stop_container(target.container_id)
+            remaining = self._docker_generation_entry(target)
+            if remaining is not None:
+                # A Docker container that was never started is not auto-removed
+                # on stop. A non-forced rm also tolerates older --rm settings.
+                self._remove_docker_container(target.container_id)
+        for network_id in target.network_ids:
+            self._remove_network(network_id, strict=True)
+        if not self.teardown_complete(target):
+            raise RuntimeError("Docker has not confirmed removal of the original container and its network resources")
+        self._release_generation_port(target.sandbox_id, target.container_id)
+
     def destroy(self, info: SandboxInfo) -> None:
         """Stop the container and release its port."""
         from urllib.parse import urlparse
@@ -1460,10 +1604,14 @@ class LocalContainerBackend(SandboxBackend):
 
     def retire_replaced_instance(self, info: SandboxInfo) -> None:
         # Names, sidecars and networks may now belong to the replacement.
+        if info.container_id:
+            self._release_generation_port(info.sandbox_id, info.container_id)
+
+    def _release_generation_port(self, sandbox_id: str, container_id: str) -> None:
         with self._pending_cleanup_ports_lock:
-            entry = self._pending_cleanup_ports.get(info.container_id)
-            if entry is not None and entry[0] == info.sandbox_id:
-                self._pending_cleanup_ports.pop(info.container_id)
+            entry = self._pending_cleanup_ports.get(container_id)
+            if entry is not None and entry[0] == sandbox_id:
+                self._pending_cleanup_ports.pop(container_id)
                 release_port(entry[1])
 
     def is_alive(self, info: SandboxInfo) -> bool:
@@ -1828,21 +1976,40 @@ class LocalContainerBackend(SandboxBackend):
 
     def _remove_restricted_proxy(self, sandbox_id: str) -> None:
         proxy_name, _ = self._resource_names(sandbox_id)
+        self._remove_proxy_container(proxy_name)
+
+    def _remove_proxy_container(self, proxy_name: str) -> None:
         self._stop_container(proxy_name)
         # ``--rm`` removes a container after it has run and then stopped, but
         # not one left in Docker's Created state by a failure before start.
         # An explicit remove closes that lifecycle gap and is harmless after a
         # normal stop (Docker reports the already-removed name as not found).
-        removed = subprocess.run(
-            ["docker", "rm", "-f", proxy_name],
+        self._remove_docker_container(proxy_name, force=True)
+
+    def _remove_docker_container(self, identifier: str, *, force: bool = False) -> None:
+        command = ["docker", "rm", "-f"] if force else ["docker", "rm"]
+        result = subprocess.run(
+            [*command, identifier],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
         )
-        if removed.returncode != 0 and not _is_no_such_container_error(removed.stderr or "", proxy_name):
-            raise RuntimeError(f"Failed to remove sandbox network proxy {proxy_name}: {(removed.stderr or '').strip()}")
+        stderr = (result.stderr or "").strip()
+        if result.returncode == 0 or _is_no_such_container_error(stderr, identifier):
+            return
+        removing = re.fullmatch(r"(?:error response from daemon: )?removal of container ([0-9a-f]{64}) is already in progress\.?", stderr, re.IGNORECASE)
+        if not removing or removing[1] != identifier:
+            raise RuntimeError(f"Failed to remove Docker container {identifier}: {stderr or '<empty>'}")
+        # With --rm, stop can return while Docker is still deleting the exact
+        # container. Wait only for that deletion, within one overall deadline.
+        deadline = time.monotonic() + self._REMOVAL_CONFIRM_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not self._inspect_container_entries([identifier], by_id=True, timeout=remaining):
+                return
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        raise RuntimeError(f"Docker has not confirmed removal of container {identifier}")
 
     def _cleanup_restricted_resources(
         self,
@@ -1887,21 +2054,24 @@ class LocalContainerBackend(SandboxBackend):
                     exc_info=True,
                 )
         for current_network_name in (network_name, egress_network_name):
-            result = subprocess.run(
-                ["docker", "network", "rm", current_network_name],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-            )
-            if result.returncode != 0:
-                stderr = (result.stderr or "").strip()
-                if strict:
-                    if not _is_no_such_network_error(stderr, current_network_name):
-                        raise RuntimeError(f"Failed to remove sandbox network {current_network_name}: {stderr or '<empty>'}")
-                elif "not found" not in stderr.lower():
-                    logger.warning("Failed to remove sandbox network %s: %s", current_network_name, stderr)
+            self._remove_network(current_network_name, strict=strict)
+
+    def _remove_network(self, identifier: str, *, strict: bool) -> None:
+        result = subprocess.run(
+            ["docker", "network", "rm", identifier],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip()
+            if strict:
+                if not _is_no_such_network_error(stderr, identifier):
+                    raise RuntimeError(f"Failed to remove sandbox network {identifier}: {stderr or '<empty>'}")
+            elif "not found" not in stderr.lower():
+                logger.warning("Failed to remove sandbox network %s: %s", identifier, stderr)
 
     def consume_network_policy_events(self, sandbox_id: str) -> list[dict[str, object]]:
         if self._network_mode != "allowlist" or self._network_config.get("approval", "prompt") != "prompt":
@@ -1969,13 +2139,14 @@ class LocalContainerBackend(SandboxBackend):
         )
         return result.returncode == 0
 
-    def _inspect_container_entries(self, container_names: list[str], *, timeout: float = 15, runtime_identity: bool = True) -> dict[str, dict]:
+    def _inspect_container_entries(self, container_names: list[str], *, timeout: float = 15, runtime_identity: bool = True, by_id: bool = False) -> dict[str, dict]:
         """Read inspect JSON, accounting for every queried name or exact absence."""
         if not container_names:
             return {}
+        command = ["docker", "container", "inspect"] if by_id else [self._runtime, "inspect"]
         try:
             result = subprocess.run(
-                [self._runtime, "inspect", *container_names],
+                [*command, *container_names],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -2012,13 +2183,16 @@ class LocalContainerBackend(SandboxBackend):
         for entry in payload:
             if not isinstance(entry, dict):
                 raise RuntimeError("Invalid container inspection entry")
-            if self._runtime == "docker" or not runtime_identity:
-                raw_name = entry.get("Name")
+            if by_id:
+                name = entry.get("Id")
             else:
-                config = entry.get("configuration")
-                raw_name = config.get("id") if isinstance(config, dict) else None
-            name = raw_name.lstrip("/") if isinstance(raw_name, str) else ""
-            if name not in requested or name in entries or name in missing:
+                if self._runtime == "docker" or not runtime_identity:
+                    raw_name = entry.get("Name")
+                else:
+                    config = entry.get("configuration")
+                    raw_name = config.get("id") if isinstance(config, dict) else None
+                name = raw_name.lstrip("/") if isinstance(raw_name, str) else ""
+            if not isinstance(name, str) or name not in requested or name in entries or name in missing:
                 raise RuntimeError("Container inspection returned an unexpected or duplicate resource")
             entries[name] = entry
         if requested != entries.keys() | missing:

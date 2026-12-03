@@ -28,6 +28,7 @@ class _RecordingContainerBackend(LocalContainerBackend):
     """Replace container I/O, retaining the provider's real mount/identity code."""
 
     def __init__(self) -> None:
+        self._runtime = "recording"
         self.created: list[tuple[str | None, str, dict]] = []
         self.discovered: list[str] = []
         self.running: dict[str, SandboxInfo] = {}

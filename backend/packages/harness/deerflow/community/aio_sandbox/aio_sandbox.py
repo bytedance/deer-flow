@@ -174,6 +174,7 @@ class AioSandbox(Sandbox):
         self._admission_lock = threading.Lock()
         self._active_operations = 0
         self._sealed_for_recovery = False
+        self._teardown_reserved = False
         if type(max_bash_sessions) is not int or max_bash_sessions <= 0:
             raise ValueError("max_bash_sessions must be a positive integer")
         self._bash_slots = threading.BoundedSemaphore(max_bash_sessions)
@@ -221,7 +222,7 @@ class AioSandbox(Sandbox):
         # Callers can already hold a client when its provider removes it from
         # lookup. Admission and sealing must test the same counter atomically.
         with self._admission_lock:
-            admitted = not self._sealed_for_recovery
+            admitted = not (self._sealed_for_recovery or self._teardown_reserved)
             if admitted:
                 self._active_operations += 1
         try:
@@ -230,6 +231,20 @@ class AioSandbox(Sandbox):
             if admitted:
                 with self._admission_lock:
                     self._active_operations -= 1
+
+    @contextmanager
+    def reserve_for_teardown(self):
+        """Pause direct SDK operations while Docker teardown claims ownership and journals its target."""
+        with self._admission_lock:
+            granted = not self._active_operations and not self._teardown_reserved
+            if granted:
+                self._teardown_reserved = True
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self._admission_lock:
+                    self._teardown_reserved = False
 
     def try_seal_for_recovery(self) -> bool:
         """Exclude later operations only if all previously admitted work has drained."""

@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import hashlib
 import importlib
+import json
 import os
 import stat
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -3631,6 +3633,275 @@ def _observe_destroy_target(provider, info):
     provider._backend.inspect_runtime = MagicMock(side_effect=running.get)
     provider._backend.complete_absent_teardown = MagicMock()
     return running
+
+
+@pytest.fixture
+def docker_recovery(failure_recovery_lifecycle, monkeypatch):
+    """Keep Docker authoritative while the live AIO endpoint times out."""
+    import requests
+
+    from deerflow.community.aio_sandbox.local_backend import LocalContainerBackend
+
+    provider, client, _, info = failure_recovery_lifecycle
+    monkeypatch.setattr(LocalContainerBackend, "_detect_runtime", lambda _self: "docker")
+    backend = LocalContainerBackend(image="aio-test", base_port=8080, container_prefix="test", config_mounts=[], environment={})
+    provider._backend = backend
+    info.container_id = "a" * 64
+    info.container_name = f"test-{info.sandbox_id}"
+    containers = {info.container_id: info.sandbox_id}
+    stop = MagicMock(side_effect=containers.pop)
+
+    def docker(cmd, **_kwargs):
+        if cmd[:2] == ["docker", "stop"]:
+            stop(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["docker", "network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "[]", f"Error: network {cmd[3]} not found")
+        by_id = cmd[:3] == ["docker", "container", "inspect"]
+        assert by_id or cmd[:2] == ["docker", "inspect"], cmd
+        names = cmd[3:] if by_id else cmd[2:]
+        entries = []
+        for container_id, sandbox_id in containers.items():
+            name = f"test-{sandbox_id}"
+            if (container_id if by_id else name) in names:
+                entries.append({"Id": container_id, "Name": f"/{name}", "State": {"Status": "running"}, "Config": {"Labels": {}}})
+        found = {entry["Id"] if by_id else entry["Name"][1:] for entry in entries}
+        missing = set(names) - found
+        errors = "\n".join(f"Error: No such container: {name}" for name in missing)
+        return subprocess.CompletedProcess(cmd, int(bool(missing)), json.dumps(entries), errors)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    health_get = MagicMock(side_effect=requests.ReadTimeout("AIO endpoint timeout"))
+    monkeypatch.setattr(requests.Session, "get", health_get)
+    assert backend.probe_instance(info) == "unknown"
+    assert health_get.call_args.args == (f"{info.sandbox_url}/v1/sandbox",)
+    provider.report_failure(SandboxInstanceRef(info.sandbox_id, client), SandboxFailureEvidence.SUSPECT)
+    yield provider, info, containers, stop
+    health_get.assert_called_once()  # Teardown must not wait on the timed-out AIO API.
+
+
+def test_docker_destroy_after_health_timeout(docker_recovery):
+    provider, info, containers, stop = docker_recovery
+    assert provider.destroy(info.sandbox_id)
+    stop.assert_called_once_with(info.container_id)
+    assert not containers and not provider._sandbox_infos
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+def test_docker_shutdown_after_health_timeout_cleans_active_and_warm(docker_recovery):
+    provider, active, containers, stop = docker_recovery
+    warm = type(active)("warm", "http://warm", container_id="b" * 64)
+    warm.pending_recovery = active.pending_recovery
+    provider._warm_pool[warm.sandbox_id] = (warm, time.monotonic())
+    containers[warm.container_id] = warm.sandbox_id
+
+    provider.shutdown()
+    assert {call.args[0] for call in stop.call_args_list} == {active.container_id, warm.container_id}
+    assert not containers and not provider._sandboxes and not provider._warm_pool
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+def test_docker_shutdown_drains_then_detaches_peer_owned_client(docker_recovery, failure_recovery_lifecycle, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    claim = MagicMock(return_value=False)
+    monkeypatch.setattr(provider._ownership, "claim", claim)
+    monkeypatch.setattr(provider._ownership, "owner", lambda _sid: "other-worker")
+
+    with client._admit_operation() as admitted:
+        assert admitted
+        with pytest.raises(RuntimeError, match="shutdown"):
+            provider.shutdown()
+        assert provider._sandboxes[info.sandbox_id] is client
+        claim.assert_not_called()
+    provider.shutdown()
+    claim.assert_called_once_with(info.sandbox_id, for_destroy=False)
+    assert not provider._sandboxes
+    with pytest.raises(SandboxRecoveryDeferredError):
+        client.execute_command("late command")
+    shell.exec_command.assert_not_called()
+    stop.assert_not_called()
+    assert containers == {info.container_id: info.sandbox_id}
+    assert not provider._quarantine_store().pending_teardowns()
+
+
+@pytest.mark.parametrize("lifecycle", ["destroy", "shutdown"])
+def test_docker_retry_after_lost_stop_reply_preserves_replacement(docker_recovery, lifecycle):
+    from deerflow.sandbox.lease import get_sandbox_lease_manager
+
+    provider, old, containers, stop = docker_recovery
+    store = provider._quarantine_store()
+    sid = old.sandbox_id
+
+    def stop_then_lose_reply(container_id):
+        (record,) = store.pending_teardowns(sid)
+        assert record.container_id == container_id and record.resources_captured
+        containers.pop(container_id)
+        raise subprocess.TimeoutExpired(["docker", "stop", container_id], 120)
+
+    stop.side_effect = stop_then_lose_reply
+    if lifecycle == "shutdown":
+        with pytest.raises(RuntimeError, match="shutdown"):
+            provider.shutdown()
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.destroy(sid)
+
+    assert not containers and len(store.pending_teardowns(sid)) == 1
+    new = type(old)(sid, "http://replacement", container_id="b" * 64)
+    containers[new.container_id] = sid
+    if lifecycle == "shutdown":
+        # Another owner can create B after the closing provider detached A.
+        provider.shutdown()
+    else:
+        provider._register_discovered_sandbox("thread-failure-recovery", new, user_id="alice")
+        manager = get_sandbox_lease_manager(provider)
+        manager.retain("running-on-B", sid, thread_id="thread-failure-recovery", user_id="alice", release_on_last=False)
+        client = provider.get(sid)
+        assert client is not None
+        lease = provider._ownership._leases[sid]
+        assert provider.destroy(sid)  # No ID: the outstanding intent identifies A.
+        assert not store.pending_teardowns(sid)
+        assert provider.destroy(sid, expected_container_id=old.container_id)
+        assert provider.get(sid) is client
+        assert provider._ownership._leases[sid] is lease
+        assert manager.binding_for("running-on-B") == sid
+        manager.release("running-on-B")
+    stop.assert_called_once_with(old.container_id)
+    assert containers == {new.container_id: sid}
+    assert not store.pending_teardowns(sid)
+
+
+@pytest.mark.parametrize("physical_id", [None, "a" * 12])
+def test_docker_destroy_without_full_tracked_id_defers(docker_recovery, physical_id):
+    provider, info, containers, stop = docker_recovery
+    old_id = info.container_id
+    info.container_id = physical_id
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(info.sandbox_id)
+    stop.assert_not_called()
+    assert provider._sandbox_infos[info.sandbox_id] is info
+    assert containers == {old_id: info.sandbox_id}
+
+
+def test_docker_destroy_with_multiple_saved_targets_requires_expected_id(docker_recovery):
+    from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget
+
+    provider, active, containers, stop = docker_recovery
+    store = provider._quarantine_store()
+    old = DockerTeardownTarget(active.sandbox_id, "c" * 64, resources_captured=True)
+    current = DockerTeardownTarget(active.sandbox_id, active.container_id, resources_captured=True)
+    store.save_teardown(old)
+    store.save_teardown(current)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(active.sandbox_id)
+    assert set(store.pending_teardowns(active.sandbox_id)) == {old, current}
+    assert provider.destroy(active.sandbox_id, expected_container_id=old.container_id)
+    assert store.pending_teardowns(active.sandbox_id) == [current]
+    stop.assert_not_called()
+    assert containers == {active.container_id: active.sandbox_id}
+
+
+def test_docker_destroy_waits_for_direct_operation(docker_recovery, failure_recovery_lifecycle):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    started, finish = threading.Event(), threading.Event()
+
+    def execute(**_kwargs):
+        started.set()
+        assert finish.wait(timeout=5)
+        return SimpleNamespace(data=SimpleNamespace(output="finished", exit_code=0, status="completed"))
+
+    shell.exec_command.side_effect = execute
+    assert provider._ownership.take(info.sandbox_id)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        operation = pool.submit(client.execute_command, "generate-report")
+        try:
+            assert started.wait(timeout=5)
+            assert provider.destroy(info.sandbox_id) is False
+            assert provider._ownership.owner(info.sandbox_id) == provider._owner_id
+            assert provider._sandboxes[info.sandbox_id] is client
+            stop.assert_not_called()
+        finally:
+            finish.set()
+        assert operation.result(timeout=5) == "finished"
+    assert provider.destroy(info.sandbox_id)
+    assert not containers
+    shell.exec_command.assert_called_once()
+
+
+def test_docker_destroy_keeps_ownership_when_first_record_cannot_be_saved(docker_recovery, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    sid = info.sandbox_id
+    client = provider._sandboxes[sid]
+    assert provider._ownership.take(sid)
+    store = provider._quarantine_store()
+    with monkeypatch.context() as patcher:
+        failed_write = MagicMock(side_effect=OSError("disk full"))
+        patcher.setattr(store, "save_teardown", failed_write)
+        with pytest.raises(SandboxRecoveryDeferredError):
+            provider.destroy(sid)
+        failed_write.assert_called_once()
+    assert provider._sandbox_infos[sid] is info
+    assert provider._ownership.owner(sid) == provider._owner_id
+    assert not store.pending_teardowns(sid)
+    stop.assert_not_called()
+    assert client.execute_command("printf retained") == "next-turn"
+    assert provider.destroy(sid)
+    assert not containers
+
+
+def test_docker_destroy_fences_client_when_teardown_lease_is_refused_after_save(docker_recovery, failure_recovery_lifecycle, monkeypatch):
+    provider, info, containers, stop = docker_recovery
+    _, client, shell, _ = failure_recovery_lifecycle
+    sid = info.sandbox_id
+    claim = provider._ownership.claim
+
+    def refuse_teardown(sandbox_id, *, for_destroy=False):
+        if for_destroy:
+            (saved,) = provider._quarantine_store().pending_teardowns(sid)
+            assert saved.container_id == info.container_id
+            return False
+        return claim(sandbox_id)
+
+    with monkeypatch.context() as patcher:
+        patched_claim = MagicMock(side_effect=refuse_teardown)
+        patcher.setattr(provider._ownership, "claim", patched_claim)
+        assert provider.destroy(sid) is False
+        patched_claim.assert_any_call(sid, for_destroy=True)
+    assert sid not in provider._sandboxes
+    with pytest.raises(SandboxRecoveryDeferredError):
+        client.execute_command("late command")
+    shell.exec_command.assert_not_called()
+    stop.assert_not_called()
+    assert containers == {info.container_id: sid}
+    assert provider.destroy(sid)
+    stop.assert_called_once_with(info.container_id)
+    assert not containers
+
+
+@pytest.mark.parametrize("retry", ["destroy", "shutdown"])
+def test_docker_restart_can_finish_saved_teardown(tmp_path, docker_recovery, retry):
+    provider, old, containers, stop = docker_recovery
+    stop.side_effect = OSError("Docker unavailable")
+    with pytest.raises(SandboxRecoveryDeferredError):
+        provider.destroy(old.sandbox_id)
+    assert containers == {old.container_id: old.sandbox_id}
+
+    fresh, _, _ = _make_provider_with_active_sandbox(tmp_path, old.sandbox_id)
+    fresh._remove_tracked_sandbox(old.sandbox_id)
+    fresh._backend = provider._backend
+    stop.side_effect = containers.pop
+    try:
+        if retry == "destroy":
+            assert fresh.destroy(old.sandbox_id)
+        else:
+            fresh.shutdown()
+        assert not containers and not fresh._quarantine_store().pending_teardowns()
+        assert [call.args for call in stop.call_args_list] == [(old.container_id,), (old.container_id,)]
+    finally:
+        fresh.reset()
 
 
 def test_destroy_failure_keeps_durable_runtime_target_for_cleanup_retry(tmp_path):

@@ -32,11 +32,11 @@ class SandboxRuntimeError(SandboxError):
 
 
 class SandboxRecoveryDeferredError(SandboxRuntimeError):
-    """Acquisition could not safely deliver this instance. Later acquisition may succeed."""
+    """The sandbox operation requires further evidence or an outstanding teardown to finish."""
 
-    def __init__(self, sandbox_id: str, reason: str):
+    def __init__(self, sandbox_id: str, reason: str, *, retry_action: str = "acquisition"):
         super().__init__(
-            f"Sandbox recovery deferred: {reason}. Retry acquisition shortly.",
+            f"Sandbox recovery deferred: {reason}. Retry {retry_action} shortly.",
             {"sandbox_id": sandbox_id, "retryable": True},
         )
         self.sandbox_id = sandbox_id
