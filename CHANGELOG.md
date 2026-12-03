@@ -1481,6 +1481,16 @@ This section accumulates work toward the **2.3.0** milestone
   launching rows now block newer same-thread rows regardless of age, and only
   expired queued entries are excluded early. ([#8231])
 
+- **scheduler:** An occurrence waiting past `scheduler.queue_timeout_seconds`
+  no longer holds back a newer occurrence on the same reused thread. The drain
+  query dropped overdue queued rows before its FIFO check, but the atomic
+  launch claim re-checked FIFO without the queue age, so whenever the timeout
+  sweep lagged or kept failing the drain selected the younger row and the
+  claim rejected it on every poll until the head itself expired. Both paths
+  now share one blocker predicate: the overdue row stays queued until a later
+  sweep records its skip, while an older `launching` or `running` occurrence
+  still blocks its successor. ([#8849])
+
 - **frontend:** Cron presets in the task form now require minute 0-59, hour
   0-23 and day of month 1-31, so an out-of-range expression such as
   `0 24 * * *` stays a custom schedule and keeps its original text. Previously,
@@ -19716,3 +19726,4 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8668]: https://github.com/bytedance/deer-flow/pull/8668
 [#8685]: https://github.com/bytedance/deer-flow/pull/8685
 [#8690]: https://github.com/bytedance/deer-flow/pull/8690
+[#8849]: https://github.com/bytedance/deer-flow/pull/8849
