@@ -1857,6 +1857,32 @@ async def test_timezone_patch_cannot_restore_an_interval_spec_after_a_cron_edit(
 
 
 @pytest.mark.asyncio
+async def test_timezone_patch_preserves_a_concurrently_selected_thread(http):
+    original = await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    selected = await http.client.patch(url, json={"context_mode": "reuse_thread", "thread_id": "thread-1"})
+    assert selected.status_code == 200, selected.text
+
+    # The timezone PATCH read the task while it still used a fresh thread per run.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        updated = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert updated.status_code == 200, updated.text
+    saved = (await http.client.get(url)).json()
+    assert (saved["timezone"], saved["context_mode"], saved["thread_id"]) == ("Asia/Shanghai", "reuse_thread", "thread-1")
+    triggered = await http.client.post(f"{url}/trigger")
+    assert triggered.status_code == 200, triggered.text
+    assert http.launches[0]["thread_id"] == "thread-1"
+
+
+@pytest.mark.asyncio
+async def test_switching_to_fresh_thread_clears_the_selected_thread(http):
+    task = await _seed_task(http.repo, user_id=OWNER, context_mode="reuse_thread", thread_id="thread-1")
+    updated = await http.client.patch(f"/api/scheduled-tasks/{task['id']}", json={"context_mode": "fresh_thread_per_run"})
+    assert updated.status_code == 200, updated.text
+    assert (updated.json()["context_mode"], updated.json()["thread_id"]) == ("fresh_thread_per_run", None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("first_field", "next_hours", "end_hours"), [("end_at", 1, 2), ("schedule_spec", 4, 6)])
 async def test_deadline_and_interval_edits_cannot_commit_incompatible_values(http, monkeypatch, fixed_schedule_clock, first_field, next_hours, end_hours):
     now = scheduled_tasks.datetime.now(UTC)
