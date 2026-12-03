@@ -889,15 +889,18 @@ export const enUS: Translations = {
     emptyMoreGroup: "Drag entries here to hide them under More.",
     dragInstructions:
       "To pick up an entry, press the space bar. Use the arrow keys to move it, then press the space bar to drop it, or press escape to cancel.",
+    dragRoleDescription: "sortable",
     dragAnnounceStart: (name) => `Picked up ${name}.`,
     dragAnnounceOver: (name, target) =>
       target
         ? `Moved ${name} over ${target}.`
         : `Moved ${name} outside the menu groups.`,
-    dragAnnounceEnd: (name, target) =>
-      target
-        ? `Dropped ${name} on ${target}.`
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `Dropped ${name} in the ${group} group.`
         : `Dropped ${name} outside the menu groups; the order is unchanged.`,
+    dragAnnounceEndInPlace: (name) =>
+      `Dropped ${name} in its original position.`,
     dragAnnounceCancel: (name) => `Dragging ${name} was cancelled.`,
   },
 

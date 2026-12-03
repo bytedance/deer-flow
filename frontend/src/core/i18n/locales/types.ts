@@ -726,9 +726,11 @@ export interface Translations {
     pinnedHint: string;
     emptyMoreGroup: string;
     dragInstructions: string;
+    dragRoleDescription: string;
     dragAnnounceStart: (name: string) => string;
     dragAnnounceOver: (name: string, target: string | null) => string;
-    dragAnnounceEnd: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, group: string | null) => string;
+    dragAnnounceEndInPlace: (name: string) => string;
     dragAnnounceCancel: (name: string) => string;
   };
   // Sidebar projects section

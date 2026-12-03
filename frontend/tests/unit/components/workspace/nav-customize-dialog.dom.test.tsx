@@ -55,6 +55,7 @@ import {
   groupBoundedCollision,
   mergeDescriptionIds,
   NavCustomizeDialog,
+  navDragLabel,
 } from "@/components/workspace/nav-customize-dialog";
 import type { Translations } from "@/core/i18n";
 import { enUS } from "@/core/i18n/locales/en-US";
@@ -274,41 +275,70 @@ test("renders the drag instructions in the current locale", () => {
 
   expect(screen.getByText(zhCN.sidebar.dragInstructions)).toBeTruthy();
   expect(screen.queryByText(enUS.sidebar.dragInstructions)).toBeNull();
+  expect(
+    screen
+      .getByRole("button", {
+        name: zhCN.sidebar.dragToReorder(zhCN.workspaceSearch.open),
+      })
+      .getAttribute("aria-roledescription"),
+  ).toBe(zhCN.sidebar.dragRoleDescription);
+});
+
+test("maps drag ids to the labels the dialog shows", () => {
+  expect(navDragLabel(zhCN, "search")).toBe(zhCN.workspaceSearch.open);
+  expect(navDragLabel(zhCN, "primary")).toBe(zhCN.sidebar.menuGroup);
+  expect(navDragLabel(zhCN, "more")).toBe(zhCN.sidebar.moreGroup);
+  expect(navDragLabel(zhCN, "unknown-entry")).toBe("unknown-entry");
 });
 
 test("announces entries and groups by the labels the dialog shows", () => {
-  const accessibility = buildDragAccessibility(zhCN, (id) => {
-    if (id === "primary") return zhCN.sidebar.menuGroup;
-    if (id === "search") return zhCN.workspaceSearch.open;
-    return String(id);
-  });
-  const search = { id: "search" } as Parameters<
-    typeof accessibility.announcements.onDragStart
-  >[0]["active"];
-  const menu = { id: "primary" } as Parameters<
-    typeof accessibility.announcements.onDragEnd
-  >[0]["over"];
+  const { announcements, screenReaderInstructions } =
+    buildDragAccessibility(zhCN);
+  type Active = Parameters<typeof announcements.onDragStart>[0]["active"];
+  type Over = NonNullable<
+    Parameters<typeof announcements.onDragEnd>[0]["over"]
+  >;
+  const search = { id: "search" } as unknown as Active & Over;
+  const menu = { id: "primary" } as unknown as Over;
+  const moreRow = {
+    id: "usage",
+    data: { current: { group: "more" } },
+  } as unknown as Over;
+  const searchLabel = zhCN.workspaceSearch.open;
 
-  expect(accessibility.screenReaderInstructions.draggable).toBe(
+  expect(screenReaderInstructions.draggable).toBe(
     zhCN.sidebar.dragInstructions,
   );
-  expect(accessibility.announcements.onDragStart({ active: search })).toBe(
-    zhCN.sidebar.dragAnnounceStart(zhCN.workspaceSearch.open),
+  expect(announcements.onDragStart({ active: search })).toBe(
+    zhCN.sidebar.dragAnnounceStart(searchLabel),
   );
-  expect(
-    accessibility.announcements.onDragOver({ active: search, over: menu }),
-  ).toBe(
-    zhCN.sidebar.dragAnnounceOver(
-      zhCN.workspaceSearch.open,
-      zhCN.sidebar.menuGroup,
-    ),
+  expect(announcements.onDragOver({ active: search, over: menu })).toBe(
+    zhCN.sidebar.dragAnnounceOver(searchLabel, zhCN.sidebar.menuGroup),
   );
+  // Until the row leaves its slot dnd-kit reports it as `over` itself.
   expect(
-    accessibility.announcements.onDragEnd({ active: search, over: null }),
-  ).toBe(zhCN.sidebar.dragAnnounceEnd(zhCN.workspaceSearch.open, null));
-  expect(
-    accessibility.announcements.onDragCancel({ active: search, over: null }),
-  ).toBe(zhCN.sidebar.dragAnnounceCancel(zhCN.workspaceSearch.open));
+    announcements.onDragOver({ active: search, over: search }),
+  ).toBeUndefined();
+  expect(announcements.onDragOver({ active: search, over: null })).toBe(
+    zhCN.sidebar.dragAnnounceOver(searchLabel, null),
+  );
+  expect(announcements.onDragEnd({ active: search, over: search })).toBe(
+    zhCN.sidebar.dragAnnounceEndInPlace(searchLabel),
+  );
+  // A row target names its group, not the neighbouring row the collision
+  // picked for the preview.
+  expect(announcements.onDragEnd({ active: search, over: moreRow })).toBe(
+    zhCN.sidebar.dragAnnounceEnd(searchLabel, zhCN.sidebar.moreGroup),
+  );
+  expect(announcements.onDragEnd({ active: search, over: menu })).toBe(
+    zhCN.sidebar.dragAnnounceEnd(searchLabel, zhCN.sidebar.menuGroup),
+  );
+  expect(announcements.onDragEnd({ active: search, over: null })).toBe(
+    zhCN.sidebar.dragAnnounceEnd(searchLabel, null),
+  );
+  expect(announcements.onDragCancel({ active: search, over: null })).toBe(
+    zhCN.sidebar.dragAnnounceCancel(searchLabel),
+  );
 });
 
 test("adds a gated entry when the gate resolves after the dialog opens", () => {

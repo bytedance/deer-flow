@@ -15,6 +15,7 @@ import {
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type Over,
   type ScreenReaderInstructions,
   type UniqueIdentifier,
 } from "@dnd-kit/core";
@@ -35,6 +36,7 @@ import {
   type ComponentProps,
   type RefObject,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -67,6 +69,27 @@ import {
 import { cn } from "@/lib/utils";
 
 import { NAV_ITEMS, type NavItemDefinition } from "./nav-registry";
+
+const NAV_ITEMS_BY_KEY = new Map(NAV_ITEMS.map((item) => [item.key, item]));
+
+/** The group an over target belongs to, whether it is a row or the group. */
+function navDragGroup(over: Over | null | undefined): NavGroup | undefined {
+  if (!over) return undefined;
+  const overId = String(over.id);
+  if (overId === "primary" || overId === "more") return overId;
+  return over.data.current?.group as NavGroup | undefined;
+}
+
+/** An id as the dialog renders it: an entry label or a group heading. */
+export function navDragLabel(
+  t: Translations,
+  id: UniqueIdentifier | null | undefined,
+): string {
+  const key = String(id ?? "");
+  if (key === "primary") return t.sidebar.menuGroup;
+  if (key === "more") return t.sidebar.moreGroup;
+  return NAV_ITEMS_BY_KEY.get(key)?.label(t) ?? key;
+}
 
 function pointInRect(
   point: { x: number; y: number },
@@ -207,28 +230,44 @@ export function collisionGapIndex(
  * stay in English and expose internal keys. Build both from the dialog's own
  * labels so the live region follows the locale and reads like the headings.
  */
-export function buildDragAccessibility(
-  t: Translations,
-  labelForId: (id: UniqueIdentifier | null | undefined) => string,
-): {
+export function buildDragAccessibility(t: Translations): {
   screenReaderInstructions: ScreenReaderInstructions;
   announcements: Announcements;
 } {
+  const labelForId = (id: UniqueIdentifier | null | undefined) =>
+    navDragLabel(t, id);
+  const groupLabelFor = (over: Over | null): string | null => {
+    const group = navDragGroup(over);
+    if (group === "primary") return t.sidebar.menuGroup;
+    if (group === "more") return t.sidebar.moreGroup;
+    return over ? labelForId(over.id) : null;
+  };
   return {
     screenReaderInstructions: { draggable: t.sidebar.dragInstructions },
     announcements: {
       onDragStart: ({ active }) =>
         t.sidebar.dragAnnounceStart(labelForId(active.id)),
-      onDragOver: ({ active, over }) =>
-        t.sidebar.dragAnnounceOver(
+      onDragOver: ({ active, over }) => {
+        // Until the dragged row leaves its slot dnd-kit reports the row
+        // itself as `over`, which would read "Moved Search over Search".
+        if (over?.id === active.id) return undefined;
+        return t.sidebar.dragAnnounceOver(
           labelForId(active.id),
           over ? labelForId(over.id) : null,
-        ),
-      onDragEnd: ({ active, over }) =>
-        t.sidebar.dragAnnounceEnd(
+        );
+      },
+      onDragEnd: ({ active, over }) => {
+        if (over?.id === active.id) {
+          return t.sidebar.dragAnnounceEndInPlace(labelForId(active.id));
+        }
+        // A gap hit targets a neighbouring row for the preview, while
+        // handleDragEnd saves the gap slot; announce the destination group
+        // rather than claiming a row that may be one slot away.
+        return t.sidebar.dragAnnounceEnd(
           labelForId(active.id),
-          over ? labelForId(over.id) : null,
-        ),
+          groupLabelFor(over),
+        );
+      },
       onDragCancel: ({ active }) =>
         t.sidebar.dragAnnounceCancel(labelForId(active.id)),
     },
@@ -258,7 +297,13 @@ function SortableRow({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: item.key, data: { group } });
+  } = useSortable({
+    id: item.key,
+    data: { group },
+    // The default role description is the English word "sortable"; localize
+    // it like the grip label and the keyboard instructions.
+    attributes: { roleDescription: t.sidebar.dragRoleDescription },
+  });
   const Icon = item.icon;
   const label = item.label(t);
   const moveLabel =
@@ -482,16 +527,11 @@ function CustomizeDialogBody({
     }),
   );
 
-  const itemsByKey = new Map(NAV_ITEMS.map((item) => [item.key, item]));
-
   // The live region names entries and groups the way the dialog renders them
-  // instead of announcing ids such as "search" and "primary".
-  const dragAccessibility = buildDragAccessibility(t, (id) => {
-    const key = String(id ?? "");
-    if (key === "primary") return t.sidebar.menuGroup;
-    if (key === "more") return t.sidebar.moreGroup;
-    return itemsByKey.get(key)?.label(t) ?? key;
-  });
+  // instead of announcing ids such as "search" and "primary". `t` is stable
+  // per locale, so the announcements identity stays put across drop-indicator
+  // renders.
+  const dragAccessibility = useMemo(() => buildDragAccessibility(t), [t]);
 
   const save = (primary: string[], more: string[]) => {
     setSettings("navLayout", mergeNavLayout(settings.navLayout, primary, more));
@@ -522,13 +562,6 @@ function CustomizeDialogBody({
     setDropTarget(next);
   };
 
-  const targetGroupOf = (over: DragOverEvent["over"]): NavGroup | undefined => {
-    if (!over) return undefined;
-    const overId = String(over.id);
-    if (overId === "primary" || overId === "more") return overId;
-    return over.data.current?.group as NavGroup | undefined;
-  };
-
   const clearDrag = () => {
     dragStartRef.current = null;
     applyDropTarget(null);
@@ -554,7 +587,7 @@ function CustomizeDialogBody({
       applyDropTarget(null);
       return;
     }
-    const target = targetGroupOf(over);
+    const target = navDragGroup(over);
     // Same-group dragging keeps the native sortable transform; only a
     // cross-group drag needs a drop indicator of its own. Leaving both groups
     // clears the indicator, and the drop is discarded on release.
@@ -626,7 +659,7 @@ function CustomizeDialogBody({
 
     // Same-group: dnd-kit only moved the row visually; apply the final order.
     const overId = String(over.id);
-    const overGroup = targetGroupOf(over);
+    const overGroup = navDragGroup(over);
     if (!overGroup) return;
     // Released over the group itself (its padding below the last row):
     // append to the end of that group. A gap hit carries the slot excluding
@@ -654,7 +687,7 @@ function CustomizeDialogBody({
   const moreIds = lists.more;
 
   const renderRow = (key: string, group: NavGroup, indicator = false) => {
-    const item = itemsByKey.get(key);
+    const item = NAV_ITEMS_BY_KEY.get(key);
     if (!item) return null;
     const disabled = item.isDisabled?.(gate) === true;
     return (
