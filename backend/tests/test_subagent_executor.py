@@ -5512,6 +5512,36 @@ class TestSubagentTracingWiring:
             deerflow_trace_id=deerflow_trace_id,
         )
 
+    def test_execute_exports_failed_span_when_config_loading_fails(self, classes, executor_module, monkeypatch):
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from opentelemetry.trace import StatusCode
+
+        executor = self._make_executor(classes)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+
+        def fail_to_load_config():
+            raise ValueError("invalid subagent configuration")
+
+        monkeypatch.setattr(executor_module, "get_app_config", fail_to_load_config)
+        try:
+            result = executor.execute("do something")
+
+            assert result.status.value == "failed"
+            assert result.error == "invalid subagent configuration"
+            [span] = exporter.get_finished_spans()
+            assert span.name == "deerflow.subagent"
+            assert span.attributes["deerflow.subagent.id"] == result.task_id
+            assert span.attributes["deerflow.subagent.status"] == "failed"
+            assert span.status.status_code is StatusCode.ERROR
+        finally:
+            provider.shutdown()
+
     @pytest.mark.anyio
     async def test_aexecute_appends_tracing_callbacks_to_run_config(
         self,
