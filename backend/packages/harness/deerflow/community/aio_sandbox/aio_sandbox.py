@@ -6,19 +6,33 @@ import math
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import wraps
 
 import httpx
 from agent_sandbox import Sandbox as AioSandboxClient
 from agent_sandbox.core.api_error import ApiError
+from pydantic import ValidationError
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.sandbox.command_scope import COMMAND_OWNER_ENV, CommandScopeCancelled, command_lock, current_command_scope
+from deerflow.sandbox.command_scope import (
+    COMMAND_OWNER_ENV,
+    CommandScopeCancelled,
+    command_lock,
+    current_command_scope,
+)
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 from deerflow.sandbox.read_file_contract import slice_file_lines
-from deerflow.sandbox.remote_list_dir import parse_remote_find_output, parse_remote_list_dir_output, remote_list_dir_command
+from deerflow.sandbox.recovery import SandboxFailureEvidence
+from deerflow.sandbox.remote_list_dir import (
+    parse_remote_find_output,
+    parse_remote_list_dir_output,
+    remote_list_dir_command,
+)
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.search import (
     GrepMatch,
@@ -34,6 +48,8 @@ from .command_cleanup import cleanup_command
 
 logger = logging.getLogger(__name__)
 
+_GATEWAY_UNAVAILABLE = (502, 503, 504)
+_CONNECTION_FAILURES = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout)
 _ERROR_OBSERVATION_SIGNATURE = "'ErrorObservation' object has no attribute 'exit_code'"
 
 # Env-bearing commands require the bash.exec API (POST /v1/bash/exec), which the
@@ -80,6 +96,31 @@ class _SessionCreationState:
     ambiguous: set[str] = field(default_factory=set)
 
 
+class _CommandFailure(Exception):
+    """Carry the tool result past the command lock before notifying its provider."""
+
+
+class _UnknownCommandOutcome(_CommandFailure):
+    """The command may have executed, but its completion cannot be confirmed."""
+
+
+def _sdk_operation(method):
+    @wraps(method)
+    def observed(self, *args, **kwargs):
+        with self._admit_operation() as admitted:
+            if not admitted:
+                raise SandboxRecoveryDeferredError(self.id, "this client has been retired")
+            try:
+                return method(self, *args, **kwargs)
+            except Exception as error:
+                self._report_client_failure(error)
+                if isinstance(error, _CommandFailure):
+                    return str(error)
+                raise
+
+    return observed
+
+
 class AioSandbox(Sandbox):
     """Sandbox implementation using the agent-infra/sandbox Docker container.
 
@@ -107,6 +148,7 @@ class AioSandbox(Sandbox):
         default_command_timeout: float | None = None,
         lark_cli_broker: bool | None = None,
         max_bash_sessions: int = 50,
+        on_failure: Callable[["AioSandbox", SandboxFailureEvidence], None] | None = None,
     ):
         """Initialize the AIO sandbox.
 
@@ -123,10 +165,16 @@ class AioSandbox(Sandbox):
                 sandbox fail-closed, so a construction site that forgets to
                 thread the attested value cannot silently authorize the
                 plaintext credential-mount overlay.
+            on_failure: In-memory notification to the provider about this client.
             max_bash_sessions: Bash admission limit, no greater than the
                 admitted runtime's AIO_BASH_MAX_SESSIONS (default 50).
         """
         super().__init__(id)
+        self._on_failure = on_failure
+        self._admission_lock = threading.Lock()
+        self._active_operations = 0
+        self._sealed_for_recovery = False
+        self._teardown_reserved = False
         if type(max_bash_sessions) is not int or max_bash_sessions <= 0:
             raise ValueError("max_bash_sessions must be a positive integer")
         self._bash_slots = threading.BoundedSemaphore(max_bash_sessions)
@@ -169,11 +217,74 @@ class AioSandbox(Sandbox):
         self._shell_session_creation_state = _SessionCreationState()
         self._bash_session_creation_state = _SessionCreationState()
 
+    @contextmanager
+    def _admit_operation(self):
+        # Callers can already hold a client when its provider removes it from
+        # lookup. Admission and sealing must test the same counter atomically.
+        with self._admission_lock:
+            admitted = not (self._sealed_for_recovery or self._teardown_reserved)
+            if admitted:
+                self._active_operations += 1
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self._admission_lock:
+                    self._active_operations -= 1
+
+    @contextmanager
+    def reserve_for_teardown(self):
+        """Pause direct SDK operations while Docker teardown claims ownership and journals its target."""
+        with self._admission_lock:
+            granted = not self._active_operations and not self._teardown_reserved
+            if granted:
+                self._teardown_reserved = True
+        try:
+            yield granted
+        finally:
+            if granted:
+                with self._admission_lock:
+                    self._teardown_reserved = False
+
+    def try_seal_for_recovery(self) -> bool:
+        """Exclude later operations only if all previously admitted work has drained."""
+        with self._admission_lock:
+            if self._active_operations:
+                return False
+            self._sealed_for_recovery = True
+            return True
+
+    def _report_client_failure(self, error: BaseException | None) -> None:
+        # A gateway or transport failure can outlive one request. Only the
+        # provider can determine whether the physical container is still alive.
+        if self._on_failure is None:
+            return
+        seen: set[int] = set()
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            if isinstance(error, _CONNECTION_FAILURES) or (isinstance(error, ApiError) and error.status_code in _GATEWAY_UNAVAILABLE):
+                try:
+                    self._on_failure(self, SandboxFailureEvidence.SUSPECT)
+                except Exception:
+                    logger.exception("Could not report sandbox connection failure for %s", self.id)
+                return
+            error = error.__cause__
+
     @property
     def base_url(self) -> str:
         return self._base_url
 
     def close(self) -> None:
+        with self._admit_operation() as admitted:
+            self._close(cleanup_sessions=admitted)
+
+    def close_transport(self) -> None:
+        """Retire the old client without contacting a potentially replaced container."""
+        with self._admission_lock:
+            self._sealed_for_recovery = True
+        self._close(cleanup_sessions=False)
+
+    def _close(self, *, cleanup_sessions: bool) -> None:
         """Best-effort close of the host-side HTTP client owned by this sandbox.
 
         The agent_sandbox SDK is Fern-generated and exposes no ``close()`` /
@@ -204,7 +315,7 @@ class AioSandbox(Sandbox):
             scoped_sessions = list(self._scoped_shell_sessions.items())
         for scope_id, scoped in scoped_sessions:
             with scoped.lock:
-                if scoped.session_id is not None and self._client is not None:
+                if cleanup_sessions and scoped.session_id is not None and self._client is not None:
                     self._cleanup_session_best_effort(
                         self._client,
                         scoped.session_id,
@@ -218,7 +329,7 @@ class AioSandbox(Sandbox):
                         self._scoped_shell_sessions.pop(scope_id)
 
         with self._lock:
-            if self._recovery_session_id is not None and self._client is not None:
+            if cleanup_sessions and self._recovery_session_id is not None and self._client is not None:
                 self._cleanup_session_best_effort(
                     self._client,
                     self._recovery_session_id,
@@ -227,7 +338,7 @@ class AioSandbox(Sandbox):
                 )
                 self._recovery_session_id = None
             client = self._client
-            if client is not None:
+            if cleanup_sessions and client is not None:
                 shell_tombstones, bash_tombstones = self._ambiguous_session_creation_snapshot()
                 for session_id in shell_tombstones:
                     self._cleanup_session_best_effort(
@@ -302,7 +413,13 @@ class AioSandbox(Sandbox):
         if error.status_code != 404 or not isinstance(body, dict):
             return False
         message = body.get("message")
-        return isinstance(message, str) and "session not found" in message.casefold()
+        if not isinstance(message, str):
+            return False
+        normalized = message.strip().casefold()
+        return normalized in {
+            "session not found",
+            "shell session not found",
+        } or normalized.startswith(("session not found:", "shell session not found:"))
 
     def _cleanup_bash_session_best_effort(self, client, session_id: str) -> None:
         try:
@@ -452,6 +569,24 @@ class AioSandbox(Sandbox):
             self._default_shell_stopped = False
         return self._recovery_session_id
 
+    def _submit_command(self, endpoint, **kwargs):
+        # This catch surrounds the execution POST only. Failure to connect while
+        # polling an already accepted command has a different outcome.
+        try:
+            response = endpoint(**kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
+            raise _CommandFailure("Error: Could not connect to the sandbox; command was not submitted.") from error
+        except (ApiError, ValidationError) as error:
+            # Fern wraps JSON decode failures in ApiError with the response status.
+            if isinstance(error, ApiError) and error.status_code not in range(200, 300):
+                raise
+            self._command_cleanup_failed = True
+            raise _UnknownCommandOutcome("Error: Sandbox returned an invalid command receipt; command outcome is unknown and was not retried.") from error
+        if getattr(response, "success", None) is False or getattr(response, "data", None) is None:
+            self._command_cleanup_failed = True
+            raise _UnknownCommandOutcome("Error: Sandbox did not return a command receipt; command outcome is unknown and was not retried.")
+        return response
+
     def _exec_shell(
         self,
         client,
@@ -472,8 +607,15 @@ class AioSandbox(Sandbox):
             kwargs["id"] = session_id
         scope = current_command_scope(self)
         if scope is not None:
-            return self._exec_owned_shell(client, command, session_id=session_id, timeout=timeout, kwargs=kwargs, scope=scope)
-        return self._format_shell_result(client.shell.exec_command(**kwargs))
+            return self._exec_owned_shell(
+                client,
+                command,
+                session_id=session_id,
+                timeout=timeout,
+                kwargs=kwargs,
+                scope=scope,
+            )
+        return self._format_shell_result(self._submit_command(client.shell.exec_command, **kwargs))
 
     def _exec_owned_shell(self, client, command, *, session_id, timeout, kwargs, scope):
         scope.check()
@@ -481,12 +623,27 @@ class AioSandbox(Sandbox):
         # newline prefix. The last matching console entry belongs to this call.
         prepared = f"export {COMMAND_OWNER_ENV}={scope.token}; {command}"
         started = time.monotonic()
-        result = client.shell.exec_command(**{**kwargs, "command": prepared, "async_mode": True, "request_options": self._bounded_cleanup_request_options()})
+        result = self._submit_command(
+            client.shell.exec_command,
+            **{
+                **kwargs,
+                "command": prepared,
+                "async_mode": True,
+                "request_options": self._bounded_cleanup_request_options(),
+            },
+        )
+        try:
+            return self._wait_owned_shell(client, result, prepared, session_id, timeout, scope, started)
+        except (ApiError, ValidationError) as error:
+            self._command_cleanup_failed = True
+            raise _UnknownCommandOutcome("Error: Sandbox command status unavailable after submission; command outcome is unknown and was not retried.") from error
+
+    def _wait_owned_shell(self, client, result, prepared, session_id, timeout, scope, started):
         data = result.data if result else None
         active_id = getattr(data, "session_id", None) or session_id
         if not active_id:
             self._command_cleanup_failed = True
-            raise RuntimeError("AIO did not return the command session identity")
+            raise _UnknownCommandOutcome("Error: AIO did not return the command session identity; command outcome is unknown and was not retried.")
         while True:
             if scope.cancelled.is_set():
                 self._stop_owned_processes(scope)
@@ -508,19 +665,25 @@ class AioSandbox(Sandbox):
             data = view.data if view else None
             if data is None:
                 self._command_cleanup_failed = True
-                raise RuntimeError("AIO command result is unavailable")
+                raise _UnknownCommandOutcome("Error: AIO command result is unavailable; command outcome is unknown and was not retried.")
             output = next((entry.output or "" for entry in reversed(data.console or []) if entry.command == prepared), None)
             if output is None:
                 self._command_cleanup_failed = True
-                raise RuntimeError("AIO did not return this command's console record")
-            return output, getattr(data, "exit_code", None), getattr(data, "status", status)
+                raise _UnknownCommandOutcome("Error: AIO did not return this command's console record; command outcome is unknown and was not retried.")
+            return (
+                output,
+                getattr(data, "exit_code", None),
+                getattr(data, "status", status),
+            )
 
     def cancel_command_scope(self, scope_id: str) -> None:
-        scope = self._command_scopes.find(scope_id)
-        if scope is None:
-            return
-        self.request_command_cancel(scope_id)
-        self._stop_owned_processes(scope)
+        with self._admit_operation() as admitted:
+            scope = self._command_scopes.find(scope_id)
+            if scope is None:
+                return
+            self.request_command_cancel(scope_id)
+            if admitted:
+                self._stop_owned_processes(scope)
 
     def _stop_owned_processes(self, scope) -> None:
         with scope.lock:
@@ -561,18 +724,10 @@ class AioSandbox(Sandbox):
         client,
         command: str,
         *,
-        corrupted_session_id: str | None,
         context: str,
         timeout: float,
     ) -> tuple[str, int | None, str | None, str | None]:
         cleanup_options = self._bounded_cleanup_request_options()
-        if corrupted_session_id is not None:
-            self._cleanup_session_best_effort(
-                client,
-                corrupted_session_id,
-                context=f"corrupted {context}",
-                request_options=cleanup_options,
-            )
         replacement_id = self._create_shell_session(client)
         try:
             output, exit_code, status = self._exec_shell(
@@ -603,7 +758,7 @@ class AioSandbox(Sandbox):
                 request_options=cleanup_options,
             )
             return output, exit_code, status, None
-        if status in (None, "completed") and output and _ERROR_OBSERVATION_SIGNATURE in output:
+        if status in (None, "completed") and self._ambiguous_shell_output(output, exit_code):
             self._cleanup_session_best_effort(
                 client,
                 replacement_id,
@@ -613,6 +768,7 @@ class AioSandbox(Sandbox):
             return output, exit_code, status, None
         return output, exit_code, status, replacement_id
 
+    @_sdk_operation
     def execute_command_in_scope(
         self,
         command: str,
@@ -641,7 +797,10 @@ class AioSandbox(Sandbox):
                 )
                 if scoped.releasing:
                     raise RuntimeError("sandbox command scope is no longer active")
-            with command_lock(scoped.lock, current_command_scope(self)), command_lock(self._bash_slots, current_command_scope(self)) if env else nullcontext():
+            with (
+                command_lock(scoped.lock, current_command_scope(self)),
+                command_lock(self._bash_slots, current_command_scope(self)) if env else nullcontext(),
+            ):
                 # Registration and command execution are separated by the
                 # per-scope wait.  Revalidate identity after that wait so a
                 # release/close which removed this exact scope is a hard
@@ -668,19 +827,21 @@ class AioSandbox(Sandbox):
                         session_id=scoped.session_id,
                         timeout=effective_timeout,
                     )
-                except httpx.TransportError as exc:
-                    session_id = scoped.session_id
-                    scoped.session_id = None
-                    if session_id is not None:
-                        self._cleanup_session_best_effort(
-                            client,
-                            session_id,
-                            context="execution scope after transport failure",
-                            request_options=self._bounded_cleanup_request_options(),
-                        )
-                    return self._transport_failure_error(exc, effective_timeout)
-                except ApiError as error:
-                    if not self._is_missing_shell_session_error(error):
+                except (httpx.TransportError, ApiError, _UnknownCommandOutcome) as exc:
+                    if not isinstance(exc, ApiError) or exc.status_code in _GATEWAY_UNAVAILABLE:
+                        session_id = scoped.session_id
+                        scoped.session_id = None
+                        if session_id is not None:
+                            self._cleanup_session_best_effort(
+                                client,
+                                session_id,
+                                context="execution scope after transport failure",
+                                request_options=self._bounded_cleanup_request_options(),
+                            )
+                        if isinstance(exc, _UnknownCommandOutcome):
+                            raise
+                        raise _CommandFailure(self._transport_failure_error(exc, effective_timeout)) from exc
+                    if not self._is_missing_shell_session_error(exc):
                         raise
                     logger.warning("Execution-scoped sandbox shell session is missing; recreating it once")
                     scoped.session_id = None
@@ -688,12 +849,11 @@ class AioSandbox(Sandbox):
                         output, exit_code, status, scoped.session_id = self._rotate_and_retry_shell(
                             client,
                             command,
-                            corrupted_session_id=None,
                             context="execution scope after missing session",
                             timeout=effective_timeout,
                         )
                     except httpx.TransportError as exc:
-                        return self._transport_failure_error(exc, effective_timeout)
+                        raise _CommandFailure(self._transport_failure_error(exc, effective_timeout)) from exc
                 if self._is_session_invalidating_shell_status(status):
                     session_id = scoped.session_id
                     scoped.session_id = None
@@ -710,29 +870,22 @@ class AioSandbox(Sandbox):
                             context=cleanup_context,
                             request_options=self._bounded_cleanup_request_options(),
                         )
-                if scoped.session_id is not None and status in (None, "completed") and output and _ERROR_OBSERVATION_SIGNATURE in output:
-                    logger.warning("ErrorObservation detected in sandbox output for execution scope; rotating session")
-                    corrupted_session_id = scoped.session_id
-                    scoped.session_id = None
-                    try:
-                        output, exit_code, status, scoped.session_id = self._rotate_and_retry_shell(
-                            client,
-                            command,
-                            corrupted_session_id=corrupted_session_id,
-                            context="execution scope",
-                            timeout=effective_timeout,
-                        )
-                    except httpx.TransportError as exc:
-                        return self._transport_failure_error(exc, effective_timeout)
+                if status in (None, "completed") and self._ambiguous_shell_output(output, exit_code):
+                    if scoped.session_id is not None:
+                        failed_id, scoped.session_id = scoped.session_id, None
+                        self._cleanup_session_best_effort(client, failed_id, context="ambiguous execution scope", request_options=self._bounded_cleanup_request_options())
+                    return self._unknown_output(output)
                 return self._render_shell_output(
                     output,
                     exit_code,
                     status=status,
                     timeout=effective_timeout,
                 )
+        except _CommandFailure:
+            raise
         except Exception as e:
             logger.error(f"Failed to execute command in sandbox: {e}")
-            return f"Error: {e}"
+            raise _CommandFailure(self._command_api_error(e)) from e
 
     def release_command_scope(self, scope_id: str) -> None:
         """Fence new commands, drain in-flight work, then release the session.
@@ -743,6 +896,15 @@ class AioSandbox(Sandbox):
         a thread-key serializer must account for this in their release budget.
         Returning early would require retaining ownership until work is drained.
         """
+        with self._admit_operation() as admitted:
+            if not admitted:
+                with self._scope_registry_lock:
+                    self._scoped_shell_sessions.pop(scope_id, None)
+                self._command_scopes.release(scope_id)
+                return
+            self._release_open_command_scope(scope_id)
+
+    def _release_open_command_scope(self, scope_id: str) -> None:
         with self._scope_registry_lock:
             scoped = self._scoped_shell_sessions.get(scope_id)
             if scoped is None:
@@ -798,10 +960,18 @@ class AioSandbox(Sandbox):
         return f"Error: Sandbox command response timed out after {request_timeout} seconds; command outcome is unknown and the command was not retried."
 
     @classmethod
-    def _transport_failure_error(cls, error: httpx.TransportError, timeout: float) -> str:
+    def _transport_failure_error(cls, error: httpx.TransportError | ApiError, timeout: float) -> str:
+        if isinstance(error, ApiError):
+            return cls._command_api_error(error)
         if isinstance(error, httpx.TimeoutException):
             return cls._transport_timeout_error(timeout)
         return "Error: Sandbox command transport failed; command outcome is unknown and the command was not retried."
+
+    @staticmethod
+    def _command_api_error(error: Exception) -> str:
+        if isinstance(error, ApiError) and error.status_code in _GATEWAY_UNAVAILABLE:
+            return f"Error: Sandbox gateway returned HTTP {error.status_code}; command outcome is unknown and was not retried."
+        return f"Error: {error}"
 
     @staticmethod
     def _is_unexpected_shell_status(status: str | None) -> bool:
@@ -847,6 +1017,7 @@ class AioSandbox(Sandbox):
         return output if output else "(no output)"
 
     @property
+    @_sdk_operation
     def home_dir(self) -> str:
         """Get the home directory inside the sandbox."""
         if self._home_dir is None:
@@ -901,6 +1072,7 @@ class AioSandbox(Sandbox):
             "max_retries": 0,
         }
 
+    @_sdk_operation
     def execute_command(
         self,
         command: str,
@@ -949,7 +1121,6 @@ class AioSandbox(Sandbox):
                 if getattr(self, "_closed", False) or client is None:
                     raise RuntimeError("sandbox client is closed")
                 session_id = self._ensure_default_shell_session_id(client)
-                recovered_missing_session = False
                 try:
                     output, exit_code, status = self._exec_shell(
                         client,
@@ -957,51 +1128,50 @@ class AioSandbox(Sandbox):
                         session_id=session_id,
                         timeout=effective_timeout,
                     )
-                except httpx.TransportError as exc:
-                    session_id = self._recovery_session_id
-                    self._recovery_session_id = None
-                    self._default_shell_corrupted = True
-                    if session_id is not None:
-                        self._cleanup_session_best_effort(
-                            client,
-                            session_id,
-                            context="default shell after transport failure",
-                            request_options=self._bounded_cleanup_request_options(),
-                        )
-                    return self._transport_failure_error(exc, effective_timeout)
-                except ApiError as error:
-                    if not self._is_missing_shell_session_error(error):
+                except (httpx.TransportError, ApiError, _UnknownCommandOutcome) as exc:
+                    if not isinstance(exc, ApiError) or exc.status_code in _GATEWAY_UNAVAILABLE:
+                        session_id = self._recovery_session_id
+                        self._recovery_session_id = None
+                        self._default_shell_corrupted = True
+                        if session_id is not None:
+                            self._cleanup_session_best_effort(
+                                client,
+                                session_id,
+                                context="default shell after transport failure",
+                                request_options=self._bounded_cleanup_request_options(),
+                            )
+                        if isinstance(exc, _UnknownCommandOutcome):
+                            raise
+                        raise _CommandFailure(self._transport_failure_error(exc, effective_timeout)) from exc
+                    if not self._is_missing_shell_session_error(exc):
                         raise
                     logger.warning("Default sandbox shell session is missing; recreating it once")
                     self._default_shell_corrupted = True
                     self._recovery_session_id = None
-                    recovered_missing_session = True
                     try:
                         output, exit_code, status, self._recovery_session_id = self._rotate_and_retry_shell(
                             client,
                             command,
-                            corrupted_session_id=None,
                             context="default shell after missing session",
                             timeout=effective_timeout,
                         )
                     except httpx.TransportError as exc:
-                        return self._transport_failure_error(exc, effective_timeout)
+                        raise _CommandFailure(self._transport_failure_error(exc, effective_timeout)) from exc
 
-                if not recovered_missing_session and status in (None, "completed") and output and _ERROR_OBSERVATION_SIGNATURE in output:
+                if status in (None, "completed") and self._ambiguous_shell_output(output, exit_code):
                     self._default_shell_corrupted = True
-                    logger.warning("ErrorObservation detected in sandbox output, retrying on a fresh session")
-                    corrupted_session_id = self._recovery_session_id
-                    self._recovery_session_id = None
-                    try:
-                        output, exit_code, status, self._recovery_session_id = self._rotate_and_retry_shell(
-                            client,
-                            command,
-                            corrupted_session_id=corrupted_session_id,
-                            context="default shell",
-                            timeout=effective_timeout,
+                    if self._recovery_session_id is not None:
+                        failed_id, self._recovery_session_id = (
+                            self._recovery_session_id,
+                            None,
                         )
-                    except httpx.TransportError as exc:
-                        return self._transport_failure_error(exc, effective_timeout)
+                        self._cleanup_session_best_effort(
+                            client,
+                            failed_id,
+                            context="ambiguous default shell",
+                            request_options=self._bounded_cleanup_request_options(),
+                        )
+                    return self._unknown_output(output)
 
                 if self._is_session_invalidating_shell_status(status):
                     session_id = self._recovery_session_id
@@ -1027,9 +1197,11 @@ class AioSandbox(Sandbox):
                     status=status,
                     timeout=effective_timeout,
                 )
+            except _CommandFailure:
+                raise
             except Exception as e:
                 logger.error(f"Failed to execute command in sandbox: {e}")
-                return f"Error: {e}"
+                raise _CommandFailure(self._command_api_error(e)) from e
 
     def _execute_with_env(
         self,
@@ -1060,10 +1232,7 @@ class AioSandbox(Sandbox):
         SDK does not contractually forbid. Skills that need setup must fold it into
         a single command (e.g. ``cd /mnt/user-data/workspace && source .venv/bin/activate && python run.py``).
 
-        The ``_ERROR_OBSERVATION_SIGNATURE`` recovery contract is shared with the
-        legacy persistent-shell path: if the (unlikely, since each call is a fresh
-        session) corruption marker shows up, the call is retried on another fresh
-        session rather than returned verbatim.
+        An ambiguous result from a submitted command is returned to its caller.
 
         Images older than all-in-one-sandbox 1.9.x have no ``/v1/bash/*`` routes;
         there is no fallback on the legacy shell path that would keep the secret
@@ -1072,20 +1241,24 @@ class AioSandbox(Sandbox):
         """
         if self._bash_exec_unsupported:
             return _BASH_EXEC_UNSUPPORTED_ERROR
-        output, status = self._run_bash_exec(command, env, timeout, scope_lock_held=scope_lock_held)
-        if status in (None, "completed") and output and _ERROR_OBSERVATION_SIGNATURE in output:
-            logger.warning("ErrorObservation detected in bash.exec output, retrying on a fresh session")
-            retried, retry_status = self._run_bash_exec(command, env, timeout, scope_lock_held=scope_lock_held)
-            if retry_status not in (None, "completed"):
-                return retried
-            if retried and _ERROR_OBSERVATION_SIGNATURE not in retried:
-                return retried
+        output, _ = self._run_bash_exec(command, env, timeout, scope_lock_held=scope_lock_held)
         return output
+
+    @staticmethod
+    def _ambiguous_shell_output(output: str, exit_code: int | None) -> bool:
+        return exit_code is None and bool(output) and output.strip() == _ERROR_OBSERVATION_SIGNATURE
+
+    @staticmethod
+    def _unknown_output(output: str) -> str:
+        return f"{output}\nError: Sandbox command outcome is unknown and was not retried."
 
     def _render_bash_output(self, stdout, stderr, exit_code, status, timeout) -> tuple[str, str | None]:
         output = stdout
         if stderr:
             output += f"\nStd Error:\n{stderr}" if output else stderr
+
+        if status in (None, "completed") and self._ambiguous_shell_output(output, exit_code):
+            return self._unknown_output(output), status
 
         if status == "timed_out":
             notice = self._format_timeout_notice(timeout)
@@ -1117,15 +1290,24 @@ class AioSandbox(Sandbox):
         scope.check()
         session_id = self._create_bash_session(self._client)
         started = time.monotonic()
+        submitted = False
+        stdout, stderr = [], []
         try:
             prepared = f"exec < /dev/null\nexport {COMMAND_OWNER_ENV}={scope.token}\n{command}"
-            response = self._client.bash.exec(command=prepared, session_id=session_id, env=env, async_mode=True, hard_timeout=timeout, request_options=self._bounded_cleanup_request_options())
+            response = self._submit_command(
+                self._client.bash.exec,
+                command=prepared,
+                session_id=session_id,
+                env=env,
+                async_mode=True,
+                hard_timeout=timeout,
+                request_options=self._bounded_cleanup_request_options(),
+            )
+            submitted = True
             initial = response.data if response else None
             command_id = getattr(initial, "command_id", None)
             if not command_id:
-                self._command_cleanup_failed = True
-                raise RuntimeError("AIO did not return the bash command identity")
-            stdout, stderr = [], []
+                raise _UnknownCommandOutcome("AIO did not return the bash command identity")
             offset = stderr_offset = 0
             while True:
                 if scope.cancelled.is_set():
@@ -1138,8 +1320,7 @@ class AioSandbox(Sandbox):
                 data = response.data if response else None
                 command_info = getattr(data, "command", None)
                 if command_info is None:
-                    self._command_cleanup_failed = True
-                    raise RuntimeError("AIO bash command result is unavailable")
+                    raise _UnknownCommandOutcome("AIO bash command result is unavailable")
                 stdout.append(data.stdout or "")
                 stderr.append(data.stderr or "")
                 status = command_info.status
@@ -1148,11 +1329,18 @@ class AioSandbox(Sandbox):
                 if status != "running":
                     return self._render_bash_output("".join(stdout), "".join(stderr), command_info.exit_code, status, timeout)
                 if (data.stdout and data.offset is None) or (data.stderr and data.stderr_offset is None):
-                    self._command_cleanup_failed = True
-                    raise RuntimeError("AIO bash output position is unavailable")
+                    raise _UnknownCommandOutcome("AIO bash output position is unavailable")
                 # Empty polls may omit offsets; retain the last known positions.
                 offset = data.offset if data.offset is not None else offset
                 stderr_offset = data.stderr_offset if data.stderr_offset is not None else stderr_offset
+        except (httpx.TransportError, ApiError, ValidationError, _UnknownCommandOutcome) as error:
+            if not submitted:
+                raise
+            self._command_cleanup_failed = True
+            partial = "\n".join(text for text in ("".join(stdout), "".join(stderr)) if text)
+            reason = str(error) if isinstance(error, _UnknownCommandOutcome) else "Sandbox command status unavailable after submission"
+            notice = f"Error: {reason}; command outcome is unknown and was not retried."
+            raise _UnknownCommandOutcome(f"{notice}\n{partial}" if partial else notice) from error
         finally:
             self._cleanup_bash_session_best_effort(self._client, session_id)
 
@@ -1175,14 +1363,18 @@ class AioSandbox(Sandbox):
         # Scoped callers already hold their registered execution lock, which
         # close() and release_command_scope() drain before detaching the client.
         # Unscoped calls retain the shared lock for that lifecycle guarantee.
-        with nullcontext() if scope_lock_held else command_lock(self._lock, scope), nullcontext() if scope_lock_held else command_lock(self._bash_slots, scope):
+        with (
+            nullcontext() if scope_lock_held else command_lock(self._lock, scope),
+            nullcontext() if scope_lock_held else command_lock(self._bash_slots, scope),
+        ):
             for attempt in range(2):
                 session_id: str | None = None
                 try:
                     if scope is not None:
                         return self._run_owned_bash(command, env, timeout, scope)
                     session_id = self._create_bash_session(self._client)
-                    result = self._client.bash.exec(
+                    result = self._submit_command(
+                        self._client.bash.exec,
                         # /v1/bash keeps a subprocess stdin pipe open for writes.
                         # This fresh, released session is non-interactive, so close
                         # its default input before running the original script.
@@ -1198,8 +1390,10 @@ class AioSandbox(Sandbox):
                     )
                     data = result.data if result else None
                     return self._render_bash_output(getattr(data, "stdout", None) or "", getattr(data, "stderr", None) or "", getattr(data, "exit_code", None), getattr(data, "status", None), timeout)
-                except httpx.TimeoutException:
-                    return self._transport_timeout_error(timeout), "transport_timeout"
+                except _CommandFailure:
+                    raise
+                except httpx.TransportError as exc:
+                    raise _CommandFailure(self._transport_failure_error(exc, timeout)) from exc
                 except ApiError as e:
                     if self._is_missing_shell_session_error(e):
                         if attempt == 0:
@@ -1212,15 +1406,16 @@ class AioSandbox(Sandbox):
                         logger.error("Sandbox %s does not support bash.exec (/v1/bash/exec returned 404); env-bearing commands are unavailable until the sandbox image is upgraded to all-in-one-sandbox >= 1.9.3", self.id)
                         return _BASH_EXEC_UNSUPPORTED_ERROR, None
                     logger.error(f"Failed to execute command with injected env in sandbox: {e}")
-                    return f"Error: {e}", None
+                    raise _CommandFailure(self._command_api_error(e)) from e
                 except Exception as e:
                     logger.error(f"Failed to execute command with injected env in sandbox: {e}")
-                    return f"Error: {e}", None
+                    raise _CommandFailure(self._command_api_error(e)) from e
                 finally:
                     if session_id is not None:
                         self._cleanup_bash_session_best_effort(self._client, session_id)
             return "Error: bash.exec session disappeared after retry", None
 
+    @_sdk_operation
     def read_file(
         self,
         path: str,
@@ -1253,7 +1448,14 @@ class AioSandbox(Sandbox):
             # the stored bytes. No self._lock: it would make a read wait for a
             # running shell command, and a read cut off by close() still ends
             # in an error result below.
-            content = read_download_stream(self._client.file.download_file(path=path), _MAX_DOWNLOAD_SIZE, path).decode("utf-8")
+            with self._client.file.with_raw_response.download_file(path=path) as response:
+                try:
+                    content = read_download_stream(response.data, _MAX_DOWNLOAD_SIZE, path).decode("utf-8")
+                except httpx.RemoteProtocolError as e:
+                    # AIO sends headers before opening the file. A permission
+                    # failure can truncate the body while the server stays up.
+                    logger.warning("Sandbox read_file of %r ended early: %s", path, e)
+                    return unreadable
         except ApiError as e:
             if e.status_code in (400, 404):
                 # 404 is a missing file, an expected outcome because
@@ -1261,12 +1463,13 @@ class AioSandbox(Sandbox):
                 # directory. Log quietly and return a model-actionable result.
                 logger.debug("Sandbox read_file of %r returned HTTP %s", path, e.status_code)
                 return unreadable
+            self._report_client_failure(e)
             logger.error("Failed to read file %r in sandbox: HTTP %s", path, e.status_code)
             return f"Error: failed to read {path} (HTTP {e.status_code})"
         except httpx.RemoteProtocolError as e:
-            # The server sends the response headers before it opens the file,
-            # so a file it may not read (e.g. root-owned) ends the body early.
-            logger.warning("Sandbox read_file of %r ended early: %s", path, e)
+            # The connection closed before a file response was received.
+            self._report_client_failure(e)
+            logger.warning("Sandbox read_file of %r received no response: %s", path, e)
             return unreadable
         except UnicodeDecodeError:
             logger.debug("Sandbox read_file of %r is not UTF-8 text", path)
@@ -1280,12 +1483,14 @@ class AioSandbox(Sandbox):
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
         except Exception as e:
+            self._report_client_failure(e)
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
         if start_line is None and end_line is None:
             return content
         return slice_file_lines(content, start_line, end_line)
 
+    @_sdk_operation
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         """Download file bytes from the sandbox.
 
@@ -1324,6 +1529,7 @@ class AioSandbox(Sandbox):
                 logger.error(f"Failed to download file in sandbox: {e}")
                 raise OSError(f"Failed to download file '{path}' from sandbox: {e}") from e
 
+    @_sdk_operation
     def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
         """List the contents of a directory in the sandbox.
 
@@ -1415,6 +1621,7 @@ class AioSandbox(Sandbox):
                 user_data=user_data,
             )
 
+    @_sdk_operation
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         """Write content to a file in the sandbox.
 
@@ -1433,6 +1640,7 @@ class AioSandbox(Sandbox):
                 logger.error(f"Failed to write file in sandbox: {e}")
                 raise
 
+    @_sdk_operation
     def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200) -> tuple[list[str], bool]:
         # The server returns canonical entry paths even when the caller spelled
         # the root with ``//`` or ``./``, so scope comparisons use the canonical
@@ -1642,6 +1850,7 @@ class AioSandbox(Sandbox):
                     return matches[:max_results], True
         return matches, False
 
+    @_sdk_operation
     def grep(
         self,
         path: str,
@@ -1716,6 +1925,7 @@ class AioSandbox(Sandbox):
 
         return matches, truncated
 
+    @_sdk_operation
     def update_file(self, path: str, content: bytes) -> None:
         """Update a file with binary content in the sandbox.
 

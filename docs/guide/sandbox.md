@@ -94,6 +94,48 @@ reports failure and can be retried; retries verify the runtime identity and abse
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
 
+For local Docker, explicit `destroy` and `shutdown` can clean up a container
+even when `GET /v1/sandbox` times out. The provider records the full container
+ID before issuing a stop and confirms its removal through Docker. Restricted
+sandboxes also record the physical IDs of their proxy and networks. An
+inconclusive Docker response leaves the cleanup pending. A retry uses the
+recorded IDs, and a partial shutdown retries its original targets.
+
+If a caller may repeat `destroy` after the original cleanup has already
+completed, pass `expected_container_id` with the original full Docker ID.
+Once the pending record has been cleared, a fresh `destroy(sandbox_id)`
+targets the currently tracked container, which may be a replacement.
+
+After an AIO command or file request loses its connection, new tool calls stop
+borrowing that client. The next acquisition for the same user and thread checks
+the runtime identity and its endpoint. A healthy runtime can serve the thread
+again. A confirmed exit or disappearance allows AIO to reclaim or create a
+sandbox. A late release from the old client affects only that instance, even
+when the replacement has the same sandbox ID.
+
+On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
+`deerflow.generation` label on each launch. After a connection failure, it checks
+that the same labelled instance owns the published API port before and after the
+health request. A same-name replacement gets a fresh client. Sandboxes created
+before launch labels were introduced can require operator inspection after a
+failure. Keep the label unique to each launch when recreating a sandbox manually.
+
+If verification is inconclusive, acquisition reports a retryable error and
+preserves the remote resource. Examples include an unreachable Docker daemon,
+a Pod in transition, and a missing Kubernetes Service for a Pod that still
+exists. An older provisioner or container runtime that cannot attest which
+generation is present can also require operator inspection. Recovery happens
+on demand. If the response to a submitted shell or Bash command is lost, or
+the server returns HTTP 2xx with an unreadable receipt, AIO reports the outcome
+as unknown and retires that session without resubmitting the command. Check the
+command's outputs before running it again. Files in persistent thread mounts
+remain available after a container replacement. Process memory and files held
+only inside the old container are lost.
+
+The instance recovery API is currently implemented by AIO. Other providers
+continue to use their existing acquisition, release and provider-specific
+reconnection behavior.
+
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
 Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup
