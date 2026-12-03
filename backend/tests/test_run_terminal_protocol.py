@@ -1290,3 +1290,165 @@ async def test_cancellation_rollback_failure_retries_before_final_commit(runtime
     snapshot = await graph.aget_state({"configurable": {"thread_id": run.record.thread_id}})
     assert [(m.id, m.content) for m in snapshot.values["messages"]] == [("before", "original")]
     assert run.bridge._streams[run.record.run_id].ended
+
+
+def _successful_edit_graph(checkpointer):
+    def write_node(_state):
+        return {"messages": [AIMessage(content="abandoned-edit", id="during-ai")]}
+
+    def finish_node(_state):
+        return {}
+
+    builder = StateGraph(RollbackState)
+    builder.add_node("write", write_node)
+    builder.add_node("finish", finish_node)
+    builder.add_edge(START, "write")
+    builder.add_edge("write", "finish")
+    builder.add_edge("finish", END)
+    return builder.compile(checkpointer=checkpointer)
+
+
+@pytest.mark.asyncio
+async def test_edit_replay_receipt_failure_restores_before_peer_admission(runtime, monkeypatch):
+    committed, peer_done = asyncio.Event(), asyncio.Event()
+    saver = InMemorySaver()
+    graph = _successful_edit_graph(saver)
+    original_finalize = runtime.runs.finalize_if_not_cancelled
+    original_outputs = worker_module._delivery_content_with_outputs
+
+    async def gate_error_commit(run_id, *, status, **kwargs):
+        result = await original_finalize(run_id, status=status, **kwargs)
+        if status == "error":
+            committed.set()
+            await peer_done.wait()
+        return result
+
+    def required_satisfied_delivery(*args, **kwargs):
+        content = original_outputs(*args, **kwargs)
+        return {**content, "produced_paths": ["outputs/report.md"], "satisfied": True, "enforcement": "required"}
+
+    async def seed(record):
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": record.thread_id}},
+            {"messages": [HumanMessage(content="original", id="before")]},
+            as_node="finish",
+        )
+
+    async def produced_paths(*args, **kwargs):
+        return ["outputs/report.md"]
+
+    async def receipt_fails(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(runtime.runs, "finalize_if_not_cancelled", gate_error_commit)
+    monkeypatch.setattr(worker_module, "_produced_output_paths", produced_paths)
+    monkeypatch.setattr(worker_module, "_delivery_content_with_outputs", required_satisfied_delivery)
+    monkeypatch.setattr(worker_module, "_persist_delivery_receipt", receipt_fails)
+    run = await runtime.start(
+        agent=graph,
+        checkpointer=saver,
+        before_start=seed,
+        graph_input={"messages": [HumanMessage(content="edit", id="during")]},
+        metadata={"replay_kind": "edit", "regenerate_from_run_id": "source-run"},
+    )
+
+    async def admit_peer():
+        await committed.wait()
+        peer = RunManager(
+            store=runtime.runs,
+            event_store=runtime.events,
+            worker_id=f"peer-{uuid4()}",
+            run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=300, grace_seconds=0),
+        )
+        admitted = await peer.create_or_reject(run.record.thread_id, user_id=run.record.user_id)
+        assert admitted.status == RunStatus.pending
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": run.record.thread_id}},
+            {"messages": [HumanMessage(content="peer-turn", id="peer")]},
+            as_node="finish",
+        )
+        peer_done.set()
+
+    peer_task = asyncio.create_task(admit_peer())
+    try:
+        await settled(run.task)
+        await peer_task
+    finally:
+        peer_done.set()
+
+    snapshot = await graph.aget_state({"configurable": {"thread_id": run.record.thread_id}})
+    messages = [(message.id, message.content) for message in snapshot.values["messages"]]
+    assert ("before", "original") in messages
+    assert ("peer", "peer-turn") in messages
+    assert "during-ai" not in {message_id for message_id, _ in messages}
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    assert row["status"] == "error"
+    assert row["error"] == "Artifact delivery verification failed: terminal delivery receipt could not be persisted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_twice", [False, True])
+async def test_late_receipt_rollback_retries_before_commit(runtime, monkeypatch, fail_twice):
+    entered, release = asyncio.Event(), asyncio.Event()
+    saver = InMemorySaver()
+    graph = _successful_edit_graph(saver)
+    attempts = 0
+    original_put = runtime.events.put_if_absent
+    original_rollback = worker_module._rollback_to_pre_run_checkpoint
+    gated = False
+
+    async def gate_delivery(**kwargs):
+        nonlocal gated
+        if not gated and kwargs.get("event_type") == "run.delivery":
+            gated = True
+            entered.set()
+            await release.wait()
+        return await original_put(**kwargs)
+
+    async def flaky_rollback(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 or fail_twice:
+            raise RuntimeError("transient restore failure")
+        return await original_rollback(**kwargs)
+
+    async def seed(record):
+        await graph.aupdate_state(
+            {"configurable": {"thread_id": record.thread_id}},
+            {"messages": [HumanMessage(content="original", id="before")]},
+            as_node="finish",
+        )
+
+    monkeypatch.setattr(runtime.events, "put_if_absent", gate_delivery)
+    monkeypatch.setattr(worker_module, "_rollback_to_pre_run_checkpoint", flaky_rollback)
+    run = await runtime.start(
+        agent=graph,
+        checkpointer=saver,
+        before_start=seed,
+        graph_input={"messages": [HumanMessage(content="abandoned", id="during")]},
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert await runtime.runs.request_cancel(run.record.run_id, action="rollback") == "rollback"
+        await run.manager._renew_leases()
+        assert run.record.abort_event.is_set()
+        assert run.record.abort_action == "rollback"
+    finally:
+        release.set()
+        await settled(run.task, allow_cancelled=True)
+
+    assert attempts == 2
+    assert not run.record.ownership_lost
+    row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
+    snapshot = await graph.aget_state({"configurable": {"thread_id": run.record.thread_id}})
+    messages = [(message.id, message.content) for message in snapshot.values["messages"]]
+    assert run.bridge._streams[run.record.run_id].ended
+    if fail_twice:
+        assert row["status"] == "error"
+        assert row["error"] == "Checkpoint restore failed after rollback"
+        assert ("during-ai", "abandoned-edit") in messages
+    else:
+        assert row["status"] == "error"
+        assert row["error"] == "Rolled back by user"
+        assert messages == [("before", "original")]
+        confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")

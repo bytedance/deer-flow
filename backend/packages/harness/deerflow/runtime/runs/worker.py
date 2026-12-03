@@ -367,6 +367,7 @@ async def _persist_delivery_receipt(
 
 _DELIVERY_INCOMPLETE_ERROR = "Artifact delivery incomplete: no produced output artifact was presented"
 _DELIVERY_RECEIPT_FAILED_ERROR = "Artifact delivery verification failed: terminal delivery receipt could not be persisted"
+_CHECKPOINT_RESTORE_FAILED_ERROR = "Checkpoint restore failed after rollback"
 _SCHEDULED_GOAL_CLEANUP_FAILED_ERROR = "Scheduled goal cleanup failed"
 _RECURSION_CAPPED_STOP_REASON = "recursion_capped"
 # Stream error frames and the /wait error envelope share one name for a run that
@@ -1211,6 +1212,7 @@ async def run_agent(
     llm_error_fallback_message: str | None = None
     checkpoint_rollback_completed = False
     cancellation_finished = False
+    cancellation_restore_attempts = 0
     restored_values_published = False
     # Message ids checkpointed *before* this run started. The stream loop uses
     # this set to mask out ``deerflow_error_fallback`` markers that belong to
@@ -1287,7 +1289,7 @@ async def run_agent(
         *,
         restore_checkpoint: bool = True,
     ) -> None:
-        nonlocal checkpoint_rollback_completed, cancellation_finished
+        nonlocal checkpoint_rollback_completed, cancellation_finished, cancellation_restore_attempts
         if record.ownership_lost:
             return
         from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
@@ -1315,6 +1317,9 @@ async def run_agent(
             if not restore_checkpoint:
                 cancellation_finished = True
                 return
+            # Count only attempts that try to write the checkpoint. The late
+            # finalizer uses this to allow one retry before it commits.
+            cancellation_restore_attempts += 1
             try:
                 checkpoint_rollback_completed = await _rollback_to_pre_run_checkpoint(
                     accessor=accessor,
@@ -2313,6 +2318,19 @@ async def run_agent(
                 except Exception:
                     logger.warning("Run %s edit replay rollback failed", run_id, exc_info=True)
 
+            async def _finish_late_cancellation() -> None:
+                # A rollback that arrives during receipt I/O makes this the first
+                # restore. One failed attempt must not commit "Rolled back by user"
+                # over a checkpoint that still holds the abandoned turn.
+                if cancellation_finished or record.ownership_lost:
+                    return
+                restore_checkpoint = not checkpoint_rollback_completed and not checkpoint_resume_rejected
+                await _finish_cancellation(record.abort_action, restore_checkpoint=restore_checkpoint)
+                if record.abort_action == "rollback" and not cancellation_finished and not record.ownership_lost and not checkpoint_resume_rejected and cancellation_restore_attempts < 2:
+                    await _finish_cancellation("rollback", restore_checkpoint=not checkpoint_rollback_completed)
+                if record.abort_action == "rollback" and not cancellation_finished and not checkpoint_rollback_completed and not record.ownership_lost and not checkpoint_resume_rejected:
+                    await run_manager.set_status(run_id, RunStatus.error, error=_CHECKPOINT_RESTORE_FAILED_ERROR, persist=False)
+
             try:
                 if input_control is not None:
                     try:
@@ -2438,30 +2456,30 @@ async def run_agent(
                         # let lease recovery rewrite it as an error with a synthetic
                         # zero receipt.
                         if record.abort_event.is_set():
-                            if not cancellation_finished:
-                                # A cancel may arrive while receipt, duration, or scheduled-goal
-                                # cleanup is awaiting I/O, or after an atomic replacement claimed
-                                # the active row. Apply the accepted action to any still-staged
-                                # outcome (success, waiting_for_input, error, or claimed
-                                # interrupted) before committing any terminal status.
-                                await _finish_cancellation(
-                                    record.abort_action,
-                                    restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
-                                )
+                            # A cancel may arrive while receipt, duration, or scheduled-goal
+                            # cleanup is awaiting I/O, or after an atomic replacement claimed
+                            # the active row. Apply the accepted action to any still-staged
+                            # outcome (success, waiting_for_input, error, or claimed
+                            # interrupted) before committing any terminal status.
+                            await _finish_late_cancellation()
                             await _compensate_edit_replay()
                             await run_manager.persist_current_status(run_id)
                         else:
+                            # Receipt or cleanup can turn a staged success into an error
+                            # after the first compensation check. Restore that edit while
+                            # this run still holds the durable slot, then commit.
+                            await _compensate_edit_replay()
                             cancel_action = await run_manager.set_status_if_not_cancelled(run_id, record.status, error=record.error, stop_reason=record.stop_reason, goal_verdict=record.goal_verdict)
                             if cancel_action is not None:
-                                await _finish_cancellation(
-                                    cancel_action,
-                                    restore_checkpoint=not checkpoint_rollback_completed and not checkpoint_resume_rejected,
-                                )
+                                await _finish_late_cancellation()
                                 await _compensate_edit_replay()
                                 await run_manager.persist_current_status(run_id)
                     except Exception:
                         logger.warning("Failed to persist terminal status for run %s after delivery receipt attempts", run_id, exc_info=True)
-                await _compensate_edit_replay()
+                # A committed terminal row has already released the slot. Compensating
+                # after that can delete a peer turn that was admitted in the gap.
+                if not record.terminal_status_persisted:
+                    await _compensate_edit_replay()
                 if record.status == RunStatus.waiting_for_input and not record.ownership_lost:
                     # A full metadata snapshot also carries the status. Write it
                     # only after the explicit terminal transition above, otherwise
