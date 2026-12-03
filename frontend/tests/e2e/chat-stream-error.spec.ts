@@ -93,11 +93,17 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     ),
     (route) => route.fulfill({ json: run() }),
   );
-  // Every rejoin loses its connection.
+  // Every rejoin loses its connection. The first attempt holds its stream
+  // open long enough for the stop affordance to be observable: once a join
+  // reports an error the composer shows the error state instead, even while
+  // the run stays active.
   await page.route(
     new RegExp(`/api/langgraph/threads/${MOCK_THREAD_ID}/runs/${runId}/stream`),
-    (route) => {
+    async (route) => {
       joins += 1;
+      if (joins === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       if (joins === 3) historyReadsAtLastJoin = historyReads;
       return route.abort("connectionrefused");
     },
