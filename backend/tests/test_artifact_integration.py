@@ -229,11 +229,25 @@ async def test_image_lookup_failure_creates_no_artifact_before_or_after_compacti
 
 
 @pytest.mark.asyncio
-async def test_image_directory_failure_creates_no_artifact(tmp_path):
+@pytest.mark.parametrize("source", ["host", "sandbox"])
+async def test_image_directory_failure_creates_no_artifact(tmp_path, monkeypatch, source):
+    """Both the host stat branch and the sandbox download branch must fail closed."""
+
+    class _DirectorySandbox:
+        id = "remote-1"
+
+        def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+            raise IsADirectoryError(path)
+
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     image_path = "/mnt/user-data/uploads/chart.png"
     (uploads / "chart.png").mkdir()
+    if source == "sandbox":
+        monkeypatch.setattr(
+            "deerflow.sandbox.sandbox_provider.get_sandbox_provider",
+            lambda: SimpleNamespace(get=lambda sandbox_id: _DirectorySandbox()),
+        )
     model = RecordingToolCallingModel(
         responses=[
             AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": image_path}, "id": "call_view"}]),
@@ -248,11 +262,10 @@ async def test_image_directory_failure_creates_no_artifact(tmp_path):
         checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": THREAD_ID}}
-    await agent.ainvoke(
-        {"messages": [HumanMessage(content="Open the uploaded image.")], "thread_data": {"uploads_path": str(uploads)}},
-        config,
-        context={"thread_id": THREAD_ID},
-    )
+    state = {"messages": [HumanMessage(content="Open the uploaded image.")], "thread_data": {"uploads_path": str(uploads)}}
+    if source == "sandbox":
+        state["sandbox"] = {"sandbox_id": "remote-1"}
+    await agent.ainvoke(state, config, context={"thread_id": THREAD_ID})
 
     values = (await agent.aget_state(config)).values
     stored = next(message for message in values["messages"] if isinstance(message, ToolMessage))
