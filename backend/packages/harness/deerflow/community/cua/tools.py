@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
@@ -190,12 +191,16 @@ def build_computer_tools(
                 idle_timeout_seconds=cfg.idle_timeout_seconds,
                 target_id=expected_target_id,
             )
+            remaining_seconds = min(
+                int(ttl_seconds),
+                max(0, math.ceil(session.lease.expires_at - session.last_used)),
+            )
             return json.dumps(
                 {
                     "status": "renewed" if renewed else "started",
                     "backend": cfg.backend,
                     "scope": scope,
-                    "lease_expires_in_seconds": int(ttl_seconds),
+                    "lease_expires_in_seconds": remaining_seconds,
                     "human_takeover": bool(session.backend.capabilities.human_input),
                 }
             )
@@ -276,7 +281,7 @@ def build_computer_tools(
                     epoch=obs_epoch,
                     created_at=manager._clock(),
                 )
-                session.record(stored)
+                manager.record_observation(key, session, stored)
                 return json.dumps(
                     {
                         "snapshot_id": stored.snapshot_id,
@@ -312,6 +317,7 @@ def build_computer_tools(
                     raise ComputerError(ComputerErrorCode.STALE_SNAPSHOT)
                 action_req = build_request(snap)
                 outcome = await session.backend.act(action_req)
+                manager.touch(key, session)
                 return json.dumps(
                     {
                         "status": "ok",

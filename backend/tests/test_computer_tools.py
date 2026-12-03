@@ -16,9 +16,11 @@ from deerflow.community.cua import tools as cua_tools_module
 from deerflow.community.cua.installer import CuaInstallError, InstalledDriver
 from deerflow.community.cua.tools import build_computer_tools
 from deerflow.computer import get_computer_session_manager, reset_computer_session_manager
+from deerflow.computer import session as session_module
 from deerflow.computer.backend import Frame, Observation
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.fake import FakeComputerBackend
+from deerflow.computer.session import ComputerSessionManager, session_key_from_context
 from deerflow.config import paths as paths_module
 from deerflow.config.app_config import AppConfig
 from deerflow.config.computer_use_config import (
@@ -663,3 +665,122 @@ def test_coordinate_tools_reject_nan_inf_and_negative_coordinates(bad_value: flo
     assert click_schema.model_validate({"snapshot_id": "obs_1", "x": 0.0, "y": 12.5}).x == 0.0
     assert scroll_schema.model_validate({"snapshot_id": "obs_1", "direction": "up", "x": 0.0, "y": 0.0}).x == 0.0
     assert drag_schema.model_validate({"snapshot_id": "obs_1", "from_x": 0.0, "from_y": 0.0, "to_x": 10.0, "to_y": 20.0}).from_x == 0.0
+
+
+@pytest.mark.asyncio
+async def test_session_start_reports_actual_remaining_lease_and_rejects_expired_open(monkeypatch: pytest.MonkeyPatch):
+    now = [100.0]
+    manager = ComputerSessionManager(clock=lambda: now[0])
+    monkeypatch.setattr(session_module, "_manager", manager)
+
+    class _SlowOpenBackend(FakeComputerBackend):
+        def __init__(self, delay: float) -> None:
+            super().__init__(name="remote_cua", target_id="https://desktop.internal:3211")
+            self._delay = delay
+
+        async def open(self) -> None:
+            now[0] += self._delay
+            await super().open()
+
+    cfg = _make_config()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
+    rt = _make_runtime()
+
+    expired_backend = _SlowOpenBackend(61.0)
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: expired_backend)
+    expired_res = json.loads(await tools["computer_session_start"].coroutine(runtime=rt, ttl_minutes=1))
+    assert expired_res["code"] == "LEASE_EXPIRED"
+    assert expired_backend.closed is True
+    assert manager.peek(session_key_from_context(rt)) is None
+
+    slow_backend = _SlowOpenBackend(15.0)
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: slow_backend)
+    ok_res = json.loads(await tools["computer_session_start"].coroutine(runtime=rt, ttl_minutes=1))
+    assert ok_res["status"] == "started"
+    assert ok_res["lease_expires_in_seconds"] == 45
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_observe_discards_in_flight_result_when_expiry_timer_or_close_ends_session(monkeypatch: pytest.MonkeyPatch):
+    now = [100.0]
+    manager = ComputerSessionManager(clock=lambda: now[0])
+    monkeypatch.setattr(session_module, "_manager", manager)
+    cfg = _make_config()
+    tools = _by_name(build_computer_tools(cfg, accepts_images=True, groups=None))
+    rt = _make_runtime()
+    key = session_key_from_context(rt)
+
+    # Case 1: Expiry timer removes session while backend.observe() is suspended.
+    started_event = asyncio.Event()
+    release_event = asyncio.Event()
+
+    class _SuspendingBackend(FakeComputerBackend):
+        async def observe(self, request):
+            started_event.set()
+            await release_event.wait()
+            return Observation(
+                kind="window",
+                text="[0] Should be discarded",
+                element_count=1,
+                truncated=False,
+                frame=Frame(data=b"DISCARD_ME", mime_type="image/png", width=10, height=10),
+                window_id=7,
+                backend_ref="s_discard",
+            )
+
+    backend1 = _SuspendingBackend(name="remote_cua", target_id="https://desktop.internal:3211")
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: backend1)
+    await tools["computer_session_start"].coroutine(runtime=rt, ttl_minutes=1)
+    detached_session = manager.peek(key)
+    assert detached_session is not None
+
+    observe_task = asyncio.create_task(tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_inflight_exp", window_id=7, include_screenshot=True))
+    await started_event.wait()
+    now[0] += 61.0
+    manager._on_expiry_timer(key, detached_session)
+    assert manager.peek(key) is None
+    release_event.set()
+
+    res_expired = json.loads(await observe_task)
+    assert res_expired["code"] == "LEASE_EXPIRED"
+    assert "snapshot_id" not in res_expired
+    assert detached_session.window_snapshot is None
+    assert list(detached_session.frames) == []
+    await manager.close_all()
+
+    # Case 2: Explicit session close removes session while backend.observe() is suspended.
+    started_event2 = asyncio.Event()
+    release_event2 = asyncio.Event()
+
+    class _SuspendingCloseBackend(FakeComputerBackend):
+        async def observe(self, request):
+            started_event2.set()
+            await release_event2.wait()
+            return Observation(
+                kind="window",
+                text="[0] Closed mid observe",
+                element_count=1,
+                truncated=False,
+                frame=Frame(data=b"CLOSED_ME", mime_type="image/png", width=10, height=10),
+                window_id=7,
+                backend_ref="s_closed",
+            )
+
+    backend2 = _SuspendingCloseBackend(name="remote_cua", target_id="https://desktop.internal:3211")
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: backend2)
+    await tools["computer_session_start"].coroutine(runtime=rt, ttl_minutes=1)
+    detached_session2 = manager.peek(key)
+    assert detached_session2 is not None
+
+    observe_task2 = asyncio.create_task(tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc_inflight_close", window_id=7, include_screenshot=True))
+    await started_event2.wait()
+    await manager.close(key)
+    release_event2.set()
+
+    res_closed = json.loads(await observe_task2)
+    assert res_closed["code"] == "NO_SESSION"
+    assert "snapshot_id" not in res_closed
+    assert detached_session2.window_snapshot is None
+    assert list(detached_session2.frames) == []
+    await manager.close_all()

@@ -363,7 +363,7 @@ async def test_observation_frame_ring_survives_window_list():
     session.record(obs_b)
 
     assert list(session.frames) == [obs_a, obs_b]
-    view = manager.injection_view(key, ["tc_b"])
+    view = manager.injection_view(key, ["obs_b"])
     assert view is not None
     assert view.current_frame == obs_b
     assert view.previous_frame == obs_a
@@ -1135,10 +1135,118 @@ async def test_injection_view_binds_window_snapshot_once_against_concurrent_clea
     proxy = _ClearingSessionProxy(session)
     monkeypatch.setattr(manager, "peek", lambda _key: proxy)
 
-    view = manager.injection_view(key, ["tc_race"])
+    view = manager.injection_view(key, ["obs_race"])
     assert view is not None
     assert proxy.snapshot_reads == 1
     assert view.texts == (obs,)
     assert view.current_frame == obs
     assert view.previous_frame is None
     await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_start_rejects_lease_expired_during_open_and_closes_backend():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock)
+    key = _key(thread="t-slow-open-expired")
+
+    class _SlowOpenBackend(FakeComputerBackend):
+        def __init__(self, advance_seconds: float, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self._advance_seconds = advance_seconds
+
+        async def open(self) -> None:
+            clock.advance(self._advance_seconds)
+            await super().open()
+
+    expired_backend = _SlowOpenBackend(61.0, name="remote_cua", target_id="http://slow-open:3211")
+    with pytest.raises(ComputerError) as exc_info:
+        await manager.start(
+            key,
+            backend_factory=lambda _l: expired_backend,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+        )
+    assert exc_info.value.code is ComputerErrorCode.LEASE_EXPIRED
+    assert expired_backend.closed is True
+    assert manager.peek(key) is None
+    assert manager._opening == {}
+    assert manager._closing_targets == {}
+
+    # Target must be free again for a fresh session with a partial open delay.
+    healthy_backend = _SlowOpenBackend(15.0, name="remote_cua", target_id="http://slow-open:3211")
+    session, renewed = await manager.start(
+        key,
+        backend_factory=lambda _l: healthy_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    assert renewed is False
+    assert session.last_used == 176.0
+    assert session.lease.expires_at - session.last_used == 45.0
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_record_observation_rejects_detached_and_expired_sessions():
+    clock = _ManualClock(100.0)
+    manager = ComputerSessionManager(clock=clock)
+    key = _key(thread="t-record-obs")
+    session, _ = await manager.start(
+        key,
+        backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://record:3211"),
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    obs_expired = StoredObservation(
+        snapshot_id="obs_expired",
+        tool_call_id="tc_exp",
+        kind="window",
+        text="stale screen",
+        truncated=False,
+        frame=Frame(data=b"PNG", mime_type="image/png"),
+        window_id=1,
+        backend_ref="s1",
+        epoch=0,
+        created_at=165.0,
+    )
+    clock.advance(65.0)
+    with pytest.raises(ComputerError) as exc_info:
+        manager.record_observation(key, session, obs_expired)
+    assert exc_info.value.code is ComputerErrorCode.LEASE_EXPIRED
+    assert session.window_snapshot is None
+    assert list(session.frames) == []
+    await manager.close_all()
+
+    session2, _ = await manager.start(
+        key,
+        backend_factory=lambda _l: FakeComputerBackend(name="remote_cua", target_id="http://record:3211"),
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+    )
+    await manager.close(key)
+    obs_closed = StoredObservation(
+        snapshot_id="obs_closed",
+        tool_call_id="tc_closed",
+        kind="window",
+        text="closed screen",
+        truncated=False,
+        frame=Frame(data=b"PNG2", mime_type="image/png"),
+        window_id=1,
+        backend_ref="s2",
+        epoch=0,
+        created_at=170.0,
+    )
+    with pytest.raises(ComputerError) as exc_info:
+        manager.record_observation(key, session2, obs_closed)
+    assert exc_info.value.code is ComputerErrorCode.NO_SESSION
+    assert session2.window_snapshot is None
+    assert list(session2.frames) == []

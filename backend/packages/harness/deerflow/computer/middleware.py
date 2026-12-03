@@ -35,6 +35,7 @@ from deerflow.agents.middlewares.input_sanitization_middleware import neutralize
 from deerflow.agents.middlewares.message_utils import requires_input_sanitization
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.computer.errors import ComputerError, ComputerErrorCode
 from deerflow.computer.policy import llm_type_of
 from deerflow.computer.session import get_computer_session_manager, session_key_from_context
@@ -83,7 +84,47 @@ class ComputerObservationMiddleware(AgentMiddleware):
         return isinstance(message, HumanMessage) and isinstance(message.id, str) and message.id.startswith(COMPUTER_OBSERVATION_MESSAGE_ID_PREFIX) and message.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is True
 
     @staticmethod
-    def _current_observe_call_ids(messages: list[AnyMessage]) -> set[str]:
+    def _extract_observe_snapshot_id(message: ToolMessage) -> str | None:
+        if getattr(message, "status", None) == "error":
+            return None
+        tool_meta = (getattr(message, "additional_kwargs", None) or {}).get(TOOL_META_KEY)
+        if isinstance(tool_meta, Mapping) and tool_meta.get("status") not in (None, "success"):
+            return None
+        raw_content = message.content
+        if isinstance(raw_content, str):
+            raw_text = raw_content
+        elif isinstance(raw_content, list):
+            parts = [block.get("text") for block in raw_content if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)]
+            if not parts:
+                return None
+            raw_text = "".join(parts)
+        else:
+            return None
+        try:
+            payload = json.loads(raw_text)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        if TOOL_META_KEY in payload and isinstance(payload.get("content"), str):
+            envelope_meta = payload.get(TOOL_META_KEY)
+            if isinstance(envelope_meta, Mapping) and envelope_meta.get("status") not in (None, "success"):
+                return None
+            try:
+                payload = json.loads(payload["content"])
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(payload, Mapping):
+                return None
+        if "error" in payload or payload.get("ok") is False:
+            return None
+        snapshot_id = payload.get("snapshot_id")
+        if isinstance(snapshot_id, str) and snapshot_id:
+            return snapshot_id
+        return None
+
+    @classmethod
+    def _current_observe_snapshot_ids(cls, messages: list[AnyMessage]) -> dict[str, str]:
         last_ai_index: int | None = None
         last_ai: AIMessage | None = None
         for index in range(len(messages) - 1, -1, -1):
@@ -93,21 +134,27 @@ class ComputerObservationMiddleware(AgentMiddleware):
                 last_ai = msg
                 break
         if last_ai is None or last_ai_index is None:
-            return set()
+            return {}
 
         tail = messages[last_ai_index + 1 :]
         for msg in tail:
             if isinstance(msg, HumanMessage) and getattr(msg, "name", None) in _SYNTHETIC_HINT_MESSAGE_NAMES:
                 continue
             if requires_input_sanitization(msg):
-                return set()
+                return {}
 
         observe_call_ids = {tool_call["id"] for tool_call in (last_ai.tool_calls or []) if isinstance(tool_call, Mapping) and tool_call.get("name") == "computer_observe" and isinstance(tool_call.get("id"), str) and tool_call["id"]}
         if not observe_call_ids:
-            return set()
+            return {}
 
-        completed_ids = {msg.tool_call_id for msg in tail if isinstance(msg, ToolMessage) and isinstance(msg.tool_call_id, str) and msg.tool_call_id}
-        return observe_call_ids & completed_ids
+        snapshot_to_call_id: dict[str, str] = {}
+        for msg in tail:
+            if not isinstance(msg, ToolMessage) or not isinstance(msg.tool_call_id, str) or msg.tool_call_id not in observe_call_ids:
+                continue
+            snapshot_id = cls._extract_observe_snapshot_id(msg)
+            if snapshot_id is not None:
+                snapshot_to_call_id[snapshot_id] = msg.tool_call_id
+        return snapshot_to_call_id
 
     def _augment_request(self, request: ModelRequest) -> ModelRequest:
         messages = [msg for msg in request.messages if not self._is_own_message(msg)]
@@ -118,8 +165,8 @@ class ComputerObservationMiddleware(AgentMiddleware):
         if isinstance(context, Mapping) and not resolve_run_interaction_policy({"context": context}).allows_clarification:
             return request.override(messages=messages) if stripped else request
 
-        observe_ids = self._current_observe_call_ids(messages)
-        if not observe_ids:
+        observe_snapshots = self._current_observe_snapshot_ids(messages)
+        if not observe_snapshots:
             return request.override(messages=messages) if stripped else request
 
         try:
@@ -127,7 +174,7 @@ class ComputerObservationMiddleware(AgentMiddleware):
         except ComputerError:
             return request.override(messages=messages) if stripped else request
 
-        view = get_computer_session_manager().injection_view(key, observe_ids)
+        view = get_computer_session_manager().injection_view(key, observe_snapshots)
         if view is None:
             return request.override(messages=messages) if stripped else request
 

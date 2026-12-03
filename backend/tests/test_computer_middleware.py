@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from types import SimpleNamespace
 
@@ -221,7 +222,7 @@ async def test_observation_strips_own_messages_without_mutating_others():
     mw = ComputerObservationMiddleware(supports_vision=True)
     user_msg = HumanMessage(content="hi")
     ai_msg = AIMessage(content="", tool_calls=[{"name": "computer_observe", "args": {}, "id": "tc_1", "type": "tool_call"}])
-    tool_msg = ToolMessage(content="{}", tool_call_id="tc_1", name="computer_observe")
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_strip"}', tool_call_id="tc_1", name="computer_observe")
     stale_own = HumanMessage(
         id=f"{COMPUTER_OBSERVATION_MESSAGE_ID_PREFIX}old",
         content="old",
@@ -268,7 +269,7 @@ async def test_vision_gates_max_frames_and_base64_budget():
     session.record(obs_curr)
 
     ai_msg = AIMessage(content="", tool_calls=[{"name": "computer_observe", "args": {}, "id": "tc_curr", "type": "tool_call"}])
-    tool_msg = ToolMessage(content="{}", tool_call_id="tc_curr", name="computer_observe")
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_curr"}', tool_call_id="tc_curr", name="computer_observe")
     rt = _runtime()
 
     # supports_vision=False omits images and appends notice
@@ -325,7 +326,8 @@ async def test_vision_gates_max_frames_and_base64_budget():
             created_at=4.0,
         )
     )
-    out_budget = mw_vision.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg], runtime=rt), lambda r: r)
+    big_tool_msg = ToolMessage(content='{"snapshot_id": "obs_big_2"}', tool_call_id="tc_curr", name="computer_observe")
+    out_budget = mw_vision.wrap_model_call(_FakeModelRequest([ai_msg, big_tool_msg], runtime=rt), lambda r: r)
     assert len(_image_blocks(out_budget.messages[-1])) == 1
 
 
@@ -350,7 +352,7 @@ async def test_observation_skipped_when_human_controls_or_epoch_changes():
     req = _FakeModelRequest(
         [
             AIMessage(content="", tool_calls=[{"name": "computer_observe", "args": {}, "id": "tc_1", "type": "tool_call"}]),
-            ToolMessage(content="{}", tool_call_id="tc_1", name="computer_observe"),
+            ToolMessage(content='{"snapshot_id": "obs_epoch"}', tool_call_id="tc_1", name="computer_observe"),
         ],
         runtime=_runtime(),
     )
@@ -499,7 +501,7 @@ async def test_observation_escapes_computer_observation_wrapper_tags_and_skips_n
     )
     mw = ComputerObservationMiddleware(supports_vision=True)
     ai_msg = AIMessage(content="", tool_calls=[{"name": "computer_observe", "args": {}, "id": "tc_spoof", "type": "tool_call"}])
-    tool_msg = ToolMessage(content="{}", tool_call_id="tc_spoof", name="computer_observe")
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_spoof"}', tool_call_id="tc_spoof", name="computer_observe")
 
     # Interactive run escapes inner wrapper tags
     out = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg], runtime=_runtime()), lambda r: r)
@@ -1144,7 +1146,7 @@ async def test_observation_ignores_synthetic_hints_but_clears_on_hidden_real_use
     mw = ComputerObservationMiddleware(supports_vision=False)
     rt = _runtime()
     ai_msg = AIMessage(content="", tool_calls=[{"id": "tc_b1", "name": "computer_observe", "args": {}, "type": "tool_call"}])
-    tool_msg = ToolMessage(content="{}", tool_call_id="tc_b1", name="computer_observe")
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_boundary"}', tool_call_id="tc_b1", name="computer_observe")
 
     # Synthetic framework hints without hide_from_ui do NOT break observation injection
     for hint_name in ("progress_hint", "loop_warning", "budget_warning"):
@@ -1452,7 +1454,7 @@ async def test_observation_redacts_pii_when_enabled_and_preserves_when_disabled(
         )
     )
     ai_msg = AIMessage(content="", tool_calls=[{"id": "tc_pii", "name": "computer_observe", "args": {}, "type": "tool_call"}])
-    tool_msg = ToolMessage(content="{}", tool_call_id="tc_pii", name="computer_observe")
+    tool_msg = ToolMessage(content='{"snapshot_id": "obs_pii"}', tool_call_id="tc_pii", name="computer_observe")
     req = _FakeModelRequest([ai_msg, tool_msg], runtime=_runtime())
 
     # Disabled: text is untouched
@@ -1482,3 +1484,135 @@ async def test_observation_redacts_pii_when_enabled_and_preserves_when_disabled(
     stack = build_middlewares(config={"configurable": {}}, model_name="gpt-4o", app_config=app_cfg)
     obs_mw = next(m for m in stack if isinstance(m, ComputerObservationMiddleware))
     assert obs_mw.release_policy_parameters()["pii_redaction_enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_observe_reusing_tool_call_id_injects_no_stale_observation():
+    _, _, session = await _start_session()
+    obs_first = StoredObservation(
+        snapshot_id="obs_first_valid",
+        tool_call_id="call_0",
+        kind="window",
+        text="[0] STALE_WINDOW_TEXT_FROM_TURN_1",
+        truncated=False,
+        frame=Frame(data=b"STALE_PNG_FRAME_1", mime_type="image/png"),
+        window_id=7,
+        backend_ref="s1",
+        epoch=0,
+        created_at=1.0,
+    )
+    session.record(obs_first)
+    mw = ComputerObservationMiddleware(supports_vision=True, max_frames=2)
+    rt = _runtime()
+
+    # Turn 1: call_0 succeeds -> injects obs_first text and screenshot
+    turn1_ai = AIMessage(content="", tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {"window_id": 7}, "type": "tool_call"}])
+    turn1_tool = ToolMessage(
+        content='{"snapshot_id": "obs_first_valid", "kind": "window", "window_id": 7}',
+        tool_call_id="call_0",
+        name="computer_observe",
+    )
+    out1 = mw.wrap_model_call(_FakeModelRequest([turn1_ai, turn1_tool], runtime=rt), lambda r: r)
+    assert len(out1.messages) == 3
+    assert "STALE_WINDOW_TEXT_FROM_TURN_1" in "\n".join(_text_blocks(out1.messages[-1]))
+    assert len(_image_blocks(out1.messages[-1])) == 1
+
+    # Turn 2: provider reuses call_0, but observe fails with INVALID_TARGET -> ZERO stale data injected
+    turn2_ai = AIMessage(content="", tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {"query": "bad"}, "type": "tool_call"}])
+    turn2_tool = ToolMessage(
+        content='{"error": "Provide exactly one target: element_index, or both x and y.", "code": "INVALID_TARGET"}',
+        tool_call_id="call_0",
+        name="computer_observe",
+    )
+    out2 = mw.wrap_model_call(_FakeModelRequest([turn1_ai, turn1_tool, turn2_ai, turn2_tool], runtime=rt), lambda r: r)
+    assert len(out2.messages) == 4
+    assert all(msg.additional_kwargs.get(COMPUTER_OBSERVATION_MARKER_KEY) is not True for msg in out2.messages)
+
+    # Even if a failed ToolMessage somehow contains a snapshot_id, status="error" must skip injection
+    turn2_err_status = ToolMessage(
+        content='{"snapshot_id": "obs_first_valid"}',
+        tool_call_id="call_0",
+        name="computer_observe",
+        status="error",
+    )
+    out2_err = mw.wrap_model_call(_FakeModelRequest([turn1_ai, turn1_tool, turn2_ai, turn2_err_status], runtime=rt), lambda r: r)
+    assert len(out2_err.messages) == 4
+
+
+@pytest.mark.asyncio
+async def test_reused_tool_call_id_window_list_does_not_reinject_stale_window_and_two_frames_still_work():
+    _, _, session = await _start_session()
+    obs_frame_1 = StoredObservation(
+        snapshot_id="obs_frame_1",
+        tool_call_id="call_0",
+        kind="window",
+        text="[0] Frame One Text",
+        truncated=False,
+        frame=Frame(data=b"PNG_FRAME_ONE", mime_type="image/png"),
+        window_id=7,
+        backend_ref="s1",
+        epoch=0,
+        created_at=1.0,
+    )
+    session.record(obs_frame_1)
+
+    obs_list = StoredObservation(
+        snapshot_id="obs_list_2",
+        tool_call_id="call_0",
+        kind="windows",
+        text="window_id=7 title=Notes",
+        truncated=False,
+        frame=None,
+        window_id=None,
+        backend_ref=None,
+        epoch=0,
+        created_at=2.0,
+    )
+    session.record(obs_list)
+
+    mw = ComputerObservationMiddleware(supports_vision=True, max_frames=2)
+    rt = _runtime()
+
+    # Reused call_0 returning window list must inject ONLY obs_list_2, NOT stale obs_frame_1 or its screenshot
+    list_ai = AIMessage(content="", tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {}, "type": "tool_call"}])
+    list_tool = ToolMessage(
+        content='{"snapshot_id": "obs_list_2", "kind": "windows", "window_id": null}',
+        tool_call_id="call_0",
+        name="computer_observe",
+    )
+    out_list = mw.wrap_model_call(_FakeModelRequest([list_ai, list_tool], runtime=rt), lambda r: r)
+    assert len(out_list.messages) == 3
+    list_texts = "\n".join(_text_blocks(out_list.messages[-1]))
+    assert "window_id=7 title=Notes" in list_texts
+    assert "Frame One Text" not in list_texts
+    assert _image_blocks(out_list.messages[-1]) == []
+
+    # Subsequent successful window observe (even reusing call_0) still injects two-frame comparison (frame 2 + frame 1)
+    obs_frame_2 = StoredObservation(
+        snapshot_id="obs_frame_2",
+        tool_call_id="call_0",
+        kind="window",
+        text="[0] Frame Two Text",
+        truncated=False,
+        frame=Frame(data=b"PNG_FRAME_TWO", mime_type="image/png"),
+        window_id=7,
+        backend_ref="s2",
+        epoch=0,
+        created_at=3.0,
+    )
+    session.record(obs_frame_2)
+    win2_ai = AIMessage(content="", tool_calls=[{"id": "call_0", "name": "computer_observe", "args": {"window_id": 7}, "type": "tool_call"}])
+    win2_tool = ToolMessage(
+        content='{"snapshot_id": "obs_frame_2", "kind": "window", "window_id": 7}',
+        tool_call_id="call_0",
+        name="computer_observe",
+    )
+    out_two_frames = mw.wrap_model_call(_FakeModelRequest([win2_ai, win2_tool], runtime=rt), lambda r: r)
+    assert len(out_two_frames.messages) == 3
+    win2_texts = "\n".join(_text_blocks(out_two_frames.messages[-1]))
+    assert "Frame Two Text" in win2_texts
+    assert "Previous frame (snapshot obs_frame_1):" in win2_texts
+    images = _image_blocks(out_two_frames.messages[-1])
+    assert len(images) == 2
+    assert base64.b64encode(b"PNG_FRAME_TWO").decode("ascii") in images[0]["image_url"]["url"]
+    assert base64.b64encode(b"PNG_FRAME_ONE").decode("ascii") in images[1]["image_url"]["url"]

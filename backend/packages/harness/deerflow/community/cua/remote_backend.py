@@ -238,35 +238,36 @@ class CuaRemoteBackend(CuaDriverBackend):
             body["params"] = params
 
         try:
-            async with client.stream("POST", "/mcp", json=body, headers=headers) as response:
-                returned_sid = response.headers.get("mcp-session-id")
-                if returned_sid:
-                    self._mcp_sessions[label] = returned_sid
+            async with asyncio.timeout(self._timeout_seconds):
+                async with client.stream("POST", "/mcp", json=body, headers=headers) as response:
+                    returned_sid = response.headers.get("mcp-session-id")
+                    if returned_sid:
+                        self._mcp_sessions[label] = returned_sid
 
-                if not (200 <= response.status_code < 300):
-                    logger.warning("Remote Cua POST /mcp returned HTTP %d", response.status_code)
-                    raise _RemoteHttpStatusError(response.status_code)
+                    if not (200 <= response.status_code < 300):
+                        logger.warning("Remote Cua POST /mcp returned HTTP %d", response.status_code)
+                        raise _RemoteHttpStatusError(response.status_code)
 
-                if notification:
-                    return None
+                    if notification:
+                        return None
 
-                content_type = response.headers.get("content-type", "").lower()
-                if content_type.startswith("text/event-stream"):
-                    assert req_id is not None
-                    payload = await _read_sse_rpc_response(response, req_id)
-                    if payload is None:
-                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
-                else:
-                    raw_body = await _read_bounded_body(response)
-                    try:
-                        payload = json.loads(raw_body)
-                    except (ValueError, UnicodeDecodeError):
-                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
-                    if not isinstance(payload, dict):
-                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
-                    if "id" in payload and payload.get("id") != req_id:
-                        raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
-        except (httpx.HTTPError, RuntimeError) as exc:
+                    content_type = response.headers.get("content-type", "").lower()
+                    if content_type.startswith("text/event-stream"):
+                        assert req_id is not None
+                        payload = await _read_sse_rpc_response(response, req_id)
+                        if payload is None:
+                            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+                    else:
+                        raw_body = await _read_bounded_body(response)
+                        try:
+                            payload = json.loads(raw_body)
+                        except (ValueError, UnicodeDecodeError):
+                            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
+                        if not isinstance(payload, dict):
+                            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+                        if "id" in payload and payload.get("id") != req_id:
+                            raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE)
+        except (httpx.HTTPError, RuntimeError, TimeoutError) as exc:
             logger.warning("Remote Cua POST /mcp failed: %s", type(exc).__name__)
             raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
 
@@ -331,8 +332,9 @@ class CuaRemoteBackend(CuaDriverBackend):
         self._client = await asyncio.to_thread(self._build_client)
         try:
             try:
-                health = await self._client.get("/health")
-            except (httpx.HTTPError, RuntimeError) as exc:
+                async with asyncio.timeout(self._timeout_seconds):
+                    health = await self._client.get("/health")
+            except (httpx.HTTPError, RuntimeError, TimeoutError) as exc:
                 logger.warning("Remote Cua GET /health failed: %s", type(exc).__name__)
                 raise ComputerError(ComputerErrorCode.BACKEND_UNAVAILABLE) from None
             if health.status_code >= 300:
@@ -421,11 +423,12 @@ class CuaRemoteBackend(CuaDriverBackend):
         try:
             for label in labels:
                 try:
-                    await client.delete(
-                        "/mcp",
-                        headers={"x-cua-agent-session": label},
-                        timeout=2.0,
-                    )
+                    async with asyncio.timeout(2.0):
+                        await client.delete(
+                            "/mcp",
+                            headers={"x-cua-agent-session": label},
+                            timeout=2.0,
+                        )
                 except Exception:
                     pass
         finally:

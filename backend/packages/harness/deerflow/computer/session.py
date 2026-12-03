@@ -255,9 +255,10 @@ class ComputerSession:
     @contextmanager
     def agent_turn(self) -> Iterator[None]:
         with self.controller.acquire_agent():
-            self.last_used = self._clock()
             if self._on_activity is not None:
                 self._on_activity(self)
+            else:
+                self.last_used = self._clock()
             yield
 
     def attach_viewer(self, viewer_id: str) -> None:
@@ -425,6 +426,7 @@ class ComputerSessionManager:
             now = self._clock()
             if session.is_expired(now):
                 return
+            session.last_used = now
             self._schedule_expiry_timer_locked(session.key, session, now)
 
     def _pop_expired_locked(self, now: float) -> list[ComputerSession]:
@@ -850,20 +852,23 @@ class ComputerSessionManager:
                 clock=self._clock,
                 on_activity=self._on_session_activity,
             )
+            failure_code: ComputerErrorCode | None = None
             with self._lock:
                 if self._opening.get(op.target_id) is op:
                     self._opening.pop(op.target_id, None)
                 if op.revoked:
                     self._mark_closing_locked(backend.target_id)
-                    was_revoked = True
+                    failure_code = ComputerErrorCode.NO_SESSION
+                elif session.is_expired(opened_at):
+                    self._mark_closing_locked(backend.target_id)
+                    failure_code = ComputerErrorCode.LEASE_EXPIRED
                 else:
                     self._sessions[key] = session
                     self._schedule_expiry_timer_locked(key, session, opened_at)
-                    was_revoked = False
 
-            if was_revoked:
+            if failure_code is not None:
                 await self._start_close_raw_task(backend, release_closing_target=True, track_in_cleanup=False)
-                raise ComputerError(ComputerErrorCode.NO_SESSION)
+                raise ComputerError(failure_code)
             return session, renewed
         finally:
             op.mark_done()
@@ -912,11 +917,42 @@ class ComputerSessionManager:
             self._schedule_expiry_timer_locked(key, active, now)
             return True
 
-    def injection_view(self, key: ComputerSessionKey, tool_call_ids: Collection[str]) -> InjectionView | None:
+    def record_observation(
+        self,
+        key: ComputerSessionKey,
+        session: ComputerSession,
+        observation: StoredObservation,
+    ) -> None:
+        now = self._clock()
+        expired: list[ComputerSession] = []
+        error_code: ComputerErrorCode | None = None
+        with self._lock:
+            active = self._sessions.get(key)
+            if active is not session:
+                error_code = ComputerErrorCode.LEASE_EXPIRED if session.is_expired(now) else ComputerErrorCode.NO_SESSION
+            elif active.is_expired(now):
+                popped = self._sessions.pop(key)
+                self._cancel_expiry_timer_locked(key)
+                self._mark_closing_locked(popped.backend.target_id)
+                expired.append(popped)
+                error_code = ComputerErrorCode.LEASE_EXPIRED
+            else:
+                active.record(observation)
+                active.last_used = now
+                self._schedule_expiry_timer_locked(key, active, now)
+        for expired_session in expired:
+            expired_session.clear_observations()
+            expired_session.takeover_reason = None
+        self._schedule_closes(expired)
+        if error_code is not None:
+            raise ComputerError(error_code)
+
+    def injection_view(self, key: ComputerSessionKey, snapshot_ids: Collection[str]) -> InjectionView | None:
         session = self.peek(key)
         if session is None or session.controller.state is ControllerState.HUMAN:
             return None
-        id_set = set(tool_call_ids)
+        expected_call_ids = snapshot_ids if isinstance(snapshot_ids, Mapping) else None
+        id_set = set(snapshot_ids)
         if not id_set:
             return None
         epoch = session.controller.epoch
@@ -924,8 +960,11 @@ class ComputerSessionManager:
         snapshot = session.window_snapshot
         candidates: list[StoredObservation] = []
         for slot in (window_list, snapshot):
-            if slot is not None and slot.epoch == epoch and slot.tool_call_id in id_set:
-                candidates.append(slot)
+            if slot is None or slot.epoch != epoch or slot.snapshot_id not in id_set:
+                continue
+            if expected_call_ids is not None and slot.tool_call_id != expected_call_ids[slot.snapshot_id]:
+                continue
+            candidates.append(slot)
         if not candidates:
             return None
         candidates.sort(key=lambda obs: obs.created_at)

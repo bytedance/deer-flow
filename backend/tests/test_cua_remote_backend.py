@@ -727,3 +727,242 @@ async def test_p2_8_remote_since_latest_uses_tree_diff_without_snapshot_id_leak(
         assert obs.backend_ref == "s00000777"
     finally:
         await backend.close()
+
+
+def _encode_http_chunk(data: bytes) -> bytes:
+    return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+class _SlowDripAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, *, chunk: bytes, interval: float, total_duration: float, final_chunk: bytes = b"") -> None:
+        self._chunk = chunk
+        self._interval = interval
+        self._total_duration = total_duration
+        self._final_chunk = final_chunk
+        self.chunks_yielded = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._total_duration
+        while loop.time() < deadline:
+            self.chunks_yielded += 1
+            yield self._chunk
+            await asyncio.sleep(self._interval)
+        if self._final_chunk:
+            self.chunks_yielded += 1
+            yield self._final_chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_r2_real_tcp_sse_heartbeats_cannot_extend_initialize_past_timeout():
+    heartbeats_sent = 0
+    init_result_sent = False
+    delete_received = False
+    handler_tasks: set[asyncio.Task[None]] = set()
+    active_writers: set[asyncio.StreamWriter] = set()
+
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal heartbeats_sent, init_result_sent, delete_received
+        task = asyncio.current_task()
+        if task is not None:
+            handler_tasks.add(task)
+        active_writers.add(writer)
+        try:
+            try:
+                raw_head = await reader.readuntil(b"\r\n\r\n")
+            except (asyncio.IncompleteReadError, ConnectionError):
+                return
+            header_lines = raw_head.decode("latin-1").split("\r\n")
+            method, path, _ = header_lines[0].split(" ", 2)
+            content_length = 0
+            for line in header_lines[1:]:
+                if line.lower().startswith("content-length:"):
+                    content_length = int(line.split(":", 1)[1].strip())
+            body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
+
+            if method == "GET" and path == "/health":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                await writer.drain()
+                return
+
+            if method == "DELETE" and path == "/mcp":
+                delete_received = True
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                return
+
+            if method == "POST" and path == "/mcp":
+                payload = json.loads(body_bytes)
+                rpc_method = payload.get("method")
+                req_id = payload.get("id")
+                if rpc_method == "initialize":
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    loop = asyncio.get_running_loop()
+                    stream_deadline = loop.time() + 0.5
+                    try:
+                        while loop.time() < stream_deadline:
+                            writer.write(_encode_http_chunk(b": keepalive\n\n"))
+                            await writer.drain()
+                            heartbeats_sent += 1
+                            await asyncio.sleep(0.03)
+                        result_event = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': {}})}\n\n".encode()
+                        writer.write(_encode_http_chunk(result_event) + b"0\r\n\r\n")
+                        await writer.drain()
+                        init_result_sent = True
+                    except (ConnectionError, OSError):
+                        return
+                    return
+                if rpc_method == "notifications/initialized":
+                    writer.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    return
+                if rpc_method == "tools/list":
+                    resp_body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": _default_tools_list()}}).encode()
+                    writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode("ascii") + resp_body)
+                    await writer.drain()
+                    return
+
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            active_writers.discard(writer)
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except BaseException:
+                pass
+            if task is not None:
+                handler_tasks.discard(task)
+
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    backend = CuaRemoteBackend(
+        base_url=f"http://127.0.0.1:{port}",
+        token=None,
+        timeout_seconds=0.15,
+        session_label="df-tcp-heartbeat",
+    )
+    try:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.open()
+        elapsed = loop.time() - started
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+        assert elapsed < 0.45
+        assert init_result_sent is False
+        assert heartbeats_sent >= 2
+        assert backend._client is None
+        assert delete_received is True
+    finally:
+        await backend.close()
+        server.close()
+        for writer in list(active_writers):
+            writer.close()
+        pending = [task for task in list(handler_tasks) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_r2_sse_heartbeats_past_timeout_fail_tools_call_and_allow_subsequent_request():
+    call_count = 0
+    stalled_stream: _SlowDripAsyncStream | None = None
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal call_count, stalled_stream
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        call_count += 1
+        payload = {
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": {
+                "content": [],
+                "structuredContent": {"windows": [{"window_id": 7, "pid": 88, "app_name": "Editor", "title": "Main", "is_on_screen": True}]},
+            },
+        }
+        if call_count == 1:
+            final_event = f"event: message\ndata: {json.dumps(payload)}\n\n".encode()
+            stalled_stream = _SlowDripAsyncStream(chunk=b": keepalive\n\n", interval=0.03, total_duration=0.5, final_chunk=final_event)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stalled_stream)
+        return httpx.Response(200, json=payload)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=0.15,
+        session_label="df-sse-timeout",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+        assert stalled_stream is not None
+        assert stalled_stream.chunks_yielded >= 2
+        assert stalled_stream.closed is True
+
+        obs = await backend.observe(ObserveRequest(None, None, False, False, 250, 1280))
+        assert obs.kind == "windows"
+        assert obs.element_count == 1
+        assert 'window_id=7 pid=88 app="Editor" title="Main"' in obs.text
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_slow_drip_health_body_exceeding_timeout_fails_and_closes_client():
+    health_stream = _SlowDripAsyncStream(chunk=b" ", interval=0.03, total_duration=0.5, final_chunk=b"ok")
+    mcp_called = False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal mcp_called
+        if req.url.path == "/health":
+            return httpx.Response(200, stream=health_stream)
+        mcp_called = True
+        return httpx.Response(404)
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=0.15,
+        session_label="df-health-timeout",
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.open()
+        elapsed = loop.time() - started
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_UNAVAILABLE
+        assert elapsed < 0.45
+        assert health_stream.chunks_yielded >= 2
+        assert health_stream.closed is True
+        assert mcp_called is False
+        assert backend._client is None
+    finally:
+        await backend.close()
