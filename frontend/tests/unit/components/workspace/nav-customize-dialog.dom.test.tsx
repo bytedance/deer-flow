@@ -12,6 +12,8 @@ const mocks = rs.hoisted(() => ({
   agentsEnabled: { value: true },
   user: { value: null as { permissions: string[] } | null },
   setSettings: rs.fn(),
+  // null renders en-US; a test may switch to another locale.
+  translations: { value: null as Translations | null },
   settings: {
     value: {
       navLayout: {
@@ -33,7 +35,9 @@ rs.mock("next/navigation", () => ({
   usePathname: () => "/workspace/chats",
 }));
 rs.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
-rs.mock("@/core/i18n/hooks", () => ({ useI18n: () => ({ t: enUS }) }));
+rs.mock("@/core/i18n/hooks", () => ({
+  useI18n: () => ({ t: mocks.translations.value ?? enUS }),
+}));
 rs.mock("@/components/workspace/nav-gate", () => ({
   useNavGateContext: () => ({
     user: mocks.user.value,
@@ -46,12 +50,15 @@ rs.mock("@/core/settings/hooks", () => ({
 }));
 
 import {
+  buildDragAccessibility,
   collisionGapIndex,
   groupBoundedCollision,
   mergeDescriptionIds,
   NavCustomizeDialog,
 } from "@/components/workspace/nav-customize-dialog";
+import type { Translations } from "@/core/i18n";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { zhCN } from "@/core/i18n/locales/zh-CN";
 import { moveNavItem } from "@/core/settings/nav-layout";
 
 const runsReader = { permissions: ["runs:read"] };
@@ -69,6 +76,7 @@ function group(name: "primary" | "more"): HTMLElement {
 beforeEach(() => {
   mocks.agentsEnabled.value = true;
   mocks.user.value = null;
+  mocks.translations.value = null;
   mocks.settings.value = {
     navLayout: {
       version: 1,
@@ -258,6 +266,49 @@ test("merges dnd-kit instructions with the disabled reason", () => {
     "agents-dialog-disabled-reason",
   );
   expect(mergeDescriptionIds(undefined, undefined)).toBeUndefined();
+});
+
+test("renders the drag instructions in the current locale", () => {
+  mocks.translations.value = zhCN;
+  renderDialog();
+
+  expect(screen.getByText(zhCN.sidebar.dragInstructions)).toBeTruthy();
+  expect(screen.queryByText(enUS.sidebar.dragInstructions)).toBeNull();
+});
+
+test("announces entries and groups by the labels the dialog shows", () => {
+  const accessibility = buildDragAccessibility(zhCN, (id) => {
+    if (id === "primary") return zhCN.sidebar.menuGroup;
+    if (id === "search") return zhCN.workspaceSearch.open;
+    return String(id);
+  });
+  const search = { id: "search" } as Parameters<
+    typeof accessibility.announcements.onDragStart
+  >[0]["active"];
+  const menu = { id: "primary" } as Parameters<
+    typeof accessibility.announcements.onDragEnd
+  >[0]["over"];
+
+  expect(accessibility.screenReaderInstructions.draggable).toBe(
+    zhCN.sidebar.dragInstructions,
+  );
+  expect(accessibility.announcements.onDragStart({ active: search })).toBe(
+    zhCN.sidebar.dragAnnounceStart(zhCN.workspaceSearch.open),
+  );
+  expect(
+    accessibility.announcements.onDragOver({ active: search, over: menu }),
+  ).toBe(
+    zhCN.sidebar.dragAnnounceOver(
+      zhCN.workspaceSearch.open,
+      zhCN.sidebar.menuGroup,
+    ),
+  );
+  expect(
+    accessibility.announcements.onDragEnd({ active: search, over: null }),
+  ).toBe(zhCN.sidebar.dragAnnounceEnd(zhCN.workspaceSearch.open, null));
+  expect(
+    accessibility.announcements.onDragCancel({ active: search, over: null }),
+  ).toBe(zhCN.sidebar.dragAnnounceCancel(zhCN.workspaceSearch.open));
 });
 
 test("adds a gated entry when the gate resolves after the dialog opens", () => {

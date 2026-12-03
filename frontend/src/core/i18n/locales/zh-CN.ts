@@ -831,6 +831,18 @@ export const zhCN: Translations = {
     moveToMenu: (name) => `将 ${name} 移到一级菜单`,
     pinnedHint: "新对话固定在一级菜单顶部，无法移动。",
     emptyMoreGroup: "拖动条目到这里，将其收进「更多」。",
+    dragInstructions:
+      "按空格键拿起条目，用方向键移动，再按空格键放下，或按 Esc 键取消。",
+    dragAnnounceStart: (name) => `已拿起「${name}」。`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `已将「${name}」移到「${target}」上。`
+        : `已将「${name}」移出菜单分组。`,
+    dragAnnounceEnd: (name, target) =>
+      target
+        ? `已将「${name}」放在「${target}」上。`
+        : `已在菜单分组外松开「${name}」，顺序未改变。`,
+    dragAnnounceCancel: (name) => `已取消拖动「${name}」。`,
   },
 
   // 自定义智能体聊天中的知识库范围

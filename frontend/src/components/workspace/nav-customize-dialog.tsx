@@ -8,12 +8,14 @@ import {
   useDroppable,
   useSensor,
   useSensors,
+  type Announcements,
   type ClientRect,
   type Collision,
   type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type ScreenReaderInstructions,
   type UniqueIdentifier,
 } from "@dnd-kit/core";
 import {
@@ -51,6 +53,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useNavGateContext } from "@/components/workspace/nav-gate";
+import type { Translations } from "@/core/i18n";
 import { useI18n } from "@/core/i18n/hooks";
 import { useLocalSettings } from "@/core/settings/hooks";
 import {
@@ -196,6 +199,40 @@ export function collisionGapIndex(
   const first = collisions?.[0] as NavCollision | undefined;
   const gapIndex = first?.data?.gapIndex;
   return typeof gapIndex === "number" ? gapIndex : undefined;
+}
+
+/**
+ * dnd-kit's default instructions and announcements name items by their DOM id
+ * ("Draggable item search was moved over droppable area primary."), so they
+ * stay in English and expose internal keys. Build both from the dialog's own
+ * labels so the live region follows the locale and reads like the headings.
+ */
+export function buildDragAccessibility(
+  t: Translations,
+  labelForId: (id: UniqueIdentifier | null | undefined) => string,
+): {
+  screenReaderInstructions: ScreenReaderInstructions;
+  announcements: Announcements;
+} {
+  return {
+    screenReaderInstructions: { draggable: t.sidebar.dragInstructions },
+    announcements: {
+      onDragStart: ({ active }) =>
+        t.sidebar.dragAnnounceStart(labelForId(active.id)),
+      onDragOver: ({ active, over }) =>
+        t.sidebar.dragAnnounceOver(
+          labelForId(active.id),
+          over ? labelForId(over.id) : null,
+        ),
+      onDragEnd: ({ active, over }) =>
+        t.sidebar.dragAnnounceEnd(
+          labelForId(active.id),
+          over ? labelForId(over.id) : null,
+        ),
+      onDragCancel: ({ active }) =>
+        t.sidebar.dragAnnounceCancel(labelForId(active.id)),
+    },
+  };
 }
 
 function SortableRow({
@@ -447,6 +484,15 @@ function CustomizeDialogBody({
 
   const itemsByKey = new Map(NAV_ITEMS.map((item) => [item.key, item]));
 
+  // The live region names entries and groups the way the dialog renders them
+  // instead of announcing ids such as "search" and "primary".
+  const dragAccessibility = buildDragAccessibility(t, (id) => {
+    const key = String(id ?? "");
+    if (key === "primary") return t.sidebar.menuGroup;
+    if (key === "more") return t.sidebar.moreGroup;
+    return itemsByKey.get(key)?.label(t) ?? key;
+  });
+
   const save = (primary: string[], more: string[]) => {
     setSettings("navLayout", mergeNavLayout(settings.navLayout, primary, more));
   };
@@ -638,6 +684,7 @@ function CustomizeDialogBody({
       <DndContext
         sensors={sensors}
         collisionDetection={groupBoundedCollision}
+        accessibility={dragAccessibility}
         onDragStart={handleDragStart}
         onDragOver={handleDragOver}
         onDragEnd={handleDragEnd}

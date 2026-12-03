@@ -887,6 +887,18 @@ export const enUS: Translations = {
     pinnedHint:
       "New chat is pinned to the top of the main menu and cannot be moved.",
     emptyMoreGroup: "Drag entries here to hide them under More.",
+    dragInstructions:
+      "To pick up an entry, press the space bar. Use the arrow keys to move it, then press the space bar to drop it, or press escape to cancel.",
+    dragAnnounceStart: (name) => `Picked up ${name}.`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `Moved ${name} over ${target}.`
+        : `Moved ${name} outside the menu groups.`,
+    dragAnnounceEnd: (name, target) =>
+      target
+        ? `Dropped ${name} on ${target}.`
+        : `Dropped ${name} outside the menu groups; the order is unchanged.`,
+    dragAnnounceCancel: (name) => `Dragging ${name} was cancelled.`,
   },
 
   // Knowledge scope for custom-agent chat

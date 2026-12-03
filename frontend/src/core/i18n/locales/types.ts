@@ -725,6 +725,11 @@ export interface Translations {
     moveToMenu: (name: string) => string;
     pinnedHint: string;
     emptyMoreGroup: string;
+    dragInstructions: string;
+    dragAnnounceStart: (name: string) => string;
+    dragAnnounceOver: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, target: string | null) => string;
+    dragAnnounceCancel: (name: string) => string;
   };
   // Sidebar projects section
   projects: {
