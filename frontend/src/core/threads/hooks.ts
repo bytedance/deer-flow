@@ -830,12 +830,12 @@ export function buildThreadMessagesPageUrl(
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  return dedupeRunMessagesByIdentity(
-    pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.data),
-  );
+  // Keep repeated rows until callers have taken the earliest visible seq for
+  // position and the latest visible copy for content.
+  return pages
+    .slice()
+    .reverse()
+    .flatMap((page) => page.data);
 }
 
 /** Read persisted history independently of the loaded UI and compacted state. */
