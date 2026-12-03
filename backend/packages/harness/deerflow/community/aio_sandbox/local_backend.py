@@ -1008,8 +1008,10 @@ class LocalContainerBackend(SandboxBackend):
         Raises:
             RuntimeError: If the container fails to start.
             subprocess.TimeoutExpired: If the runtime CLI does not return within
-                the start timeout. The port stays reserved and is recorded for
-                reconciliation, because the container may have been created.
+                the start timeout. In open mode the port stays reserved and is
+                recorded for reconciliation, because the container may have
+                been created; restricted modes roll back through the sidecar
+                cleanup instead.
         """
         del user_id, provision_lark_cli_runtime, provision_lark_cli_broker
         container_name = f"{self._container_prefix}-{sandbox_id}"
@@ -1145,8 +1147,10 @@ class LocalContainerBackend(SandboxBackend):
         ran, and ``discover`` only sees running containers, so both the name and
         the reserved port would otherwise be stranded. Reconcile only entries
         this process recorded as uncertain. Release their ports once the
-        runtime proves the name vacant, or after removing a non-running
-        container proven to be this sandbox's. Any uncertainty retains both.
+        runtime proves the name vacant, or after removing the inspected
+        generation by its immutable ID without force: a container that starts
+        between inspection and removal refuses the removal, and a name reused by
+        a newer generation keeps both. Any uncertainty retains both.
         """
         with self._pending_cleanup_ports_lock:
             uncertain = {port: token for port, token in self._unknown_cleanup_ports.get(sandbox_id, {}).items() if isinstance(token, _UncertainStart)}
@@ -1169,6 +1173,15 @@ class LocalContainerBackend(SandboxBackend):
                 # Apple Container exposes no Docker creation state, and a
                 # running or unrecognized container may be adoptable; neither
                 # authorizes removing the container or releasing its port.
+                # This is also the one outcome that never self-heals, so name
+                # the retained reservations and the manual cleanup step.
+                logger.warning(
+                    "Container %s for sandbox %s cannot be proven to be a non-running leftover; retaining ports %s. Inspect it and remove it with `%s rm` if the sandbox stays unavailable",
+                    container_name,
+                    sandbox_id,
+                    sorted(uncertain),
+                    self._runtime,
+                )
                 return
             labels = (entry.get("Config") or {}).get("Labels") or {}
             if labels.get("deerflow.role") != "sandbox" or labels.get("deerflow.sandbox_id") != sandbox_id:
@@ -1178,9 +1191,20 @@ class LocalContainerBackend(SandboxBackend):
                     sandbox_id,
                 )
                 return
+            container_id = entry.get("Id")
+            if not isinstance(container_id, str) or not container_id:
+                logger.warning(
+                    "Container %s from an uncertain start has no runtime generation; retaining its reservations",
+                    container_name,
+                )
+                return
             try:
+                # Remove the inspected generation, not the reusable name, and
+                # without force: a container that started after the inspection
+                # refuses removal, and a newer generation under the same name is
+                # left untouched.
                 removed = subprocess.run(
-                    [self._runtime, "rm", "-f", container_name],
+                    [self._runtime, "rm", container_id],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -1196,14 +1220,36 @@ class LocalContainerBackend(SandboxBackend):
                     exc_info=True,
                 )
                 return
-            if removed.returncode != 0 and not _is_no_such_container_error(removed.stderr or "", container_name):
-                logger.warning(
-                    "Could not remove leftover container %s from an uncertain start: %s",
-                    container_name,
-                    (removed.stderr or "").strip(),
-                )
-                return
-            logger.info("Removed leftover container %s from an uncertain start", container_name)
+            if removed.returncode != 0:
+                if not _is_no_such_container_error(removed.stderr or "", container_id):
+                    logger.warning(
+                        "Could not remove leftover container %s (%s) from an uncertain start; retaining its reservations: %s",
+                        container_name,
+                        container_id,
+                        (removed.stderr or "").strip(),
+                    )
+                    return
+                # The inspected generation is already gone, but the
+                # deterministic name can have been reused since. Release only
+                # after a fresh inspection proves the name vacant.
+                try:
+                    reused = self._inspect_container_entries([container_name], timeout=5).get(container_name)
+                except RuntimeError:
+                    logger.warning(
+                        "Could not confirm the name %s is vacant after an uncertain start; retaining its reservations",
+                        container_name,
+                        exc_info=True,
+                    )
+                    return
+                if reused is not None:
+                    logger.info(
+                        "Container name %s is held by a newer generation after an uncertain start; retaining its reservations",
+                        container_name,
+                    )
+                    return
+                logger.info("Leftover container %s from an uncertain start was already gone", container_name)
+            else:
+                logger.info("Removed leftover container %s from an uncertain start", container_name)
 
         with self._pending_cleanup_ports_lock:
             current = self._unknown_cleanup_ports.get(sandbox_id)
@@ -2382,7 +2428,8 @@ class LocalContainerBackend(SandboxBackend):
             # error message that is persisted and published to clients, so
             # replace its argv with the runtime and subcommand: the full command
             # contains bind-mount host paths, and only the server log keeps it
-            # (with environment values redacted).
+            # (with environment values redacted). Clear the captured output too
+            # so serializing the exception object cannot expose it either.
             logger.error(
                 "Timed out after %ss starting container using %s: %s",
                 self._START_TIMEOUT_SECONDS,
@@ -2391,6 +2438,8 @@ class LocalContainerBackend(SandboxBackend):
             )
             exc.cmd = [self._runtime, "run"]
             exc.args = (exc.cmd, exc.timeout)
+            exc.output = None
+            exc.stderr = None
             raise
 
         container_id = result.stdout.strip()
