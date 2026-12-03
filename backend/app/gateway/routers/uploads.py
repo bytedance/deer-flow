@@ -380,7 +380,9 @@ def _stored_upload_name(uploads_dir: Path, filename: str) -> str:
     try:
         target = (uploads_dir / filename).lstat()
         with os.scandir(uploads_dir) as entries:
-            matches = [entry.name for entry in entries if os.path.samestat(entry.stat(follow_symlinks=False), target)]
+            # os.lstat, not entry.stat: on Windows a DirEntry stat reports zero
+            # st_dev/st_ino, so it never matches the target there.
+            matches = [entry.name for entry in entries if os.path.samestat(os.lstat(entry.path), target)]
     except OSError:
         return filename
     return matches[0] if len(matches) == 1 and filename not in matches else filename
