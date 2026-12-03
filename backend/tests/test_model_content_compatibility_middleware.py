@@ -702,20 +702,25 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
     assert len(payloads) == 2
 
 
+_EMPTY_RESULT_NOTE = [{"type": "text", "text": "[The tool completed without returning any text content.]"}]
+
+
 @pytest.mark.parametrize(
-    "artifact, expected",
-    [
-        (None, "[The tool completed without returning any content.]"),
-        ({"structured_content": {"result": None}}, '{"result": null}'),
-    ],
-    ids=["no-content", "structured-only-http"],
+    "artifact",
+    [None, {"structured_content": {"result": None}}],
+    ids=["no-content", "structured-only-from-older-history"],
 )
-def test_empty_tool_result_is_sent_as_text(artifact, expected):
-    """An empty tool result reaches the model as text; the stored message keeps ``[]``."""
+def test_empty_tool_result_is_sent_as_a_note(artifact):
+    """An empty tool result reaches the model as a short note; the stored message keeps ``[]``.
+
+    Structured-only results get their JSON text at conversion time, where the
+    tool output budget applies. An empty one in history predates that, so it
+    gets the same note instead of an unbudgeted copy of the artifact.
+    """
     stored = ToolMessage(content=[], tool_call_id="call_1", name="tasks_mark_done", artifact=artifact)
     call = AIMessage(content="", tool_calls=[{"id": "call_1", "name": "tasks_mark_done", "args": {}}])
     seen = _run_sync(ModelContentCompatibilityMiddleware(), _model_request([HumanMessage(content="go"), call, stored]))
-    assert seen.messages[-1].content == [{"type": "text", "text": expected}]
+    assert seen.messages[-1].content == _EMPTY_RESULT_NOTE
     assert stored.content == []
 
 
@@ -771,4 +776,4 @@ def test_empty_mcp_result_does_not_break_a_chat_completions_thread():
 
     assert [message.content for message in stored] == [[], []]
     sent = [message["content"] for message in payloads[-1]["messages"] if message["role"] == "tool"]
-    assert sent == [[{"type": "text", "text": "[The tool completed without returning any content.]"}]] * 2
+    assert sent == [_EMPTY_RESULT_NOTE] * 2
