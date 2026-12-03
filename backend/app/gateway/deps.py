@@ -985,7 +985,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Initialize repositories — one get_session_factory() call for all.
         sf = get_session_factory()
         from deerflow.approvals.store import ApprovalStore
+        from deerflow.persistence.thread_meta.directory_upgrade import upgrade_user_thread_directories
 
+        await upgrade_user_thread_directories(sf)
         app.state.approval_store = ApprovalStore(sf)
 
         # The login throttle store is resolved once per process from the startup

@@ -1062,9 +1062,17 @@ tools:
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
     timeout: 10
+    max_chars: 4096             # Output cap in characters; default 4096 (positive integer)
     max_retries: 2              # Additional attempts; default 0 (disabled)
     retry_budget_seconds: 30   # Total request + backoff budget; default 30
 ```
+
+`max_chars` sets the character cap for extracted Markdown (default `4096`); cut
+pages append a truncation note. Invalid values fall back to `4096`. When raw
+HTML exhibits dynamic-page signals (JS-only shells, interactive canvases/charts,
+or substantive embedded iframes), `web_fetch` also appends a concise escalation
+note and attaches structured `deerflow_fetch_signals` metadata without spawning
+a browser implicitly.
 
 `max_retries` must be a non-negative integer and `retry_budget_seconds` a finite,
 positive number (YAML numbers, not strings or booleans). Invalid values return an
@@ -1322,6 +1330,49 @@ The endpoint fetches pages for `web_fetch` in its own network, so `web_fetch`
 screens a configured base URL like the other delegated fetch backends: a host
 that resolves to a loopback, private or unverifiable address is refused unless
 the tool entry sets `network_isolation_confirmed: true`.
+
+#### DuckDuckGo source filters
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool
+    max_results: 5
+    include_domains: [docs.python.org, developer.mozilla.org]
+    exclude_domains: [ads.example.com]
+```
+
+The DDG `web_search` entry accepts optional deployment-level `include_domains`
+and `exclude_domains`. Each list accepts at most 10 entries before
+deduplication. Omitted or empty lists impose no restriction; any non-list value,
+including explicit `null`, or an invalid entry returns a configuration error
+before constructing the DDGS client. Validation logs and the `error` value name
+the field and generic reason without echoing the query or configured domain
+values; the top-level `query` field remains present.
+
+Entries use the same DNS/IDNA normalization as Serper: lowercase names, one
+optional trailing dot, 1–63 character labels, at least two labels, and at most
+253 characters after normalization. Scheme, path, port, wildcard, userinfo,
+query operators, IP literals and single-label hosts are rejected. Matching
+accepts the exact host or a dot-delimited subdomain, and exclusion wins over
+inclusion. Duplicates are removed after normalization.
+
+DDG applies these lists only as a stable post-filter over the current upstream
+result set. It does not add `site:` operators, refill results, or issue a second
+request. `max_results` remains the upstream request count; no additional local
+`[:max_results]` slice is applied. Returned rows can therefore be fewer than
+`max_results`, including zero, while an upstream that returns more matching rows
+than requested keeps all of them. `total_results` is the actual filtered count.
+
+With either filter enabled, an empty upstream result or a fully filtered result
+set returns a successful empty envelope. Without filters, an empty upstream
+result keeps the existing `No results found` error. Search failures always stay
+structured errors. Malformed/non-HTTP(S) URLs, userinfo, invalid hosts, and ports
+that cannot be parsed or exceed 0–65535 are removed only when filtering is
+enabled; omitted/empty-filter request and output behavior remains unchanged.
+These settings do not affect `image_search` or the model-facing tool schema.
+Source selection is not a factuality guarantee or a fetch allowlist.
 
 #### Serper source filters
 

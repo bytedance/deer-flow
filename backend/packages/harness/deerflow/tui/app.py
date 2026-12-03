@@ -757,7 +757,7 @@ class DeerFlowTUI(App):
             # Make this terminal session visible in the Web UI sidebar by writing a
             # threads_meta row under the local default user (best-effort, no-op on
             # memory backends). Done on this worker thread to keep the UI responsive.
-            writer.ensure_created(thread_id, assistant_id="lead-agent", metadata={"source": "tui"})
+            writer.ensure_created(thread_id, assistant_id="lead_agent", metadata={"source": "tui"})
 
         latest_title: str | None = None
         for action in stream_actions(self.session.client, text, thread_id=thread_id, **kwargs):
