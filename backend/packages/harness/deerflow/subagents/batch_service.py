@@ -18,6 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.models.selection import authorize_subagent_model
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
@@ -571,6 +572,21 @@ class SubagentBatchService:
             effective_model = resolve_subagent_model_name(
                 config,
                 spec.get("parent_model"),
+                app_config=app_config,
+            )
+            authz_context = {
+                "user_id": principal.user_id if principal is not None else batch["user_id"],
+                "user_role": principal.role if principal is not None else spec.get("user_role"),
+                "oauth_provider": principal.oauth_provider if principal is not None else spec.get("oauth_provider"),
+                "oauth_id": principal.oauth_id if principal is not None else spec.get("oauth_id"),
+                "channel_user_id": principal.channel_user_id if principal is not None else spec.get("channel_user_id"),
+                "is_internal": principal.is_internal if principal is not None else spec.get("is_internal") is True,
+                "authz_attributes": principal.attributes if principal is not None else spec.get("authz_attributes"),
+            }
+            await run_assembly(
+                authorize_subagent_model,
+                effective_model,
+                context=authz_context,
                 app_config=app_config,
             )
             # Assemble off-loop: tool assembly may block on MCP cache

@@ -121,6 +121,65 @@ def authorize_selected_model(model_name: str, *, context: Any, app_config: Any) 
         raise ValueError("The selected model is not available for your role.")
 
 
+def _resolve_authorization_app_config(app_config: Any | None) -> Any | None:
+    """Return ``app_config`` when provided, else load global AppConfig safely.
+
+    Returns ``None`` only in unconfigured environments (e.g. direct unit tests
+    without a ``config.yaml``) where no authorization-enabled config has been
+    loaded. Once an authorization-enabled config has been loaded, a read
+    failure raises ``ValueError`` so callers fail closed.
+    """
+    if app_config is not None:
+        return app_config
+    from deerflow.config import get_app_config
+    from deerflow.config.app_config import peek_loaded_app_config
+
+    try:
+        return get_app_config()
+    except FileNotFoundError:
+        loaded = peek_loaded_app_config()
+        authz = getattr(loaded, "authorization", None)
+        if authz is not None and authz.enabled is True:
+            raise ValueError("Model authorization is unavailable.") from None
+        return None
+
+
+def authorize_subagent_model(model_name: str, *, context: Any, app_config: Any | None) -> None:
+    """Enforce ``model:use`` for a resolved subagent model when authorization is enabled.
+
+    Run off-loop (e.g. via ``run_assembly``): config loading and policy
+    evaluation can perform blocking I/O. No-op when authorization is disabled.
+    """
+    resolved = _resolve_authorization_app_config(app_config)
+    authz = getattr(resolved, "authorization", None)
+    if authz is None or authz.enabled is not True:
+        return
+    authorize_selected_model(model_name, context=context, app_config=resolved)
+
+
+def authorize_resolved_subagent_model(
+    config: Any,
+    parent_model: str | None,
+    *,
+    context: Any,
+    app_config: Any | None,
+) -> None:
+    """Resolve and authorize a subagent's effective model when authorization is enabled.
+
+    Run off-loop (e.g. via ``run_assembly``): config loading, default-model
+    lookup, and policy evaluation can perform blocking I/O. No-op when
+    authorization is disabled.
+    """
+    resolved = _resolve_authorization_app_config(app_config)
+    authz = getattr(resolved, "authorization", None)
+    if authz is None or authz.enabled is not True:
+        return
+    from deerflow.subagents.config import resolve_subagent_model_name
+
+    effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved)
+    authorize_selected_model(effective_model, context=context, app_config=resolved)
+
+
 def bind_selected_task_model(tools: list[Any], model_name: str) -> list[Any]:
     """Expose this run's resolved choice in the task parameter, not a prompt.
 

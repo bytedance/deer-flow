@@ -421,3 +421,103 @@ async def test_extensions_config_read_trips_the_gate(monkeypatch, tmp_path):
 
     with pytest.raises(BlockingError):
         ExtensionsConfig.from_file()
+
+
+def _install_blocking_deny_provider(monkeypatch, tmp_path, observed_threads: list):
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.authorization_config import AuthorizationConfig
+
+    policy_file = tmp_path / "policy.txt"
+    policy_file.write_text("deny", encoding="utf-8")
+
+    def blocking_provider(_authz):
+        def authorize(_request):
+            observed_threads.append(threading.current_thread())
+            policy_file.read_text(encoding="utf-8")
+            return AuthzDecision(allow=False)
+
+        return SimpleNamespace(authorize=authorize)
+
+    monkeypatch.setattr("deerflow.authz.runtime.resolve_authorization_provider", blocking_provider)
+    model_objs = [SimpleNamespace(name="cheap-model"), SimpleNamespace(name="pro-opus")]
+    return SimpleNamespace(
+        models=model_objs,
+        get_model_config=lambda name: next((m for m in model_objs if m.name == name), None),
+        authorization=AuthorizationConfig(enabled=True, fail_closed=True, default_role="viewer"),
+    )
+
+
+async def test_subagent_model_authorization_runs_off_loop(monkeypatch, tmp_path):
+    """task_tool, batch_task, and SubagentBatchService run model:use checks off the event loop."""
+    from langchain_core.messages import AIMessage
+
+    from deerflow.authz.provider import Principal
+    from deerflow.subagents.config import SubagentConfig
+
+    batch_tool_module = importlib.import_module("deerflow.tools.builtins.batch_task_tool")
+    observed_threads: list = []
+    app_config = _install_blocking_deny_provider(monkeypatch, tmp_path, observed_threads)
+    restricted = SubagentConfig(name="researcher", description="Uses pro model", system_prompt="Research", model="pro-opus")
+
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **_kw: ["researcher"])
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _n, **_kw: restricted)
+    task_rt = SimpleNamespace(
+        state={"messages": [], "sandbox": None, "thread_data": None},
+        context={"thread_id": "t-1", "user_id": "alice", "user_role": "viewer", "app_config": app_config},
+        config={"metadata": {"model_name": "cheap-model"}, "configurable": {"thread_id": "t-1"}},
+    )
+    cmd = await task_tool_module.task_tool.coroutine(runtime=task_rt, description="Run", prompt="Go", subagent_type="researcher", tool_call_id="tc-off")
+    assert "not available for your role" in cmd.update["messages"][0].content
+
+    monkeypatch.setattr(batch_tool_module, "get_available_subagent_names", lambda **_kw: ["researcher"])
+    monkeypatch.setattr(batch_tool_module, "get_subagent_config", lambda _n, **_kw: restricted)
+    monkeypatch.setattr(batch_tool_module, "_batch_submitter", lambda: SimpleNamespace(submit=lambda _r: (_ for _ in ()).throw(AssertionError("must not submit"))))
+    dispatch = AIMessage(content="", id="ai-off", tool_calls=[{"name": "batch_task", "id": "call-off", "args": {"title": "R", "items": [{"key": "k", "prompt": "p"}], "subagent_type": "researcher"}}])
+    batch_rt = SimpleNamespace(
+        state={"messages": [dispatch]},
+        context={"thread_id": "t-1", "run_id": "r-1", "user_id": "alice", "user_role": "viewer", "app_config": app_config},
+        config={"metadata": {"model_name": "cheap-model", "allowed_subagents": ["researcher"]}, "configurable": {"thread_id": "t-1"}},
+    )
+    cmd2 = await batch_tool_module.batch_task.coroutine(runtime=batch_rt, title="R", items=[batch_tool_module.BatchTaskItem(key="k", prompt="p")], subagent_type="researcher", tool_call_id="call-off")
+    assert "not available for your role" in cmd2.update["messages"][0].content
+
+    finalize_calls: list[dict] = []
+
+    async def finalize_item(item_id, **kwargs):
+        finalize_calls.append({"item_id": item_id, **kwargs})
+
+    async def renew_item_lease(_item_id, **_kwargs):
+        return {"valid": True, "cancel_requested": False}
+
+    async def resolve_live_principal(_batch):
+        return Principal(user_id="alice", role="viewer")
+
+    service = batch_service_module.SubagentBatchService(
+        repository=SimpleNamespace(finalize_item=finalize_item, renew_item_lease=renew_item_lease),
+        config=SimpleNamespace(lease_seconds=10.0, poll_interval_seconds=1.0, max_result_chars=1000, result_preview_max_chars=200),
+        runtime_config=SimpleNamespace(),
+        app_config=app_config,
+        execution_capacity=None,
+        resolve_principal=resolve_live_principal,
+    )
+    item = {
+        "id": "item-off-1",
+        "item_key": "k1",
+        "prompt": "Analyze",
+        "batch": {
+            "id": "batch-1",
+            "thread_id": "t-1",
+            "user_id": "alice",
+            "run_id": "r-1",
+            "execution_spec": {
+                "parent_model": "pro-opus",
+                "user_role": "admin",
+                "subagent_config": {"name": "general-purpose", "description": "Helper", "system_prompt": "Base", "model": "inherit", "max_turns": 5, "timeout_seconds": 10},
+            },
+        },
+    }
+    await service._execute_item(item, lease_owner="worker-1")
+    assert len(finalize_calls) == 1 and finalize_calls[0]["succeeded"] is False
+    assert "not available for your role" in (finalize_calls[0]["error"] or "")
+    assert len(observed_threads) == 3
+    assert all(thread is not threading.main_thread() for thread in observed_threads)
