@@ -501,7 +501,16 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
-        tools = self._get_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=tool_groups, chat_model=chat_model, mcp_user_id=effective_user_id)
+        mcp_discovery_status = {"complete": True}
+        tools = self._get_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=tool_groups,
+            chat_model=chat_model,
+            mcp_user_id=effective_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
         # Add framework-provided tools before authorization so Layer 1 sees
         # every capability that can become model-visible.
@@ -602,16 +611,23 @@ class DeerFlowClient:
             kwargs["checkpointer"] = checkpointer
 
         graph = create_agent(**kwargs)
-        self._agent_cache = _CachedAgent(key, graph, model_name)
+        if mcp_discovery_status["complete"]:
+            self._agent_cache = _CachedAgent(key, graph, model_name)
+        else:
+            # A partial per-user catalog must not become sticky. Leave the
+            # graph available for this invocation, then retry discovery on the
+            # next one in case a selected stdio server has recovered.
+            self._agent_cache = None
+            logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
         return graph, model_name
 
     @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None):
+    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None, mcp_user_id: str | None = None, mcp_discovery_status: dict[str, bool] | None = None):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model, mcp_user_id=mcp_user_id)
+        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model, mcp_user_id=mcp_user_id, mcp_discovery_status=mcp_discovery_status)
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:

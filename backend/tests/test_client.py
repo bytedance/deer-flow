@@ -4295,6 +4295,43 @@ class TestScenarioAgentRecreation:
         assert len(agents_created) == 2
         assert first_agent is not second_agent
 
+    def test_incomplete_user_stdio_discovery_is_retried(self, client):
+        """A partial MCP catalog must not be cached across embedded runs."""
+        agents_created = []
+        discovery_attempts = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        def fake_get_tools(**kwargs):
+            status = kwargs["mcp_discovery_status"]
+            discovery_attempts.append(status)
+            status["complete"] = len(discovery_attempts) > 1
+            return []
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", side_effect=fake_get_tools),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch("deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision", return_value="catalog-a"),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            assert client._agent_cache is None
+
+            client._ensure_agent(config, context={"user_id": "alice"})
+
+        assert len(discovery_attempts) == 2
+        assert len(agents_created) == 2
+        assert client._agent_cache is not None
+
     def test_reset_agent_forces_rebuild(self, client):
         """reset_agent() clears cache, next call rebuilds."""
         agents_created = []

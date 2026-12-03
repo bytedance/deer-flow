@@ -1730,16 +1730,26 @@ async def get_user_scoped_stdio_mcp_tools(
     extensions_config: ExtensionsConfig,
     user_id: str,
     selected: set[str] | None = None,
+    discovery_status: dict[str, bool] | None = None,
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
     server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]
     if not server_names:
+        if discovery_status is not None:
+            discovery_status["complete"] = True
         return []
+    expected_names = [
+        name
+        for name in server_names
+        if extensions_config.mcp_servers[name].user_auth.users.get(user_id, "")
+    ]
     groups = await get_mcp_tools_by_server(
         extensions_config,
-        server_names=server_names,
+        server_names=expected_names,
         stdio_user_id=user_id,
     )
+    if discovery_status is not None:
+        discovery_status["complete"] = set(groups) == set(expected_names)
     return _flatten_server_tool_groups(server_names, groups)
 
 

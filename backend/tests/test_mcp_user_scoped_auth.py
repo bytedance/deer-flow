@@ -518,6 +518,21 @@ def _stdio_config(users: dict[str, str]) -> ExtensionsConfig:
     )
 
 
+@pytest.mark.asyncio
+async def test_user_stdio_discovery_marks_a_catalog_incomplete_after_server_failure(monkeypatch):
+    from deerflow.mcp import tools as mcp_tools
+
+    async def fail_discovery(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(mcp_tools, "get_mcp_tools_by_server", fail_discovery)
+    status = {"complete": True}
+
+    await mcp_tools.get_user_scoped_stdio_mcp_tools(_stdio_config({"alice": "alice-secret"}), "alice", discovery_status=status)
+
+    assert status["complete"] is False
+
+
 @pytest.mark.parametrize("env_var", ["LD_PRELOAD", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "BASH_ENV", "pythonpath"])
 def test_stdio_credential_environment_rejects_code_injection(env_var):
     from app.gateway.routers.mcp import McpUserScopedAuthConfigResponse
