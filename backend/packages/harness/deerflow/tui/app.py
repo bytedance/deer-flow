@@ -246,7 +246,11 @@ class DeerFlowTUI(App):
         )
 
     def on_mount(self) -> None:
-        self._load_session_info()
+        try:
+            self._load_session_info()
+        except ValueError as exc:
+            self.exit(return_code=1, message=Text(f"Error: {exc}"))
+            return
         self._refresh_all()
         self.set_interval(0.1, self._tick_spinner)
         self.set_interval(0.06, self._flush_transcript)  # coalesce streaming re-renders
@@ -924,11 +928,11 @@ def run_tui(plan) -> int:
     from .session import open_session
 
     session = open_session()
-    app = DeerFlowTUI(session, plan)
     try:
+        app = DeerFlowTUI(session, plan)
         app.run()
+        return app.return_code or 0
     finally:
         # Stop the background DB loop + dispose the engine so repeated run_tui
         # calls in one process don't leak loops / connection pools.
         session.close()
-    return 0

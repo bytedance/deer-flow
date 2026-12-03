@@ -41,12 +41,21 @@ class Session:
         to recent threads; checking the id independently keeps a listed id from
         resolving to a newer thread whose title happens to equal that id.
         """
-        if self._thread_exists(ref):
-            return ref
+        lookup_error = None
+        try:
+            if self._thread_exists(ref):
+                return ref
+        except Exception as exc:  # noqa: BLE001 - try the bounded list after a direct read failure
+            lookup_error = exc
         try:
             threads = self.client.list_threads(limit=100).get("thread_list", [])
         except Exception:  # noqa: BLE001 - resolution is best-effort
+            threads = []
+        if any(thread.get("thread_id") == ref for thread in threads):
             return self._validated_literal_ref(ref)
+        if lookup_error is not None:
+            # The bounded list cannot establish that an unlisted id is absent.
+            raise ValueError(f"Could not verify saved thread ID {ref!r}. Please retry.") from lookup_error
         for thread in threads:
             if (thread.get("title") or "") == ref:
                 return thread.get("thread_id") or self._validated_literal_ref(ref)
@@ -55,8 +64,7 @@ class Session:
     def _thread_exists(self, ref: str) -> bool:
         """Whether *ref* is an existing root-namespace thread id.
 
-        Test doubles that only expose ``list_threads`` keep the old bounded
-        exact-id lookup; the embedded client checks the checkpointer directly.
+        Clients with only a listing API use the bounded fallback in ``resolve_ref``.
         """
         from deerflow.utils.thread_id import validate_thread_id
 
@@ -65,16 +73,7 @@ class Session:
         except ValueError:
             return False
         checker = getattr(self.client, "has_thread", None)
-        if checker is None:
-            try:
-                threads = self.client.list_threads(limit=100).get("thread_list", [])
-            except Exception:  # noqa: BLE001 - resolution is best-effort
-                return False
-            return any(thread.get("thread_id") == ref for thread in threads)
-        try:
-            return bool(checker(ref))
-        except Exception:  # noqa: BLE001 - resolution is best-effort
-            return False
+        return bool(checker(ref)) if checker is not None else False
 
     @staticmethod
     def _validated_literal_ref(ref: str) -> str:

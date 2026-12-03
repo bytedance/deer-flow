@@ -351,6 +351,16 @@ def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsy
     assert session.calls == [(20, "updated_at")]
 
 
+def test_main_help_advertises_thread_listing(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "deerflow threads list" in help_text
+    assert "--resume=THREAD" in help_text
+
+
 def test_main_threads_list_json_emits_one_thread_list_document(monkeypatch, capsys):
     session = _ThreadListingSession(_THREADS)
     monkeypatch.setattr(cli, "_make_session", lambda: session)
@@ -431,6 +441,63 @@ def test_main_threads_list_reads_a_real_session_and_checkpointer(monkeypatch, ca
     assert "thread-created-first" in lines[1]
     assert "First #0" in lines[1]
     assert "thread-created-second" not in lines[1]
+
+
+@pytest.mark.parametrize(
+    ("exact_exists", "read_fails", "expected_thread"),
+    [
+        pytest.param(True, True, "planning", id="exact-id-in-fallback"),
+        pytest.param(False, True, None, id="unverified-id"),
+        pytest.param(False, False, "weekly-notes", id="verified-id-miss"),
+    ],
+)
+def test_main_resume_does_not_treat_a_failed_exact_lookup_as_a_miss(monkeypatch, capsys, exact_exists, read_fails, expected_thread):
+    from sqlite3 import OperationalError
+
+    from _thread_checkpoint_helpers import make_saver, put_thread
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.tui.session import Session
+
+    streamed_threads = []
+
+    def stream(_message, *, thread_id):
+        streamed_threads.append(thread_id)
+        yield _ai("m1", "Continued")
+
+    with make_saver("sqlite") as saver:
+        if exact_exists:
+            put_thread(saver, "planning", ["2023-01-01T10:00:00Z"], title="Planner")
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"] = {"title": "planning"}
+        checkpoint["channel_versions"] = {"title": 1}
+        saver.put({"configurable": {"thread_id": "weekly-notes", "checkpoint_ns": ""}}, checkpoint, {"source": "input", "step": -1, "parents": {}}, {"title": 1})
+        original_get = saver.get_tuple
+
+        def get_tuple(config):
+            if read_fails and config["configurable"] == {"thread_id": "planning", "checkpoint_ns": ""}:
+                raise OperationalError("Exact checkpoint read failed")
+            return original_get(config)
+
+        monkeypatch.setattr(saver, "get_tuple", get_tuple)
+        client = DeerFlowClient.__new__(DeerFlowClient)
+        client._checkpointer = saver
+        monkeypatch.setattr(client, "stream", stream)
+        monkeypatch.setattr(cli, "_make_session", lambda: Session(client=client))
+
+        status = cli.main(["--resume=planning", "--print", "Continue"])
+
+    captured = capsys.readouterr()
+    if expected_thread is None:
+        assert status == 1
+        assert streamed_threads == []
+        assert captured.out == ""
+        assert "Could not verify saved thread ID" in captured.err
+    else:
+        assert status == 0
+        assert streamed_threads == [expected_thread]
+        assert captured.out == "Continued\n"
 
 
 class _BrokenFlushStdout:

@@ -47,7 +47,9 @@ thread's full id, latest checkpoint time, and title. Pass a returned id with
 `--resume=THREAD`; the `=` form also keeps ids that begin with `-` from being
 parsed as options. An exact existing id is resolved against the checkpointer
 before the bounded title search, so it still wins when another thread's title
-equals that id. The leading `threads` word is reserved for this command; use
+equals that id. If the exact lookup fails, DeerFlow checks recent threads for
+that id and reports an error if it still cannot verify it. The leading `threads`
+word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 
