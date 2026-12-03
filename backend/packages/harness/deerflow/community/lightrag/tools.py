@@ -144,12 +144,13 @@ async def _search(query: str, *, with_sources: bool = False) -> str | tuple[str,
             chunk_top_k=settings.chunk_top_k,
         )
         if with_sources:
-            normalized = normalize_retrieval_result(redact_strings(result, _api_key(settings)))
+            normalized = normalize_retrieval_result(redact_strings(result, _api_key(settings)), query=query, excerpt_chars=settings.max_chars_per_chunk)
             return format_result(normalized, max_chars_per_chunk=settings.max_chars_per_chunk, max_total_chars=settings.max_total_chars)
         formatted = format_retrieval_result(
             result,
             max_chars_per_chunk=settings.max_chars_per_chunk,
             max_total_chars=settings.max_total_chars,
+            query=query,
         )
         # API-key redaction remains mandatory on the success path; chunk and
         # reference identifiers never enter the formatted text at all.

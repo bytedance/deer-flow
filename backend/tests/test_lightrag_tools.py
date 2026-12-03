@@ -1,16 +1,21 @@
 import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import ValidationError
 
+import deerflow.community.lightrag.formatting as lightrag_formatting
 import deerflow.community.lightrag.tools as lightrag_tools
 from deerflow.community.lightrag.client import LightRAGAPIError, LightRAGConnectionError
 from deerflow.community.lightrag.formatting import format_retrieval_result
 from deerflow.config.tool_config import ToolConfig
+from deerflow.knowledge.sources import truncate
 from deerflow.tools.tools import get_available_tools
 
 CHUNK_ID = "71a4613a-e91b-4d3b-bdff-6f45d9ac1f80"
@@ -479,3 +484,83 @@ def test_lightrag_boolean_setting_reports_invalid_configuration(monkeypatch: pyt
 
     assert settings is None
     assert error == "Error: Invalid LightRAG settings for knowledge_search; check config.yaml."
+
+
+@pytest.mark.anyio
+async def test_long_chunk_is_excerpted_around_the_query_not_cut_at_its_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    # LightRAG's default chunk is ~1200 tokens; the answer sits far past the 800-char head.
+    filler = "Operators reviewed telemetry and staffing for the quarter. " * 60
+    content = f"{filler}The calibration constant of the Kestrel Array is K7-4471-QX. {filler}"
+    fake = FakeLightRAGClient(data=_data(chunks=[{"content": content, "file_path": "kestrel.md", "chunk_id": CHUNK_ID}]))
+    _install(monkeypatch, fake)
+
+    text, artifact = await lightrag_tools._search("What is the calibration constant of the Kestrel Array?", with_sources=True)
+
+    assert "K7-4471-QX" in text
+    assert len(artifact["knowledge_sources"][0]["excerpt"]) <= 800
+    assert artifact["knowledge_sources"][0]["excerpt"].startswith("…")
+    assert artifact["knowledge_sources"][0]["excerpt"].strip("…") in content
+
+
+@pytest.mark.anyio
+async def test_legacy_text_path_excerpts_long_chunks_around_the_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    filler = "Operators reviewed telemetry and staffing for the quarter. " * 60
+    content = f"{filler}The calibration constant of the Kestrel Array is K7-4471-QX. {filler}"
+    _install(monkeypatch, FakeLightRAGClient(data=_data(chunks=[{"content": content, "file_path": "kestrel.md", "chunk_id": CHUNK_ID}])))
+
+    text = await lightrag_tools.knowledge_search("What is the calibration constant of the Kestrel Array?")
+
+    assert "K7-4471-QX" in text
+
+
+@pytest.mark.parametrize(
+    ("query", "content", "expected"),
+    [
+        ("年假政策是什么", "无关内容。" * 400 + "年假政策：每年十五天。" + "无关内容。" * 400, "每年十五天"),
+        # The term sits at the very end and a sentence boundary lies before the
+        # window: opening there must not push the term out of the window.
+        ("Where is the KF-240 seal kit?", "x" * 1950 + ". " + "y" * 840 + " KF-240", "KF-240"),
+        # Distinct terms outrank one repeated term.
+        ("pump seal torque", "pump " * 400 + "The seal torque is 355 N·m. " + "pump " * 400, "355 N·m"),
+        # Matching does not lowercase the text first, so offsets survive "İ",
+        # which becomes two characters when lowercased.
+        ("istanbul office budget", "İ" * 1500 + " The Istanbul office budget is 9,400. " + "y" * 1500, "9,400"),
+    ],
+    ids=["cjk", "term-at-the-end", "distinct-terms", "length-changing-case"],
+)
+def test_query_excerpt_keeps_the_matching_slice(query: str, content: str, expected: str) -> None:
+    excerpt = lightrag_formatting.query_excerpt(content, query, 800)
+
+    assert expected in excerpt
+    assert len(excerpt) <= 800
+
+
+def test_query_excerpt_without_a_matching_term_is_the_old_head() -> None:
+    content = "Head sentence stays. " + "x" * 3000
+
+    assert lightrag_formatting.query_excerpt(content, "unrelated words entirely", 800) == truncate(content, 800)
+
+
+_EXCERPT_WORDS = ["pump", "Seal", "torque", "KF-240", "4.38.18", "年假", "政策", "İ", "x", ". ", "\n", " ", "。"]
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    content=st.lists(st.sampled_from(_EXCERPT_WORDS) | st.text(max_size=8), max_size=600).map("".join),
+    query=st.lists(st.sampled_from(_EXCERPT_WORDS) | st.text(max_size=6), max_size=6).map(" ".join),
+    max_chars=st.integers(min_value=0, max_value=900),
+)
+def test_query_excerpt_is_a_bounded_verbatim_slice_holding_a_query_term(content: str, query: str, max_chars: int) -> None:
+    excerpt = lightrag_formatting.query_excerpt(content, query, max_chars)
+
+    if len(content) <= max_chars:
+        assert excerpt == content
+        return
+    assert len(excerpt) <= max_chars
+    terms = [term for term in lightrag_formatting._query_terms(query) if len(term) <= max_chars - 2]
+    if not any(re.search(re.escape(term), content, re.IGNORECASE) for term in terms):
+        assert excerpt == truncate(content, max_chars)
+        return
+    middle = excerpt.removeprefix("…").removesuffix("…")
+    assert middle in content
+    assert any(re.search(re.escape(term), middle, re.IGNORECASE) for term in terms)

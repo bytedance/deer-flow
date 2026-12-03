@@ -52,6 +52,17 @@ async def test_relationship_only_cites_joined_real_chunks(graph):
 
 
 @pytest.mark.asyncio
+async def test_document_search_excerpts_long_chunks_around_the_query(graph):
+    provider, _, state = graph
+    filler = "Crews logged weather and staffing for the shift. " * 60
+    state["chunks"][0]["content"] = f"{filler}Cedar seedlings need 14 litres of water per week. {filler}"
+    content, artifact = format_result(await provider.search_scoped("How much water do cedar seedlings need?", context=KnowledgeRequestContext("alice")))
+    assert "14 litres" in content
+    excerpt = artifact["knowledge_sources"][0]["excerpt"]
+    assert len(excerpt) <= 800 and excerpt.strip("…") in state["chunks"][0]["content"]
+
+
+@pytest.mark.asyncio
 async def test_graph_rejects_scope_and_identity_before_network(graph):
     provider, calls, _ = graph
     with pytest.raises(PermissionError):
