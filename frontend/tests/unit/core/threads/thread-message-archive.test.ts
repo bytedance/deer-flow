@@ -1,6 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, it } from "@rstest/core";
 
+import { groupMessages } from "@/core/messages/utils";
 import {
   buildThreadMessageArchiveUrl,
   combineArchivedAndJournalMessages,
@@ -262,6 +263,241 @@ describe("combineArchivedAndJournalMessages", () => {
       "p-1",
       "ai-1",
       "tool-1",
+      "final-1",
+    ]);
+  });
+
+  it("uses verified run anchors after an older shared turn through reconnect ordering and grouping", () => {
+    const archived: Message[] = [
+      { id: "p-1", type: "human", content: "turn 1 prompt" },
+      { id: "r-1", type: "ai", content: "turn 1 answer" },
+      {
+        id: "ai-2",
+        type: "ai",
+        content: "turn 2 tool call",
+        tool_calls: [{ id: "tc-2", name: "bash", args: {} }],
+        run_id: "run-2",
+      } as unknown as Message,
+      {
+        id: "tool-2",
+        type: "tool",
+        content: "turn 2 tool result",
+        tool_call_id: "tc-2",
+        run_id: "run-2",
+      } as unknown as Message,
+    ];
+    const journal: Message[] = [
+      {
+        id: "p-1",
+        type: "human",
+        content: "canonical turn 1 prompt",
+        run_id: "run-1",
+        additional_kwargs: { __deerflow_seq: 1 },
+      } as unknown as Message,
+      {
+        id: "r-1",
+        type: "ai",
+        content: "canonical turn 1 answer",
+        run_id: "run-1",
+        additional_kwargs: { __deerflow_seq: 2 },
+      } as unknown as Message,
+      {
+        id: "p-2",
+        type: "human",
+        content: "turn 2 prompt",
+        run_id: "run-2",
+        additional_kwargs: { __deerflow_seq: 3 },
+      } as unknown as Message,
+      {
+        id: "final-2",
+        type: "ai",
+        content: "turn 2 final answer",
+        run_id: "run-2",
+        additional_kwargs: { __deerflow_seq: 4 },
+      } as unknown as Message,
+      {
+        id: "p-3",
+        type: "human",
+        content: "turn 3 prompt",
+        run_id: "run-3",
+        additional_kwargs: { __deerflow_seq: 5 },
+      } as unknown as Message,
+      {
+        id: "r-3",
+        type: "ai",
+        content: "turn 3 answer",
+        run_id: "run-3",
+        additional_kwargs: { __deerflow_seq: 6 },
+      } as unknown as Message,
+    ];
+
+    const combined = combineArchivedAndJournalMessages(archived, journal);
+    const reconnected = restoreReconnectedTurnMessageOrder(combined);
+    const groupedIds = groupMessages(reconnected, (group) => ({
+      type: group.type,
+      ids: group.messages.map((message) => message.id),
+    }));
+
+    expect(reconnected.map((message) => message.id)).toEqual([
+      "p-1",
+      "r-1",
+      "p-2",
+      "ai-2",
+      "tool-2",
+      "final-2",
+      "p-3",
+      "r-3",
+    ]);
+    expect(groupedIds).toEqual([
+      { type: "human", ids: ["p-1"] },
+      { type: "assistant", ids: ["r-1"] },
+      { type: "human", ids: ["p-2"] },
+      { type: "assistant:processing", ids: ["ai-2", "tool-2"] },
+      { type: "assistant", ids: ["final-2"] },
+      { type: "human", ids: ["p-3"] },
+      { type: "assistant", ids: ["r-3"] },
+    ]);
+  });
+
+  it("constrains run anchors to stay within neighboring shared message anchors", () => {
+    const archived: Message[] = [
+      { id: "p-1", type: "human", content: "turn 1" },
+      {
+        id: "step-out-of-window",
+        type: "ai",
+        content: "step tagged with later run",
+        run_id: "run-3",
+      } as unknown as Message,
+      { id: "p-2", type: "human", content: "turn 2" },
+    ];
+    const journal: Message[] = [
+      {
+        id: "p-1",
+        type: "human",
+        content: "turn 1",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "p-2",
+        type: "human",
+        content: "turn 2",
+        run_id: "run-2",
+      } as unknown as Message,
+      {
+        id: "p-3",
+        type: "human",
+        content: "turn 3",
+        run_id: "run-3",
+      } as unknown as Message,
+      {
+        id: "r-3",
+        type: "ai",
+        content: "reply 3",
+        run_id: "run-3",
+      } as unknown as Message,
+    ];
+
+    const combined = combineArchivedAndJournalMessages(archived, journal);
+    expect(combined.map((message) => message.id)).toEqual([
+      "p-1",
+      "step-out-of-window",
+      "p-2",
+      "p-3",
+      "r-3",
+    ]);
+  });
+
+  it("places cycle-1 compacted steps after their own prompt even when cycle-2 archived the rescued prompt later", () => {
+    const archived: Message[] = [
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "cycle-1 compacted step",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "tool-1",
+        type: "tool",
+        content: "cycle-1 compacted tool",
+        tool_call_id: "tc-1",
+        run_id: "run-1",
+      } as unknown as Message,
+      { id: "p-1", type: "human", content: "prompt archived in cycle 2" },
+      { id: "final-1", type: "ai", content: "final 1 archived in cycle 2" },
+    ];
+    const journal: Message[] = [
+      {
+        id: "p-1",
+        type: "human",
+        content: "canonical prompt 1",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "final-1",
+        type: "ai",
+        content: "canonical final 1",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "p-2",
+        type: "human",
+        content: "prompt 2",
+        run_id: "run-2",
+      } as unknown as Message,
+      {
+        id: "r-2",
+        type: "ai",
+        content: "reply 2",
+        run_id: "run-2",
+      } as unknown as Message,
+    ];
+
+    const combined = combineArchivedAndJournalMessages(archived, journal);
+    expect(combined.map((message) => message.id)).toEqual([
+      "p-1",
+      "ai-1",
+      "tool-1",
+      "final-1",
+      "p-2",
+      "r-2",
+    ]);
+  });
+
+  it("anchors earlier compacted steps after the opening prompt when a run also has a steered human input", () => {
+    const archived: Message[] = [
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "compacted step before steer",
+        run_id: "run-1",
+      } as unknown as Message,
+    ];
+    const journal: Message[] = [
+      {
+        id: "p-1",
+        type: "human",
+        content: "opening prompt",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "p-1-steer",
+        type: "human",
+        content: "mid-run steer",
+        run_id: "run-1",
+      } as unknown as Message,
+      {
+        id: "final-1",
+        type: "ai",
+        content: "final answer",
+        run_id: "run-1",
+      } as unknown as Message,
+    ];
+
+    const combined = combineArchivedAndJournalMessages(archived, journal);
+    expect(combined.map((message) => message.id)).toEqual([
+      "p-1",
+      "ai-1",
+      "p-1-steer",
       "final-1",
     ]);
   });

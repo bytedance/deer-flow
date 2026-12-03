@@ -846,12 +846,10 @@ export function combineArchivedAndJournalMessages(
     return visibleArchived;
   }
 
-  const journalIdentities = new Set(
-    journalMessages.map(messageIdentity).filter(isNonEmptyString),
-  );
   const firstJournalIndexByIdentity = new Map<string, number>();
   const firstJournalIndexByRunId = new Map<string, number>();
-  const lastVisibleHumanIndexByRunId = new Map<string, number>();
+  const firstHumanIndexByRunId = new Map<string, number>();
+  const firstVisibleHumanIndexByRunId = new Map<string, number>();
   journalMessages.forEach((message, index) => {
     const identity = messageIdentity(message);
     if (identity && !firstJournalIndexByIdentity.has(identity)) {
@@ -864,71 +862,109 @@ export function combineArchivedAndJournalMessages(
     if (!firstJournalIndexByRunId.has(runId)) {
       firstJournalIndexByRunId.set(runId, index);
     }
-    if (message.type === "human" && !isHiddenFromUIMessage(message)) {
-      lastVisibleHumanIndexByRunId.set(runId, index);
+    if (message.type === "human") {
+      if (!firstHumanIndexByRunId.has(runId)) {
+        firstHumanIndexByRunId.set(runId, index);
+      }
+      if (
+        !isHiddenFromUIMessage(message) &&
+        !firstVisibleHumanIndexByRunId.has(runId)
+      ) {
+        firstVisibleHumanIndexByRunId.set(runId, index);
+      }
     }
   });
 
-  const beforeIndex = new Map<number, Message[]>();
-  const afterIndex = new Map<number, Message[]>();
-  const pushToBucket = (
-    bucket: Map<number, Message[]>,
-    index: number,
-    items: Message[],
-  ) => {
+  const slots = new Map<number, Message[]>();
+  const pushToSlot = (slot: number, items: Message[]) => {
     if (items.length === 0) {
       return;
     }
-    bucket.set(index, [...(bucket.get(index) ?? []), ...items]);
+    slots.set(slot, [...(slots.get(slot) ?? []), ...items]);
   };
 
-  // When a long turn compacts mid-run, the active user prompt is rescued out
-  // of messages_to_summarize, so archived AI/tool steps may share no message
-  // ID with partial journal history. Use verified run_id as a secondary turn
-  // anchor while keeping earlier unattributed entries monotonically ahead.
-  const placeLeadingOrUnanchored = (
+  // Place every archive-only gap (leading, between shared anchors, or trailing)
+  // within the slot interval bounded by its neighboring shared anchors. Verified
+  // run_id anchors place mid-turn compacted steps after their own turn's prompt
+  // even when an earlier completed turn precedes them in the archive, while
+  // never crossing neighboring shared anchors or inverting archive order.
+  const placeGap = (
     items: Message[],
-    fallbackBeforeIndex: number,
+    leftAnchorIndex: number | undefined,
+    rightAnchorIndex: number | undefined,
   ) => {
-    const placements = new Array<{
-      bucket: Map<number, Message[]>;
-      index: number;
-      message: Message;
-    }>(items.length);
-    let ceilingIndex = fallbackBeforeIndex;
-    for (let i = items.length - 1; i >= 0; i--) {
+    const minSlot = leftAnchorIndex !== undefined ? leftAnchorIndex + 1 : 0;
+    const maxSlot = rightAnchorIndex ?? journalMessages.length;
+    const defaultSlot =
+      leftAnchorIndex !== undefined ? minSlot : (rightAnchorIndex ?? 0);
+
+    if (minSlot > maxSlot) {
+      pushToSlot(minSlot, items);
+      return;
+    }
+
+    const anchoredSlots = new Array<number | undefined>(items.length);
+    const anchoredCeilings = new Array<number | undefined>(items.length);
+    let floorSlot = minSlot;
+    for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const runId = getMessageRunId(item);
       const firstRunIndex = runId
         ? firstJournalIndexByRunId.get(runId)
         : undefined;
-      if (runId && firstRunIndex !== undefined) {
-        const humanIndex = lastVisibleHumanIndexByRunId.get(runId);
-        if (item.type !== "human" && humanIndex !== undefined) {
-          placements[i] = {
-            bucket: afterIndex,
-            index: humanIndex,
-            message: item,
-          };
-          ceilingIndex = Math.min(ceilingIndex, humanIndex);
-        } else {
-          placements[i] = {
-            bucket: beforeIndex,
-            index: firstRunIndex,
-            message: item,
-          };
-          ceilingIndex = Math.min(ceilingIndex, firstRunIndex);
-        }
-      } else {
-        placements[i] = {
-          bucket: beforeIndex,
-          index: ceilingIndex,
-          message: item,
-        };
+      if (!runId || firstRunIndex === undefined) {
+        continue;
+      }
+      const humanIndex =
+        firstVisibleHumanIndexByRunId.get(runId) ??
+        firstHumanIndexByRunId.get(runId);
+      const desiredSlot =
+        item.type !== "human" && humanIndex !== undefined
+          ? humanIndex + 1
+          : firstRunIndex;
+      // When a prompt was rescued during cycle 1 and archived in cycle 2, its
+      // own run's compacted steps appear before it in append-only JSONL; allow
+      // those steps to step immediately past their own opening prompt.
+      const effectiveMaxSlot =
+        item.type !== "human" &&
+        humanIndex !== undefined &&
+        rightAnchorIndex === humanIndex
+          ? humanIndex + 1
+          : maxSlot;
+      if (desiredSlot >= floorSlot && desiredSlot <= effectiveMaxSlot) {
+        anchoredSlots[i] = desiredSlot;
+        anchoredCeilings[i] =
+          item.type !== "human" && humanIndex !== undefined
+            ? Math.max(minSlot, humanIndex)
+            : desiredSlot;
+        floorSlot = desiredSlot;
       }
     }
-    for (const placement of placements) {
-      pushToBucket(placement.bucket, placement.index, [placement.message]);
+
+    const upperBound = new Array<number>(items.length);
+    let ceilingSlot = maxSlot;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (anchoredCeilings[i] !== undefined) {
+        ceilingSlot = Math.min(ceilingSlot, anchoredCeilings[i]!);
+      }
+      upperBound[i] = ceilingSlot;
+    }
+
+    let currentSlot = minSlot;
+    let seenAnchorInGap = false;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const explicitSlot = anchoredSlots[i];
+      if (explicitSlot !== undefined) {
+        currentSlot = explicitSlot;
+        seenAnchorInGap = true;
+        pushToSlot(currentSlot, [item]);
+      } else {
+        const targetSlot = seenAnchorInGap
+          ? currentSlot
+          : Math.max(minSlot, Math.min(defaultSlot, upperBound[i]!));
+        pushToSlot(targetSlot, [item]);
+      }
     }
   };
 
@@ -938,17 +974,12 @@ export function combineArchivedAndJournalMessages(
 
   for (const message of visibleArchived) {
     const identity = messageIdentity(message);
-    const anchorIndex =
-      identity && journalIdentities.has(identity)
-        ? firstJournalIndexByIdentity.get(identity)
-        : undefined;
+    const anchorIndex = identity
+      ? firstJournalIndexByIdentity.get(identity)
+      : undefined;
     if (anchorIndex !== undefined) {
       if (pending.length > 0) {
-        if (lastAnchorIndex === undefined) {
-          placeLeadingOrUnanchored(pending, anchorIndex);
-        } else {
-          pushToBucket(afterIndex, lastAnchorIndex, pending);
-        }
+        placeGap(pending, lastAnchorIndex, anchorIndex);
         pending = [];
       }
       lastAnchorIndex = anchorIndex;
@@ -963,24 +994,20 @@ export function combineArchivedAndJournalMessages(
   }
 
   if (pending.length > 0) {
-    if (lastAnchorIndex === undefined) {
-      placeLeadingOrUnanchored(pending, 0);
-    } else {
-      pushToBucket(afterIndex, lastAnchorIndex, pending);
-    }
+    placeGap(pending, lastAnchorIndex, undefined);
   }
 
   const resolved: Message[] = [];
   for (let index = 0; index < journalMessages.length; index++) {
-    const prefix = beforeIndex.get(index);
-    if (prefix) {
-      resolved.push(...prefix);
+    const slotMessages = slots.get(index);
+    if (slotMessages) {
+      resolved.push(...slotMessages);
     }
     resolved.push(journalMessages[index]!);
-    const suffix = afterIndex.get(index);
-    if (suffix) {
-      resolved.push(...suffix);
-    }
+  }
+  const trailingSlotMessages = slots.get(journalMessages.length);
+  if (trailingSlotMessages) {
+    resolved.push(...trailingSlotMessages);
   }
   return resolved;
 }
