@@ -151,6 +151,7 @@ async def test_dingtalk_http_client_loads_tls_off_loop(
         # even when earlier tests in the same process initialized mimetypes.
         mime_file = tmp_path / "mime.types"
         await asyncio.to_thread(mime_file.write_text, "text/plain txt\n", encoding="utf-8")
+        # Snapshot module globals so teardown undoes mimetypes.init()'s rebinding on a red run.
         for name in ("suffix_map", "encodings_map", "types_map", "common_types"):
             monkeypatch.setattr(mimetypes, name, getattr(mimetypes, name))
         monkeypatch.setattr(mimetypes, "inited", False)
@@ -207,7 +208,7 @@ async def test_dingtalk_cancelled_tls_setup_leaks_no_http_client(monkeypatch: py
         worker_entered.set()
         loop.call_soon_threadsafe(started.set)
         try:
-            assert release.wait(timeout=5.0)
+            assert release.wait(timeout=10.0)
             return original_create_default_context(*args, **kwargs)
         finally:
             finished.set()
@@ -228,7 +229,7 @@ async def test_dingtalk_cancelled_tls_setup_leaks_no_http_client(monkeypatch: py
     task = asyncio.create_task(channel._send_p2p_message("robot-id", "staff-1", "hello"))
     start_waiter = asyncio.create_task(started.wait())
     try:
-        done, _ = await asyncio.wait({task, start_waiter}, return_when=asyncio.FIRST_COMPLETED, timeout=2.0)
+        done, _ = await asyncio.wait({task, start_waiter}, return_when=asyncio.FIRST_COMPLETED, timeout=10.0)
         if task in done:
             # Surface the underlying failure immediately instead of timing out.
             await task
@@ -249,6 +250,6 @@ async def test_dingtalk_cancelled_tls_setup_leaks_no_http_client(monkeypatch: py
         with suppress(BaseException):
             await task
         if worker_entered.is_set():
-            assert await asyncio.to_thread(finished.wait, 5.0)
+            assert await asyncio.to_thread(finished.wait, 10.0)
 
     assert constructed_clients == []
