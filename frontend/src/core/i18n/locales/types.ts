@@ -183,6 +183,7 @@ export interface Translations {
       | "knowledgePlatform"
       | "knowledgeCenter"
       | "skillEvolution"
+      | "skillReview"
       | "runPostmortem"
       | "weknora"
       | "lightrag"

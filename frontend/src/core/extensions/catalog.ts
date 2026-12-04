@@ -82,6 +82,11 @@ export const extensionCatalog = [
     package: "deerflow-extension-skill-evolution",
     namespace: null,
   },
+  {
+    key: "skillReview",
+    package: "deerflow-extension-skill-review",
+    namespace: null,
+  },
   { key: "example", package: "deerflow-extension-example", namespace: null },
   {
     key: "retrieval",
