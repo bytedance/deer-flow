@@ -28,13 +28,24 @@ When the compatibility middleware rewrites history, the OpenAI Responses API
 request replays the projected messages. After a switch to a text-only model,
 this lets the provider see the placeholders and surrounding tool text.
 
-## Structured-only stdio tool results
+## Structured-only tool results
 
-When a stdio MCP tool returns `structuredContent` with an empty `content` list,
-DeerFlow exposes the JSON result as model-visible text. File references in its
-string values follow the same `/mnt/user-data/...` translation as text results.
+When an MCP tool returns `structuredContent` with an empty `content` list,
+DeerFlow exposes the JSON result as model-visible text, over stdio, HTTP and
+SSE. For stdio servers, file references in its string values follow the same
+`/mnt/user-data/...` translation as text results. The text is stored with the
+tool result, so the tool output budget applies to it like any other result.
 The tool artifact retains the original JSON. Existing content blocks take
 precedence over the fallback, and errors follow the usual error handling.
+
+## Tool results without content
+
+A successful tool result with no content at all, such as an MCP tool that
+returns `None` without a return annotation, is stored as an empty list. The
+model request gets a short note in its place. OpenAI Chat Completions rejects a
+tool message with an empty content array, so without the note every later turn
+of the thread would fail. The stored tool message keeps the empty list, and
+threads that already hold one recover on their next turn.
 
 ## Stdio Working Directory
 

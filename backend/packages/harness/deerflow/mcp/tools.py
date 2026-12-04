@@ -699,6 +699,25 @@ def _convert_call_tool_result(
     return lc_content, artifact
 
 
+async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any], Any]) -> Any:
+    """Add the JSON text fallback to a remote structured-only result.
+
+    HTTP and SSE tools use the adapter's conversion, which keeps
+    ``structuredContent`` only in the artifact, so a successful result with an
+    empty ``content`` list would reach the model as an empty tool result. This
+    gives it the same JSON text block that ``_convert_call_tool_result`` adds
+    for stdio. The block is part of the stored ``ToolMessage``, so the tool
+    output budget applies to it as it does to any other result.
+    """
+    from mcp.types import CallToolResult, TextContent
+
+    result = await handler(request)
+    if isinstance(result, CallToolResult) and not result.isError and not result.content and result.structuredContent is not None:
+        text = json.dumps(result.structuredContent, ensure_ascii=False)
+        return result.model_copy(update={"content": [TextContent(type="text", text=text)]})
+    return result
+
+
 def _resolve_session_init_timeout(server_cfg: Any) -> float | None:
     """Return the effective session-init timeout for *server_cfg*.
 
@@ -1220,6 +1239,9 @@ def _prepare_server_client(
         resolver=resolve_variable,
         target_logger=logger,
     )
+    if transport != "stdio":
+        # Outermost, so it sees the result after every other interceptor.
+        tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
     if initial_oauth_header and transport in ("sse", "http"):
         # Case-insensitive write: a static header spelled 'authorization'
         # must be replaced, not joined on the wire by a second field.
@@ -1642,6 +1664,7 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
         view = config.model_copy(update={"mcp_servers": {name: server}})
         interceptors = [
+            _structured_only_text_interceptor,
             require_current_grant,
             *build_mcp_tool_interceptors(view, connection_scope="personal"),
         ]
