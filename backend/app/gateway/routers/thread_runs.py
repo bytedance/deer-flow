@@ -784,6 +784,17 @@ def _clean_human_message_for_edit(
     if not preserve_unchanged_context:
         additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
 
+    if isinstance(references := source_kwargs.get("worker_references"), list):
+        original_text = _message_text(message)
+        kept = []
+        for reference in references:
+            title = reference.get("title") if isinstance(reference, dict) else None
+            if isinstance(title, str) and title and f"@{title}" in original_text and f"@{title}" not in replacement_text:
+                continue
+            kept.append(reference)
+        if kept:
+            additional_kwargs["worker_references"] = deepcopy(kept)
+
     clean_message: dict[str, Any] = {
         "type": "human",
         "id": replacement_id,

@@ -40,6 +40,7 @@ import {
   extractCitationSources,
 } from "@/core/citations/sources";
 import { readConversationReferences } from "@/core/conversation-references";
+import { readWorkerReferences } from "@/core/coordination";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   extractContentFromMessage,
@@ -65,6 +66,7 @@ import { WorkspaceChangeBadge } from "../changes";
 import { CitationSourcesPanel } from "../citations/citation-sources-panel";
 import { KnowledgeSourcesPanel } from "../citations/knowledge-source";
 import { ConversationReferenceChip } from "../conversation-references/conversation-reference-chip";
+import { WorkerReferenceChip } from "../coordination/worker-reference-chip";
 import { CopyButton } from "../copy-button";
 import { FileName } from "../file-name";
 import { FileTypeIcon } from "../file-type-icon";
@@ -488,6 +490,11 @@ function MessageContent_({
     [message.additional_kwargs],
   );
 
+  const workerReferences = useMemo(
+    () => readWorkerReferences(message.additional_kwargs),
+    [message.additional_kwargs],
+  );
+
   const contentToDisplay = useMemo(() => {
     if (isHuman) {
       return rawContent ? stripUploadedFilesTag(rawContent) : "";
@@ -568,6 +575,21 @@ function MessageContent_({
                 })}
                 key={reference.threadId}
                 title={reference.title || t.pages.untitled}
+              />
+            ))}
+          </div>
+        )}
+        {workerReferences.length > 0 && (
+          <div
+            aria-label={t.inputBox.referencedWorkers}
+            className="flex max-w-full flex-wrap justify-end gap-1"
+            data-testid="message-worker-references"
+            role="group"
+          >
+            {workerReferences.map((reference) => (
+              <WorkerReferenceChip
+                key={reference.taskId}
+                reference={reference}
               />
             ))}
           </div>

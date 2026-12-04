@@ -137,6 +137,7 @@ function ChatBoxWithWorkers({
   ...props
 }: ChatBoxProps & { closeOtherPanels: () => void }) {
   const messageDetails = useMaybeMessageDetails();
+  const isMobile = useIsMobile();
   const openWorker = useCallback(() => {
     closeOtherPanels();
     messageDetails?.close({ restoreFocus: false });
@@ -145,23 +146,28 @@ function ChatBoxWithWorkers({
     <WorkerPanelProvider
       tasks={props.workerTasks ?? NO_WORKERS}
       onOpen={openWorker}
+      closeOnReference={isMobile}
     >
-      <ChatBoxContent {...props} />
+      <ChatBoxContent {...props} isMobile={isMobile} />
     </WorkerPanelProvider>
   );
 }
 
-const ChatBoxContent: React.FC<ChatBoxProps> = ({
-  children,
-  threadId,
-  browserEnabled = true,
-}) => {
+const ChatBoxContent: React.FC<
+  ChatBoxProps & {
+    isMobile: boolean;
+  }
+> = ({ children, threadId, browserEnabled = true, isMobile }) => {
   const { t } = useI18n();
   const messageDetails = useMaybeMessageDetails();
   const detailsOpen = messageDetails?.open ?? false;
-  const { open: workerOpen, close: closeWorker } = useWorkerPanel();
+  const {
+    open: workerOpen,
+    close: closeWorker,
+    referenceClosing,
+    onCloseAutoFocus,
+  } = useWorkerPanel();
   const { thread } = useThread();
-  const isMobile = useIsMobile();
   const pathname = usePathname();
   const threadIdRef = useRef(threadId);
 
@@ -511,8 +517,14 @@ const ChatBoxContent: React.FC<ChatBoxProps> = ({
           }}
         >
           <SheetContent
-            className="w-[calc(100vw-1rem)] max-w-none gap-0 p-0 sm:max-w-md [&>button]:hidden"
+            className={cn(
+              "w-[calc(100vw-1rem)] max-w-none gap-0 p-0 sm:max-w-md [&>button]:hidden",
+              referenceClosing &&
+                renderedRightPanel === "worker" &&
+                "data-[state=closed]:animate-none",
+            )}
             side="right"
+            onCloseAutoFocus={onCloseAutoFocus}
           >
             <SheetHeader className="sr-only">
               <SheetTitle>

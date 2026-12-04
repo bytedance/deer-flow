@@ -1,5 +1,11 @@
 import type { ConversationReference } from "@/core/conversation-references";
 import {
+  buildWorkerReferenceMetadata,
+  WORKER_REFERENCES_KWARG,
+  workerDisplayTitle,
+} from "@/core/coordination/references";
+import { type TaskSummary } from "@/core/coordination/types";
+import {
   extensionMentionId,
   parseExtensionMention,
 } from "@/core/extensions/mentions";
@@ -9,7 +15,7 @@ export const REFERENCE_TRAILING_BREAK_ATTRIBUTE =
   "data-reference-trailing-break";
 
 export type InlineReference = {
-  kind: "skill" | "file" | "conversation" | "extension";
+  kind: "skill" | "file" | "conversation" | "extension" | "worker";
   id: string;
   label: string;
   start: number;
@@ -17,7 +23,7 @@ export type InlineReference = {
 };
 
 const pattern =
-  /@\[([^\]]*)\]\(ref:(skill|file|conversation|extension):([^)]*)\)/g;
+  /@\[([^\]]*)\]\(ref:(skill|file|conversation|extension|worker):([^)]*)\)/g;
 
 export function referenceToken(
   kind: InlineReference["kind"],
@@ -25,7 +31,7 @@ export function referenceToken(
   label: string,
 ) {
   const encode = (value: string) =>
-    encodeURIComponent(value).replace(
+    encodeURIComponent(value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")).replace(
       /[!'()*]/g,
       (char) => `%${char.charCodeAt(0).toString(16)}`,
     );
@@ -198,6 +204,37 @@ export function focusReferenceAt(
   selection?.addRange(range);
 }
 
+const referenceAppearance = {
+  skill: {
+    testId: "inline-skill-reference",
+    color: "text-blue-600 dark:text-blue-400",
+    glyph: "✦",
+  },
+  file: {
+    testId: "project-attachment-chip",
+    color: "text-rose-600 dark:text-rose-400",
+    glyph: "▤",
+  },
+  conversation: {
+    testId: "conversation-reference-chip",
+    color: "text-violet-600 dark:text-violet-400",
+    glyph: "◉",
+  },
+  extension: {
+    testId: "extension-mention-chip",
+    color: "text-teal-600 dark:text-teal-400",
+    glyph: "◈",
+  },
+  worker: {
+    testId: "worker-reference-chip",
+    color: "text-amber-600 dark:text-amber-400",
+    glyph: "⬡",
+  },
+} satisfies Record<
+  InlineReference["kind"],
+  { testId: string; color: string; glyph: string }
+>;
+
 export function renderReferenceEditor(root: HTMLElement, text: string) {
   if (readReferenceEditor(root) === text) return;
   const caret = referenceCaret(root);
@@ -209,33 +246,14 @@ export function renderReferenceEditor(root: HTMLElement, text: string) {
     token.contentEditable = "false";
     token.dataset.reference = text.slice(ref.start, ref.end);
     token.dataset.referenceKind = ref.kind;
-    token.dataset.testid =
-      ref.kind === "file"
-        ? "project-attachment-chip"
-        : ref.kind === "conversation"
-          ? "conversation-reference-chip"
-          : ref.kind === "extension"
-            ? "extension-mention-chip"
-            : "inline-skill-reference";
+    const { testId, color, glyph } = referenceAppearance[ref.kind];
+    token.dataset.testid = testId;
     token.className =
       "inline-flex items-baseline gap-1 align-baseline font-medium select-all " +
-      (ref.kind === "skill"
-        ? "text-blue-600 dark:text-blue-400"
-        : ref.kind === "file"
-          ? "text-rose-600 dark:text-rose-400"
-          : ref.kind === "extension"
-            ? "text-teal-600 dark:text-teal-400"
-            : "text-violet-600 dark:text-violet-400");
+      color;
     const icon = document.createElement("span");
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent =
-      ref.kind === "skill"
-        ? "✦"
-        : ref.kind === "file"
-          ? "▤"
-          : ref.kind === "extension"
-            ? "◈"
-            : "◉";
+    icon.textContent = glyph;
     token.append(icon, document.createTextNode(ref.label));
     token.setAttribute("aria-label", `@${ref.label}`);
     fragment.append(token);
@@ -322,4 +340,28 @@ export function extensionMentionMetadata(text: string) {
   return references.size
     ? { extension_mentions: [...references.values()] }
     : {};
+}
+
+export function workerReferenceMetadata(
+  text: string,
+  tasks?: readonly TaskSummary[],
+  untitledFallback = "",
+) {
+  const references = buildWorkerReferenceMetadata(
+    inlineReferences(text)
+      .filter((ref) => ref.kind === "worker")
+      .map((ref) => {
+        const item = tasks?.find(({ task }) => task.id === ref.id);
+        return {
+          taskId: ref.id,
+          title:
+            ref.label.trim() ||
+            (item
+              ? workerDisplayTitle(item, untitledFallback)
+              : untitledFallback),
+          workerThreadId: item?.assignment?.thread_id,
+        };
+      }),
+  );
+  return references.length ? { [WORKER_REFERENCES_KWARG]: references } : {};
 }
