@@ -716,6 +716,30 @@ export interface Translations {
     agentsDisabledTooltip: string;
     channels: string;
   };
+  coordinationTasks: {
+    relations: string;
+    previous: string;
+    waiting: string;
+    view: string;
+    cancel: string;
+    expand: string;
+    back: string;
+    switchWorker: string;
+    artifacts: string;
+    needsApproval: string;
+    followUp: string;
+    loadFailed: string;
+    actionFailed: string;
+    retry: string;
+    status: {
+      queued: string;
+      running: string;
+      succeeded: string;
+      failed: string;
+      cancelling: string;
+      cancelled: string;
+    };
+  };
   // Sidebar projects section
   projects: {
     title: string;

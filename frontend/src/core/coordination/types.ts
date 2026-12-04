@@ -1,0 +1,54 @@
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelling"
+  | "cancelled";
+
+export type TaskRecord = {
+  id: string;
+  parent_thread_id: string | null;
+  parent_run_id: string | null;
+  title: string | null;
+  objective: string;
+  status: TaskStatus;
+  revision: number;
+  updated_at: string;
+};
+
+export type TaskArtifact = {
+  id: string;
+  source_path: string;
+};
+
+export type TaskSummary = {
+  task: TaskRecord;
+  assignment: { thread_id: string; assistant_id: string } | null;
+  execution: {
+    id: string;
+    status: string;
+    run_id: string | null;
+    pause_kind: string | null;
+    error?: string | null;
+    pending_input?: {
+      kind: "clarification" | "hitl_approval" | "interrupt";
+    } | null;
+    artifacts?: TaskArtifact[];
+  } | null;
+  waiting_for_input: boolean;
+  authorization_required: boolean;
+};
+
+export type TaskPage = {
+  tasks: TaskSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+};
+
+export type BackgroundTaskReceipt = {
+  taskId: string;
+  title: string;
+  status: TaskStatus;
+};

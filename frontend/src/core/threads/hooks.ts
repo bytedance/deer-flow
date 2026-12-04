@@ -2140,6 +2140,73 @@ function isThreadMissingError(error: unknown): boolean {
   return status === 403 || status === 404;
 }
 
+function combineAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): AbortSignal | undefined {
+  const active = signals.filter(
+    (signal): signal is AbortSignal => signal != null,
+  );
+  if (active.length === 0) return undefined;
+  if (active.length === 1) return active[0];
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any(active);
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  for (const signal of active) {
+    if (signal.aborted) {
+      controller.abort();
+      return controller.signal;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return controller.signal;
+}
+
+function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
+  baseClient: T,
+  getUnmountSignal: () => AbortSignal | undefined,
+): T {
+  const runs = baseClient?.runs;
+  if (
+    !runs ||
+    (typeof runs.joinStream !== "function" && typeof runs.stream !== "function")
+  ) {
+    return baseClient;
+  }
+  const wrappedRuns = Object.create(runs) as typeof runs;
+  if (typeof runs.joinStream === "function") {
+    wrappedRuns.joinStream = ((
+      threadId: Parameters<typeof runs.joinStream>[0],
+      runId: Parameters<typeof runs.joinStream>[1],
+      options?: Parameters<typeof runs.joinStream>[2],
+    ) => {
+      const nextOptions =
+        options instanceof AbortSignal
+          ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+          : {
+              ...options,
+              signal: combineAbortSignals(options?.signal, getUnmountSignal()),
+            };
+      return runs.joinStream(threadId, runId, nextOptions);
+    }) as typeof runs.joinStream;
+  }
+  if (typeof runs.stream === "function") {
+    wrappedRuns.stream = ((
+      threadId: Parameters<typeof runs.stream>[0],
+      assistantId: Parameters<typeof runs.stream>[1],
+      payload?: Parameters<typeof runs.stream>[2],
+    ) =>
+      runs.stream(threadId, assistantId, {
+        ...payload,
+        signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
+      })) as typeof runs.stream;
+  }
+  const wrappedClient = Object.create(baseClient) as T;
+  wrappedClient.runs = wrappedRuns;
+  return wrappedClient;
+}
+
 export function useThreadStream({
   threadId,
   displayThreadId,
@@ -2400,8 +2467,29 @@ export function useThreadStream({
     [],
   );
 
+  // Abort in-flight SSE connections on unmount without cancelling the server run
+  // (the SDK's useStream leaves joinStream sockets open on unmount, which exhausts
+  // the browser's 6-connection HTTP/1.1 pool when side panels open and close).
+  const unmountAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    unmountAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (unmountAbortRef.current === controller) {
+        unmountAbortRef.current = null;
+      }
+    };
+  }, []);
+  const baseClient = getAPIClient(isMock);
+  const streamClient = useMemo(
+    () =>
+      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
+    [baseClient],
+  );
+
   const thread = useStream<AgentThreadState>({
-    client: getAPIClient(isMock),
+    client: streamClient,
     assistantId,
     threadId: onStreamThreadId,
     reconnectOnMount: true,
@@ -4018,6 +4106,7 @@ export function useThreadStream({
 
   return {
     thread: mergedThread,
+    isStreamActive: thread.isLoading,
     pendingUsageMessages,
     sendMessage,
     regenerateMessage,

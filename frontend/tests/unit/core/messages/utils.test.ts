@@ -18,6 +18,7 @@ import {
   getStreamingMessageLookup,
   hasContent,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   parseUploadedFiles,
@@ -2361,5 +2362,93 @@ describe("scheduled task cards and run prompts", () => {
     expect(getLatestEditableTurn(groups, false)?.humanMessage.id).toBe(
       "local-human-5735ca25-a414-4b81-b042-4bf61c8eeaa8",
     );
+  });
+});
+
+describe("background task receipt groups", () => {
+  const receiptMessage = (
+    id: string,
+    toolCallId: string,
+    taskId: string,
+    title: string,
+  ): Message =>
+    ({
+      id,
+      type: "tool",
+      name: "start_background_task",
+      tool_call_id: toolCallId,
+      content: JSON.stringify({ task_id: taskId }),
+      additional_kwargs: {
+        background_task_id: taskId,
+        background_task_title: title,
+        background_task_status: "running",
+      },
+    }) as Message;
+
+  test("coalesces consecutive background-task receipts into one group", () => {
+    const groups = getMessageGroups([
+      { id: "h1", type: "human", content: "Run both" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "start_background_task", args: {} },
+          { id: "c2", name: "start_background_task", args: {} },
+        ],
+      },
+      receiptMessage("t1", "c1", "task-1", "Worker A"),
+      receiptMessage("t2", "c2", "task-2", "Worker B"),
+      { id: "ai-2", type: "ai", content: "Started both workers." },
+    ] as Message[]);
+
+    expect(groups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant:processing",
+      "assistant:background-task",
+      "assistant",
+    ]);
+    const receiptGroup = groups[2];
+    expect(receiptGroup?.type).toBe("assistant:background-task");
+    if (receiptGroup?.type === "assistant:background-task") {
+      expect(receiptGroup.receipts.map((item) => item.taskId)).toEqual([
+        "task-1",
+        "task-2",
+      ]);
+    }
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-1",
+      "t1",
+      "t2",
+    ]);
+  });
+
+  test("hasVisibleProcessingSteps detects when all calls are promoted receipts", () => {
+    const aiCall: Message = {
+      id: "ai-1",
+      type: "ai",
+      content: "",
+      tool_calls: [
+        { id: "c1", name: "start_background_task", args: {} },
+        { id: "c2", name: "start_background_task", args: {} },
+      ],
+    } as Message;
+    const t1 = receiptMessage("t1", "c1", "task-1", "Worker A");
+    const t2 = receiptMessage("t2", "c2", "task-2", "Worker B");
+
+    // Still running (no receipt result yet) -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall])).toBe(true);
+    // One receipt returned, one still pending -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall, t1])).toBe(true);
+    // All calls promoted to receipts with no text or reasoning -> nothing to show.
+    expect(hasVisibleProcessingSteps([aiCall, t1, t2])).toBe(false);
+    // Accompanying narration text keeps the processing group visible.
+    expect(
+      hasVisibleProcessingSteps([
+        { ...aiCall, content: "Starting..." },
+        t1,
+        t2,
+      ]),
+    ).toBe(true);
   });
 });
