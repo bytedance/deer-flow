@@ -44,6 +44,7 @@ from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     get_sandbox_lease_manager,
+    graph_instance_lease_owner,
     instance_lease_owner,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
@@ -2287,10 +2288,13 @@ def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, th
             ref = provider.acquire_instance(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
         if sandbox_id is None:
-            ref = manager.acquire_ref(owner, thread_id, user_id=user_id)
+            ref = manager.acquire_ref(graph_owner or owner, thread_id, user_id=user_id)
         else:
-            ref = manager.reuse_or_acquire_ref(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = manager.reuse_or_acquire_ref(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            manager.retain(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
 
 
@@ -2303,13 +2307,16 @@ async def _initialize_runtime_instance_async(runtime: Runtime, provider: Sandbox
             ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
         if sandbox_id is None:
             # A prewarm may have finished just before its generation was marked
             # suspect. Re-enter the lease fast path to verify its captured client.
             await claim_sandbox_prewarm(runtime, provider=provider)
-            ref = await manager.acquire_ref_async(owner, thread_id, user_id=user_id)
+            ref = await manager.acquire_ref_async(graph_owner or owner, thread_id, user_id=user_id)
         else:
-            ref = await manager.reuse_or_acquire_ref_async(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = await manager.reuse_or_acquire_ref_async(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            await manager.retain_async(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
 
 

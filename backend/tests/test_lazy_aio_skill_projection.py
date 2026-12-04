@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import json
 import re
 import shlex
@@ -80,6 +81,34 @@ def _mock_aio_transport(monkeypatch, transport):
         return AioClient(**{**kwargs, "httpx_client": httpx.Client(transport=httpx.MockTransport(transport))})
 
     monkeypatch.setattr("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient", client)
+
+
+def _record_remote_files(monkeypatch):
+    files = {}
+    downloads = []
+
+    def remote_files(request):
+        if request.url.path == "/v1/file/download":
+            downloads.append(request.url.params["path"])
+            data = files.get(downloads[-1])
+            return httpx.Response(404) if data is None else httpx.Response(200, content=data)
+        body = json.loads(request.content)
+        if request.url.path == "/v1/file/write":
+            files[body["file"]] = base64.b64decode(body["content"]) if body.get("encoding") == "base64" else body["content"].encode("utf-8")
+            result = {"file": body["file"], "bytes_written": len(files[body["file"]])}
+        elif request.url.path == "/v1/shell/exec":
+            command = body["command"]
+            output = ""
+            if command.startswith("test -f "):
+                path = command.split()[2]
+                output = "OK" if path in files and f"-eq {len(files[path])} " in command else "MISSING"
+            result = {"session_id": "default", "command": command, "status": "completed", "exit_code": 0, "output": output}
+        else:
+            raise AssertionError(request.url)
+        return httpx.Response(200, json={"success": True, "message": "ok", "data": result})
+
+    _mock_aio_transport(monkeypatch, remote_files)
+    return downloads
 
 
 def _write_skill(root: Path, name: str) -> None:
@@ -350,8 +379,8 @@ async def test_read_only_context_supports_tool_scoped_acquisition(lazy_aio_env, 
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("context", [None, MappingProxyType({"thread_id": "budget-thread"})], ids=["no-context", "read-only"])
-@pytest.mark.parametrize("search_after_sandbox", [False, True], ids=["sandbox-tool", "subsequent-search"])
-async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_env, monkeypatch, use_async, context, search_after_sandbox):
+@pytest.mark.parametrize("producer_kind", ["sandbox-tool", "subsequent-search", "next-run-search"])
+async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_env, monkeypatch, use_async, context, producer_kind):
     from deerflow.agents.middlewares import thread_data_middleware
     from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
@@ -362,28 +391,7 @@ async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_e
     env = lazy_aio_env
     monkeypatch.setitem(env.provider._config, "thread_data_mounts", False)
     monkeypatch.setattr(thread_data_middleware, "get_paths", lambda: env.paths)
-    files = {}
-
-    def remote_files(request):
-        if request.url.path == "/v1/file/download":
-            data = files.get(request.url.params["path"])
-            return httpx.Response(404) if data is None else httpx.Response(200, content=data)
-        body = json.loads(request.content)
-        if request.url.path == "/v1/file/write":
-            files[body["file"]] = body["content"].encode("utf-8")
-            result = {"file": body["file"], "bytes_written": len(files[body["file"]])}
-        elif request.url.path == "/v1/shell/exec":
-            command = body["command"]
-            output = ""
-            if command.startswith("test -f "):
-                path = command.split()[2]
-                output = "OK" if path in files and f"-eq {len(files[path])} " in command else "MISSING"
-            result = {"session_id": "default", "command": command, "status": "completed", "exit_code": 0, "output": output}
-        else:
-            raise AssertionError(request.url)
-        return httpx.Response(200, json={"success": True, "message": "ok", "data": result})
-
-    _mock_aio_transport(monkeypatch, remote_files)
+    _record_remote_files(monkeypatch)
     app_config = AppConfig(sandbox=SandboxConfig(use="test"), tool_output={"externalize_min_chars": 100})
     # Use the production builder's order, including the host outputs path it advertises.
     middlewares = [m for m in build_lead_runtime_middlewares(app_config=app_config) if isinstance(m, (ToolOutputBudgetMiddleware, ThreadDataMiddleware, SandboxMiddleware))]
@@ -391,32 +399,283 @@ async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_e
 
     def generate(runtime: ToolRuntime) -> str:
         ensure_sandbox_initialized(runtime)
-        return "ready" if search_after_sandbox else payload
+        return payload if producer_kind == "sandbox-tool" else "ready"
 
     async def generate_async(runtime: ToolRuntime) -> str:
         await ensure_sandbox_initialized_async(runtime)
-        return "ready" if search_after_sandbox else payload
+        return payload if producer_kind == "sandbox-tool" else "ready"
 
-    async def invoke(tool, **args):
+    async def invoke(tool, *, sandbox_state=None, **args):
         graph = _agent_calling_tool(tool, runtime_middlewares=middlewares, **args)
         state = {"messages": [HumanMessage(content="Use the sandbox.")]}
+        if sandbox_state is not None:
+            state["sandbox"] = sandbox_state
         config = {"configurable": {"thread_id": "budget-thread"}}
         return await graph.ainvoke(state, config=config, context=context) if use_async else graph.invoke(state, config=config, context=context)
 
     def search() -> str:
-        assert env.provider._warm_pool
         return payload
 
     producer = StructuredTool.from_function(generate, coroutine=generate_async, description="Generate sandbox output.")
     search_tool = StructuredTool.from_function(search, description="Search for results.")
-    generated = await invoke(producer, following_tools=[search_tool] if search_after_sandbox else [])
-    output_tool = search_tool if search_after_sandbox else producer
+    generated = await invoke(producer, following_tools=[search_tool] if producer_kind == "subsequent-search" else [])
+    if producer_kind == "next-run-search":
+        # A new run can restore the ID even after the previous graph gave up
+        # its holder. Its first tool has no client of its own.
+        assert generated["sandbox"]["sandbox_id"] in env.provider._warm_pool
+        generated = await invoke(search_tool, sandbox_state=generated["sandbox"])
+    output_tool = producer if producer_kind == "sandbox-tool" else search_tool
     preview = next(m.content for m in generated["messages"] if isinstance(m, ToolMessage) and m.name == output_tool.name)
     path = re.search(r"saved to (/mnt/user-data/outputs/\S+)", preview).group(1)
     assert generated["sandbox"]["sandbox_id"] in env.provider._warm_pool
     read = await invoke(read_file_tool, path=path)
     assert next(m.content for m in read["messages"] if isinstance(m, ToolMessage)) == payload
     assert not (Path(generated["thread_data"]["outputs_path"]) / ".tool-results").exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_context", [False, True], ids=["ownerless", "run-owned"])
+async def test_remote_image_reaches_the_model_after_view_image(lazy_aio_env, monkeypatch, use_async, with_context):
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
+    from deerflow.config.blob_storage_config import BlobStorageConfig
+    from deerflow.tools.builtins.view_image_tool import view_image_tool
+
+    env = lazy_aio_env
+    monkeypatch.setitem(env.provider._config, "thread_data_mounts", False)
+    monkeypatch.setattr("deerflow.storage.manager.get_blob_storage_config", lambda: BlobStorageConfig(enabled=False))
+    downloads = _record_remote_files(monkeypatch)
+    path = "/mnt/user-data/outputs/chart.png"
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    model_inputs = []
+
+    def draw(runtime: ToolRuntime) -> str:
+        ensure_sandbox_initialized(runtime).update_file(path, png)
+        return path
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            model_inputs.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Model(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "draw", "args": {}, "id": "draw-chart"}]),
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": path}, "id": "view-chart"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    graph = create_agent(
+        model,
+        tools=[StructuredTool.from_function(draw, description="Draw a chart."), view_image_tool],
+        middleware=[ThreadDataMiddleware(base_dir=str(env.paths.base_dir)), SandboxMiddleware(lazy_init=True), ViewImageMiddleware()],
+    )
+    state = {"messages": [HumanMessage(content="Inspect the chart.")]}
+    config = {"configurable": {"thread_id": "chart-thread"}}
+    context = {"thread_id": "chart-thread"} if with_context else None
+    result = await graph.ainvoke(state, config=config, context=context) if use_async else graph.invoke(state, config=config, context=context)
+
+    viewed = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "view-chart")
+    assert viewed.status == "success", viewed.content
+    assert downloads == [path, path]
+    metadata = result["viewed_images"][path]
+    assert metadata["size"] == len(png) == 70 and "blob_ref" not in metadata
+    assert not Path(metadata["actual_path"]).exists()
+    blocks = model_inputs[-1][-1].content
+    assert [b["image_url"]["url"] for b in blocks if b["type"] == "image_url"] == ["data:image/png;base64," + base64.b64encode(png).decode("ascii")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_ownerless_graph_keeps_container_between_tools_under_replica_pressure(lazy_aio_env, monkeypatch, use_async):
+    env = lazy_aio_env
+    monkeypatch.setitem(env.provider._config, "replicas", 1)
+    containers = {}
+    create = env.backend.create
+
+    def create_container(thread_id, sandbox_id, **kwargs):
+        info = create(thread_id, sandbox_id, **kwargs)
+        host = f"container-{len(containers)}.invalid"
+        info.sandbox_url = f"http://{host}"
+        containers[host] = {}
+        return info
+
+    monkeypatch.setattr(env.backend, "create", create_container)
+    commands = {}
+    path = "/tmp/ownerless-proof"
+    payload = "original container content"
+
+    def remote(request):
+        files = containers[request.url.host]
+        body = json.loads(request.content)
+        route = request.url.path
+        if route == "/v1/file/write":
+            files[body["file"]] = body["content"]
+            data = {"file": body["file"], "bytes_written": len(body["content"])}
+        elif route == "/v1/shell/exec":
+            command = commands[request.url.host] = body["command"]
+            assert command.endswith(f"cat {path}")
+            data = {"session_id": "shell", "status": "running", "command": command}
+        elif route == "/v1/shell/wait":
+            data = {"status": "completed"}
+        elif route == "/v1/shell/view":
+            data = {
+                "session_id": "shell",
+                "status": "completed",
+                "exit_code": 0 if path in files else 1,
+                "output": files.get(path, "file missing"),
+                "console": [{"ps1": "$ ", "command": commands[request.url.host], "output": files.get(path, "file missing")}],
+            }
+        else:
+            raise AssertionError(route)
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    _mock_aio_transport(monkeypatch, remote)
+    model_waiting, resume = threading.Event(), threading.Event()
+
+    def write_marker(runtime: ToolRuntime) -> str:
+        ensure_sandbox_initialized(runtime).write_file(path, payload)
+        return "written"
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            if messages[-1].type == "tool" and messages[-1].name == "write_marker":
+                model_waiting.set()
+                assert resume.wait(15)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Model(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "write_marker", "args": {}, "id": "write"}]),
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": f"cat {path}"}, "id": "read"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    graph = create_agent(model, tools=[StructuredTool.from_function(write_marker, description="Write a marker."), bash_tool], middleware=[SandboxMiddleware(lazy_init=True)])
+    state = {"messages": [HumanMessage(content="Read your file.")]}
+    config = {"configurable": {"thread_id": "first"}}
+    operation = graph.ainvoke(state, config=config) if use_async else asyncio.to_thread(graph.invoke, state, config=config)
+    run = asyncio.create_task(operation)
+    try:
+        assert await asyncio.to_thread(model_waiting.wait, 10)
+        (first_info,) = env.backend.running.values()
+        await env.provider.acquire_instance_async("competing-thread")
+        resume.set()
+        result = await asyncio.wait_for(run, 10)
+        assert next(m.content for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "read") == payload
+        assert env.backend.running[first_info.sandbox_id] is first_info
+        assert first_info.sandbox_id in env.provider._warm_pool
+        await env.provider.acquire_instance_async("third-thread")
+        assert first_info.sandbox_id not in env.backend.running
+    finally:
+        resume.set()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("ending", ["model-error", "stream-close"])
+async def test_ownerless_graph_releases_after_terminal_model_or_stream_exit(lazy_aio_env, use_async, ending):
+    env = lazy_aio_env
+    clients = []
+
+    def sandbox_id(runtime: ToolRuntime) -> str:
+        client = ensure_sandbox_initialized(runtime)
+        clients.append(client)
+        return client.id
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            if ending == "model-error" and isinstance(messages[-1], ToolMessage):
+                assert env.provider.get(clients[0].id) is clients[0]
+                raise RuntimeError("model failed after tool")
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Model(responses=[AIMessage(content="", tool_calls=[{"name": "sandbox_id", "args": {}, "id": "acquire"}]), AIMessage(content="done")])
+    graph = create_agent(model, tools=[StructuredTool.from_function(sandbox_id, description="Read the sandbox ID.")], middleware=[SandboxMiddleware()])
+    state = {"messages": [HumanMessage(content="Use the sandbox.")]}
+    config = {"configurable": {"thread_id": "terminal-graph"}}
+    if ending == "model-error":
+        with pytest.raises(RuntimeError, match="model failed after tool"):
+            if use_async:
+                await graph.ainvoke(state, config)
+            else:
+                graph.invoke(state, config)
+    elif use_async:
+        stream = graph.astream(state, config, stream_mode="updates")
+        try:
+            async for update in stream:
+                if "tools" in update:
+                    assert env.provider.get(clients[0].id) is clients[0]
+                    break
+        finally:
+            await stream.aclose()
+    else:
+        stream = graph.stream(state, config, stream_mode="updates")
+        try:
+            for update in stream:
+                if "tools" in update:
+                    assert env.provider.get(clients[0].id) is clients[0]
+                    break
+        finally:
+            stream.close()
+    assert len(clients) == 1 and clients[0].id in env.provider._warm_pool
+
+
+def test_nested_ownerless_graph_releases_its_own_client(lazy_aio_env):
+    provider = lazy_aio_env.provider
+
+    def identify(runtime: ToolRuntime) -> str:
+        return ensure_sandbox_initialized(runtime).id
+
+    child = _agent_calling_tool(StructuredTool.from_function(identify, description="Read the sandbox ID."))
+    state = {"messages": [HumanMessage(content="Use the sandbox.")]}
+
+    def delegate(runtime: ToolRuntime) -> str:
+        parent = ensure_sandbox_initialized(runtime)
+        result = child.invoke(state, config={"configurable": {"thread_id": "nested-child"}})
+        child_id = result["sandbox"]["sandbox_id"]
+        assert child_id != parent.id
+        assert child_id in provider._warm_pool
+        assert provider.get(parent.id) is parent
+        return parent.id
+
+    graph = _agent_calling_tool(StructuredTool.from_function(delegate, description="Run a nested graph."))
+    result = graph.invoke(state, config={"configurable": {"thread_id": "nested-parent"}})
+    assert result["sandbox"]["sandbox_id"] in provider._warm_pool
+
+
+def test_ownerless_tool_can_reacquire_its_sealed_instance(lazy_aio_env, monkeypatch):
+    env = lazy_aio_env
+    monkeypatch.setattr(env.backend, "probe_instance", lambda info: "ready")
+    monkeypatch.setattr(env.backend, "inspect_runtime", env.backend.running.get)
+    clients = []
+
+    def recover(runtime: ToolRuntime) -> str:
+        original = ensure_sandbox_initialized(runtime)
+        clients.append(original)
+        env.backend.running[original.id].container_id = "a" * 64
+        original._command_cleanup_failed = True
+        env.provider.report_failure(SandboxInstanceRef(original.id, original), SandboxFailureEvidence.SUSPECT)
+        replacement = ensure_sandbox_initialized(runtime)
+        clients.append(replacement)
+        return replacement.id
+
+    graph = _agent_calling_tool(StructuredTool.from_function(recover, description="Recover a quarantined sandbox."))
+    graph.invoke({"messages": [HumanMessage(content="Recover the sandbox.")]}, config={"configurable": {"thread_id": "lost-during-tool"}})
+    original, replacement = clients
+    assert original.id == replacement.id and original is not replacement
+    assert replacement.id in env.provider._warm_pool
 
 
 def test_userdict_context_holds_one_aio_client_across_tool_calls(lazy_aio_env):

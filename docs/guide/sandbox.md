@@ -114,19 +114,19 @@ sandbox. A late release from the old client affects only that instance, even
 when the replacement has the same sandbox ID.
 
 When invoking an agent graph directly, pass a mutable context with the thread
-ID to keep the AIO client across tool calls or to acquire it eagerly. With a
-missing or read-only context, each tool that uses AIO holds a lease through
-output processing. When thread data is not mounted, oversized output is saved
-in the remote sandbox. If a later tool such as search produces a large result
-after the client has returned to the warm pool, output processing reacquires
-the thread's sandbox for the write. A subsequent `read_file` can then open the
-advertised path.
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
 
-Cancelling a synchronous tool signals its own managed shell commands and waits
-for a worker that has acquired the sandbox to exit before releasing the client.
-Overlapping calls keep their leases until they finish. Sequential calls may
-return the client to the warm pool and acquire it again. A run that only
-restores a sandbox ID from a checkpoint leaves the active client alone.
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
 
 On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
 `deerflow.generation` label on each launch. After a connection failure, it checks

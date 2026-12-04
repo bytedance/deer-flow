@@ -19,6 +19,9 @@ from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextma
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
+
+from langgraph._internal._constants import CONFIG_KEY_CALL
 
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxNotFoundError, SandboxRuntimeError
@@ -525,11 +528,19 @@ class SandboxLeaseManager:
         cleanup of the sealed generation. Sending shell cleanup through its
         old endpoint could reach an unrelated replacement.
         """
+        owners = [owner_id]
+        lease = _tool_lease.get()
+        if lease is not None and lease.graph_owners.get(self) == owner_id:
+            # A tool reacquiring its own sealed client can surrender its
+            # borrower along with its graph holder. Concurrent tools retain
+            # their independent holders until they finish or reacquire.
+            owners.append(lease.owner)
         with self._metadata_lock:
-            binding = self._bindings_by_owner.get(owner_id)
-            if binding is None or binding.thread_key != key or binding.resource != ref:
+            matching = [owner for owner in owners if (binding := self._bindings_by_owner.get(owner)) and binding.thread_key == key and binding.resource == ref]
+            if not matching:
                 return False
-            _, release_provider = self._remove_binding_locked(owner_id)
+            for owner in matching:
+                _, release_provider = self._remove_binding_locked(owner)
             has_other_holders = bool(self._owners_by_sandbox.get(ref))
         if release_provider:
             self._release_if_idle(ref, owner_id)
@@ -634,28 +645,28 @@ class SandboxLeaseManager:
             )
         return ref
 
-    def _retain_binding(self, owner_id: str, sandbox_id: str, key: tuple[str, str], *, release_on_last: bool) -> tuple[_LeaseBinding | None, bool]:
+    def _retain_binding(self, owner_id: str, sandbox_id: _LeaseResource, key: tuple[str, str], *, release_on_last: bool) -> tuple[_LeaseBinding | None, bool]:
         if self._instance_leases:
             # retain() attaches to an explicitly supplied, trusted client id.
             # Checkpoint restoration uses reuse_or_acquire_ref() and its scoped lookup.
             binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=True)
             if binding is None:
-                raise SandboxNotFoundError("Cannot retain an unavailable sandbox", sandbox_id=sandbox_id)
+                raise SandboxNotFoundError("Cannot retain an unavailable sandbox", sandbox_id=_resource_id(sandbox_id))
             _, previous, release_previous = binding
             return previous, release_previous
         with self._metadata_lock:
-            return self._bind_locked(owner_id, sandbox_id, key, release_on_last=release_on_last)
+            return self._bind_locked(owner_id, _resource_id(sandbox_id), key, release_on_last=release_on_last)
 
     def retain(
         self,
         owner_id: str,
-        sandbox_id: str,
+        sandbox_id: _LeaseResource,
         *,
         thread_id: str,
         user_id: str,
         release_on_last: bool = True,
     ) -> None:
-        """Attach an execution to an inherited or checkpointed sandbox id.
+        """Attach an execution to a trusted sandbox ID or an exact client reference.
 
         ``release_on_last=False`` is for a borrower: it fences the client and
         owns command-scope cleanup without requesting a park itself. A normal
@@ -670,7 +681,7 @@ class SandboxLeaseManager:
     async def retain_async(
         self,
         owner_id: str,
-        sandbox_id: str,
+        sandbox_id: _LeaseResource,
         *,
         thread_id: str,
         user_id: str,
@@ -1095,6 +1106,7 @@ class _ToolLease:
     cleanup: ExitStack | AsyncExitStack | None
     owner: str = field(default_factory=lambda: f"tool:{uuid.uuid4()}")
     managers: set[SandboxLeaseManager] = field(default_factory=set)
+    graph_owners: dict[SandboxLeaseManager, str] = field(default_factory=dict)
     shell_clients: set[SandboxInstanceRef] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
     workers: set[Future[None]] = field(default_factory=set)
@@ -1200,6 +1212,45 @@ def instance_lease_owner(runtime: Any, provider: SandboxProvider) -> str | None:
     if lease is not None and lease.runtime is runtime:
         return lease.bind(provider)
     return ensure_sandbox_lease_owner(runtime.context)
+
+
+_graph_owners_lock = threading.Lock()
+_graph_owners: WeakKeyDictionary[ExitStack | AsyncExitStack, dict[SandboxLeaseManager, str]] = WeakKeyDictionary()
+
+
+def graph_instance_lease_owner(runtime: Any, manager: SandboxLeaseManager) -> str | None:
+    """Hold an ownerless graph's client until its Pregel invocation exits."""
+    lease = _tool_lease.get()
+    if lease is None or lease.runtime is not runtime:
+        return None
+    # LangGraph 1.2.x (locked in backend/uv.lock) has no public graph-finalizer
+    # hook for middleware. Its dispatcher schedules pushes on the owning
+    # Pregel loop, whose stack also drains on interrupts and stream close.
+    # Hand-invoked middleware has no such boundary and keeps its tool lease.
+    config = getattr(runtime, "config", None) or {}
+    dispatch = config.get("configurable", {}).get(CONFIG_KEY_CALL)
+    schedule = getattr(dispatch, "keywords", {}).get("schedule_task")
+    stack = getattr(getattr(schedule, "__self__", None), "stack", None)
+    if not isinstance(stack, (ExitStack, AsyncExitStack)):
+        return None
+
+    with _graph_owners_lock:
+        owners = _graph_owners.setdefault(stack, {})
+        if manager not in owners:
+            owner = owners[manager] = f"graph:{uuid.uuid4()}"
+            # The graph's background executor must finish in-flight node work
+            # before we close admission. Exit stacks unwind from the right;
+            # adding to the left registers this after the framework's drains.
+            if isinstance(stack, AsyncExitStack):
+                cleanup = AsyncExitStack()
+                cleanup.push_async_callback(manager.release_async, owner)
+                stack._exit_callbacks.appendleft((False, cleanup.__aexit__))
+            else:
+                cleanup = ExitStack()
+                cleanup.callback(manager.release, owner)
+                stack._exit_callbacks.appendleft((True, cleanup.__exit__))
+        lease.graph_owners[manager] = owners[manager]
+        return owners[manager]
 
 
 def sandbox_for_tool_result(runtime: Any, provider: SandboxProvider, sandbox_id: str) -> Sandbox | None:
