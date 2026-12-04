@@ -20,6 +20,7 @@ import copy
 import gc
 import inspect
 import logging
+import math
 import os
 import sys
 import threading
@@ -1128,6 +1129,27 @@ async def _drain_run_finalization(task: asyncio.Task[None], *, on_host_cancel: C
         raise deferred
 
 
+def _run_error_frame(message: str, exc: BaseException) -> dict[str, object]:
+    """Build the run ``error`` event, keeping a structured error's retry fields.
+
+    Errors such as ``SandboxCapacityExceededError`` carry a machine-readable
+    ``details`` dict. Clients get its code and retry hint as fields instead of
+    parsing them out of the message.
+    """
+    frame: dict[str, object] = {"message": message, "name": type(exc).__name__}
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and isinstance(details.get("code"), str):
+        frame["code"] = details["code"]
+        if isinstance(details.get("retryable"), bool):
+            frame["retryable"] = details["retryable"]
+        retry_after = details.get("retry_after_seconds")
+        # A NaN or infinite hint would be written as a bare token the SDK
+        # rejects, losing the whole frame; omit it and keep the rest.
+        if isinstance(retry_after, int | float) and not isinstance(retry_after, bool) and math.isfinite(retry_after):
+            frame["retry_after_seconds"] = retry_after
+    return frame
+
+
 @run_producer_context
 async def run_agent(
     bridge: StreamBridge,
@@ -1225,7 +1247,7 @@ async def run_agent(
     # the verdict alone.
     goal_participated = False
     produced_output_paths: list[str] | None = None
-    terminal_error_frame: dict[str, str] | None = None
+    terminal_error_frame: dict[str, object] | None = None
     # Journal construction moved ahead of preflight so every terminal run can
     # emit a receipt. Completion persistence keeps its prior boundary: before
     # #4272 the journal did not exist until preflight had succeeded, so early
@@ -2071,6 +2093,7 @@ async def run_agent(
 
         # 8. Final status
         await _ensure_stream_producer_lease()
+        stop_reason = runtime_ctx.get("stop_reason")
         if record.abort_event.is_set():
             await _finish_cancellation(record.abort_action)
         elif llm_error_fallback_message or (journal is not None and journal.had_llm_error_fallback):
@@ -2085,16 +2108,23 @@ async def run_agent(
                 error_msg = journal.llm_error_fallback_message
             error_msg = error_msg or "LLM provider failed after retries"
             await _ensure_finalizing_before_edit_failure(run_manager, record)
+            if stop_reason in GOAL_RUN_HARD_STOP_REASONS:
+                from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
+
+                try:
+                    await cancel_sandbox_execution_lease_async(runtime_ctx)
+                except Exception:
+                    logger.warning("Failed to stop commands after provider fallback for run %s", run_id, exc_info=True)
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
                 RunStatus.error,
                 error=error_msg,
+                stop_reason=stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None,
                 **terminal_status_kwargs,
             )
             if cancel_action is not None:
                 await _finish_cancellation(cancel_action)
         else:
-            runtime_context = runtime.context if isinstance(runtime.context, dict) else None
             # Guard middlewares that hard-stop a run by stripping tool_calls
             # stamp stop_reason into runtime.context so the worker can surface
             # it on the run record:
@@ -2109,7 +2139,6 @@ async def run_agent(
             # reason to a dedicated runtime.context channel, and the worker
             # collects the most severe / first / all reasons) instead of each
             # guard writing directly to the same key.
-            stop_reason = runtime_context.get("stop_reason") if runtime_context is not None else None
             if stop_reason in GOAL_RUN_HARD_STOP_REASONS:
                 from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
 
@@ -2159,6 +2188,8 @@ async def run_agent(
         await _finish_cancellation(record.abort_action)
 
     except Exception as exc:
+        stop_reason = runtime_ctx.get("stop_reason") if evidence_execution_started and runtime_ctx is not None else None
+        hard_stop_reason = stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None
         try:
             from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
 
@@ -2214,6 +2245,8 @@ async def run_agent(
             stop_status_kwargs = {"stop_reason": _RECURSION_CAPPED_STOP_REASON, "goal_verdict": record.goal_verdict}
         else:
             logger.exception("Run %s failed: %s", run_id, error_msg)
+        if hard_stop_reason is not None:
+            stop_status_kwargs["stop_reason"] = hard_stop_reason
         await _ensure_stream_producer_lease()
         await _ensure_finalizing_before_edit_failure(run_manager, record)
         cancel_action = await run_manager.set_status_if_not_cancelled(
@@ -2226,10 +2259,7 @@ async def run_agent(
         if cancel_action is not None:
             await _finish_cancellation(cancel_action, restore_checkpoint=not checkpoint_resume_rejected)
         elif not record.ownership_lost:
-            error_frame = {
-                "message": error_msg,
-                "name": type(exc).__name__,
-            }
+            error_frame = _run_error_frame(error_msg, exc)
             if record.status not in (RunStatus.pending, RunStatus.running) and getattr(record, "terminal_status_persisted", True):
                 await bridge.publish(
                     run_id,

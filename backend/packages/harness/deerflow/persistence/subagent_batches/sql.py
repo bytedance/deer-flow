@@ -6,16 +6,19 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
+from sqlalchemy.sql.expression import ColumnElement
 
+from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
-from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BatchItemInput, batch_continuation_key
+from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 from deerflow.utils.time import coerce_iso
 
@@ -60,6 +63,78 @@ _ITEM_PUBLIC_FIELDS = (
 _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_at")
 
 
+_USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
+
+
+def _usage_count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _accumulate_token_usage(
+    stored: dict[str, Any] | None,
+    attempt: dict[str, Any] | None,
+    *,
+    at: datetime | None = None,
+    model_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Add one attempt's token counts to the item's stored total.
+
+    An item can run several attempts (automatic retries, a manual retry), and
+    each one spends tokens. Replacing the stored value would keep only the last
+    attempt; an attempt without usage (e.g. the exception path) keeps it as is.
+
+    The top-level counters stay the item's running total. Each attempt is also
+    kept under ``attempts`` with the time its usage was written and its tokens
+    per model (``by_model``; counters without one belong to ``model_name``), so
+    the usage views can price every model at its own rate and date the tokens
+    by the attempt that spent them, not by later item activity.
+    """
+    if not attempt:
+        return stored
+    attempt = dict(attempt)
+    by_model = attempt.pop("by_model", None)
+    if not isinstance(by_model, dict) or not by_model:
+        by_model = {model_name or "unknown": {key: attempt[key] for key in _USAGE_COUNTERS if key in attempt}}
+    total = dict(stored) if stored else {}
+    for key, value in attempt.items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            previous = total.get(key)
+            total[key] = (previous if isinstance(previous, int) and not isinstance(previous, bool) else 0) + value
+        else:
+            total[key] = value
+    if at is not None:
+        attempts = total.get("attempts")
+        total["attempts"] = [*(attempts if isinstance(attempts, list) else []), {"at": coerce_iso(at), "by_model": by_model}]
+    return total
+
+
+def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None) -> list[dict[str, Any]]:
+    """Split one item's stored usage into (time, model) entries for the usage views.
+
+    Attempts recorded with their time and models come first. Whatever the
+    top-level totals hold beyond them (usage stored before attempts were
+    recorded) is one entry at the item's model and ``fallback_at``.
+    """
+    entries: list[dict[str, Any]] = []
+    attempts = token_usage.get("attempts")
+    for attempt in attempts if isinstance(attempts, list) else []:
+        if not isinstance(attempt, dict) or not isinstance(attempt.get("by_model"), dict):
+            continue
+        try:
+            at = datetime.fromisoformat(str(attempt.get("at")))
+        except ValueError:
+            at = fallback_at
+        if at is not None and at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        for model, usage in attempt["by_model"].items():
+            if isinstance(usage, dict):
+                entries.append({"model_name": model or model_name, "at": at, **{key: _usage_count(usage.get(key)) for key in _USAGE_COUNTERS}})
+    rest = {key: _usage_count(token_usage.get(key)) - sum(entry[key] for entry in entries) for key in _USAGE_COUNTERS}
+    if any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
+        entries.append({"model_name": model_name, "at": fallback_at, **{key: max(value, 0) for key, value in rest.items()}})
+    return entries
+
+
 class SubagentBatchRepository:
     """Durable batch/item state with lease-based multi-worker claiming."""
 
@@ -100,6 +175,31 @@ class SubagentBatchRepository:
                 data[key] = coerce_iso(data[key])
         return data
 
+    async def find_submission(self, *, user_id: str, thread_id: str, submission_key: str, digest: str) -> dict[str, Any] | None:
+        """Return the receipt for an exact replay before applying new-batch limits."""
+        async with self._sf() as session:
+            existing = await session.scalar(select(SubagentBatchRow).filter_by(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
+            if existing is None:
+                return None
+            return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
+
+    async def _submission_receipt(self, session: AsyncSession, existing: SubagentBatchRow, *, thread_id: str, digest: str | None) -> dict[str, Any]:
+        if existing.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX) and (existing.thread_id != thread_id or digest is None or existing.execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY) != digest):
+            raise ValueError("Batch submission conflict: this model call already submitted different work.")
+        return await self._with_counts(session, existing)
+
+    async def _check_legacy_submission(self, *, user_id: str, thread_id: str, tool_call_id: str, incarnation: str | None) -> None:
+        # The old key has no AI message ID. It can collide across runs when a
+        # checkpoint replays a call, so the current run ID cannot rule it out.
+        row_incarnation = SubagentBatchRow.execution_spec[THREAD_INCARNATION_CONTEXT_KEY].as_string()
+        query = select(SubagentBatchRow.id).filter_by(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id)
+        query = query.where(SubagentBatchRow.submission_key == func.coalesce(SubagentBatchRow.run_id, SubagentBatchRow.thread_id) + f":{tool_call_id}")
+        if incarnation is not None:
+            query = query.where(or_(row_incarnation.is_(None), row_incarnation == incarnation))
+        async with self._sf() as session:
+            if await session.scalar(query.limit(1)) is not None:
+                raise ValueError("Batch submission conflict: an older batch may already contain this work. Check the existing batches on this thread before submitting again.")
+
     async def create_batch(
         self,
         *,
@@ -118,9 +218,14 @@ class SubagentBatchRepository:
         execution_spec: dict[str, Any],
         continuation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        digest = execution_spec.get(BATCH_SUBMISSION_DIGEST_KEY)
+        if submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
+            if not tool_call_id or not isinstance(digest, str) or not digest:
+                raise ValueError("A dispatch-scoped batch requires a tool call ID and a submission digest.")
+            await self._check_legacy_submission(user_id=user_id, thread_id=thread_id, tool_call_id=tool_call_id, incarnation=execution_spec.get(THREAD_INCARNATION_CONTEXT_KEY))
         dependencies = batch_dependencies(items)
         now = datetime.now(UTC)
-        batch = SubagentBatchRow(
+        values = dict(
             id=batch_id,
             user_id=user_id,
             thread_id=thread_id,
@@ -156,34 +261,24 @@ class SubagentBatchRepository:
             )
             for position, item in enumerate(items)
         ]
-        async with self._sf() as session:
-            try:
-                session.add(batch)
-                # The models intentionally do not declare an ORM relationship;
-                # flush the parent explicitly so SQLite's immediate FK check
-                # never observes item inserts before their batch row. Keep the
-                # flush inside the idempotency handler: a duplicate submission
-                # key can fail here before commit.
+        async with self._sf() as session, session.begin():
+            insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+            statement = insert(SubagentBatchRow).values(**values).on_conflict_do_nothing(index_elements=["user_id", "submission_key"]).returning(SubagentBatchRow)
+            batch = await session.scalar(statement)
+            if batch is None:
+                # The unique constraint waits for the concurrent winner to commit.
+                existing = await session.scalar(select(SubagentBatchRow).filter_by(user_id=user_id, submission_key=submission_key))
+                if existing is None:
+                    raise RuntimeError("Conflicting batch submission disappeared before it could be read")
+                return await self._submission_receipt(session, existing, thread_id=thread_id, digest=digest)
+
+            session.add_all(rows)
+            # Both dependency edges and receipt counts need the item rows in the database.
+            await session.flush()
+            if dependencies:
+                identities = {row.item_key: row.id for row in rows}
+                session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
                 await session.flush()
-                session.add_all(rows)
-                if dependencies:
-                    await session.flush()
-                    identities = {row.item_key: row.id for row in rows}
-                    session.add_all(SubagentBatchDependencyRow(item_id=identities[key], prerequisite_id=identities[dependency]) for key, required in dependencies.items() for dependency in required)
-                await session.commit()
-            except IntegrityError:
-                await session.rollback()
-                existing = (
-                    await session.execute(
-                        select(SubagentBatchRow).where(
-                            SubagentBatchRow.user_id == user_id,
-                            SubagentBatchRow.submission_key == submission_key,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if existing is not None:
-                    return await self._with_counts(session, existing)
-                raise
             return await self._with_counts(session, batch)
 
     async def _counts(self, session: AsyncSession, batch_id: str) -> Counter[str]:
@@ -253,6 +348,59 @@ class SubagentBatchRepository:
                     value["prompt"] = row.prompt
                 values.append(value)
             return values
+
+    async def list_item_token_usage(
+        self,
+        *,
+        user_id: str | None,
+        thread_id: str | None = None,
+        updated_since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Token usage stored on batch items, for the usage views.
+
+        Batch items are not runs, so the run-based usage views miss them. Each
+        entry is one model's tokens of one item attempt: ``item_id``, the model,
+        ``at`` (when that attempt's usage was written) and its input, output,
+        total and cache-read tokens. Usage stored before attempts were recorded
+        is one entry at the item's model, dated ``completed_at`` else
+        ``updated_at``. ``updated_since`` keeps entries written at or after it.
+        ``user_id=None`` means no owner filter (the caller decides who may see
+        all users).
+        """
+        stmt = (
+            select(
+                SubagentBatchItemRow.id,
+                SubagentBatchItemRow.model_name,
+                SubagentBatchItemRow.token_usage,
+                SubagentBatchItemRow.completed_at,
+                SubagentBatchItemRow.updated_at,
+            )
+            .join(SubagentBatchRow, SubagentBatchRow.id == SubagentBatchItemRow.batch_id)
+            .where(SubagentBatchItemRow.token_usage.is_not(None))
+        )
+        if user_id is not None:
+            stmt = stmt.where(SubagentBatchRow.user_id == user_id)
+        if thread_id is not None:
+            stmt = stmt.where(SubagentBatchRow.thread_id == thread_id)
+        if updated_since is not None:
+            # Every usage write also sets updated_at, so this keeps all candidates;
+            # the entries are filtered by their own time below.
+            stmt = stmt.where(SubagentBatchItemRow.updated_at >= updated_since)
+        async with self._sf() as session:
+            rows = (await session.execute(stmt)).all()
+        since = updated_since.replace(tzinfo=UTC) if updated_since is not None and updated_since.tzinfo is None else updated_since
+        usage = []
+        for item_id, model_name, token_usage, completed_at, updated_at in rows:
+            if not isinstance(token_usage, dict):
+                continue
+            fallback_at = completed_at or updated_at
+            if fallback_at is not None and fallback_at.tzinfo is None:
+                fallback_at = fallback_at.replace(tzinfo=UTC)
+            for entry in _item_usage_entries(model_name, token_usage, fallback_at):
+                if since is not None and (entry["at"] is None or entry["at"] < since):
+                    continue
+                usage.append({"item_id": item_id, **entry})
+        return usage
 
     @staticmethod
     def _dependencies_ready():
@@ -379,25 +527,36 @@ class SubagentBatchRepository:
 
     async def suppress_thread_continuations(self, thread_id: str, *, goal_created_at: str | None = None) -> None:
         """Called while the host owns the thread's Goal/deletion operation."""
+        scope = SubagentBatchRow.thread_id == thread_id
+        if goal_created_at is not None:
+            scope = scope & (SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at) & (SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+        await self._suppress_continuations(scope)
+
+    async def suppress_run_continuations(self, run_id: str) -> list[tuple[str, str]]:
+        """Revoke follow-up leases and return the affected batch and owner IDs for reconciliation."""
+        return await self._suppress_continuations(SubagentBatchRow.run_id == run_id)
+
+    async def _suppress_continuations(self, scope: ColumnElement[bool]) -> list[tuple[str, str]]:
         async with self._sf() as session:
-            batches = select(SubagentBatchRow.id).where(SubagentBatchRow.thread_id == thread_id, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
-            if goal_created_at is not None:
-                batches = batches.where(SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at, SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+            batches = select(SubagentBatchRow.id).where(scope, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
             # Match claim/cancel lock order: batch first, then execution fence.
             ids = list((await session.scalars(batches.order_by(SubagentBatchRow.completed_at, SubagentBatchRow.id).with_for_update())).all())
             if not ids:
-                return
-            ids = list(
-                (
-                    await session.scalars(
-                        update(SubagentBatchRow).where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching"))).values(continuation_status="suppressed").returning(SubagentBatchRow.id)
-                    )
-                ).all()
+                return []
+            suppressed = await session.execute(
+                update(SubagentBatchRow)
+                .where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
+                .values(continuation_status="suppressed")
+                .returning(SubagentBatchRow.id, SubagentBatchRow.user_id)
             )
+            affected = [(batch_id, user_id) for batch_id, user_id in suppressed.tuples()]
             await session.execute(
-                update(ExtensionExecutionLeaseRow).where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_(ids)).values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
+                update(ExtensionExecutionLeaseRow)
+                .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_([batch_id for batch_id, _ in affected]))
+                .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
             )
             await session.commit()
+            return affected
 
     async def latest_run_state(self, thread_id: str, *, user_id: str) -> dict | None:
         async with self._sf() as session:
@@ -675,7 +834,7 @@ class SubagentBatchRepository:
                 "lease_expires_at": None,
                 "model_name": model_name,
                 "stop_reason": stop_reason,
-                "token_usage": token_usage,
+                "token_usage": _accumulate_token_usage(item.token_usage, token_usage, at=completed_at, model_name=model_name),
                 "updated_at": completed_at,
                 "acceptance_verdict": None,
                 "result_artifact": None,

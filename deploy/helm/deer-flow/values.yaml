@@ -265,11 +265,15 @@ postgresql:
   image:
     repository: postgres
     tag: "16"
+    # Auto-detect official postgres:16 and numeric minor tags, including mirrors
+    # at <registry>/library/postgres. Set true for other compatible references
+    # or false to retain the image entrypoint. An explicit value overrides detection.
+    # useChartDataDirectory: true
   auth:
     database: deerflow
     username: deerflow
-    # -- Password auto-generated (32 chars, persisted across upgrades) when
-    #    empty. Ignored if existingSecret is set.
+    # -- Used when Helm cannot find an installed postgres-password. An empty
+    #    value generates a 32-character password. Ignored if existingSecret is set.
     password: ""
   # -- Use an existing Secret (key `database-url`, plus `postgres-password`
   #    in bundled mode) instead of generating one. Skips Secret creation.
@@ -360,6 +364,15 @@ skills:
   enabled: false
   existingClaim: ""
   configMap: ""
+  # -- Optional key-to-path mapping for skills.configMap. ConfigMap keys cannot
+  #    contain "/", so without items every key lands flat in /app/skills and no
+  #    skill directory (public/<name>/SKILL.md) can exist. Example:
+  #      configMapItems:
+  #        - key: my-skill.SKILL.md
+  #          path: public/my-skill/SKILL.md
+  #        - key: my-skill.helper.py
+  #          path: public/my-skill/helper.py
+  configMapItems: []
 
 # -- Provider/channel/search secrets injected as env vars into the gateway.
 #    Reference them from config.yaml as $VAR. Example:

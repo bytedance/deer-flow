@@ -3334,7 +3334,7 @@ def test_inject_authenticated_user_context_strips_internal_spoofed_attribution()
     assert "oauth_id" not in config["context"]
 
 
-async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
+async def _seed_generic_resume_checkpoint(checkpointer, thread_id, *, prompt="start"):
     from langchain_core.messages import HumanMessage
     from langgraph.graph import MessagesState, StateGraph
     from langgraph.types import interrupt
@@ -3349,7 +3349,7 @@ async def _seed_generic_resume_checkpoint(checkpointer, thread_id):
     builder.set_finish_point("answer")
     graph = builder.compile(checkpointer=checkpointer)
     await graph.ainvoke(
-        {"messages": [HumanMessage(content="start")]},
+        {"messages": [HumanMessage(content=prompt)]},
         {"configurable": {"thread_id": thread_id}},
     )
 
@@ -3760,6 +3760,65 @@ def _make_start_run_persistence_context():
         app=SimpleNamespace(state=state),
     )
     return request, run_store, thread_store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reclaim", [False, True], ids=["current", "reclaimed-by-same-worker"])
+async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp_path, monkeypatch, reclaim, set_launch_db_time):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from test_scheduled_task_queue import _make_service, _seed_reuse_task
+
+    from app.gateway.services import launch_scheduled_thread_run
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
+    from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
+    from deerflow.runtime import RunManager
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        tasks, occurrences, runs = ScheduledTaskRepository(sf), ScheduledTaskRunRepository(sf), RunRepository(sf)
+        now = datetime.now(UTC)
+        task = await _seed_reuse_task(tasks, task_id="recovered", now=now)
+        manager = RunManager(store=runs)
+        request = _make_start_run_request(manager)
+        worker = AsyncMock()
+        monkeypatch.setattr("app.gateway.services.run_agent", worker)
+        monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *args, **kwargs: object())
+        monkeypatch.setattr("app.gateway.services.resolve_trusted_internal_owner_for_attribution", AsyncMock(return_value=SimpleNamespace(id="user-1", system_role="user")))
+
+        async def delayed_launch(**kwargs):
+            if reclaim:
+                # The same worker reclaims the occurrence before its first Gateway request arrives.
+                set_launch_db_time(now + timedelta(minutes=3))
+                assert await occurrences.recover_expired_launch_claims(error="expired", now=now + timedelta(minutes=3)) == 1
+                occurrence_id = kwargs["metadata"]["scheduled_task_run_id"]
+                reclaimed = await occurrences.claim_queued_run(occurrence_id, lease_owner=service._lease_owner, now=now, lease_seconds=120, global_max_concurrent_runs=2)
+                assert reclaimed["attempt_count"] == 2
+            return await launch_scheduled_thread_run(app=request.app, **kwargs)
+
+        service = _make_service(tasks, occurrences, delayed_launch)
+        # Queue cleanup or earlier launches can take longer than the 120 s lease.
+        poll_started_at = now - timedelta(minutes=3)
+        await occurrences.create(run_record_id="waiting", task_id=task["id"], thread_id="thread-1", scheduled_for=poll_started_at, trigger="manual", status="queued")
+        await service.run_once(now=poll_started_at)
+
+        (row,) = await occurrences.list_by_task(task["id"])
+        if reclaim:
+            assert await runs.list_by_thread("thread-1", user_id="user-1") == []
+            assert (row["status"], row["attempt_count"]) == ("launching", 2)
+            worker.assert_not_awaited()
+        else:
+            assert (row["status"], row["attempt_count"]) == ("running", 1)
+            record = await manager.get(row["run_id"], user_id="user-1")
+            await record.task
+            worker.assert_awaited_once()
+    finally:
+        await close_engine()
 
 
 def test_start_run_rejects_legacy_auth_token_before_persistence():
@@ -4413,6 +4472,130 @@ def test_start_run_pins_the_resolved_project_context(_stub_app_config):
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_point", "expect_rules"),
+    [
+        pytest.param("resume", True, id="approval-resume"),
+        pytest.param("fresh", True, id="fresh-visible-owner-decision"),
+        pytest.param("selected-checkpoint", True, id="null-input-history"),
+        pytest.param("clarification", True, id="clarification-chain"),
+        pytest.param("compacted", True, id="compacted-clarification"),
+        pytest.param("compacted-hidden-source", False, id="compacted-hidden-source"),
+        pytest.param("compacted-hidden-answer", False, id="compacted-hidden-answer"),
+        pytest.param("compacted-stale", False, id="compacted-stale-card"),
+        pytest.param("stale-card", False, id="unknown-clarification"),
+        pytest.param("scheduled", True, id="scheduled-owner-allowed"),
+        pytest.param("scheduled", False, id="scheduled-owner-denied"),
+    ],
+)
+async def test_project_rule_projection_uses_the_source_turn_and_owner_permission(_stub_app_config, entry_point, expect_rules, monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from app.gateway.authz import AuthContext
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import launch_scheduled_thread_run, start_run
+    from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    request, _, _ = _make_start_run_persistence_context()
+    owner = SimpleNamespace(id="u1", system_role="user")
+    request.state = SimpleNamespace(auth_source="session", user=owner, auth=AuthContext(owner, ["runs:read"]))
+    thread_id = "project-rule-admission"
+    prompt = "Apply the BadgeDesk rule as of 2024-01-15"
+    checkpoint = request.app.state.checkpointer
+    body = None
+    if entry_point == "fresh":
+        body = RunCreateRequest(input={"messages": [{"role": "user", "id": "owner-decision", "content": prompt}]})
+    elif entry_point == "resume":
+        await _seed_generic_resume_checkpoint(checkpoint, thread_id, prompt=prompt)
+        body = RunCreateRequest(command={"resume": "continue"})
+    elif entry_point != "scheduled":
+        accessor = CheckpointStateAccessor.bind(build_state_mutation_graph("seed", "full"), checkpoint, mode="full")
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        if entry_point == "selected-checkpoint":
+            selected = await accessor.aupdate(config, {"messages": [HumanMessage(content=prompt)]}, as_node="seed")
+            await accessor.aupdate(config, {"messages": [HumanMessage(content="Check unrelated material today")]}, as_node="seed")
+            body = RunCreateRequest(input=None, checkpoint_id=selected["configurable"]["checkpoint_id"])
+        else:
+
+            def card(key):
+                return ToolMessage(content=key, tool_call_id=key, artifact={"human_input": {"kind": "human_input_request", "request_id": key, "source": "ask_clarification"}})
+
+            def answer(key, value):
+                response = {"version": 1, "kind": "human_input_response", "source": "ask_clarification", "request_id": key, "response_kind": "text", "value": value}
+                return HumanMessage(content=f'For your clarification "BadgeDesk?", my answer is: {value}', additional_kwargs={"hide_from_ui": True, "human_input_response": response})
+
+            history = [HumanMessage(content="Apply BadgeDesk as of 2023-01-15", id="task"), card("date"), answer("date", "as of 2024-01-15")]
+            await accessor.aupdate(config, {"messages": history}, as_node="seed")
+            if entry_point.startswith("compacted"):
+                from langchain_core.language_models.fake_chat_models import FakeListChatModel
+                from langchain_core.messages import AIMessage
+
+                from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+                from deerflow.runtime.journal import build_checkpoint_history_seed_events
+
+                saved = (await accessor.aget(config)).values["messages"]
+                # The task is on an older transcript page, and a newer turn must not supply its date.
+                intervening = [AIMessage(content="working") for _ in range(40)]
+                events = build_checkpoint_history_seed_events([saved[0], *intervening, *saved[1:], HumanMessage(content="BadgeDesk as of 2025-01-15", id="later")], thread_id=thread_id, run_id_prefix="source")
+                if entry_point.startswith("compacted-hidden"):
+                    hidden_run = events[0 if entry_point.endswith("source") else -2]["run_id"]
+                    monkeypatch.setattr(request.app.state.run_manager, "list_successful_regenerate_sources", AsyncMock(return_value=[hidden_run]))
+                if entry_point == "compacted-hidden-source":
+                    # A card emitted by a resume has no fresh input. A different visible run cannot stand in for its hidden task.
+                    next(event for event in events if event["event_type"] == "llm.tool.result")["run_id"] = "resume"
+                    events.insert(0, {**events[0], "run_id": "sibling", "content": HumanMessage(content="Another BadgeDesk task", id="sibling").model_dump()})
+                await request.app.state.run_event_store.put_batch(events)
+                middleware = DeerFlowSummarizationMiddleware(model=FakeListChatModel(responses=["The user is preparing a report."]), trigger=("messages", 4), keep=("messages", 1), token_counter=len)
+                compacted = await middleware.abefore_model({"messages": [*saved, AIMessage(content="working"), AIMessage(content="done")]}, SimpleNamespace(context={}))
+                await accessor.aupdate(config, compacted, as_node="seed")
+                remaining = (await accessor.aget(config)).values["messages"]
+                assert [message.id for message in remaining if isinstance(message, HumanMessage)] == [saved[-1].id]
+                assert not any(isinstance(message, ToolMessage) for message in remaining)
+            await accessor.aupdate(config, {"messages": [card("format")]}, as_node="seed")
+            reply = answer({"stale-card": "unknown", "compacted-stale": "date"}.get(entry_point, "format"), "CSV")
+            body = RunCreateRequest(input={"messages": [reply.model_dump(exclude_none=True)]})
+
+    rule = {"id": "badge", "content": "BadgeDesk renewal is at the east desk.", "source_thread_id": thread_id, "source_version": "visible", "starts_on": None}
+    project = {"project_id": "p1", "memory": {"enabled": True, "facts": [rule], "rule_versions": {rule["id"]: rule}}}
+    permissions = AsyncMock(return_value=["runs:read"] if expect_rules else [])
+    captured = {}
+
+    async def fake_run_agent(*_args, **kwargs):
+        captured.update(kwargs["config"]["context"][PROJECT_CONTEXT_KEY])
+
+    with (
+        patch("app.gateway.services.resolve_project_context", new=AsyncMock(return_value=project)),
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", side_effect=fake_run_agent),
+        patch("app.gateway.services.resolve_trusted_internal_owner_for_attribution", new=AsyncMock(return_value=owner)),
+        patch("app.gateway.authz.resolve_route_permissions", new=permissions),
+        patch("app.gateway.project_rules.ProjectRuleSources.version", new=AsyncMock(return_value="visible")),
+    ):
+        if entry_point == "scheduled":
+            run = await launch_scheduled_thread_run(thread_id=thread_id, assistant_id="lead_agent", prompt=prompt, app=request.app, owner_user_id=owner.id)
+            record = await request.app.state.run_manager.get(run["run_id"], user_id=owner.id)
+            assert record is not None and record.task is not None
+            await record.task
+            permissions.assert_awaited_once_with(owner, is_internal=False)
+        else:
+            record = await start_run(body, thread_id, request)
+            await record.task
+            permissions.assert_not_awaited()
+
+    assert "rule_versions" not in captured["memory"]
+    assert captured.get("source_message_ids", []) == (["owner-decision"] if entry_point == "fresh" else [])
+    if expect_rules:
+        assert "Project rule lookup for 2024-01-15." in captured["rules"]
+        assert f"Effective rule badge: {rule['content']}" in captured["rules"]
+    else:
+        assert "rules" not in captured
+        assert captured["memory"]["facts"] == []
+
+
 def test_start_run_project_resolution_failure_degrades_to_unassigned(_stub_app_config, caplog):
     """A resolution error logs a warning and the run proceeds unassigned (§11)."""
     import asyncio
@@ -4604,13 +4787,14 @@ async def test_start_run_peer_idempotent_reuse_does_not_reject_later_runs_after_
     assert follow_up.run_id != first.run_id
 
 
-def test_launch_scheduled_thread_run_marks_context_non_interactive(_stub_app_config):
+@pytest.mark.parametrize("options", [{}, {"subagent_enabled": False}, {"subagent_enabled": True}])
+def test_launch_scheduled_thread_run_marks_context_non_interactive(_stub_app_config, options):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import patch
 
     from app.gateway.routers.thread_runs import RunCreateRequest
-    from app.gateway.services import launch_scheduled_thread_run
+    from app.gateway.services import get_trusted_internal_owner_user_id, launch_scheduled_thread_run, merge_run_context_overrides
 
     async def _scenario():
         captured: dict[str, object] = {}
@@ -4619,6 +4803,10 @@ def test_launch_scheduled_thread_run_marks_context_non_interactive(_stub_app_con
             captured["body"] = body
             captured["thread_id"] = thread_id
             captured["context"] = body.context
+            captured["trusted_owner"] = get_trusted_internal_owner_user_id(request)
+            config: dict = {}
+            merge_run_context_overrides(config, body.context, internal=True)
+            captured["runtime_config"] = config
             captured["scheduled_task_runtime"] = scheduled_task_runtime
             captured["metadata"] = body.metadata
             captured["idempotency_key"] = idempotency_key
@@ -4637,6 +4825,7 @@ def test_launch_scheduled_thread_run_marks_context_non_interactive(_stub_app_con
                     "scheduled_task_id": "task-1",
                     "scheduled_task_run_id": "task-run-1",
                 },
+                **options,
             )
         return captured, result
 
@@ -4645,7 +4834,12 @@ def test_launch_scheduled_thread_run_marks_context_non_interactive(_stub_app_con
     assert captured["thread_id"] == "thread-scheduled"
     assert isinstance(captured["body"], RunCreateRequest)
     assert captured["body"].config == {"recursion_limit": 1000}
-    assert captured["context"] == {"non_interactive": True, "user_id": "user-1"}
+    expected_context = {"non_interactive": True, "user_id": "user-1"}
+    if options.get("subagent_enabled"):
+        expected_context["subagent_enabled"] = True
+    assert captured["context"] == expected_context
+    assert captured["trusted_owner"] == "user-1"
+    assert captured["runtime_config"]["context"] == expected_context
     assert captured["scheduled_task_runtime"] == {"task_id": "task-1", "occurrence_id": "task-run-1", "user_id": "user-1"}
     assert captured["metadata"] == {
         "scheduled_task_id": "task-1",

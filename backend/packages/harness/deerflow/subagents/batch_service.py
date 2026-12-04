@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import socket
 import uuid
@@ -18,7 +20,7 @@ from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BatchSubmitRequest
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -44,6 +46,30 @@ _BROWSER_EVIDENCE_FIELDS = (
     "document_name",
     "text",
 )
+
+
+def _submission_digest(request: BatchSubmitRequest) -> str:
+    """Fingerprint requested work independently of run metadata and service defaults."""
+    payload = {
+        "title": request.title,
+        "subagent_type": request.subagent_type,
+        "items": [
+            {
+                "key": item["key"],
+                "prompt": item["prompt"],
+                "acceptance_criteria": item.get("acceptance_criteria") or [],
+                "depends_on": item.get("depends_on") or [],
+            }
+            for item in request.items
+        ],
+        "max_live_items": request.max_live_items,
+        "max_running_items": request.max_running_items,
+        "continuation": request.continuation,
+    }
+    digest = hashlib.sha256()
+    for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
@@ -99,14 +125,26 @@ _pending_releases: set[Future[None]] = set()
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
 
 
-def _usage(records: list[dict[str, Any]] | None) -> dict[str, int] | None:
+def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
+    """One attempt's usage: totals plus ``by_model`` (records without a
+    provider-reported model count for ``model_name``), keeping cache hits so
+    the usage views can price each model at its own rate."""
     if not records:
         return None
-    return {
-        "input_tokens": sum(int(row.get("input_tokens") or 0) for row in records),
-        "output_tokens": sum(int(row.get("output_tokens") or 0) for row in records),
-        "total_tokens": sum(int(row.get("total_tokens") or 0) for row in records),
-    }
+    counters = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
+    by_model: dict[str, dict[str, int]] = {}
+    for row in records:
+        bucket = by_model.setdefault(str(row.get("model_name") or model_name or "unknown"), dict.fromkeys(counters, 0))
+        for key in counters:
+            bucket[key] += int(row.get(key) or 0)
+    usage: dict[str, Any] = {key: sum(bucket[key] for bucket in by_model.values()) for key in counters}
+    if not usage["cache_read_tokens"]:
+        del usage["cache_read_tokens"]
+    for bucket in by_model.values():
+        if not bucket["cache_read_tokens"]:
+            del bucket["cache_read_tokens"]
+    usage["by_model"] = by_model
+    return usage
 
 
 async def _release_when_terminal(execution_id: str, *, poll_seconds: float, max_wait_seconds: float) -> None:
@@ -302,6 +340,23 @@ class SubagentBatchService:
             )
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
+        continuation = None
+        if request.continuation:
+            if self._prepare_continuation is None or self._dispatch_continuation is None:
+                raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
+            continuation = await self._prepare_continuation(request)
+
+        execution_spec = request.execution_spec
+        if request.submission_key.startswith(BATCH_SUBMISSION_KEY_PREFIX):
+            digest = await run_assembly(_submission_digest, request)
+            # The existing execution snapshot carries the fingerprint through SDK adapters.
+            execution_spec = {**execution_spec, BATCH_SUBMISSION_DIGEST_KEY: digest}
+            find_submission = getattr(self._repository, "find_submission", None)
+            if callable(find_submission):
+                existing = await find_submission(user_id=request.user_id, thread_id=request.thread_id, submission_key=request.submission_key, digest=digest)
+                if existing is not None:
+                    return existing
+
         total = len(request.items)
         if total < 1 or total > self._config.max_items_per_batch:
             raise ValueError(f"Batch item count must be between 1 and {self._config.max_items_per_batch}")
@@ -316,11 +371,6 @@ class SubagentBatchService:
             raise ValueError(f"max_running_items must be between 1 and {self._config.max_running_items_per_batch}")
         if max_running > max_live:
             raise ValueError("max_running_items must not exceed max_live_items")
-        continuation = None
-        if request.continuation:
-            if self._prepare_continuation is None or self._dispatch_continuation is None:
-                raise ValueError("Automatic follow-up requires an authorized Gateway runtime")
-            continuation = await self._prepare_continuation(request)
         return await self._repository.create_batch(
             batch_id=f"subagent-batch-{uuid.uuid4().hex}",
             user_id=request.user_id,
@@ -334,7 +384,7 @@ class SubagentBatchService:
             max_live_items=max_live,
             max_running_items=max_running,
             max_attempts=self._config.max_attempts,
-            execution_spec=request.execution_spec,
+            execution_spec=execution_spec,
             **({"continuation": continuation} if continuation is not None else {}),
         )
 
@@ -501,6 +551,8 @@ class SubagentBatchService:
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        result = None
+        effective_model: str | None = None
         try:
             batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
@@ -532,6 +584,7 @@ class SubagentBatchService:
                 include_upload_tool=False,
                 app_config=app_config,
                 extensions=self._extensions,
+                mcp_user_id=batch["user_id"],
             )
             # Revalidate durable state before launching: cancel_batch may have
             # terminalized this item (or its lease may have been lost) while
@@ -656,7 +709,7 @@ class SubagentBatchService:
                 result_truncated=truncated,
                 error=result.error,
                 stop_reason=result.stop_reason,
-                token_usage=_usage(result.token_usage_records),
+                token_usage=_usage(result.token_usage_records, effective_model),
                 model_name=effective_model,
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
@@ -671,6 +724,10 @@ class SubagentBatchService:
                 "Durable subagent batch item failed (item_id=%s)",
                 item_id,
             )
+            # Keep the tokens this attempt spent, e.g. when the finalize that
+            # carried them rolled back. If that finalize committed, the lease
+            # is gone and this call writes nothing, so nothing counts twice.
+            usage = _usage(getattr(result, "token_usage_records", None), effective_model)
             await self._repository.finalize_item(
                 item_id,
                 lease_owner=lease.owner,
@@ -680,8 +737,8 @@ class SubagentBatchService:
                 result_truncated=False,
                 error=str(exc)[:4_000],
                 stop_reason=None,
-                token_usage=None,
-                model_name=None,
+                token_usage=usage,
+                model_name=effective_model if usage else None,
                 completed_at=datetime.now(UTC),
             )
         finally:

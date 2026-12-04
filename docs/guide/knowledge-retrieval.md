@@ -209,11 +209,17 @@ Model tools can opt into separate structured artifacts with
 their JSON text output. The
 [local retrieval example](../../examples/deerflow-extension-retrieval/README.md)
 demonstrates bounded, read-only results and checkpoint replay without an external
-knowledge service; artifacts do not automatically enable citations. It also appears
-in the extension catalog with localized installation-guide metadata.
+knowledge service; artifacts do not automatically enable citations.
+
+To find the example's localized installation guide, open **Capability Center →
+Extensions → All extensions**. Expand **Developer & demo examples** at the
+bottom to browse uninstalled examples, or search for `example.retrieval`.
+The **Installed** tab lists this deployment's installed extensions and their
+status.
+
 Reopening a bookmark resolves the conversation's current agent through the host, so
 custom-agent conversations retain their original chat entry point, including older bookmarks.
-In **Capabilities → Extensions**, an enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
+An enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
 Extension packages can provide localized purpose and usage steps in `deerflow-extension.json`, including optional prerequisites. The same detail page supports background extensions without a browser module. All bundled examples include this description; see the [authoring contract](../../examples/README.md#describe-the-extension).
 
 The independent [Agent teams example](../../examples/deerflow-extension-agent-teams/README.md)
@@ -335,7 +341,7 @@ Visible-content detection (`has_visible_content`, shared by the empty-response, 
 
 Backend response cleanup preserves unrelated tag names such as `<think-tank>` and `<think:note>` in follow-up suggestions and polished drafts; only the exact `<think>` name (optionally followed by attributes) starts a reasoning block. Self-closing `<think/>` and `<think />` tags are empty reasoning blocks and leave the following answer intact. Delimiters inside quoted attributes, such as `<think note=">"/>`, also leave the following answer intact.
 
-The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message.
+The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message. When model authorization is enabled, the caller must have `model:use` permission for `input_polish.model_name`—or for the deployment's default model (the first configured entry in `models`) when `input_polish.model_name` is unset—otherwise `/api/input-polish` returns HTTP `403`, so operators should configure a polishing model that the intended roles are allowed to use.
 
 Removing a code-fence wrapper from a polished draft preserves Unicode separators inside the draft, including JSON string values.
 
@@ -355,7 +361,7 @@ If an attachment upload reports `success: false`, the Web UI stops the send even
 
 Document conversion reads the live PDF-converter setting and parses documents in a background worker, keeping configuration-file checks off the Gateway event loop.
 
-The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
+The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Side chats are not offered as conversations, including while a side chat is replying. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
 
 After picking an inline reference, typing continues immediately after it. Moving the cursor keeps the position you chose, including when editing text beside a reference.
 

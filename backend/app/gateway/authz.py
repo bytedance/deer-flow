@@ -37,7 +37,6 @@ import asyncio
 import functools
 import inspect
 import logging
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -53,6 +52,8 @@ from deerflow.config.authorization_config import AuthorizationConfig
 if TYPE_CHECKING:
     from app.gateway.auth.models import User
     from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox.sandbox import Sandbox
+    from deerflow.sandbox.sandbox_provider import SandboxProvider
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -278,7 +279,7 @@ def _get_cached_route_provider(config: AuthorizationConfig) -> AuthorizationProv
     return provider
 
 
-async def resolve_route_permissions(user: User, *, is_internal: bool) -> list[str]:
+async def resolve_route_permissions(user: User | SimpleNamespace, *, is_internal: bool) -> list[str]:
     """Return the route permissions granted to an authenticated user.
 
     Disabled authorization preserves the legacy all-permissions behavior.
@@ -771,21 +772,26 @@ def _plugin_action_denied() -> HTTPException:
 class SandboxRequestLease:
     """One Gateway request's process-local use of a sandbox client."""
 
-    sandbox: object | None
+    sandbox: Sandbox | None
     sandbox_id: str | None
     denied: bool
     owner_id: str | None
-    provider: object | None
+    provider: SandboxProvider | None
 
     async def release(self) -> None:
         """Drop the request holder without bypassing concurrent executions."""
         if self.owner_id is None or self.provider is None:
             return
         from deerflow.sandbox.lease import get_sandbox_lease_manager
+        from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 
         owner_id = self.owner_id
+        manager = get_sandbox_lease_manager(self.provider)
+        if supports_instance_recovery(self.provider) and self.sandbox is not None and self.sandbox_id is not None:
+            await manager.release_async(owner_id, expected_ref=SandboxInstanceRef(self.sandbox_id, self.sandbox))
+        else:
+            await manager.release_async(owner_id)
         self.owner_id = None
-        await get_sandbox_lease_manager(self.provider).release_async(owner_id)
 
 
 async def try_acquire_sandbox_for_request(
@@ -834,16 +840,19 @@ async def try_acquire_sandbox_for_request(
             provider=None,
         )
 
-    from deerflow.sandbox.lease import SandboxClientUnavailableError, get_sandbox_lease_manager
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import SandboxClientUnavailableError, acquire_sandbox_client_lease
 
-    owner_id = f"{owner_prefix}:{uuid.uuid4()}"
     try:
-        sandbox_id = await get_sandbox_lease_manager(sandbox_provider).acquire_async(
-            owner_id,
+        lease = await acquire_sandbox_client_lease(
+            sandbox_provider,
             thread_id,
             user_id=user_id,
+            owner_prefix=owner_prefix,
             release_on_last=release_on_last,
         )
+    except SandboxRecoveryDeferredError as error:
+        raise HTTPException(status_code=503, detail=error.message) from error
     except SandboxClientUnavailableError as error:
         # The manager already reconciled this acquire without binding our
         # holder. Preserve the callers' missing-client error path and avoid
@@ -856,10 +865,10 @@ async def try_acquire_sandbox_for_request(
             provider=sandbox_provider,
         )
     return SandboxRequestLease(
-        sandbox=sandbox_provider.get(sandbox_id),
-        sandbox_id=sandbox_id,
+        sandbox=lease.sandbox,
+        sandbox_id=lease.sandbox_id,
         denied=False,
-        owner_id=owner_id,
+        owner_id=lease.owner_id,
         provider=sandbox_provider,
     )
 

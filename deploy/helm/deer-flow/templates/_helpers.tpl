@@ -21,6 +21,24 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* StatefulSet claim templates are immutable, including their labels. Keep
+     the installed data template's labels across upgrades. New templates use
+     only labels that stay stable across chart versions. */}}
+{{- define "deer-flow.dataClaimLabels" -}}
+{{- $labels := dict
+      "app.kubernetes.io/managed-by" .root.Release.Service
+      "app.kubernetes.io/instance" .root.Release.Name
+      "app.kubernetes.io/component" .component -}}
+{{- with lookup "apps/v1" "StatefulSet" (include "deer-flow.namespace" .root) .name -}}
+  {{- range .spec.volumeClaimTemplates -}}
+    {{- if eq .metadata.name "data" -}}
+      {{- $labels = .metadata.labels -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $labels -}}
+{{- end -}}
+
 {{- define "deer-flow.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "deer-flow.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -163,9 +181,36 @@ imagePullSecrets:
 {{- end -}}
 {{- end -}}
 
+{{/* The Service shares its name with the StatefulSet. Kubernetes appends
+     "-0" for the Pod hostname and "-<hash>" for the controller-revision-hash
+     label. Reserve 11 of the label's 63 characters for the latter. Credential
+     Secrets keep their original names for lookups during upgrades. */}}
+{{- define "deer-flow.bundledServiceName" -}}
+{{- $name := printf "%s-%s" (include "deer-flow.fullname" .root) .component -}}
+{{- if gt (len $name) 52 -}}
+{{- $prefix := .root.Release.Name | replace "." "-" | trunc 24 | trimSuffix "-" -}}
+{{- printf "%s-%s-%.12s" .component $prefix (sha256sum $name) -}}
+{{- else -}}
+{{- $name -}}
+{{- end -}}
+{{- end -}}
+
+{{/* StatefulSet PVCs survive uninstall. Check for the old claim on both
+     install and upgrade before a renamed StatefulSet can request an empty one. */}}
+{{- define "deer-flow.checkBundledDataClaim" -}}
+{{- $oldClaim := printf "data-%s-%s-0" (include "deer-flow.fullname" .root) .component -}}
+{{- $newClaim := printf "data-%s-0" (include "deer-flow.bundledServiceName" .) -}}
+{{- if ne $oldClaim $newClaim -}}
+  {{- $ns := include "deer-flow.namespace" .root -}}
+  {{- if and (not (lookup "v1" "PersistentVolumeClaim" $ns $newClaim)) (lookup "v1" "PersistentVolumeClaim" $ns $oldClaim) -}}
+    {{- fail (printf "Bundled %s StatefulSet rename: PVC %s/%s exists. Restore its data into %s/%s before continuing (see docs/guide/deployment.md#helm-service-names)." .component $ns $oldClaim $ns $newClaim) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the postgres StatefulSet/Service. */}}
 {{- define "deer-flow.postgresFullname" -}}
-{{- printf "%s-postgres" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "postgres") -}}
 {{- end -}}
 
 {{/* Name of the operator-managed postgres Secret, or empty when the chart owns
@@ -189,12 +234,12 @@ imagePullSecrets:
        3. chart-managed secret `<release>-postgres`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.databaseUrlSecret" -}}
-{{- include "deer-flow.databaseUserSecret" . | default (include "deer-flow.postgresFullname" .) -}}
+{{- include "deer-flow.databaseUserSecret" . | default (printf "%s-postgres" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the redis StatefulSet/Service. */}}
 {{- define "deer-flow.redisFullname" -}}
-{{- printf "%s-redis" (include "deer-flow.fullname" .) -}}
+{{- include "deer-flow.bundledServiceName" (dict "root" . "component" "redis") -}}
 {{- end -}}
 
 {{/* Name of the Secret holding the redis stream-bridge URL (key `redis-url`,
@@ -204,7 +249,7 @@ imagePullSecrets:
        3. chart-managed secret `<release>-redis`
      Only #3 is created by this chart; #1/#2 must exist already. */}}
 {{- define "deer-flow.redisUrlSecret" -}}
-{{- include "deer-flow.redisUserSecret" . | default (include "deer-flow.redisFullname" .) -}}
+{{- include "deer-flow.redisUserSecret" . | default (printf "%s-redis" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
 {{/* Name of the operator-managed redis Secret, or empty when the chart owns the
