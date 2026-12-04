@@ -2,6 +2,7 @@ import threading
 import weakref
 
 from deerflow.sandbox.sandbox import Sandbox
+from deerflow.sandbox.search import normalize_sandbox_path
 
 # Use WeakValueDictionary to prevent memory leak in long-running processes.
 # Locks are automatically removed when no longer referenced by any thread.
@@ -14,7 +15,8 @@ def get_file_operation_lock_key(sandbox: Sandbox, path: str) -> tuple[str, str]:
     sandbox_id = getattr(sandbox, "id", None)
     if not sandbox_id:
         sandbox_id = f"instance:{id(sandbox)}"
-    return sandbox_id, path
+    normalized_path = normalize_sandbox_path(path) if path else ""
+    return sandbox_id, normalized_path
 
 
 def get_file_operation_lock(sandbox: Sandbox, path: str) -> threading.Lock:

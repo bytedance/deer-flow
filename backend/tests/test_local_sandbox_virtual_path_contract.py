@@ -592,3 +592,101 @@ def test_lru_promotes_recently_used_thread(isolated_paths, tmp_path):
     assert ("default", "a") in provider._thread_sandboxes
     assert ("default", "b") not in provider._thread_sandboxes
     assert {("default", "a"), ("default", "c"), ("default", "d")} == set(provider._thread_sandboxes.keys())
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 7. Virtual path normalization at the LocalSandbox mount boundary
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "write_path",
+    [
+        "/data//protected/pwn.txt",
+        "/data/./protected/pwn.txt",
+        "//data/protected/./pwn.txt",
+        "/data/sub/../protected/pwn.txt",
+    ],
+)
+def test_local_sandbox_nested_readonly_mount_rejects_non_canonical_writes(tmp_path: Path, write_path: str):
+    """Non-canonical and cross-mount ``..`` paths must hit the nested read-only mount."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    (host_rw / "sub").mkdir(parents=True)
+    host_ro.mkdir()
+    (host_ro / "readme.txt").write_text("from-ro", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:nested-ro-direct",
+        path_mappings=[
+            PathMapping("/data", str(host_rw), read_only=False),
+            PathMapping("/data/protected", str(host_ro), read_only=True),
+        ],
+    )
+
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file(write_path, "bypassed")
+    assert exc_info.value.errno == errno.EROFS
+    assert not (host_rw / "protected").exists()
+    assert not (host_ro / "pwn.txt").exists()
+
+    # Reads through equivalent spellings resolve to the read-only mount.
+    assert sbx.read_file("/data//protected/readme.txt") == "from-ro"
+    assert sbx.read_file("/data/./protected/./readme.txt") == "from-ro"
+    assert sbx.read_file("/data/sub/../protected/readme.txt") == "from-ro"
+
+
+def test_local_sandbox_dotdot_escape_from_mount_still_raises_eacces(tmp_path: Path):
+    """Preserving ``..`` during prefix matching keeps mount-escape detection intact."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    host_rw.mkdir()
+    host_ro.mkdir()
+    (tmp_path / "outside.txt").write_text("secret", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:escape-check",
+        path_mappings=[
+            PathMapping("/mnt/user-data/workspace", str(host_rw), read_only=False),
+            PathMapping("/data/protected", str(host_ro), read_only=True),
+        ],
+    )
+
+    for escape_path in (
+        "/mnt/user-data/workspace/../outside.txt",
+        "/mnt//user-data/./workspace/../outside.txt",
+        "/data/./protected/../outside.txt",
+    ):
+        with pytest.raises(PermissionError) as exc_info:
+            sbx.read_file(escape_path)
+        assert exc_info.value.errno == errno.EACCES
+
+
+def test_local_sandbox_trailing_slash_in_mount_config_matches_consistently(tmp_path: Path):
+    """Mounts configured with trailing or redundant slashes behave identically to canonical ones."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    host_rw = tmp_path / "rw"
+    host_ro = tmp_path / "ro"
+    host_rw.mkdir()
+    host_ro.mkdir()
+    (host_ro / "info.txt").write_text("ok", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:trailing-slash-mount",
+        path_mappings=[
+            PathMapping("/data/", str(host_rw), read_only=False),
+            PathMapping("/data//protected/", str(host_ro), read_only=True),
+        ],
+    )
+
+    assert sbx.read_file("/data/protected/info.txt") == "ok"
+    assert sbx.read_file("/data//protected/./info.txt") == "ok"
+    assert "/data/protected/" in sbx.list_dir("/data//")
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file("/data/protected/new.txt", "nope")
+    assert exc_info.value.errno == errno.EROFS

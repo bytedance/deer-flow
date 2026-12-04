@@ -66,7 +66,7 @@ from deerflow.sandbox.read_file_contract import (
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
-from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
+from deerflow.sandbox.search import GrepMatch, collapse_sandbox_path_segments, normalize_sandbox_path
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
@@ -232,8 +232,9 @@ def _get_skills_host_path() -> str | None:
 
 def _is_skills_path(path: str) -> bool:
     """Check if a path is under the skills container path."""
-    skills_prefix = _get_skills_container_path()
-    return path == skills_prefix or path.startswith(f"{skills_prefix}/")
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    normalized = collapse_sandbox_path_segments(path)
+    return normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")
 
 
 def _extract_skill_name_from_skills_path(path: str) -> str | None:
@@ -404,15 +405,16 @@ def _resolve_skills_path(path: str) -> str:
     Raises:
         FileNotFoundError: If skills directory is not configured or doesn't exist.
     """
-    skills_container = _get_skills_container_path()
+    skills_container = normalize_sandbox_path(_get_skills_container_path())
     skills_host = _get_skills_host_path()
     if skills_host is None:
         raise FileNotFoundError(f"Skills directory not available for path: {path}")
 
-    if path == skills_container:
+    normalized = collapse_sandbox_path_segments(path)
+    if normalized == skills_container:
         return skills_host
 
-    relative = path[len(skills_container) :].lstrip("/")
+    relative = normalized[len(skills_container) :].lstrip("/")
 
     # Per-user custom and globally managed integration skills.
     # ``skill_manage_tool`` writes custom skills to the per-user directory,
@@ -455,7 +457,9 @@ def _resolve_skills_path(path: str) -> str:
 
 def _is_acp_workspace_path(path: str) -> bool:
     """Check if a path is under the ACP workspace virtual path."""
-    return path == _ACP_WORKSPACE_VIRTUAL_PATH or path.startswith(f"{_ACP_WORKSPACE_VIRTUAL_PATH}/")
+    acp_prefix = normalize_sandbox_path(_ACP_WORKSPACE_VIRTUAL_PATH)
+    normalized = collapse_sandbox_path_segments(path)
+    return normalized == acp_prefix or normalized.startswith(f"{acp_prefix}/")
 
 
 def _get_custom_mounts():
@@ -490,19 +494,23 @@ def _get_custom_mounts():
 
 def _is_custom_mount_path(path: str) -> bool:
     """Check if path is under a custom mount container_path."""
-    for mount in _get_custom_mounts():
-        if path == mount.container_path or path.startswith(f"{mount.container_path}/"):
-            return True
-    return False
+    return _get_custom_mount_for_path(path) is not None
 
 
 def _get_custom_mount_for_path(path: str):
     """Get the mount config matching this path (longest prefix first)."""
+    normalized = collapse_sandbox_path_segments(path)
     best = None
+    best_prefix_len = -1
     for mount in _get_custom_mounts():
-        if path == mount.container_path or path.startswith(f"{mount.container_path}/"):
-            if best is None or len(mount.container_path) > len(best.container_path):
-                best = mount
+        mount_prefix = normalize_sandbox_path(mount.container_path)
+        if mount_prefix == "/":
+            matched = normalized.startswith("/")
+        else:
+            matched = normalized == mount_prefix or normalized.startswith(f"{mount_prefix}/")
+        if matched and len(mount_prefix) > best_prefix_len:
+            best = mount
+            best_prefix_len = len(mount_prefix)
     return best
 
 
@@ -815,13 +823,17 @@ def replace_virtual_path(path: str, thread_data: ThreadDataState | None) -> str:
         return path
 
     # Longest-prefix-first replacement with segment-boundary checks.
+    collapsed = collapse_sandbox_path_segments(path)
+    has_trailing_sep = path.endswith(("/", "\\"))
     for virtual_base, actual_base in sorted(mappings.items(), key=lambda item: len(item[0]), reverse=True):
-        if path == virtual_base:
+        if collapsed == virtual_base:
+            if has_trailing_sep and not actual_base.endswith(("/", "\\")):
+                return actual_base + _path_separator_for_style(actual_base)
             return actual_base
-        if path.startswith(f"{virtual_base}/"):
-            rest = path[len(virtual_base) :].lstrip("/")
+        if collapsed.startswith(f"{virtual_base}/"):
+            rest = collapsed[len(virtual_base) :].lstrip("/")
             result = _join_path_preserving_style(actual_base, rest)
-            if path.endswith("/") and not result.endswith(("/", "\\")):
+            if has_trailing_sep and not result.endswith(("/", "\\")):
                 result += _path_separator_for_style(actual_base)
             return result
 
@@ -1059,10 +1071,7 @@ def _reject_path_traversal(path: str) -> None:
 
 def _normalize_virtual_posix_path(path: str) -> str:
     """Normalize a virtual POSIX path and collapse leading double slashes."""
-    normalized = posixpath.normpath(path.replace("\\", "/"))
-    if normalized.startswith("//"):
-        normalized = "/" + normalized.lstrip("/")
-    return normalized
+    return normalize_sandbox_path(path)
 
 
 def _reject_readonly_virtual_write_path(path: str) -> None:
@@ -1107,14 +1116,16 @@ def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, 
     if not read_only:
         _reject_unstored_windows_incompatible_path(path, thread_data)
 
+    normalized = collapse_sandbox_path_segments(path)
+
     # Skills paths — read-only access only
-    if _is_skills_path(path):
+    if _is_skills_path(normalized):
         if not read_only:
             raise PermissionError(f"Write access to skills path is not allowed: {path}")
         return
 
     # ACP workspace paths — read-only access only
-    if _is_acp_workspace_path(path):
+    if _is_acp_workspace_path(normalized):
         if not read_only:
             raise PermissionError(f"Write access to ACP workspace is not allowed: {path}")
         return
@@ -1122,13 +1133,13 @@ def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, 
     # User-data paths. The bare root passes for reads because the local
     # provider maps it for parity with AIO; the resolver still rejects it,
     # and only ls lists it, one allowed directory at a time.
-    if path.startswith(f"{VIRTUAL_PATH_PREFIX}/") or (read_only and path == VIRTUAL_PATH_PREFIX):
+    if normalized.startswith(f"{VIRTUAL_PATH_PREFIX}/") or (read_only and normalized == VIRTUAL_PATH_PREFIX):
         return
 
     # Custom mount paths — respect read_only config
-    if _is_custom_mount_path(path):
-        mount = _get_custom_mount_for_path(path)
-        if mount and mount.read_only and not read_only:
+    mount = _get_custom_mount_for_path(normalized)
+    if mount is not None:
+        if mount.read_only and not read_only:
             raise PermissionError(f"Write access to read-only mount is not allowed: {path}")
         return
 

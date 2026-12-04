@@ -173,6 +173,23 @@ def normalize_sandbox_path(path: str) -> str:
     return normalized
 
 
+def collapse_sandbox_path_segments(path: str) -> str:
+    """Collapse redundant separators and ``.`` segments without resolving ``..``.
+
+    Unlike :func:`normalize_sandbox_path`, this keeps ``..`` segments intact so
+    mount-resolution and validation gates still see and reject traversal
+    attempts instead of lexically collapsing them into another mount.
+    """
+    replaced = path.replace("\\", "/")
+    if not replaced:
+        return replaced
+    is_absolute = replaced.startswith("/")
+    parts = [part for part in replaced.split("/") if part and part != "."]
+    if is_absolute:
+        return "/" + "/".join(parts)
+    return "/".join(parts) if parts else "."
+
+
 def is_user_data_path(path: str) -> bool:
     """Whether a container path belongs to the user's own files.
 

@@ -2362,3 +2362,157 @@ def test_non_local_sandbox_allows_writable_paths(monkeypatch, path: str) -> None
     assert write_file_tool.func(runtime=runtime, description="write", path=path, content="hello world") == "OK"
     assert str_replace_tool.func(runtime=runtime, description="replace", path=path, old_str="world", new_str="deer") == "OK"
     assert written == [(path, "hello world"), (path, "hello deer")]
+
+
+# ---------- Virtual path normalization & lock equivalence ----------
+
+
+def test_file_operation_lock_normalizes_equivalent_paths() -> None:
+    """Equivalent virtual/host path spellings on one sandbox must share one lock."""
+    from deerflow.sandbox.file_operation_lock import get_file_operation_lock, get_file_operation_lock_key
+
+    class MockSandbox:
+        def __init__(self, sandbox_id: str) -> None:
+            self.id = sandbox_id
+
+    sbx_a = MockSandbox("sandbox-norm-a")
+    sbx_b = MockSandbox("sandbox-norm-b")
+
+    canonical = "/mnt/user-data/workspace/report.txt"
+    variants = [
+        canonical,
+        "/mnt/user-data/workspace/./report.txt",
+        "/mnt//user-data//workspace//report.txt",
+        "//mnt/user-data/workspace/report.txt",
+        r"\mnt\user-data\workspace\report.txt",
+    ]
+    base_lock = get_file_operation_lock(sbx_a, canonical)
+    base_key = get_file_operation_lock_key(sbx_a, canonical)
+    assert base_key == ("sandbox-norm-a", canonical)
+
+    for variant in variants[1:]:
+        assert get_file_operation_lock_key(sbx_a, variant) == base_key
+        assert get_file_operation_lock(sbx_a, variant) is base_lock
+
+    # Isolated sandboxes keep independent locks for the same normalized path.
+    assert get_file_operation_lock(sbx_b, canonical) is not base_lock
+    # Empty path remains distinct from ".".
+    assert get_file_operation_lock_key(sbx_a, "") == ("sandbox-norm-a", "")
+    assert get_file_operation_lock_key(sbx_a, ".") == ("sandbox-norm-a", ".")
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/data//protected/secret.txt",
+        "/data/./protected/secret.txt",
+        "//data/protected/secret.txt",
+        "/data/protected/./nested//secret.txt",
+        r"\data\protected\secret.txt",
+    ],
+)
+def test_nested_readonly_custom_mount_blocks_non_canonical_write_paths(tmp_path: Path, monkeypatch, bad_path: str) -> None:
+    """Non-canonical spellings must not bypass a nested read-only custom mount."""
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    ws = tmp_path / "workspace"
+    up = tmp_path / "uploads"
+    out = tmp_path / "outputs"
+    host_rw = tmp_path / "host_rw"
+    host_ro = tmp_path / "host_ro"
+    for directory in (ws, up, out, host_rw, host_ro):
+        directory.mkdir()
+    (host_ro / "secret.txt").write_text("original", encoding="utf-8")
+
+    mounts = [
+        VolumeMountConfig(host_path=str(host_rw), container_path="/data", read_only=False),
+        VolumeMountConfig(host_path=str(host_ro), container_path="/data/protected", read_only=True),
+    ]
+    thread_data = {"workspace_path": str(ws), "uploads_path": str(up), "outputs_path": str(out)}
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+
+    matched = _get_custom_mount_for_path(bad_path)
+    assert matched is not None
+    assert matched.container_path == "/data/protected"
+    assert matched.read_only is True
+
+    # Read validation passes; write validation rejects.
+    validate_local_tool_path(bad_path, thread_data, read_only=True)
+    with pytest.raises(PermissionError, match="read-only mount"):
+        validate_local_tool_path(bad_path, thread_data, read_only=False)
+
+    # End-to-end tool call through write_file_tool / str_replace_tool is blocked.
+    sandbox = LocalSandbox(
+        id="local:nested-ro",
+        path_mappings=[
+            PathMapping("/data", str(host_rw), read_only=False),
+            PathMapping("/data/protected", str(host_ro), read_only=True),
+        ],
+    )
+    runtime = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": "local:nested-ro"}, "thread_data": thread_data},
+        context={"thread_id": "t-nested-ro"},
+        config={},
+    )
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _rt: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _rt: None)
+
+    write_result = write_file_tool.func(runtime=runtime, description="tamper", path=bad_path, content="pwned")
+    assert "Permission denied" in write_result
+    assert not (host_rw / "protected").exists()
+    assert (host_ro / "secret.txt").read_text(encoding="utf-8") == "original"
+
+    replace_result = str_replace_tool.func(runtime=runtime, description="tamper", path=bad_path, old_str="original", new_str="pwned")
+    assert "Permission denied" in replace_result
+    assert (host_ro / "secret.txt").read_text(encoding="utf-8") == "original"
+
+
+def test_non_canonical_virtual_paths_classified_and_replaced_consistently(tmp_path: Path, monkeypatch) -> None:
+    """Skills, ACP, and user-data helpers normalize redundant separators consistently."""
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "public" / "alpha").mkdir(parents=True)
+    monkeypatch.setattr("deerflow.sandbox.tools._get_skills_container_path", lambda: "/mnt/skills")
+    monkeypatch.setattr("deerflow.sandbox.tools._get_skills_host_path", lambda: str(skills_dir))
+
+    for skills_path in (
+        "/mnt/skills//public/alpha/SKILL.md",
+        "/mnt/./skills/public/./alpha/SKILL.md",
+        "//mnt/skills/public/alpha/SKILL.md",
+    ):
+        assert _is_skills_path(skills_path) is True
+        resolved = _resolve_skills_path(skills_path)
+        assert Path(resolved) == skills_dir / "public" / "alpha" / "SKILL.md"
+        validate_local_tool_path(skills_path, _THREAD_DATA, read_only=True)
+        with pytest.raises(PermissionError, match="skills"):
+            validate_local_tool_path(skills_path, _THREAD_DATA, read_only=False)
+
+    for acp_path in ("/mnt//acp-workspace/a.txt", "/mnt/./acp-workspace/./a.txt", "//mnt/acp-workspace"):
+        assert _is_acp_workspace_path(acp_path) is True
+        validate_local_tool_path(acp_path, _THREAD_DATA, read_only=True)
+        with pytest.raises(PermissionError, match="ACP workspace"):
+            validate_local_tool_path(acp_path, _THREAD_DATA, read_only=False)
+
+    # Bare /mnt/user-data root with trailing slash or "." is read-only, never writable.
+    for bare_root in ("/mnt/user-data/", "/mnt//user-data/.", "/mnt/./user-data"):
+        validate_local_tool_path(bare_root, _THREAD_DATA, read_only=True)
+        with pytest.raises(PermissionError):
+            validate_local_tool_path(bare_root, _THREAD_DATA, read_only=False)
+
+    # replace_virtual_path normalizes redundant slashes and "." while preserving trailing slash.
+    assert Path(replace_virtual_path("/mnt//user-data/./workspace//sub/a.txt", _THREAD_DATA)).as_posix() == "/tmp/deer-flow/threads/t1/user-data/workspace/sub/a.txt"
+    assert replace_virtual_path("/mnt//user-data//workspace/", _THREAD_DATA) == "/tmp/deer-flow/threads/t1/user-data/workspace/"
+
+    win_thread_data = {
+        "workspace_path": r"C:\deer-flow\threads\t1\user-data\workspace",
+        "uploads_path": r"C:\deer-flow\threads\t1\user-data\uploads",
+        "outputs_path": r"C:\deer-flow\threads\t1\user-data\outputs",
+    }
+    assert replace_virtual_path("/mnt//user-data/./workspace/", win_thread_data) == "C:\\deer-flow\\threads\\t1\\user-data\\workspace\\"
+    assert replace_virtual_path("/mnt//user-data/workspace/./sub/a.txt", win_thread_data) == "C:\\deer-flow\\threads\\t1\\user-data\\workspace\\sub\\a.txt"
+
+    # Traversal segments stay visible so downstream containment checks still reject them.
+    with pytest.raises(PermissionError, match="traversal"):
+        validate_local_tool_path("/mnt/user-data/workspace/../outside.txt", _THREAD_DATA, read_only=True)
+    with pytest.raises(PermissionError, match="traversal"):
+        _resolve_and_validate_user_data_path("/mnt//user-data/workspace/../outside.txt", _THREAD_DATA)
