@@ -1141,12 +1141,12 @@ def instance_lease_owner(runtime: Any, provider: SandboxProvider) -> str | None:
 
 def sandbox_for_tool_result(runtime: Any, provider: SandboxProvider, sandbox_id: str) -> Sandbox | None:
     """Prefer the producing call's leased client over a same-ID replacement."""
+    if not supports_instance_recovery(provider):
+        return provider.get(sandbox_id)
     lease = _tool_lease.get()
     if lease is not None and lease.runtime is runtime and lease.managers:
-        sandbox = get_sandbox_lease_manager(provider).bound_instance(lease.owner, sandbox_id)
-        if sandbox is not None:
-            return sandbox
-    return provider.get(sandbox_id)
+        return get_sandbox_lease_manager(provider).bound_instance(lease.owner, sandbox_id)
+    return None
 
 
 def sandbox_tool_owner(runtime: Any, *, shell_client: Sandbox | None = None) -> str | None:

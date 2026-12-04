@@ -244,16 +244,17 @@ async def test_lost_aio_instance_recreates_only_the_authorized_skill_view(lazy_a
         await middleware.aafter_agent(state, runtime)
 
 
-def _agent_calling_tool(tool, *, num_calls=1, lazy_init=True, downstream_middleware=(), runtime_middlewares=None, **tool_args):
+def _agent_calling_tool(tool, *, num_calls=1, lazy_init=True, downstream_middleware=(), runtime_middlewares=None, following_tools=(), **tool_args):
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
             return self
 
-    calls = [AIMessage(content="", tool_calls=[{"name": tool.name, "args": tool_args, "id": f"call-{i}"}]) for i in range(num_calls)]
+    sequence = [(tool, tool_args)] * num_calls + [(following, {}) for following in following_tools]
+    calls = [AIMessage(content="", tool_calls=[{"name": current.name, "args": args, "id": f"call-{i}"}]) for i, (current, args) in enumerate(sequence)]
     model = Model(responses=[*calls, AIMessage(content="done"), AIMessage(content="no tool needed")])
     if runtime_middlewares is None:
         runtime_middlewares = [SandboxMiddleware(lazy_init=lazy_init), *downstream_middleware]
-    return create_agent(model, tools=[tool], middleware=runtime_middlewares)
+    return create_agent(model, tools=[tool, *following_tools], middleware=runtime_middlewares)
 
 
 @pytest.mark.anyio
@@ -345,7 +346,8 @@ async def test_read_only_context_supports_tool_scoped_acquisition(lazy_aio_env, 
 @pytest.mark.anyio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("context", [None, MappingProxyType({"thread_id": "budget-thread"})], ids=["no-context", "read-only"])
-async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_env, monkeypatch, use_async, context):
+@pytest.mark.parametrize("search_after_sandbox", [False, True], ids=["sandbox-tool", "subsequent-search"])
+async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_env, monkeypatch, use_async, context, search_after_sandbox):
     from deerflow.agents.middlewares import thread_data_middleware
     from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
     from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
@@ -385,11 +387,11 @@ async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_e
 
     def generate(runtime: ToolRuntime) -> str:
         ensure_sandbox_initialized(runtime)
-        return payload
+        return "ready" if search_after_sandbox else payload
 
     async def generate_async(runtime: ToolRuntime) -> str:
         await ensure_sandbox_initialized_async(runtime)
-        return payload
+        return "ready" if search_after_sandbox else payload
 
     async def invoke(tool, **args):
         graph = _agent_calling_tool(tool, runtime_middlewares=middlewares, **args)
@@ -397,8 +399,15 @@ async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_e
         config = {"configurable": {"thread_id": "budget-thread"}}
         return await graph.ainvoke(state, config=config, context=context) if use_async else graph.invoke(state, config=config, context=context)
 
-    generated = await invoke(StructuredTool.from_function(generate, coroutine=generate_async, description="Generate sandbox output."))
-    preview = next(m.content for m in generated["messages"] if isinstance(m, ToolMessage))
+    def search() -> str:
+        assert env.provider._warm_pool
+        return payload
+
+    producer = StructuredTool.from_function(generate, coroutine=generate_async, description="Generate sandbox output.")
+    search_tool = StructuredTool.from_function(search, description="Search for results.")
+    generated = await invoke(producer, following_tools=[search_tool] if search_after_sandbox else [])
+    output_tool = search_tool if search_after_sandbox else producer
+    preview = next(m.content for m in generated["messages"] if isinstance(m, ToolMessage) and m.name == output_tool.name)
     path = re.search(r"saved to (/mnt/user-data/outputs/\S+)", preview).group(1)
     assert generated["sandbox"]["sandbox_id"] in env.provider._warm_pool
     read = await invoke(read_file_tool, path=path)

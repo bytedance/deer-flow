@@ -117,7 +117,10 @@ When invoking an agent graph directly, pass a mutable context with the thread
 ID to keep the AIO client across tool calls or to acquire it eagerly. With a
 missing or read-only context, each tool that uses AIO holds a lease through
 output processing. When thread data is not mounted, oversized output is saved
-in the remote sandbox so the next tool can read the advertised path.
+in the remote sandbox. If a later tool such as search produces a large result
+after the client has returned to the warm pool, output processing reacquires
+the thread's sandbox for the write. A subsequent `read_file` can then open the
+advertised path.
 
 Cancelling a synchronous tool signals its own managed shell commands and waits
 for a worker that has acquired the sandbox to exit before releasing the client.
