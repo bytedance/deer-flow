@@ -115,11 +115,13 @@ when the replacement has the same sandbox ID.
 
 When invoking an agent graph directly, pass a mutable context with the thread
 ID to keep the AIO client across tool calls or to acquire it eagerly. With a
-missing or read-only context, lazy acquisition gives each tool a lease until
-its call finishes, including on error. Overlapping calls keep the client active
-until the last holder releases it. Sequential calls may return it to the warm
-pool and acquire it again. A run that only restores a sandbox ID from a
-checkpoint leaves the active client alone.
+missing or read-only context, each tool that uses AIO holds a lease through
+output processing. When thread data is not mounted, oversized output is saved
+in the remote sandbox so the next tool can read the advertised path.
+
+Overlapping calls keep their leases until they finish. Sequential calls may
+return the client to the warm pool and acquire it again. A run that only
+restores a sandbox ID from a checkpoint leaves the active client alone.
 
 On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
 `deerflow.generation` label on each launch. After a connection failure, it checks

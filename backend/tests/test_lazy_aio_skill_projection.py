@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import json
+import re
 import threading
 from collections import UserDict
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from agent_sandbox import Sandbox as AioClient
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime
@@ -64,6 +68,13 @@ class _RecordingContainerBackend(LocalContainerBackend):
 
     def complete_absent_teardown(self, sandbox_id: str) -> None:
         assert self.is_absent(sandbox_id)
+
+
+def _mock_aio_transport(monkeypatch, transport):
+    def client(**kwargs):
+        return AioClient(**{**kwargs, "httpx_client": httpx.Client(transport=httpx.MockTransport(transport))})
+
+    monkeypatch.setattr("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient", client)
 
 
 def _write_skill(root: Path, name: str) -> None:
@@ -232,14 +243,16 @@ async def test_lost_aio_instance_recreates_only_the_authorized_skill_view(lazy_a
         await middleware.aafter_agent(state, runtime)
 
 
-def _agent_calling_tool(tool, *, num_calls=1, lazy_init=True, downstream_middleware=(), **tool_args):
+def _agent_calling_tool(tool, *, num_calls=1, lazy_init=True, downstream_middleware=(), runtime_middlewares=None, **tool_args):
     class Model(FakeMessagesListChatModel):
         def bind_tools(self, tools, **kwargs):
             return self
 
     calls = [AIMessage(content="", tool_calls=[{"name": tool.name, "args": tool_args, "id": f"call-{i}"}]) for i in range(num_calls)]
     model = Model(responses=[*calls, AIMessage(content="done"), AIMessage(content="no tool needed")])
-    return create_agent(model, tools=[tool], middleware=[SandboxMiddleware(lazy_init=lazy_init), *downstream_middleware])
+    if runtime_middlewares is None:
+        runtime_middlewares = [SandboxMiddleware(lazy_init=lazy_init), *downstream_middleware]
+    return create_agent(model, tools=[tool], middleware=runtime_middlewares)
 
 
 @pytest.mark.anyio
@@ -326,6 +339,70 @@ async def test_read_only_context_supports_tool_scoped_acquisition(lazy_aio_env, 
             await invoke()
         assert lazy_aio_env.backend.discovered == []
         assert lazy_aio_env.backend.created == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("context", [None, MappingProxyType({"thread_id": "budget-thread"})], ids=["no-context", "read-only"])
+async def test_ownerless_budgeted_output_is_readable_in_unmounted_aio(lazy_aio_env, monkeypatch, use_async, context):
+    from deerflow.agents.middlewares import thread_data_middleware
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_lead_runtime_middlewares
+    from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox.tools import read_file_tool
+
+    env = lazy_aio_env
+    monkeypatch.setitem(env.provider._config, "thread_data_mounts", False)
+    monkeypatch.setattr(thread_data_middleware, "get_paths", lambda: env.paths)
+    files = {}
+
+    def remote_files(request):
+        if request.url.path == "/v1/file/download":
+            data = files.get(request.url.params["path"])
+            return httpx.Response(404) if data is None else httpx.Response(200, content=data)
+        body = json.loads(request.content)
+        if request.url.path == "/v1/file/write":
+            files[body["file"]] = body["content"].encode("utf-8")
+            result = {"file": body["file"], "bytes_written": len(files[body["file"]])}
+        elif request.url.path == "/v1/shell/exec":
+            command = body["command"]
+            output = ""
+            if command.startswith("test -f "):
+                path = command.split()[2]
+                output = "OK" if path in files and f"-eq {len(files[path])} " in command else "MISSING"
+            result = {"session_id": "default", "command": command, "status": "completed", "exit_code": 0, "output": output}
+        else:
+            raise AssertionError(request.url)
+        return httpx.Response(200, json={"success": True, "message": "ok", "data": result})
+
+    _mock_aio_transport(monkeypatch, remote_files)
+    app_config = AppConfig(sandbox=SandboxConfig(use="test"), tool_output={"externalize_min_chars": 100})
+    # Use the production builder's order, including the host outputs path it advertises.
+    middlewares = [m for m in build_lead_runtime_middlewares(app_config=app_config) if isinstance(m, (ToolOutputBudgetMiddleware, ThreadDataMiddleware, SandboxMiddleware))]
+    payload = "结果\r\n" * 700
+
+    def generate(runtime: ToolRuntime) -> str:
+        ensure_sandbox_initialized(runtime)
+        return payload
+
+    async def generate_async(runtime: ToolRuntime) -> str:
+        await ensure_sandbox_initialized_async(runtime)
+        return payload
+
+    async def invoke(tool, **args):
+        graph = _agent_calling_tool(tool, runtime_middlewares=middlewares, **args)
+        state = {"messages": [HumanMessage(content="Use the sandbox.")]}
+        config = {"configurable": {"thread_id": "budget-thread"}}
+        return await graph.ainvoke(state, config=config, context=context) if use_async else graph.invoke(state, config=config, context=context)
+
+    generated = await invoke(StructuredTool.from_function(generate, coroutine=generate_async, description="Generate sandbox output."))
+    preview = next(m.content for m in generated["messages"] if isinstance(m, ToolMessage))
+    path = re.search(r"saved to (/mnt/user-data/outputs/\S+)", preview).group(1)
+    assert generated["sandbox"]["sandbox_id"] in env.provider._warm_pool
+    read = await invoke(read_file_tool, path=path)
+    assert next(m.content for m in read["messages"] if isinstance(m, ToolMessage)) == payload
+    assert not (Path(generated["thread_data"]["outputs_path"]) / ".tool-results").exists()
 
 
 def test_userdict_context_holds_one_aio_client_across_tool_calls(lazy_aio_env):

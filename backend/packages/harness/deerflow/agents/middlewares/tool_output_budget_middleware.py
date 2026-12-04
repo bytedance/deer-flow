@@ -23,7 +23,6 @@ read-before-write middleware's own policy; both rewrite through the shared
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -54,7 +53,7 @@ from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NA
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.knowledge.sources import budget_dependent_result, has_result_layout, prune_sources
-from deerflow.sandbox.lease import run_sync_lifecycle_operation
+from deerflow.sandbox.lease import run_sync_lifecycle_operation, sandbox_for_tool_result, sandbox_tool_lease_scope, sandbox_tool_lease_scope_async
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.storage import BlobRef, BlobStoreError, get_blob_store_if_enabled
 
@@ -525,7 +524,7 @@ def _resolve_sandbox(request: ToolCallRequest) -> Sandbox | None:
     if not sandbox_id:
         return None
     try:
-        return get_sandbox_provider().get(sandbox_id)
+        return sandbox_for_tool_result(runtime, get_sandbox_provider(), sandbox_id)
     except Exception:
         logger.exception("Failed to look up sandbox %s for tool-output externalization", sandbox_id)
         return None
@@ -1215,18 +1214,19 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        result = handler(request)
-        if self._config.enabled and _needs_budget(result, self._config):
-            outputs_path = _resolve_outputs_path(request)
-            sandbox = _resolve_sandbox(request)
-            result = _patch_result(
-                result,
-                self._config,
-                outputs_path,
-                sandbox,
-                _resolve_thread_id(request),
-            )
-        return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
+        with sandbox_tool_lease_scope(getattr(request, "runtime", None)):
+            result = handler(request)
+            if self._config.enabled and _needs_budget(result, self._config):
+                outputs_path = _resolve_outputs_path(request)
+                sandbox = _resolve_sandbox(request)
+                result = _patch_result(
+                    result,
+                    self._config,
+                    outputs_path,
+                    sandbox,
+                    _resolve_thread_id(request),
+                )
+            return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
 
     @override
     async def awrap_tool_call(
@@ -1234,22 +1234,23 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        result = await handler(request)
-        if self._config.enabled and _needs_budget(result, self._config):
-            outputs_path = _resolve_outputs_path(request)
-            # _resolve_sandbox only touches runtime.state and the provider's
-            # in-memory sandbox registry, so it is safe to call on the event
-            # loop. The actual sandbox I/O happens in the worker thread.
-            sandbox = _resolve_sandbox(request)
-            result = await asyncio.to_thread(
-                _patch_result,
-                result,
-                self._config,
-                outputs_path,
-                sandbox,
-                _resolve_thread_id(request),
-            )
-        return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
+        async with sandbox_tool_lease_scope_async(getattr(request, "runtime", None)):
+            result = await handler(request)
+            if self._config.enabled and _needs_budget(result, self._config):
+                outputs_path = _resolve_outputs_path(request)
+                # _resolve_sandbox only touches runtime.state and the provider's
+                # in-memory sandbox registry, so it is safe to call on the event
+                # loop. The actual sandbox I/O happens in the worker thread.
+                sandbox = _resolve_sandbox(request)
+                result = await run_sync_lifecycle_operation(
+                    _patch_result,
+                    result,
+                    self._config,
+                    outputs_path,
+                    sandbox,
+                    _resolve_thread_id(request),
+                )
+            return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
 
     # -- model call hooks (historical context budgeting) -------------------
 

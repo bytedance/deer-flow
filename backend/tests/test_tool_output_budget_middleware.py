@@ -2373,6 +2373,49 @@ class TestResolveSandbox:
 class TestWrapToolCallSandboxIntegration:
     """End-to-end via wrap_tool_call for the non-mounted path (issue #3416)."""
 
+    @pytest.mark.asyncio
+    async def test_cancelled_budget_waits_for_the_remote_write(self, monkeypatch, tmp_path):
+        import asyncio
+        import threading
+
+        from deerflow.agents.middlewares import tool_output_budget_middleware as mod
+
+        sb = _FakeSandbox()
+        provider = _FakeProvider(uses_thread_data_mounts=False, sandbox=sb)
+        monkeypatch.setattr(mod, "get_sandbox_provider", lambda: provider)
+        loop = asyncio.get_running_loop()
+        writing, finish_write = asyncio.Event(), threading.Event()
+        write = sb.write_file
+
+        def blocked_write(path, content):
+            loop.call_soon_threadsafe(writing.set)
+            assert finish_write.wait(10)
+            write(path, content)
+
+        monkeypatch.setattr(sb, "write_file", blocked_write)
+        request = _make_request(outputs_path=str(tmp_path))
+        request.runtime.context = None
+        request.runtime.state["sandbox"] = {"sandbox_id": "sb-1"}
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=50))
+        content = "x" * 500
+
+        async def handler(_):
+            return _tm(content, name="remote_executor")
+
+        call = asyncio.create_task(middleware.awrap_tool_call(request, handler))
+        try:
+            await asyncio.wait_for(writing.wait(), 10)
+            call.cancel()
+            await asyncio.sleep(0)
+            assert not call.done()
+            finish_write.set()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert [written for _, written in sb.writes] == [content]
+        finally:
+            finish_write.set()
+            await asyncio.gather(call, return_exceptions=True)
+
     def test_oversized_output_lands_in_sandbox_not_host(self, monkeypatch, tmp_path):
         from deerflow.agents.middlewares import tool_output_budget_middleware as mod
 

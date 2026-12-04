@@ -959,6 +959,14 @@ class SandboxLeaseManager:
                 raise cancellation
             raise cancellation
 
+    def bound_instance(self, owner_id: str, sandbox_id: str) -> Sandbox | None:
+        """Read the exact instance still held by this owner, including a retired generation."""
+        with self._metadata_lock:
+            binding = self._bindings_by_owner.get(owner_id)
+            if binding is not None and isinstance(binding.resource, SandboxInstanceRef) and binding.resource.sandbox_id == sandbox_id:
+                return binding.resource.sandbox
+        return None
+
     def binding_for(self, owner_id: str) -> str | None:
         """Return the sandbox bound to an owner; intended for diagnostics/tests."""
         with self._metadata_lock:
@@ -1073,8 +1081,15 @@ _tool_lease: ContextVar[_ToolLease | None] = ContextVar("sandbox_tool_lease", de
 @contextmanager
 def _tool_lease_scope(runtime: Any, cleanup: ExitStack | AsyncExitStack) -> Iterator[_ToolLease | None]:
     """Give an ownerless ToolRuntime a lease bounded by its middleware invocation."""
-    if runtime is None or isinstance(runtime.context, MutableMapping):
+    if runtime is None or isinstance(getattr(runtime, "context", None), MutableMapping):
         yield None
+        return
+
+    # Tool execution and outer result processing share one lifetime. A separate
+    # tool call still owns its own scope, even on the same graph or thread.
+    current = _tool_lease.get()
+    if current is not None and current.runtime is runtime:
+        yield current
         return
 
     lease = _ToolLease(runtime, cleanup)
@@ -1106,6 +1121,16 @@ def instance_lease_owner(runtime: Any, provider: SandboxProvider) -> str | None:
     if lease is not None and lease.runtime is runtime:
         return lease.bind(provider)
     return ensure_sandbox_lease_owner(runtime.context)
+
+
+def sandbox_for_tool_result(runtime: Any, provider: SandboxProvider, sandbox_id: str) -> Sandbox | None:
+    """Prefer the producing call's leased client over a same-ID replacement."""
+    lease = _tool_lease.get()
+    if lease is not None and lease.runtime is runtime and lease.managers:
+        sandbox = get_sandbox_lease_manager(provider).bound_instance(lease.owner, sandbox_id)
+        if sandbox is not None:
+            return sandbox
+    return provider.get(sandbox_id)
 
 
 def sandbox_tool_owner(runtime: Any) -> str | None:
