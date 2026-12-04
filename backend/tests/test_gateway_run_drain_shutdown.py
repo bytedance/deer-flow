@@ -599,3 +599,90 @@ async def test_shutdown_surfaces_failed_interrupted_persist(caplog):
             record.task.cancel()
             with suppress(asyncio.CancelledError):
                 await record.task
+
+
+@pytest.mark.asyncio
+async def test_shutdown_executes_a_durable_rollback_accepted_before_drain():
+    """A rollback the store accepted before shutdown must be executed by the
+    draining worker, not overwritten with interrupt: the durable row would
+    otherwise advertise an accepted rollback that nobody ever performs, and
+    owner/peer retries would disagree on the same run."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.runs.manager import CancelOutcome
+    from deerflow.runtime.runs.worker import RunContext, run_agent
+
+    store = MemoryRunStore()
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=10)
+    owner = RunManager(store=store, worker_id="worker-a", run_ownership_config=ownership)
+    peer = RunManager(store=store, worker_id="worker-b", run_ownership_config=ownership)
+    record = await owner.create_or_reject("t-shutdown-rollback")
+    bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            del graph_input, config, stream_mode, subgraphs
+            started.set()
+            await release.wait()
+            yield {"messages": []}
+
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            owner,
+            record,
+            ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+            agent_factory=lambda **_kwargs: _BlockingAgent(),
+            graph_input={},
+            config={},
+        )
+    )
+    record.task = task
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    # A peer's rollback is durably accepted; the owner's heartbeat has not
+    # delivered it when shutdown begins.
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.requested
+    shutdown_task = asyncio.create_task(owner.shutdown(timeout=5))
+    await asyncio.sleep(0.1)
+    release.set()
+    await asyncio.wait_for(task, timeout=10)
+    await asyncio.wait_for(shutdown_task, timeout=15)
+
+    assert record.abort_action == "rollback"
+    stored = await store.get(record.run_id)
+    assert stored["cancel_action"] == "rollback"
+    # The accepted rollback was executed: the run finalized as error.
+    assert stored["status"] == "error"
+    assert stored["error"] == "Rolled back by user"
+    assert record.status == RunStatus.error
+    # Both workers agree the rollback is finished, not pending forever.
+    assert await peer.cancel(record.run_id, action="rollback") == CancelOutcome.not_cancellable
+    assert await owner.cancel(record.run_id, action="rollback") == CancelOutcome.not_cancellable
+
+
+@pytest.mark.asyncio
+async def test_shutdown_keeps_a_locally_delivered_rollback_action():
+    """shutdown() must not rewrite abort_action on a run whose rollback was
+    already delivered locally: the worker's cancellation handler restores the
+    checkpoint from that field."""
+    store = MemoryRunStore()
+    rm = RunManager(store=store)
+    record = await rm.create("t-delivered-rollback")
+    await rm.set_status(record.run_id, RunStatus.running)
+    await rm.cancel(record.run_id, action="rollback")
+    assert record.abort_action == "rollback"
+
+    async def worker() -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+
+    record.task = asyncio.create_task(worker())
+    await asyncio.sleep(0)
+    await rm.shutdown(timeout=5.0)
+    assert record.abort_action == "rollback"

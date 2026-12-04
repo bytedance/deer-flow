@@ -13,7 +13,10 @@ only its path parameters.
 Cancel idempotency is scoped to what the request asks for. An
 `action=interrupt` request on any already-cancelled run stays a no-op success
 — including a run whose accepted cancellation was a rollback. A rollback
-retry while that rollback is still finalizing also keeps its acceptance. A
+retry while that rollback is still finalizing also keeps its acceptance, but
+only while the owning worker can still finish it: once that worker's lease
+has lapsed, a cancelled run is never reclaimed, so the retry returns `409`
+rather than reporting an acceptance nobody can execute. A
 `action=rollback` request on a run cancelled without an accepted rollback is
 a different request, not a retry: the pre-run rollback point no longer
 exists, so both `POST /cancel` and the `POST` stream join return `409`

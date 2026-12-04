@@ -337,3 +337,72 @@ class TestCrossActionCancelDurable:
             params={"action": "interrupt", "wait": "true"},
         )
         assert resp.status_code == 204, f"Expected 204, got {resp.status_code}: {resp.text}"
+
+
+class TestRollbackRetryRequiresLiveExecutor:
+    """A rollback recorded on an interrupted row stays retry-accepted only
+    while an executor can still finish it. Terminal rows are never reclaimed,
+    so an expired or absent lease means the acceptance would be phantom."""
+
+    def test_rollback_retry_on_expired_lease_row_is_rejected(self):
+        store = MemoryRunStore()
+
+        async def run():
+            expired = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
+            await store.put(
+                "run-dead-owner",
+                thread_id=THREAD_ID,
+                status="interrupted",
+                created_at=datetime.now(UTC).isoformat(),
+                owner_worker_id="dead-worker",
+                lease_expires_at=expired,
+            )
+            store._runs["run-dead-owner"]["cancel_action"] = "rollback"
+            peer = _make_durable_manager(store, "worker-b")
+            assert await peer.cancel("run-dead-owner", action="rollback") == CancelOutcome.not_cancellable
+            # Interrupt stays idempotent regardless of executor liveness.
+            assert await peer.cancel("run-dead-owner") == CancelOutcome.requested
+
+        asyncio.run(run())
+
+    def test_rollback_retry_on_null_lease_row_is_rejected(self):
+        store = MemoryRunStore()
+
+        async def run():
+            await store.put(
+                "run-no-lease",
+                thread_id=THREAD_ID,
+                status="interrupted",
+                created_at=datetime.now(UTC).isoformat(),
+                owner_worker_id="gone-worker",
+                lease_expires_at=None,
+            )
+            store._runs["run-no-lease"]["cancel_action"] = "rollback"
+            peer = _make_durable_manager(store, "worker-b")
+            assert await peer.cancel("run-no-lease", action="rollback") == CancelOutcome.not_cancellable
+
+        asyncio.run(run())
+
+    def test_rollback_retry_with_live_lease_stays_accepted(self):
+        """The floor and ceiling hold together: the same recorded rollback is
+        accepted while the owner's lease is live and rejected once it lapses."""
+        store = MemoryRunStore()
+
+        async def run():
+            live = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+            await store.put(
+                "run-live-owner",
+                thread_id=THREAD_ID,
+                status="interrupted",
+                created_at=datetime.now(UTC).isoformat(),
+                owner_worker_id="alive-worker",
+                lease_expires_at=live,
+            )
+            store._runs["run-live-owner"]["cancel_action"] = "rollback"
+            peer = _make_durable_manager(store, "worker-b")
+            assert await peer.cancel("run-live-owner", action="rollback") == CancelOutcome.requested
+            # The owner's lease lapses with the rollback still uncommitted.
+            store._runs["run-live-owner"]["lease_expires_at"] = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
+            assert await peer.cancel("run-live-owner", action="rollback") == CancelOutcome.not_cancellable
+
+        asyncio.run(run())

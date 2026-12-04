@@ -765,10 +765,15 @@ class RunManager:
                 if record.terminal_commit_proof is not None and record.terminal_commit_proof.status != RunStatus.interrupted:
                     continue
                 task_active = record.task is not None and not record.task.done()
-                record.rollback_finalization_pending = action == "rollback" and task_active
+                # The durable row holds the winning action: a peer may have
+                # accepted a different action before this claim, and first
+                # action wins. The worker executes abort_action, so it must
+                # observe the same winner peers read from the row.
+                effective_action = row.get("cancel_action") or action
+                record.rollback_finalization_pending = effective_action == "rollback" and task_active
                 outcome = TerminalCommitProof(RunStatus.interrupted, row.get("error"), row.get("stop_reason"), copy.deepcopy(row.get("goal_verdict")))
                 self._acknowledge_terminal(record, outcome, revision)
-                record.abort_action = action
+                record.abort_action = effective_action
                 record.abort_event.set()
                 if task_active and not record.finalizing:
                     record.task.cancel()
@@ -1441,10 +1446,23 @@ class RunManager:
                 except Exception as exc:
                     raise RunStartupError(f"Failed to start run {run_id}: {exc}") from exc
                 if updated is False:
+                    # The row left pending under someone else's write. Read the
+                    # recorded winner so the local record agrees with what peer
+                    # retries see; without it a durably accepted rollback would
+                    # finalize as the default interrupt and split the verdicts.
+                    winning_action = None
+                    try:
+                        fresh = await self._store.get(run_id)
+                    except Exception:
+                        fresh = None
+                    if fresh is not None and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                        winning_action = fresh["cancel_action"]
                     async with self._run_registry_lock(run_id):
                         if record.status == RunStatus.pending:
                             record.status = RunStatus.interrupted
                             record.terminal_status_persisted = False
+                            if winning_action is not None:
+                                record.abort_action = winning_action
                             record.abort_event.set()
                             record.updated_at = _now_iso()
                     return RunStartOutcome.cancelled
@@ -2229,12 +2247,18 @@ class RunManager:
         store_status = row.get("status")
         if store_status == "interrupted":
             # Same cross-action rule as the local path: only a rollback retry
-            # of an accepted rollback keeps the idempotent acceptance. Atomic
-            # claims record their strategy, so a NULL action here means the
-            # row was not rollback-cancelled (graceful shutdown, failed
-            # durable-write fallback) and a rollback fails closed.
-            if action == "rollback" and row.get("cancel_action") != "rollback":
-                return CancelOutcome.not_cancellable
+            # of an accepted rollback keeps the idempotent acceptance, and
+            # only while an executor can still finish it. A NULL action means
+            # the row was not rollback-cancelled (graceful shutdown, failed
+            # durable-write fallback). An expired or absent lease means the
+            # owning worker is gone: terminal rows are never reclaimed, so a
+            # rollback recorded there would stay "accepted" forever with
+            # nobody left to restore the checkpoint. Both fail closed.
+            if action == "rollback":
+                if row.get("cancel_action") != "rollback":
+                    return CancelOutcome.not_cancellable
+                if is_lease_expired(row.get("lease_expires_at"), grace_seconds=self.grace_seconds):
+                    return CancelOutcome.not_cancellable
             return CancelOutcome.requested
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable
@@ -3632,10 +3656,36 @@ class RunManager:
             # that settles within this drain's budget.
             finalizing = [record for record in self._runs.values() if record.status not in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
             finalizing_ids = {record.run_id for record in finalizing}
+            unsignalled = [record.run_id for record in inflight if not record.abort_event.is_set()]
+
+        # Read a cancellation the store accepted before shutdown but the
+        # heartbeat never surfaced locally, outside the registry lock (store
+        # I/O must not block local mutations). The worker executes
+        # abort_action, so it must match the durable winner: overwriting an
+        # accepted rollback with interrupt would advertise a restore to peer
+        # retries that this drain then never performs.
+        pending_winners: dict[str, str] = {}
+        if self._store is not None and self.heartbeat_enabled and unsignalled:
+            remaining = max(0.0, deadline - loop.time())
+            try:
+                reads = await asyncio.wait_for(
+                    asyncio.gather(*(self._store.get(run_id) for run_id in unsignalled), return_exceptions=True),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                # An unresponsive store must not eat the whole drain budget;
+                # fall back to interrupt signalling for the unread rows.
+                reads = []
+            for run_id, fresh in zip(unsignalled, reads):
+                if isinstance(fresh, dict) and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                    pending_winners[run_id] = fresh["cancel_action"]
+
+        async with self._lock:
             for record in inflight:
                 if not record.abort_event.is_set() and (record.metadata or {}).get(RUN_GRANT_METADATA):
                     record.coordination_shutdown = True
-                record.abort_action = "interrupt"
+                if not record.abort_event.is_set():
+                    record.abort_action = pending_winners.get(record.run_id, "interrupt")
                 record.abort_event.set()
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that

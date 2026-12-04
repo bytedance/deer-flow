@@ -1282,12 +1282,17 @@ class RunRepository(RunStore):
                         raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
                     row.status = "interrupted"
                     row.error = "Cancelled by newer run"
-                    # The claim is an accepted cancellation: record the
-                    # strategy so cross-worker retries see the same winning
-                    # action the owner's record carries. First action wins,
-                    # as in request_cancel.
                     if row.cancel_action is None:
-                        row.cancel_action = multitask_strategy
+                        # Only a same-worker claim can accept the requested
+                        # strategy: it signals the local task, which holds the
+                        # pre-run rollback point. Any foreign row reaching this
+                        # point is expired or lease-less (live foreign rows
+                        # raised above), so no task or rollback point exists
+                        # anywhere; accepting rollback there would advertise a
+                        # restore nobody can perform. Record the interrupt the
+                        # claim actually performs and let a rollback fail
+                        # closed. First action wins, as in request_cancel.
+                        row.cancel_action = multitask_strategy if row.owner_worker_id == owner_worker_id else "interrupt"
                         row.cancel_requested_at = now
                     if row.owner_worker_id != owner_worker_id:
                         row.producer_state = "revoked"
