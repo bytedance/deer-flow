@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from app.channels.credential_staging import cleanup_stale_credential_staging, credential_staging_prefix
+from deerflow.config.file_signature import ConfigSignature, read_config_with_signature
 from deerflow.utils.file_lock import advisory_lock_path, initialize_windows_lock_byte, legacy_advisory_lock_path, retry_until_locked
 
 if TYPE_CHECKING:
@@ -215,6 +216,8 @@ class ChannelRuntimeConfigStore:
         with self._lock:
             while True:
                 target = _resolve_runtime_config_target(self._path)
+                if not target.parent.is_dir():
+                    target.parent.mkdir(parents=True, exist_ok=True)
                 with _runtime_config_file_lock(target):
                     # Legacy writers can replace the symlink while we wait.
                     if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
@@ -376,9 +379,10 @@ class SqlChannelRuntimeConfigStore:
             return 0
         # Sweep orphaned credential copies even after the JSON was imported.
         _cleanup_runtime_config_staging(self._legacy_path, path)
-        entries = _read_legacy_file(path)
-        if entries is None:
+        snapshot = _read_legacy_file(path)
+        if snapshot is None:
             return 0
+        entries, signature = snapshot
         rows: list[StoredChannelRuntimeConfig] = []
         skipped = 0
         for provider, config in entries.items():
@@ -395,13 +399,13 @@ class SqlChannelRuntimeConfigStore:
         if skipped:
             logger.warning("Skipping %d malformed entries in channel runtime config %s (not an object, or an empty or oversized provider name)", skipped, path)
         inserted = self._repo.insert_missing(rows, now=time.time())
-        removed = _remove_legacy_file(path)
+        removed = _remove_legacy_file(path, signature)
         logger.info(
             "Imported %d of %d channel runtime configs from %s into channel_runtime_configs%s",
             inserted,
             len(rows),
             path,
-            "; deleted the plaintext file" if removed else " (file already removed by a peer)",
+            "; deleted the plaintext file" if removed else "",
         )
         return inserted
 
@@ -436,10 +440,11 @@ class SqlChannelRuntimeConfigStore:
             logger.error(message, row.provider)
 
 
-def _read_legacy_file(path: Path) -> dict[str, Any] | None:
+def _read_legacy_file(path: Path) -> tuple[dict[str, Any], ConfigSignature] | None:
     """Parse ``runtime-config.json``; ``None`` when it is missing, unreadable or not an object (kept in place)."""
     try:
-        raw = path.read_text(encoding="utf-8")
+        content, signature = read_config_with_signature(path)
+        raw = content.decode("utf-8")
     except FileNotFoundError:
         return None
     except UnicodeDecodeError:
@@ -455,13 +460,18 @@ def _read_legacy_file(path: Path) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         logger.warning("Corrupt channel runtime config %s; skipping the import (file kept)", path)
         return None
-    return data
+    return data, signature
 
 
-def _remove_legacy_file(path: Path) -> bool:
-    """Delete the imported plaintext file; ``False`` when a peer already did."""
+def _remove_legacy_file(path: Path, imported_signature: ConfigSignature) -> bool:
+    """Delete the imported revision under the JSON writer's file lock."""
     try:
-        path.unlink()
+        with _runtime_config_file_lock(path):
+            _, current_signature = read_config_with_signature(path)
+            if current_signature != imported_signature:
+                logger.warning("Channel runtime config %s changed during import; keeping the new file for a later import", path)
+                return False
+            path.unlink()
     except FileNotFoundError:
         return False
     except OSError:

@@ -287,6 +287,38 @@ def test_symlinked_legacy_store_cleans_both_credential_staging_locations(session
     assert not any(path.exists() for path in expected_removed)
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory, tmp_path, monkeypatch, linked):
+    entry = tmp_path / "runtime-config.json"
+    target = tmp_path / "actual-config.json" if linked else entry
+    _write_legacy(target, {"slack": SLACK})
+    if linked:
+        symlink_or_skip(entry, target)
+    telegram = {"enabled": True, "bot_token": "fixture-telegram"}
+    pending = tmp_path / "replacement.json"
+    _write_legacy(pending, {"telegram": telegram})
+    store = _store(session_factory, cipher=_cipher(), legacy_path=entry)
+    insert = store._repo.insert_missing
+
+    def publish_after_commit(*args, **kwargs):
+        count = insert(*args, **kwargs)
+        pending.replace(target)
+        return count
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store._repo, "insert_missing", publish_after_commit)
+        assert store.import_legacy_json() == 1
+    assert not pending.exists()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"telegram": telegram}
+    assert store.load_all() == {"slack": SLACK}
+
+    assert store.import_legacy_json() == 1
+    assert store.load_all() == {"slack": SLACK, "telegram": telegram}
+    assert not target.exists()
+    if linked:
+        assert entry.readlink() == target
+
+
 def test_a_corrupt_legacy_file_is_kept(session_factory, tmp_path):
     legacy = tmp_path / "runtime-config.json"
     legacy.write_text("{not json", encoding="utf-8")
@@ -435,6 +467,20 @@ def test_json_channel_preparation_keeps_an_unresolved_entry_for_repair(tmp_path,
     if loop_length == 2:
         assert configured.readlink() == target
     assert store.load_all() == json.loads(target.read_text(encoding="utf-8")) == expected
+
+
+def test_json_store_can_write_after_link_is_repaired_to_new_directory(tmp_path):
+    configured = tmp_path / "runtime-config.json"
+    symlink_or_skip(configured, configured)
+    store = ChannelRuntimeConfigStore(configured)
+    target = tmp_path / "restored" / "runtime-config.json"
+    configured.unlink()
+    symlink_or_skip(configured, target)
+
+    store.set_provider_config("slack", SLACK)
+
+    assert configured.readlink() == target
+    assert json.loads(target.read_text(encoding="utf-8")) == store.load_all() == {"slack": SLACK}
 
 
 def test_a_memory_database_keeps_the_json_file(tmp_path):
