@@ -24,7 +24,6 @@ from deerflow.config.paths import Paths
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.projects import ProjectRepository
 from deerflow.persistence.thread_meta import (
-    PROJECT_FILTER_UNSET,
     THREAD_PINNED_METADATA_KEY,
     THREAD_PROJECT_METADATA_KEY,
     InvalidMetadataFilterError,
@@ -70,8 +69,8 @@ class _PermissiveThreadMetaStore(MemoryThreadMetaStore):
     async def create(self, thread_id, *, assistant_id=None, user_id=None, display_name=None, metadata=None, project_id=None):  # type: ignore[override]
         return await super().create(thread_id, assistant_id=assistant_id, user_id=None, display_name=display_name, metadata=metadata, project_id=project_id)
 
-    async def search(self, *, metadata=None, status=None, limit=100, offset=0, user_id=None, archived=None, project_id=PROJECT_FILTER_UNSET):  # type: ignore[override]
-        return await super().search(metadata=metadata, status=status, limit=limit, offset=offset, user_id=None, archived=archived, project_id=project_id)
+    async def search(self, **kwargs):
+        return await super().search(**{**kwargs, "user_id": None})
 
 
 class _ThreadTestRunManager(RunManager):

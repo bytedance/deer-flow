@@ -175,8 +175,41 @@ async def runtime(host, monkeypatch, tmp_path):
             await getattr(request.app.state, "release_worker", asyncio.Event()).wait()
         if present := getattr(request.app.state, "present_worker_report", None):
             await present(prompt, runtime)
+        if prompt == "clarify project task":
+            from langchain_core.messages import ToolMessage
+
+            return {
+                "messages": [
+                    ToolMessage(
+                        content="Which region?",
+                        name="ask_clarification",
+                        tool_call_id="project-task-question",
+                        artifact={
+                            "human_input": {
+                                "kind": "human_input_request",
+                                "source": "ask_clarification",
+                                "version": 1,
+                                "request_id": "project-task-question",
+                                "question": "Which region?",
+                                "input_mode": "single_choice",
+                                "options": [{"id": "west", "label": "West", "value": "West"}],
+                            }
+                        },
+                    )
+                ]
+            }
         if prompt == "approve":
             prompt = interrupt({"question": "Continue?"})
+        if prompt == "approve project tool":
+            prompt = interrupt(
+                {
+                    "kind": "hitl_approval",
+                    "version": 2,
+                    "pending_tool_call_ids": ["project-tool"],
+                    "allowed_decisions": ["approve", "reject"],
+                    "actions": [{"tool_call_id": "project-tool", "request_id": "project-approval", "tool_name": "write_file", "reason": "Review the change"}],
+                }
+            )
         return {"messages": [AIMessage(content=f"answer:{prompt}")]}
 
     def factory(*, config):
@@ -802,7 +835,7 @@ async def worker_gateway(runtime, tmp_path):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.gateway.coordination_workers import CoordinationWorkers
-    from app.gateway.routers import coordination, thread_runs
+    from app.gateway.routers import coordination, thread_runs, threads
     from deerflow.persistence.bootstrap import bootstrap_schema
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
     from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
@@ -828,6 +861,8 @@ async def worker_gateway(runtime, tmp_path):
     state.observed_worker_settings = []
     request.app.include_router(coordination.router)
     request.app.include_router(thread_runs.router)
+    request.app.include_router(threads.router)
+    request.state.auth.permissions.append("threads:delete")
 
     async def authenticated(scope, receive, send):
         token = set_current_user(request.state.user)
@@ -1406,7 +1441,16 @@ async def test_managed_worker_routes_followups_and_retains_the_producing_runs_fi
     assert (await client.get(f"{url}/missing-task/artifacts")).status_code == 404
     await asyncio.to_thread((get_paths().sandbox_outputs_dir(thread, user_id=owner) / "report.txt").unlink)
     for artifact, (_, _, content) in zip(artifacts, expected_versions, strict=True):
-        assert (await client.get(artifact["url"])).raise_for_status().content == content
+        download = (await client.get(artifact["url"])).raise_for_status()
+        assert download.content == content
+        assert download.headers["content-type"] == "application/octet-stream"
+        assert download.headers["content-disposition"].startswith("attachment;")
+        preview = (await client.get(artifact["url"], params={"download": False})).raise_for_status()
+        assert preview.content == content
+        assert preview.headers["content-type"].startswith("text/plain")
+        assert preview.headers["content-disposition"].startswith("inline;")
+        assert preview.headers["x-content-type-options"] == "nosniff"
+        assert preview.headers["content-security-policy"].startswith("sandbox;")
     with pytest.raises(TaskNotFound):
         await state.coordination_workers.repo.read_artifact("another-user", task_id, artifacts[0]["id"])
 
@@ -1485,10 +1529,14 @@ async def test_coordinator_recovers_its_decision_and_runs_dependent_workers(work
     final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
     assert {child["id"] for child in final["children"] if child["status"] == "succeeded"} == {research["id"], report["id"]}
     assert final["execution"]["run_id"] == planner_run
+    assert final["result_summary"] == f"answer:Result from prerequisite task {research['id']} (wait):\nanswer:wait"
+    assert final["child_counts"]["succeeded"] == 2
+    assert [child["plan_key"] for child in final["children"]] == ["research", "report"]
+    assert all(child["assignment"]["thread_id"] and child["execution"]["run_id"] and child["in_current_plan"] for child in final["children"])
     assert state.observed_worker_settings == [(400, True, False)] * 2
     finished_report = (await client.get(f"{url}/{report['id']}")).raise_for_status().json()
     messages = (await client.get(finished_report["task"]["result_ref"])).raise_for_status().json()
-    assert any("answer:wait" in str(message["content"]) for message in messages["data"])
+    assert any(f"Result from prerequisite task {research['id']} (wait):" in str(message["content"]) and "answer:wait" in str(message["content"]) for message in messages["data"])
     assert all("reasoning" not in str(message["content"]) for message in messages["data"])
     assert model.bind_tools.return_value.ainvoke.await_count == 2
     assert [tool.name for tool in model.bind_tools.call_args.args[0]] == ["submit_task_decision"]
@@ -1741,7 +1789,8 @@ async def test_managed_worker_replays_accepted_inputs_after_grant_expires(worker
     for (path, text_field, payload), receipt in zip(inputs, receipts, strict=True):
         assert (await client.post(path, json=payload)).raise_for_status().json() == receipt
         assert (await client.post(path, json={**payload, text_field: "changed"})).status_code == 409
-        assert (await client.post(path, json={**payload, "request_id": "new"})).status_code == 403
+    run_path, _, run_payload = inputs[1]
+    assert (await client.post(run_path, json={**run_payload, "request_id": "new"})).status_code == 403
     wake.assert_not_called()
     assert (await client.get(f"{tasks}/{task_id}")).raise_for_status().json() == finished
 
@@ -1785,6 +1834,121 @@ async def test_managed_worker_requires_explicit_resume_and_fences_cancellation(w
     assert cancelled["status"] == "cancelled"
     assert (await runs.get(thread_id=thread, run_id=other["execution"]["run_id"])).status == "interrupted"
     assert (await client.post(f"/api/threads/{thread}/runs", json={"input": {"messages": [{"role": "user", "content": "too late"}]}})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_task_listing_checks_one_live_policy_for_multiple_grants(worker_gateway, monkeypatch):
+    client, runs, state, _, owner = worker_gateway
+    repo = state.coordination_workers.repo
+    parent = await runs.create_thread(thread_id="task-list-parent")
+    url = f"/api/threads/{parent}/coordination-tasks"
+    grant = runs.capture_authority()
+    tasks = {name: await repo.create(owner, request_id=name, objective=name, parent_thread_id=parent) for name in ("first", "second", "revoked", "expired", "missing")}
+    await repo.create(owner, request_id="standalone", objective="standalone")
+    await repo.create("other-owner", request_id="foreign", objective="foreign", parent_thread_id=parent)
+    now = await repo.now()
+    for name in ("first", "second", "revoked", "expired"):
+        authority = {**grant, "token_version": 999} if name == "revoked" else grant
+        await repo.set_grant(owner, tasks[name]["id"], {"id": name, "authority": authority, "channel": None, "expires_at": now + (-60 if name == "expired" else 60)})
+    load_user = state.agent_runs_host.load_user
+    load_user.reset_mock()
+    resolve_permissions = AsyncMock(return_value=grant["permissions"])
+    monkeypatch.setattr("app.gateway.extension_agent_runs.resolve_route_permissions", resolve_permissions)
+    result = (await client.get(url)).raise_for_status().json()
+    assert {item["task"]["objective"]: item["authorization_required"] for item in result["tasks"]} == {
+        "first": False,
+        "second": False,
+        "revoked": True,
+        "expired": True,
+        "missing": True,
+    }
+    load_user.assert_awaited_once_with(owner)
+    resolve_permissions.assert_awaited_once()
+    assert result["total"] == 5
+    page = (await client.get(url, params={"status": "queued", "limit": 2, "offset": 1})).raise_for_status().json()
+    assert page == {"tasks": result["tasks"][1:3], "total": 5, "limit": 2, "offset": 1}
+    assert (await client.get(url, params={"status": "succeeded"})).raise_for_status().json()["total"] == 0
+    assert (await client.get(url, params={"limit": 101})).status_code == 422
+    assert (await client.get(url, params={"offset": -1})).status_code == 422
+
+    await state.thread_store.create("other-owner-thread", user_id="other-owner")
+    assert (await client.get("/api/threads/other-owner-thread/coordination-tasks")).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["report.html", "report.svg", "report.xml"])
+async def test_task_artifact_preview_keeps_active_types_as_attachments(worker_gateway, path):
+    from deerflow.persistence.coordination.model import CoordinationArtifactRow
+
+    client, _, state, _, _ = worker_gateway
+    url = "/api/coordination/tasks"
+    view = (await client.post(url, json={"request_id": "preview", "objective": "generate a file"})).raise_for_status().json()
+    task_id = view["task"]["id"]
+    async with state.coordination_workers.repo._sessions.begin() as session:
+        session.add(CoordinationArtifactRow(id="active-content", execution_id=view["execution"]["id"], path=path, sha256="digest", size=6, content=b"<svg/>"))
+    response = (await client.get(f"{url}/{task_id}/artifacts/active-content", params={"download": False})).raise_for_status()
+    assert response.content == b"<svg/>"
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"].startswith("attachment;")
+
+
+@pytest.mark.asyncio
+async def test_task_api_resumes_clarifications_and_replays_after_completion(worker_gateway):
+    client, _, _, _, _ = worker_gateway
+    url = "/api/coordination/tasks"
+    created = (await client.post(url, json={"request_id": "question", "objective": "clarify project task"})).raise_for_status().json()
+    task_id = created["task"]["id"]
+    task_url = f"{url}/{task_id}"
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    assert waiting["task"]["status"] == "running"
+    assert waiting["execution"]["pause_kind"] == "clarification"
+    assert waiting["execution"]["pending_input"]["request"]["options"] == [{"id": "west", "label": "West", "value": "West"}]
+    assert waiting["execution"]["pending_input"]["resumable_inline"]
+    assert (await client.post(f"{task_url}/resume", json={"request_id": "invalid", "value": {"choice": "West"}})).status_code == 422
+    body = {"request_id": "reply", "value": "  West  "}
+    assert (await client.post(f"{task_url}/resume", json=body)).status_code == 200
+    final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert final["execution"]["turn"] == 2
+    assert final["execution"]["covered_seq"] == 1
+    inputs = (await client.get(f"{task_url}/inputs")).raise_for_status().json()
+    assert [(item["content"], item["source"], item["status"]) for item in inputs] == [("West", "task_api", "admitted")]
+    assert (await client.post(f"{task_url}/resume", json=body)).raise_for_status().json()["task"]["status"] == "succeeded"
+    assert (await client.post(f"{task_url}/resume", json={**body, "value": "East"})).status_code == 409
+    assert (await client.post(f"{task_url}/resume", json={**body, "value": {"choice": "West"}})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_task_api_prevalidates_checkpoint_resumes_before_creating_a_turn(worker_gateway):
+    from sqlalchemy import select
+
+    from deerflow.persistence.coordination.model import CoordinationExecutionRow
+
+    client, _, state, _, _ = worker_gateway
+    url = "/api/coordination/tasks"
+    generic = (await client.post(url, json={"request_id": "generic", "objective": "approve"})).raise_for_status().json()
+    task_id = generic["task"]["id"]
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    assert waiting["execution"]["pending_input"] == {"kind": "interrupt", "resumable_inline": True, "prompt": "Continue?", "raw_value": {"question": "Continue?"}}
+    body = {"request_id": "confirm", "value": "yes"}
+    resumed = (await client.post(f"{url}/{task_id}/resume", json=body)).raise_for_status().json()
+    assert resumed["execution"]["turn"] == 2
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert (await client.post(f"{url}/{task_id}/resume", json=body)).raise_for_status().json()["execution"]["run_id"] == resumed["execution"]["run_id"]
+    assert (await client.post(f"{url}/{task_id}/resume", json={**body, "value": "no"})).status_code == 409
+
+    approval = (await client.post(url, json={"request_id": "approval", "objective": "approve project tool"})).raise_for_status().json()
+    task_id = approval["task"]["id"]
+    waiting = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    pending = waiting["execution"]["pending_input"]
+    assert pending["kind"] == "hitl_approval" and pending["resumable_inline"] is False
+    assert pending["request"]["actions"][0]["tool_name"] == "write_file"
+    invalid = await client.post(f"{url}/{task_id}/resume", json=body)
+    assert invalid.status_code == 422
+    oversized = await client.post(f"{url}/{task_id}/resume", json={"request_id": "large", "value": {"text": "汉" * (24 * 1024)}})
+    assert oversized.status_code == 422
+    async with state.coordination_workers.repo._sessions() as session:
+        rows = (await session.scalars(select(CoordinationExecutionRow).filter_by(task_id=task_id))).all()
+        assert [(row.turn, row.status) for row in rows] == [(1, "waiting_for_input")]
 
 
 @pytest.mark.asyncio
@@ -2016,6 +2180,7 @@ async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway
     from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
     from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "0")
     client, _, state, entered, owner = worker_gateway
     tasks = state.coordination_workers
     connections = tasks._connections
@@ -2425,3 +2590,513 @@ async def test_coordinator_restarts_planning_after_grant_rotation_during_model_c
     finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
     assert calls == 2
     assert [(child["objective"], child["status"]) for child in finished["children"]] == [("Write a draft", "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_worker_tool_wakes_parent_once_after_busy_turn_and_reopens(worker_gateway):
+    import asyncio
+    import json
+
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow.agents.factory import coordination_task_tools
+    from deerflow.coordination_runtime import set_coordination_task_runtime
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.tools.builtins.background_task_tool import get_background_task, send_task_followup, start_background_task
+
+    client, runs, state, entered, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    parent = await runs.create_thread(thread_id="parent-conversation")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(entered.wait(), 5)
+    thread = await state.thread_store.get(parent, user_id=owner)
+    context = {
+        AGENT_RUNS_CONTEXT_KEY: runs,
+        THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"],
+        "thread_id": parent,
+        "run_id": source.run_id,
+        "user_id": owner,
+        "locale": "zh-CN",
+    }
+    tool_runtime = SimpleNamespace(context=context, config={"recursion_limit": 80}, tool_call_id="worker-dispatch")
+    set_coordination_task_runtime(service)
+    try:
+        assert len(coordination_task_tools(subagent_enabled=True, context=context, thread_id=parent)) == 4
+        assert not coordination_task_tools(subagent_enabled=True, context=context, thread_id="coord-worker-fixture")
+        assert not coordination_task_tools(subagent_enabled=False, context=context, thread_id=parent)
+        assert not coordination_task_tools(subagent_enabled=True, context={}, thread_id=parent)
+
+        command = await start_background_task.coroutine("Region report", "Check the region", tool_runtime)
+        message = command.update["messages"][0]
+        task_id = message.additional_kwargs["background_task_id"]
+        thread_id = message.additional_kwargs["worker_thread_id"]
+        await service.recover_once()
+        finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        await service.recover_wakeups()
+        assert len(await state.run_manager.list_by_thread(parent, user_id=owner)) == 1
+        listed = (await client.get(f"/api/threads/{parent}/coordination-tasks")).raise_for_status().json()
+        assert listed["total"] == 1 and listed["tasks"][0]["task"]["id"] == task_id
+        assert (await client.get(f"/api/coordination/tasks/by-thread/{thread_id}")).json() == finished
+
+        # Wait for the durable terminal write before the wakeup tries to admit a run.
+        parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+        state.release_worker.set()
+        await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+        await asyncio.gather(service.recover_wakeups(), service.recover_wakeups())
+        latest = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+        assert latest.metadata["deerflow_origin"] == {"kind": "coordination_wakeup"}
+        message = latest.kwargs["input"]["messages"][0]
+        assert message["additional_kwargs"] == {"hide_from_ui": True, "untrusted_input": True}
+        assert json.loads(message["content"].split("\n", 1)[1])["event"] == "completed"
+        await runs.wait(thread_id=parent, run_id=latest.run_id, timeout=5)
+        await service.recover_wakeups()
+        assert len(await state.run_manager.list_by_thread(parent, user_id=owner)) == 2
+
+        grant = await service.repo.grant(owner, task_id)
+        await _expire_grant(service, task_id)
+        assert await service.repo.grant(owner, task_id) is None
+        tool_runtime.tool_call_id = "worker-revision"
+        result = json.loads(await send_task_followup.coroutine(task_id, "Revise the report", tool_runtime))
+        assert result["sequence"] == 1
+        await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        assert (await service.repo.grant(owner, task_id))["id"] != grant["id"]
+        result = json.loads(await get_background_task.coroutine(task_id, tool_runtime))
+        assert result["worker_thread_id"] == thread_id
+        assert result["status"] == "succeeded"
+
+        response = await client.post(f"/api/threads/{thread_id}/runs", json={"assistant_id": "lead_agent", "input": {"messages": [{"role": "user", "content": "One more revision"}]}})
+        response.raise_for_status()
+        assert (await _wait_for_worker(client, task_id, "task", "status", "succeeded"))["execution"]["turn"] == 3
+        checkpoint = await runs.get_state(thread_id=thread_id)
+        assert [msg["content"] for msg in checkpoint["values"]["messages"] if msg["type"] == "human"] == ["Check the region", "Revise the report", "One more revision"]
+    finally:
+        state.release_worker.set()
+        set_coordination_task_runtime(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recreate", [False, True])
+async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(worker_gateway, recreate):
+    import asyncio
+    import json
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, _, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    parent = await runs.create_thread(thread_id="awaiting-parent")
+    waiting = asyncio.Event()
+
+    async def wait_before_question(prompt, runtime):
+        if runtime.context["thread_id"] == parent and prompt == "clarify project task":
+            waiting.set()
+            await state.release_worker.wait()
+
+    state.present_worker_report = wait_before_question
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "clarify project task"}]})
+    await asyncio.wait_for(waiting.wait(), 5)
+    thread = await state.thread_store.get(parent, user_id=owner)
+    view = await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "Need decision", "approve", "lead_agent", runs, thread["incarnation"], {}, {}, None))
+    task_id = view["task"]["id"]
+    await service.recover_once()
+    await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    page = (await client.get(f"/api/threads/{parent}/coordination-tasks", params={"status": "running"})).raise_for_status().json()
+    assert page["total"] == 1
+    (listed,) = page["tasks"]
+    assert listed["task"]["id"] == task_id
+    assert listed["waiting_for_input"] is True
+    assert listed["authorization_required"] is False
+    assert "pending_input" not in listed["execution"]
+    state.release_worker.set()
+    await runs.wait(thread_id=parent, run_id=source.run_id, timeout=5)
+    await service.recover_wakeups()
+    assert len(await state.run_manager.list_by_thread(parent, user_id=owner)) == 1
+
+    if recreate:
+        await state.thread_store.delete(parent, user_id=owner)
+        assert await state.thread_store.get(parent, user_id=owner) is None
+        await runs.create_thread(thread_id=parent)
+        await service.recover_wakeups()
+        assert len(await state.run_manager.list_by_thread(parent, user_id=owner)) == 1
+    else:
+        reply = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "West"}]})
+        await runs.wait(thread_id=parent, run_id=reply.run_id, timeout=5)
+        await service.recover_wakeups()
+        latest = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+        event = json.loads(latest.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+        assert event["event"] == "waiting_for_input"
+        assert event["pending_input"] == {"kind": "interrupt", "question": "Continue?"}
+    assert await service.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "run_status", "execution_status"),
+    [("recursion_capped", "error", "error"), ("model_length_capped", "success", "stopped")],
+)
+async def test_background_worker_failure_reaches_parent_wakeup_tool(worker_gateway, monkeypatch, stop_reason, run_status, execution_status):
+    import asyncio
+    import json
+
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+    from langgraph.errors import GraphRecursionError
+
+    from deerflow import coordination_runtime
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.tools.builtins.background_task_tool import get_background_task, start_background_task
+
+    client, runs, state, entered, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+
+    wakeup_contexts = []
+
+    async def stop_worker(prompt, runtime):
+        if prompt.startswith("A background worker posted an update."):
+            wakeup_contexts.append(runtime.context["subagent_enabled"])
+        if prompt == "fail the worker":
+            if stop_reason == "recursion_capped":
+                raise GraphRecursionError("Worker step limit")
+            runtime.context["stop_reason"] = stop_reason
+
+    state.present_worker_report = stop_worker
+    parent = await runs.create_thread(thread_id="failure-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(entered.wait(), 5)
+    thread = await state.thread_store.get(parent, user_id=owner)
+    runtime = SimpleNamespace(
+        context={
+            AGENT_RUNS_CONTEXT_KEY: runs,
+            THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"],
+            "thread_id": parent,
+            "run_id": source.run_id,
+            "user_id": owner,
+        },
+        config={},
+        tool_call_id="failure",
+    )
+    try:
+        receipt = (await start_background_task.coroutine("Check", "fail the worker", runtime)).update["messages"][0]
+        task_id = receipt.additional_kwargs["background_task_id"]
+        await service.recover_once()
+        finished = await _wait_for_worker(client, task_id, "task", "status", "failed")
+        execution = finished["execution"]
+        assert execution["status"] == execution_status
+        run = await state.run_manager.get(execution["run_id"], user_id=owner)
+        assert (run.status, run.stop_reason) == (run_status, stop_reason)
+        diagnostics = run.error or f"Stopped: {stop_reason}"
+        assert execution["error"] == execution["result_text"] == diagnostics[:2000]
+        assert finished["result_summary"] is None
+
+        view = await service.background_view(owner, parent, task_id)
+        assert view["execution"]["error"] == diagnostics[:2000]
+        event_key = f"{execution['id']}:failed"
+        event = await service.repo.wakeup_event(owner, task_id, event_key)
+        assert event["error"] == diagnostics[:1200]
+        assert event["result_summary"] == ""
+        tool = json.loads(await get_background_task.coroutine(task_id, runtime))
+        assert tool["error"] == diagnostics[:1200]
+        assert tool["result_summary"] is None
+
+        # Wait for the durable terminal write before the wakeup tries to admit a run.
+        parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+        state.release_worker.set()
+        await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+        await service.recover_wakeups()
+        latest = (await state.run_manager.list_by_thread(parent, user_id=owner))[0]
+        assert latest.run_id != source.run_id
+        update = json.loads(latest.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+        assert update == event
+        await runs.wait(thread_id=parent, run_id=latest.run_id, timeout=5)
+        assert wakeup_contexts == [False]
+    finally:
+        state.release_worker.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"version": 1, "mode": "disabled"}, {"version": 1, "mode": "selected", "dataset_ids": ["dataset-a"]}])
+async def test_background_worker_keeps_parent_context_and_wakes_only_latest_turn(worker_gateway, monkeypatch, scope):
+    import asyncio
+    import json
+    from uuid import uuid4
+
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    from deerflow import coordination_runtime
+    from deerflow.config.app_config import AppConfig, get_app_config, set_app_config
+    from deerflow.config.knowledge_base_config import KnowledgeBaseConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.extensions import ExtensionRegistry
+    from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult
+    from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL
+    from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.tools.builtins.background_task_tool import start_background_task
+
+    client, runs, state, entered, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    model = ModelConfig(
+        name="custom-model",
+        display_name="Custom",
+        use="langchain_openai:ChatOpenAI",
+        model="custom-model",
+    )
+    registry = ExtensionRegistry()
+    with registry.attributed_to("fixture"):
+        registry.knowledge_provider(
+            "fixture",
+            SimpleNamespace(
+                capabilities=KnowledgeCapabilities(operations=frozenset({"search", "dataset_filter"})),
+                search=AsyncMock(return_value=RetrievalResult()),
+                search_scoped=AsyncMock(return_value=RetrievalResult()),
+            ),
+        )
+    state.extensions = registry.build()
+    set_app_config(
+        AppConfig(
+            models=[model],
+            sandbox=get_app_config().sandbox,
+            knowledge_base=KnowledgeBaseConfig(enabled=True),
+            tools=[ToolConfig.model_validate({"name": "knowledge_search", "group": "knowledge", "use": GENERIC_KNOWLEDGE_TOOL, "provider": "fixture"})],
+        )
+    )
+    parent_context = {"model_name": "custom-model", "thinking_enabled": True, "is_plan_mode": False, "locale": "zh-CN"}
+    observed = []
+
+    async def capture(prompt, runtime):
+        if runtime.context["thread_id"].startswith("coord-worker-"):
+            observed.append({key: runtime.context[key] for key in parent_context})
+            result = LLMResult(generations=[[ChatGeneration(message=AIMessage(content=f"answer:{prompt}"))]])
+            runtime.context["__run_journal"].on_llm_end(result, run_id=uuid4())
+
+    state.present_worker_report = capture
+    parent = await runs.create_thread(thread_id="scoped-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]}, context=parent_context)
+    await asyncio.wait_for(entered.wait(), 5)
+    thread = await state.thread_store.get(parent, user_id=owner)
+    tool_runtime = SimpleNamespace(
+        context={
+            **parent_context,
+            AGENT_RUNS_CONTEXT_KEY: runs,
+            THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"],
+            KNOWLEDGE_SCOPE_RUNTIME_KEY: scope,
+            "thread_id": parent,
+            "run_id": source.run_id,
+            "user_id": owner,
+        },
+        config={"recursion_limit": 80},
+        tool_call_id="scoped-worker",
+    )
+    try:
+        command = await start_background_task.coroutine("Region report", "Check the region", tool_runtime)
+        task_id = command.update["messages"][0].additional_kwargs["background_task_id"]
+        await service.recover_once()
+        first = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        assert first["task"]["run_settings"] == {**parent_context, "recursion_limit": 80, "knowledge_scope": scope}
+        old_event = f"{first['execution']['id']}:completed"
+        assert list((await service.repo.wakeup_page(""))[0][2]["events"]) == [old_event]
+
+        if driver := service._drivers.get((owner, task_id)):
+            await asyncio.wait_for(asyncio.shield(driver), 5)
+        await service.repo.append_input(owner, task_id, request_id="reopen", content="Add the east region", allow_reopen=True)
+        await service.repo.append_input(owner, task_id, request_id="followup", content="Revise the region")
+        assert await service.repo.wakeup_page("") == []
+        assert await service.repo.wakeup_event(owner, task_id, old_event) is None
+        await service.recover_wakeups()
+        assert len(await state.run_manager.list_by_thread(parent, user_id=owner)) == 1
+        await service.recover_once()
+        second = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        assert second["execution"]["turn"] == 2
+        assert observed == [parent_context, parent_context]
+        worker = second["assignment"]["thread_id"]
+        checkpoint = await runs.get_state(thread_id=worker)
+        messages = [msg for msg in checkpoint["values"]["messages"] if msg["type"] == "human"]
+        assert [msg["content"] for msg in messages] == ["Check the region", "Add the east region", "Revise the region"]
+        assert [msg["additional_kwargs"].get(KNOWLEDGE_SCOPE_KEY) for msg in messages] == [scope, None, scope]
+
+        # Wait for the durable terminal write before the wakeup tries to admit a run.
+        parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+        state.release_worker.set()
+        await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+        await service.recover_wakeups()
+        recent = await state.run_manager.list_by_thread(parent, user_id=owner)
+        assert len(recent) == 2
+        event = json.loads(recent[0].kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
+        assert event["event"] == "completed"
+        assert event["result_summary"] == "answer:Revise the region"
+        await runs.wait(thread_id=parent, run_id=recent[0].run_id, timeout=5)
+        assert await service.repo.wakeup_page("") == []
+    finally:
+        state.release_worker.set()
+
+
+@pytest.mark.asyncio
+async def test_project_delete_clears_worker_membership_and_allows_reopen(worker_gateway):
+    from deerflow.persistence.projects.sql import ProjectRepository
+    from deerflow.persistence.thread_meta.base import THREAD_PROJECT_METADATA_KEY
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, _, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    projects = ProjectRepository(service.repo._sessions)
+    project = await projects.create(name="Region", user_id=owner)
+    url = "/api/coordination/tasks"
+    task = (await client.post(url, json={"request_id": "project-worker", "objective": "First turn", "project_id": project["id"]})).raise_for_status().json()
+    task_id = task["task"]["id"]
+    first = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    thread = first["assignment"]["thread_id"]
+    assert (await client.post(f"/api/threads/{thread}/move", json={"project_id": None})).status_code == 409
+    assert (await client.delete(f"/api/threads/{thread}")).status_code == 409
+    assert first["task"]["project_id"] == project["id"]
+    assert (await state.thread_store.get(thread, user_id=owner))["metadata"][THREAD_PROJECT_METADATA_KEY] == project["id"]
+    assert await projects.delete(project["id"], user_id=owner)
+    assert (await service.repo.get(owner, task_id))["project_id"] is None
+    assert (await state.thread_store.get(thread, user_id=owner))["metadata"].get(THREAD_PROJECT_METADATA_KEY) is None
+
+    (await client.post(f"{url}/{task_id}/inputs", json={"request_id": "new-turn", "content": "Second turn"})).raise_for_status()
+    second = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert second["execution"]["turn"] == 2
+    assert second["assignment"] == first["assignment"]
+    assert (await runs.get_state(thread_id=thread))["values"]["messages"][-1]["content"] == "answer:Second turn"
+
+
+@pytest.mark.asyncio
+async def test_worker_admission_settles_binding_conflict_but_retries_busy_conflict(worker_gateway):
+    client, runs, state, _, owner = worker_gateway
+    service = state.coordination_workers
+    task = await service.repo.create(owner, request_id="binding", objective="First turn")
+    task_id = task["id"]
+    queued = await service.dispatch(runs, owner, task_id, "lead_agent", background=True)
+    worker_thread = queued["assignment"]["thread_id"]
+    authorized, grant_id = await service.authority(owner, task_id)
+    turn = await service.repo.prepare(owner, task_id)
+    busy = SimpleNamespace(
+        create_thread=AsyncMock(),
+        start_coordination_worker=AsyncMock(side_effect=AgentRunError(409, f"Thread {worker_thread} already has an active run")),
+    )
+    with pytest.raises(AgentRunError, match="already has an active run"):
+        await service._admit(busy, owner, task_id, turn, grant_id)
+    assert (await service.repo.view(owner, task_id))["execution"]["status"] == "admitting"
+    await runs.create_thread(thread_id=worker_thread, assistant_id="wrong-agent")
+
+    with pytest.raises(AgentRunError, match="Worker thread binding changed"):
+        await service._admit(authorized, owner, task_id, turn, grant_id)
+    failed = await _wait_for_worker(client, task_id, "task", "status", "failed")
+    assert failed["execution"]["status"] == "admission_failed"
+    assert failed["execution"]["error"] == "Worker thread binding changed"
+
+
+@pytest.mark.asyncio
+async def test_coordination_create_rejects_invalid_projects_without_persisting_tasks(worker_gateway):
+    from deerflow.persistence.projects.sql import ProjectRepository
+
+    client, _, state, _, owner = worker_gateway
+    repo = state.coordination_workers.repo
+    projects = ProjectRepository(repo._sessions)
+    archived = await projects.create(name="Archived", user_id=owner)
+    await projects.set_status(archived["id"], "archived", user_id=owner)
+    foreign = await projects.create(name="Foreign", user_id="another-owner")
+    for project_id in ("missing", archived["id"], foreign["id"]):
+        response = await client.post("/api/coordination/tasks", json={"request_id": "invalid", "objective": "First turn", "project_id": project_id})
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Project not found"
+    assert await repo.list_tasks(owner) == ([], 0)
+
+
+@pytest.mark.asyncio
+async def test_deleting_parent_stops_active_worker_and_suppresses_pending_wakeups(worker_gateway):
+    import asyncio
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.coordination.model import CoordinationGrantRow
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, parent_entered, owner = worker_gateway
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    parent = await runs.create_thread(thread_id="deleted-parent")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(parent_entered.wait(), 5)
+    incarnation = (await state.thread_store.get(parent, user_id=owner))["incarnation"]
+    worker_entered = asyncio.Event()
+
+    async def hold_worker(prompt, runtime):
+        if prompt == "long worker turn":
+            worker_entered.set()
+            await asyncio.Event().wait()
+
+    state.present_worker_report = hold_worker
+    finished_id = (await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "completed", "Completed", "First turn", "lead_agent", runs, incarnation, {}, {}, None)))["task"]["id"]
+    active_id = (await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "started", "Started", "long worker turn", "lead_agent", runs, incarnation, {}, {}, None)))["task"]["id"]
+    await service.recover_once()
+    await asyncio.wait_for(worker_entered.wait(), 5)
+    active = await _wait_for_worker(client, active_id, "execution", "status", "running")
+    await _wait_for_worker(client, finished_id, "task", "status", "succeeded")
+    assert [row[0] for row in await service.repo.wakeup_page("")] == [finished_id]
+    async with service.repo._write() as session:
+        grant = await session.get(CoordinationGrantRow, active_id)
+        grant.expires_at = 0
+    state.release_worker.set()
+    parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+
+    deleted = await client.delete(f"/api/threads/{parent}")
+    assert deleted.is_success, deleted.text
+    assert await state.thread_store.get(parent, user_id=owner) is None
+    assert (await service.repo.get(owner, active_id))["status"] == "cancelled"
+    for task_id in (active_id, finished_id):
+        detached = await service.repo.get(owner, task_id)
+        assert detached["parent_thread_id"] is detached["parent_run_id"] is None
+    run = await state.run_store.get(active["execution"]["run_id"], user_id=owner)
+    assert run["status"] == "interrupted"
+    await service.recover_wakeups()
+    assert await service.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+async def test_worker_receipt_and_wakeup_metadata_cannot_be_forged(worker_gateway):
+    from langgraph.config import get_config
+
+    from deerflow.persistence.coordination.workers import WAKEUP_PARENT_RUN_METADATA
+
+    client, runs, state, _, owner = worker_gateway
+    live_metadata = []
+
+    async def capture(_prompt, _runtime):
+        live_metadata.append(get_config()["metadata"])
+
+    state.present_worker_report = capture
+    thread = await runs.create_thread(thread_id="forged-worker-receipt")
+    receipt = dict(background_task_id="fake-task", worker_thread_id="fake-thread", background_task_title="fake title", background_task_status="running")
+    response = await client.post(
+        f"/api/threads/{thread}/runs",
+        json={
+            "assistant_id": "lead_agent",
+            "input": {"messages": [{"role": "user", "content": "Check this", "additional_kwargs": {**receipt, "custom": "preserved"}}]},
+            "metadata": {WAKEUP_PARENT_RUN_METADATA: "forged"},
+            "config": {"metadata": {WAKEUP_PARENT_RUN_METADATA: "also forged"}},
+        },
+    )
+    run_id = response.raise_for_status().json()["run_id"]
+    await runs.wait(thread_id=thread, run_id=run_id, timeout=5)
+    record = await state.run_manager.get(run_id, user_id=owner)
+    assert WAKEUP_PARENT_RUN_METADATA not in record.metadata
+    assert WAKEUP_PARENT_RUN_METADATA not in record.kwargs["config"]["metadata"]
+    assert len(live_metadata) == 1
+    assert WAKEUP_PARENT_RUN_METADATA not in live_metadata[0]
+    message = (await runs.get_state(thread_id=thread))["values"]["messages"][0]
+    assert not receipt.keys() & message["additional_kwargs"].keys()
+    assert message["additional_kwargs"]["custom"] == "preserved"

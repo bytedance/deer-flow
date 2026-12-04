@@ -1,11 +1,13 @@
 """Durable admission, cancellation and result ownership for managed workers."""
 
+import json
+from collections import defaultdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import case, or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.orm import aliased, load_only
 
 from deerflow.persistence.clock import db_now
 from deerflow.persistence.coordination.model import CoordinationArtifactRow as Artifact
@@ -13,14 +15,19 @@ from deerflow.persistence.coordination.model import CoordinationAssignmentRow as
 from deerflow.persistence.coordination.model import CoordinationExecutionRow as Execution
 from deerflow.persistence.coordination.model import CoordinationGrantRow as Grant
 from deerflow.persistence.coordination.model import CoordinationInputRow, CoordinationTaskRow, TaskStatus
-from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _touch
+from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _snapshot, _touch
+from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET
+from deerflow.utils.time import coerce_iso
 
 THREAD_PREFIX = "coord-worker-"
 RUN_KEY_PREFIX = "coord-execution:"
 RUN_GRANT_METADATA = "_coordination_grant_id"
 WORKER_CHECKPOINT_RUN = "_coordination_checkpoint_run"
+WAKEUP_KEY_PREFIX = "coord-wakeup:"
+WAKEUP_PARENT_RUN_METADATA = "_coordination_parent_run_id"
+TERMINAL_EXECUTIONS = frozenset({"success", "error", "stopped", "delivery_failed", "admission_failed", "superseded", "timeout", "interrupted"})
 WORKER_SHUTDOWN = "coordination_gateway_shutdown"
-INPUT_SOURCES = {"input": "task_api", "chat": "worker_chat", "run-input": "run_input"}
+INPUT_SOURCES = {"input": "task_api", "resume": "task_api", "chat": "worker_chat", "run-input": "run_input"}
 
 
 async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, grant_id=None):
@@ -53,6 +60,53 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
             raise ConflictError("Task run authorization is no longer current")
     execution.run_id = run_id
     execution.status = "running"
+
+
+async def bind_admitted_wakeup(session, thread_id, owner, key):
+    """Validate and consume the event in the same transaction as parent run admission."""
+    from deerflow.persistence.thread_meta.model import ThreadMetaRow
+    from deerflow.runtime.runs.manager import ConflictError
+
+    _, task_id, execution_id, kind = key.split(":")
+    task = await session.scalar(select(CoordinationTaskRow).filter_by(id=task_id, owner_id=owner).with_for_update())
+    event_key = f"{execution_id}:{kind}"
+    if task is None or task.parent_thread_id != thread_id or not _wakeup_pending(task, event_key):
+        raise ConflictError("Background task update is no longer pending")
+    execution = await session.get(Execution, execution_id)
+    if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch:
+        raise ConflictError("Worker execution changed")
+    latest = await session.scalar(CoordinationWorkerRepository._latest(task_id))
+    if not _is_current_wakeup(task, latest, execution_id, kind):
+        raise ConflictError("Background task update is no longer current")
+    thread = await session.scalar(select(ThreadMetaRow).filter_by(thread_id=thread_id).with_for_update())
+    if thread is None or thread.incarnation != task.wakeup_state["thread_incarnation"]:
+        raise ConflictError("Parent conversation changed")
+    _remove_wakeup(task, event_key)
+
+
+def _wakeup_pending(task, event_key):
+    state = task.wakeup_state or {}
+    return task.status not in (TaskStatus.CANCELLING, TaskStatus.CANCELLED) and state.get("events", {}).get(event_key) == task.execution_epoch
+
+
+def _is_current_pause(task, execution, execution_id):
+    return execution.id == execution_id and _waiting(execution) and (_pause_kind(execution) != "clarification" or execution.covered_seq == task.latest_input_seq)
+
+
+def _is_current_wakeup(task, latest, execution_id, kind):
+    if latest is None or latest.id != execution_id:
+        return False
+    if kind == "waiting_for_input":
+        return _is_current_pause(task, latest, execution_id)
+    if kind == "completed":
+        return task.status == TaskStatus.SUCCEEDED
+    return kind == "failed" and task.status == TaskStatus.FAILED
+
+
+def _remove_wakeup(task, event_key):
+    state = task.wakeup_state
+    events = {key: epoch for key, epoch in state["events"].items() if key != event_key}
+    task.wakeup_state = {**state, "events": events, "pending": bool(events)}
 
 
 async def _grant_task_id(session, task):
@@ -97,11 +151,54 @@ async def channel_binding_matches(session, owner, channel, *, lock=False):
     if channel is None:
         return True
     from deerflow.persistence.channel_connections.model import ChannelConnectionRow
-    from deerflow.utils.time import coerce_iso
 
     query = select(ChannelConnectionRow).filter_by(id=channel["id"], owner_user_id=owner, status="connected")
     row = await session.scalar(query.with_for_update() if lock else query)
     return row is not None and coerce_iso(row.updated_at) == channel["updated_at"]
+
+
+def _plan_ids(execution):
+    return (execution.decision or {}).get("task_ids") if execution is not None else None
+
+
+def _pause_kind(execution):
+    return (execution.decision or {}).get("pause_kind") if execution is not None else None
+
+
+def _waiting(execution):
+    return execution is not None and execution.status == "waiting_for_input"
+
+
+def _derive_result_summary(task, execution, children_by_id, child_executions_by_id):
+    if execution is None or execution.status != "success":
+        return None
+    if not task.coordinator:
+        return execution.result_text
+    plan = [children_by_id[child_id] for child_id in (_plan_ids(execution) or {}).values() if child_id in children_by_id]
+    prerequisites = {dependency for child in plan for dependency in child.depends_on}
+    results = []
+    for child in plan:
+        result = child_executions_by_id.get(child.id)
+        if child.id not in prerequisites and result is not None and result.status == "success" and result.result_text:
+            results.append(result.result_text)
+    return "\n\n".join(results)[:4000] or None
+
+
+def _execution_view(execution, task):
+    if execution is None:
+        return None
+    return {
+        "id": execution.id,
+        "task_id": execution.task_id,
+        "epoch": execution.epoch,
+        "turn": execution.turn,
+        "covered_seq": execution.covered_seq,
+        "status": execution.status,
+        "run_id": execution.run_id,
+        "result_text": execution.result_text,
+        "error": execution.result_text if execution.status not in ("admitting", "running", "waiting_for_input", "superseded", "success") else None,
+        "pause_kind": _pause_kind(execution) if not task.coordinator else None,
+    }
 
 
 class CoordinationWorkerRepository(CoordinationTaskRepository):
@@ -117,6 +214,28 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
         """Current database time in epoch seconds, for callers that mint deadlines."""
         async with self._sessions() as session:
             return await _database_now(session)
+
+    async def list_grants(self, owner, task_ids):
+        if not task_ids:
+            return {}
+        from deerflow.persistence.channel_connections.model import ChannelConnectionRow
+
+        async with self._sessions() as session:
+            root = aliased(CoordinationTaskRow)
+            grant_task_id = case((root.coordinator.is_(True), root.id), else_=CoordinationTaskRow.id)
+            query = (
+                select(CoordinationTaskRow.id, Grant)
+                .join(root, (root.id == CoordinationTaskRow.root_id) & (root.owner_id == owner))
+                .join(Grant, Grant.task_id == grant_task_id)
+                .where(CoordinationTaskRow.id.in_(task_ids), CoordinationTaskRow.owner_id == owner, Grant.expires_at > db_now(session.get_bind().dialect.name))
+            )
+            rows = (await session.execute(query)).all()
+            channel_ids = {grant.channel["id"] for _, grant in rows if grant.channel is not None}
+            bindings = {}
+            if channel_ids:
+                channels = select(ChannelConnectionRow.id, ChannelConnectionRow.updated_at).where(ChannelConnectionRow.id.in_(channel_ids), ChannelConnectionRow.owner_user_id == owner, ChannelConnectionRow.status == "connected")
+                bindings = {channel_id: coerce_iso(updated_at) for channel_id, updated_at in await session.execute(channels)}
+            return {task_id: grant.authority for task_id, grant in rows if grant.channel is None or bindings.get(grant.channel["id"]) == grant.channel["updated_at"]}
 
     async def set_grant(self, owner, task_id, grant):
         async with self._write() as session:
@@ -158,6 +277,55 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             )
             return (await session.execute(query)).all()
 
+    @staticmethod
+    def _record_wakeup(task, execution, kind):
+        if task.parent_thread_id and task.wakeup_state:
+            state = task.wakeup_state
+            key = f"{execution.id}:{kind}"
+            task.wakeup_state = {**state, "events": {**state.get("events", {}), key: execution.epoch}, "pending": True}
+
+    async def wakeup_page(self, after, *, limit=100):
+        async with self._sessions() as session:
+            query = (
+                select(CoordinationTaskRow.id, CoordinationTaskRow.owner_id, CoordinationTaskRow.wakeup_state)
+                .where(CoordinationTaskRow.id > after, CoordinationTaskRow.wakeup_state["pending"].as_boolean().is_(True))
+                .order_by(CoordinationTaskRow.id)
+                .limit(limit)
+            )
+            return (await session.execute(query)).all()
+
+    async def wakeup_event(self, owner, task_id, event_key):
+        execution_id, kind = event_key.split(":")
+        async with self._sessions() as session:
+            task = await self._lookup(session, owner, task_id)
+            if not _wakeup_pending(task, event_key):
+                return None
+            execution = await session.get(Execution, execution_id)
+            if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch:
+                return None
+            latest = await session.scalar(self._latest(task_id))
+            if not _is_current_wakeup(task, latest, execution.id, kind):
+                return None
+            assignment = await session.get(Assignment, (task_id, execution.epoch))
+            if assignment is None:
+                return None
+            artifacts = self._artifact_query().where(Execution.id == execution_id).order_by(Artifact.path, Artifact.id).limit(8)
+            return {
+                "task_id": task_id,
+                "worker_thread_id": assignment.thread_id,
+                "title": task.title,
+                "event": kind,
+                "result_summary": (execution.result_text or "")[:2400] if kind == "completed" else "",
+                **({"error": (execution.result_text or "")[:1200]} if kind == "failed" else {}),
+                "artifacts": [self._artifact_ref(row) for row in await session.execute(artifacts)],
+            }
+
+    async def suppress_wakeup(self, owner, task_id, event_key):
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if event_key in (task.wakeup_state or {}).get("events", {}):
+                _remove_wakeup(task, event_key)
+
     async def task_for_thread(self, thread_id):
         async with self._sessions() as session:
             return await session.scalar(select(Assignment.task_id).filter_by(thread_id=thread_id))
@@ -171,47 +339,129 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
         return select(Assignment).filter_by(task_id=task_id).order_by(Assignment.epoch.desc()).limit(1)
 
     @staticmethod
-    async def _artifact_refs(session, task_id, *, execution_id=None, limit=None, offset=0):
-        query = (
-            select(Artifact.id, Artifact.path, Artifact.sha256, Artifact.size, Execution.run_id, Execution.turn)
-            .join(Execution, Execution.id == Artifact.execution_id)
-            .where(Execution.task_id == task_id)
-            .order_by(Execution.turn, Artifact.path, Artifact.id)
+    async def _latest_rows(session, model, task_ids, order, *, options=()):
+        if not task_ids:
+            return {}
+        ranked = select(model.task_id, order, func.row_number().over(partition_by=model.task_id, order_by=order.desc()).label("position")).where(model.task_id.in_(task_ids)).subquery()
+        query = select(model).join(ranked, (model.task_id == ranked.c.task_id) & (order == ranked.c[order.key])).where(ranked.c.position == 1).options(*options)
+        return {row.task_id: row for row in await session.scalars(query)}
+
+    @staticmethod
+    def _artifact_query():
+        return select(Execution.task_id, Artifact.id, Artifact.path, Artifact.sha256, Artifact.size, Execution.run_id, Execution.turn).join(Execution, Execution.id == Artifact.execution_id)
+
+    @staticmethod
+    def _artifact_ref(row):
+        return {
+            "id": row.id,
+            "source_path": row.path,
+            "sha256": row.sha256,
+            "size": row.size,
+            "run_id": row.run_id,
+            "turn": row.turn,
+            "url": f"/api/coordination/tasks/{row.task_id}/artifacts/{row.id}",
+        }
+
+    @classmethod
+    async def _artifact_refs(cls, session, task_id, *, limit=None, offset=0):
+        query = cls._artifact_query().where(Execution.task_id == task_id).order_by(Execution.turn, Artifact.path, Artifact.id)
+        return [cls._artifact_ref(row) for row in await session.execute(query.limit(limit).offset(offset))]
+
+    async def _hydrate(self, session, owner, tasks, *, detail=False):
+        if not tasks:
+            return []
+        roots = {task.id for task in tasks if task.coordinator}
+        children_by_parent = defaultdict(dict)
+        if roots:
+            query = select(CoordinationTaskRow).where(CoordinationTaskRow.owner_id == owner, CoordinationTaskRow.parent_id.in_(roots)).order_by(CoordinationTaskRow.created_at, CoordinationTaskRow.id)
+            for child in await session.scalars(query):
+                children_by_parent[child.parent_id][child.id] = child
+        task_ids = {task.id for task in tasks}
+        all_ids = task_ids | {child_id for children in children_by_parent.values() for child_id in children}
+        assignments = await self._latest_rows(session, Assignment, all_ids if detail else task_ids, Assignment.epoch)
+        executions = await self._latest_rows(
+            session,
+            Execution,
+            all_ids,
+            Execution.turn,
+            options=(load_only(Execution.id, Execution.task_id, Execution.epoch, Execution.turn, Execution.covered_seq, Execution.status, Execution.run_id, Execution.decision, Execution.result_text, raiseload=True),),
         )
-        if execution_id is not None:
-            query = query.where(Execution.id == execution_id)
-        rows = await session.execute(query.limit(limit).offset(offset))
-        return [
-            {
-                "id": row.id,
-                "source_path": row.path,
-                "sha256": row.sha256,
-                "size": row.size,
-                "run_id": row.run_id,
-                "turn": row.turn,
-                "url": f"/api/coordination/tasks/{task_id}/artifacts/{row.id}",
+        count_query = select(Execution.task_id, func.count(Artifact.id)).join(Artifact, Artifact.execution_id == Execution.id).where(Execution.task_id.in_(all_ids)).group_by(Execution.task_id)
+        artifact_counts = dict((await session.execute(count_query)).all())
+        refs = defaultdict(list)
+        if detail and executions:
+            query = self._artifact_query().where(Execution.id.in_([execution.id for execution in executions.values()])).order_by(Execution.turn, Artifact.path, Artifact.id)
+            for row in await session.execute(query):
+                refs[row.task_id].append(self._artifact_ref(row))
+
+        def worker_view(task):
+            assignment = assignments.get(task.id)
+            execution = _execution_view(executions.get(task.id), task)
+            if execution is not None:
+                if detail:
+                    execution["artifacts"] = refs[task.id]
+                elif execution["result_text"] is not None:
+                    execution["result_text"] = execution["result_text"][:600]
+            return {"assignment": assignment.to_dict() if assignment else None, "execution": execution}
+
+        items = []
+        for task in tasks:
+            execution = executions.get(task.id)
+            children = children_by_parent.get(task.id, {})
+            plan_ids = _plan_ids(execution) if task.coordinator else None
+            plan_keys = {child_id: key for key, child_id in (plan_ids or {}).items()}
+            current = list(children.values()) if plan_ids is None else [children[child_id] for child_id in plan_ids.values() if child_id in children]
+            waiting_count = sum(_waiting(executions.get(child.id)) for child in current)
+            summary = _derive_result_summary(task, execution, children, executions)
+            item = {
+                "task": _snapshot(task),
+                **worker_view(task),
+                "waiting_for_input": _waiting(execution) or waiting_count > 0,
+                "artifact_count": artifact_counts.get(task.id, 0) + sum(artifact_counts.get(child.id, 0) for child in current),
+                "result_summary": summary[:600] if summary is not None and not detail else summary,
             }
-            for row in rows
-        ]
+            if task.coordinator:
+                counts = {status.value: 0 for status in TaskStatus}
+                for child in current:
+                    if not _waiting(executions.get(child.id)):
+                        counts[child.status] += 1
+                item["child_counts"] = {"total": len(current), **counts, "waiting_for_input": waiting_count}
+                if detail:
+                    ordered = list(children.values()) if plan_ids is None else [*current, *(child for child in children.values() if child.id not in plan_keys)]
+                    item["children"] = [
+                        {
+                            **_snapshot(child),
+                            **worker_view(child),
+                            "artifacts_ref": f"/api/coordination/tasks/{child.id}/artifacts",
+                            "artifact_count": artifact_counts.get(child.id, 0),
+                            "plan_key": plan_keys.get(child.id),
+                            "in_current_plan": child.id in plan_keys,
+                        }
+                        for child in ordered
+                    ]
+            items.append(item)
+        return items
+
+    async def list_tasks(self, owner: str, *, project_id=PROJECT_FILTER_UNSET, status: TaskStatus | None = None, parent_thread_id: str | None = None, root_only: bool = True, limit: int = 50, offset: int = 0):
+        conditions = [CoordinationTaskRow.owner_id == owner]
+        if project_id is not PROJECT_FILTER_UNSET:
+            conditions.append(CoordinationTaskRow.project_id == project_id)
+        if status is not None:
+            conditions.append(CoordinationTaskRow.status == status)
+        if parent_thread_id is not None:
+            conditions.append(CoordinationTaskRow.parent_thread_id == parent_thread_id)
+        if root_only:
+            conditions.append(CoordinationTaskRow.parent_id.is_(None))
+        async with self._sessions() as session:
+            total = await session.scalar(select(func.count()).select_from(CoordinationTaskRow).where(*conditions))
+            query = select(CoordinationTaskRow).where(*conditions).order_by(CoordinationTaskRow.updated_at.desc(), CoordinationTaskRow.id.desc()).limit(limit).offset(offset)
+            tasks = (await session.scalars(query)).all()
+            return await self._hydrate(session, owner, tasks), total
 
     async def view(self, owner, task_id):
         async with self._sessions() as session:
             task = await self._lookup(session, owner, task_id)
-            assignment = await session.scalar(self._latest_assignment(task_id))
-            execution = await session.scalar(self._latest(task_id))
-            result = None
-            if execution is not None:
-                result = execution.to_dict(exclude={"frozen_input", "resume_key", "decision", "result_text"})
-                result["artifacts"] = await self._artifact_refs(session, task_id, execution_id=execution.id)
-            view = {
-                "task": task.to_dict(),
-                "assignment": assignment.to_dict() if assignment else None,
-                "execution": result,
-            }
-            if task.coordinator:
-                children = await session.scalars(select(CoordinationTaskRow).filter_by(owner_id=owner, parent_id=task_id).order_by(CoordinationTaskRow.created_at, CoordinationTaskRow.id))
-                view["children"] = [{**child.to_dict(), "artifacts_ref": f"/api/coordination/tasks/{child.id}/artifacts"} for child in children]
-            return view
+            return (await self._hydrate(session, owner, [task], detail=True))[0]
 
     async def admission(self, owner, task_id, execution_id):
         async with self._sessions() as session:
@@ -329,20 +579,22 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 if await session.scalar(admitted) is not None:
                     return None
             execution = await session.scalar(self._latest(task_id))
-            if execution is None or (execution.status == "superseded" and execution.covered_seq < task.latest_input_seq):
+            if execution is None or (execution.covered_seq < task.latest_input_seq and (execution.status in TERMINAL_EXECUTIONS or (_waiting(execution) and _pause_kind(execution) == "clarification"))):
                 previous = execution.covered_seq if execution else 0
                 if execution is None:
                     messages = [{"role": "user", "content": task.objective}]
-                elif execution.run_id is None:
+                elif execution.status == "superseded" and execution.run_id is None:
                     messages = list(execution.frozen_input.get("messages", []))
                 else:
                     messages = []
                 if execution is None and task.depends_on:
-                    query = select(Execution.task_id, Execution.result_text).where(Execution.task_id.in_(task.depends_on), Execution.status == "success")
-                    results = dict((await session.execute(query)).all())
+                    query = select(CoordinationTaskRow).where(CoordinationTaskRow.id.in_(task.depends_on))
+                    objectives = {dependency.id: dependency.objective for dependency in await session.scalars(query)}
+                    results = await self._latest_rows(session, Execution, task.depends_on, Execution.turn, options=(load_only(Execution.task_id, Execution.turn, Execution.status, Execution.result_text),))
                     for dependency in task.depends_on:
-                        if result := results.get(dependency):
-                            messages.append({"role": "user", "content": f"Result from prerequisite task {dependency}:\n{result[:4000]}"})
+                        result = results.get(dependency)
+                        if result is not None and result.status == "success" and result.result_text:
+                            messages.append({"role": "user", "content": f"Result from prerequisite task {dependency} ({objectives[dependency][:160]}):\n{result.result_text[:4000]}"})
                 inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > previous).order_by(CoordinationInputRow.sequence).limit(8))
                 for item in inputs:
                     messages.append({"role": "user", "content": item.content})
@@ -364,20 +616,47 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 session.add(execution)
             return worker.to_dict(), execution.to_dict(), task.project_id
 
-    async def resume(self, owner, task_id, *, key, value):
+    async def append_clarification(self, owner, task_id, *, request_id, content, execution_id):
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if (receipt := await self._matching_input(session, task_id, request_id, content)) is not None:
+                return receipt
+            execution = await session.scalar(self._latest(task_id))
+            if not _waiting(execution) or _pause_kind(execution) != "clarification" or execution.id != execution_id or execution.covered_seq < task.latest_input_seq:
+                raise TaskConflict("Worker has no pending clarification")
+            return self._append_input_locked(session, task, request_id, content)
+
+    async def replay_resume(self, owner, task_id, *, key, value):
+        async with self._sessions() as session:
+            task = await self._lookup(session, owner, task_id)
+            execution = await self._matching_resume(session, task_id, key, value)
+            if execution is None:
+                return None
+            worker = await session.get(Assignment, (task_id, execution.epoch))
+            return worker.to_dict(), execution.to_dict(), task.project_id
+
+    @staticmethod
+    async def _matching_resume(session, task_id, key, value):
+        execution = await session.scalar(select(Execution).filter_by(task_id=task_id, resume_key=key))
+        if execution is not None and json.dumps(execution.frozen_input.get("command"), sort_keys=True) != json.dumps({"resume": value}, sort_keys=True):
+            raise TaskConflict("Request ID was already used with a different response")
+        return execution
+
+    async def resume(self, owner, task_id, *, key, value, expected_execution_id=None):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             payload = {"command": {"resume": value}}
-            execution = await session.scalar(select(Execution).filter_by(task_id=task_id, resume_key=key))
-            if execution is not None:
-                if execution.frozen_input.get("command") != payload["command"]:
-                    raise TaskConflict("Request ID was already used with a different response")
-            else:
+            execution = await self._matching_resume(session, task_id, key, value)
+            if execution is None:
                 if task.status != TaskStatus.RUNNING:
                     raise TaskConflict("Task is closed")
+                if key.startswith("resume:"):
+                    await self._matching_input(session, task_id, key, None)
                 previous = await session.scalar(self._latest(task_id))
-                if previous is None or previous.status != "waiting_for_input":
+                if not _waiting(previous) or _pause_kind(previous) == "clarification":
                     raise TaskConflict("Worker has no pending interrupt")
+                if expected_execution_id is not None and previous.id != expected_execution_id:
+                    raise TaskConflict("Worker pause changed")
                 execution = Execution(
                     id=uuid4().hex,
                     task_id=task_id,
@@ -424,7 +703,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             )
             return True
 
-    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None):
+    async def settle(self, owner, task_id, execution_id, run_id, status, artifacts, *, result_text=None, pause_kind=None):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
             execution = await session.get(Execution, execution_id)
@@ -444,6 +723,15 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 session.add(Artifact(id=uuid4().hex, execution_id=execution.id, path=path, sha256=digest, size=len(content), content=content))
             if status == "waiting_for_input":
                 execution.status = status
+                if pause_kind == "clarification":
+                    execution.result_text = result_text
+                    if execution.covered_seq < task.latest_input_seq:
+                        execution.status = "superseded"
+                    else:
+                        execution.decision = {"pause_kind": "clarification"}
+                if execution.status == "waiting_for_input":
+                    self._record_wakeup(task, execution, "waiting_for_input")
+                _touch(task)
                 return True
             if execution.covered_seq < task.latest_input_seq:
                 execution.status = "superseded"
@@ -454,6 +742,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             await self._finish_locked(session, task, outcome, result_ref or f"/api/coordination/tasks/{task_id}", child_statuses=child_statuses)
             execution.status = status
             execution.result_text = result_text
+            self._record_wakeup(task, execution, "completed" if outcome == TaskStatus.SUCCEEDED else "failed")
             if task.channel_origin is not None:
                 results, attachments = await self._completion_outputs(session, child_ids) if outcome == TaskStatus.SUCCEEDED else ([], [])
                 await self._enqueue_completion(session, task, results=results, artifacts=attachments)
@@ -486,7 +775,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 {
                     "sequence": row.sequence,
                     "content": row.content,
-                    "created_at": row.created_at,
+                    "created_at": coerce_iso(row.created_at),
                     "source": INPUT_SOURCES.get(row.request_id.partition(":")[0], "unknown"),
                     "status": "admitted" if run_id else "pending" if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING) else "not_admitted",
                     "run_id": run_id,

@@ -124,6 +124,7 @@ async def list_project_thread_files(
     rows = await get_thread_store(request).search(
         project_id=project_id,
         archived=False,
+        exclude_managed_workers=True,
         limit=thread_limit + 1,
         offset=offset,
     )
