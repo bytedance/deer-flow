@@ -1457,8 +1457,264 @@ def test_distinct_projection_paths_can_hold_locks_in_parallel(tmp_path, projecti
     assert not projection_locks
 
 
+def _published_view(env, thread_id: str, allowed: set[str]):
+    paths = ensure_thread_skill_projection(env.storage, thread_id, allowed)
+    names, revision = projection.read_published_thread_skill_view(paths, allowed)
+    assert revision is not None
+    return paths, revision
+
+
+def _pin(env, thread_id, revision, skills, *, owner="item-1:worker", ttl=60, preserves=lambda _signature: True):
+    return projection.pin_thread_skill_view(env.storage, thread_id, revision, skills=skills, owner=owner, holder="batch b-1", ttl_seconds=ttl, preserves=preserves)
+
+
+def test_pin_requires_the_published_revision_its_exact_skills_and_the_provider(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-pin", {"alpha"})
+
+    assert _pin(env, "thread-pin", revision, ("alpha", "beta")) is None
+    wrong = projection.ThreadSkillViewRevision(revision.policy, revision.source_signature, "0" * 64)
+    assert _pin(env, "thread-pin", wrong, ("alpha",)) is None
+    assert _pin(env, "thread-missing", revision, ("alpha",)) is None
+    asked = []
+    assert _pin(env, "thread-pin", revision, ("alpha",), preserves=lambda signature: asked.append(signature) or False) is None
+    assert asked == [revision.view_signature]
+
+    pin = _pin(env, "thread-pin", revision, ("alpha",))
+    assert pin is not None
+    assert pin.skills == ("alpha",)
+
+
+def test_pin_after_a_catalog_change_checks_only_that_its_skills_were_not_revoked(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _, revision = _published_view(env, "thread-source", {"alpha"})
+    first = _pin(env, "thread-source", revision, ("alpha",), owner="item-1:worker")
+    assert first is not None
+
+    # The rule refresh applies: an edit waits for the pins, so a later item of
+    # the same batch still gets the view the first one shares.
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    assert first.refresh() is True
+    assert _pin(env, "thread-source", revision, ("alpha",), owner="item-2:worker") is not None
+
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    assert _pin(env, "thread-source", revision, ("alpha",), owner="item-3:worker") is None
+
+
+def test_pin_is_refused_after_the_view_was_edited(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-edit", {"alpha"})
+
+    (paths.public / "alpha" / "SKILL.md").write_text(_skill_content("alpha", "edited"), encoding="utf-8")
+
+    assert _pin(env, "thread-edit", revision, ("alpha",)) is None
+
+
+def test_pinned_view_blocks_rebuilds_until_released(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, revision = _published_view(env, "thread-hold", {"alpha"})
+    first = _pin(env, "thread-hold", revision, ("alpha",), owner="item-1:worker")
+    second = _pin(env, "thread-hold", revision, ("alpha",), owner="item-2:worker")
+    assert first is not None and second is not None
+
+    # The same policy finds the view fresh and does not need to rebuild it.
+    assert ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha"}) == paths
+    with pytest.raises(projection.SkillViewPinnedError, match=r"2 pin\(s\) of batch b-1"):
+        ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-hold", None)
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+    assert projection.read_published_thread_skill_view(paths, {"alpha"}) == ({"alpha"}, revision)
+
+    first.release()
+    with pytest.raises(projection.SkillViewPinnedError, match=r"1 pin\(s\)"):
+        ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    second.release()
+    ensure_thread_skill_projection(env.storage, "thread-hold", {"alpha", "beta"})
+    assert projection.thread_projection_skill_names(paths) == {"alpha", "beta"}
+    assert second.refresh() is False
+
+
+def test_a_run_of_the_pinned_policy_keeps_the_pinned_view_after_catalog_changes(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-same", {"alpha"})
+    pin = _pin(env, "thread-same", revision, ("alpha",))
+    assert pin is not None
+
+    # Edits to its own and to other skills wait for the pin; the same Agent
+    # keeps working on the view its batch items share.
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    _write_skill(env.skills_root / "public", "beta")
+    assert ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"}) == paths
+    assert "v2" not in (paths.public / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+    assert projection.read_published_thread_skill_view(paths, {"alpha"}) == ({"alpha"}, revision)
+    with pytest.raises(projection.SkillViewPinnedError, match="batch b-1"):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha", "beta"})
+
+    # A pin without its revision, such as a damaged one, keeps blocking.
+    legacy = projection._pins_dir(paths.public.parent) / "legacy.json"
+    legacy.write_text(json.dumps({"holder": "batch b-0", "expires_at": projection._now() + 60}), encoding="utf-8")
+    with pytest.raises(projection.SkillViewPinnedError, match="batch b-0"):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    legacy.unlink()
+
+    # Once a pinned skill is revoked, no run keeps the pinned view.
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=True)
+
+    pin.release()
+    ensure_thread_skill_projection(env.storage, "thread-same", {"alpha"})
+    assert "v2" in (paths.public / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_a_pin_released_during_its_refresh_is_not_rewritten(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-released", {"alpha"})
+    pin = _pin(env, "thread-released", revision, ("alpha",))
+    assert pin is not None
+    enabled_names = projection._enabled_policy_skill_names
+
+    def release_meanwhile(*args, **kwargs):
+        # The worker releases the pin while the heartbeat's refresh runs.
+        pin.release()
+        return enabled_names(*args, **kwargs)
+
+    monkeypatch.setattr(projection, "_enabled_policy_skill_names", release_meanwhile)
+
+    assert pin.refresh() is False
+    assert list(projection._pins_dir(paths.public.parent).glob("*.json")) == []
+
+
+def test_pinned_view_is_kept_when_its_freshness_check_fails(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-broken", {"alpha"})
+    assert _pin(env, "thread-broken", revision, ("alpha",)) is not None
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("Projected skill file changed type")
+
+    monkeypatch.setattr(projection, "_thread_projection_is_fresh", broken)
+    # The run fails with the error itself; the pinned view is not cleared.
+    with pytest.raises(ValueError, match="changed type"):
+        ensure_thread_skill_projection(env.storage, "thread-broken", {"alpha"})
+
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+
+
+def test_expired_and_malformed_pins_do_not_block(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, revision = _published_view(env, "thread-expire", {"alpha"})
+    pin = _pin(env, "thread-expire", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    pins_dir = projection._pins_dir(paths.public.parent)
+    (pins_dir / "corrupt.json").write_text("{", encoding="utf-8")
+
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 31)
+    ensure_thread_skill_projection(env.storage, "thread-expire", {"alpha", "beta"})
+
+    assert list(pins_dir.glob("*.json")) == []
+    assert pin.refresh() is False
+
+
+def test_a_pin_that_cannot_be_read_still_blocks_rebuilds(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    paths, _ = _published_view(env, "thread-unreadable", {"alpha"})
+    unreadable = projection._pins_dir(paths.public.parent) / "unreadable.json"
+    unreadable.mkdir(parents=True)  # reading it raises an OSError, not bad content
+
+    with pytest.raises(projection.SkillViewPinnedError, match=r"an unreadable pin \(.*unreadable\.json\)"):
+        ensure_thread_skill_projection(env.storage, "thread-unreadable", {"alpha", "beta"})
+    assert unreadable.is_dir()
+    assert projection.thread_projection_skill_names(paths) == {"alpha"}
+
+
+def test_refresh_extends_a_pin_on_an_unchanged_view(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-refresh", {"alpha"})
+    pin = _pin(env, "thread-refresh", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    first_expiry = pin.expires_at
+
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 20)
+    assert pin.refresh() is True
+    assert pin.expires_at > first_expiry
+
+    # 40s after pinning, the original pin would have expired; the refresh holds it.
+    monkeypatch.setattr(projection, "_now", lambda: now + 40)
+    with pytest.raises(projection.SkillViewPinnedError):
+        ensure_thread_skill_projection(env.storage, "thread-refresh", {"alpha", "beta"})
+
+
+def test_refresh_fails_once_a_pinned_skill_is_revoked(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+    _, revision = _published_view(env, "thread-revoke", {"alpha"})
+    pin = _pin(env, "thread-revoke", revision, ("alpha",))
+    assert pin is not None
+
+    # Other catalog changes wait for the pin; the item keeps its verified view.
+    _write_skill(env.skills_root / "public", "beta", marker="v2")
+    _write_skill(env.skills_root / "public", "alpha", marker="v2")
+    assert pin.refresh() is True
+
+    env.extensions.skills["alpha"] = SkillStateConfig(enabled=False)
+    assert pin.refresh() is False
+
+
+def test_refresh_that_raises_keeps_the_pin_only_until_it_expires(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _, revision = _published_view(env, "thread-raise", {"alpha"})
+    pin = _pin(env, "thread-raise", revision, ("alpha",), ttl=30)
+    assert pin is not None
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("catalog unavailable")
+
+    monkeypatch.setattr(projection, "_enabled_policy_skill_names", broken)
+    assert pin.refresh() is True
+    now = projection._now()
+    monkeypatch.setattr(projection, "_now", lambda: now + 31)
+    assert pin.refresh() is False
+
+
+def test_pins_live_outside_the_published_scope(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-outside", {"alpha"})
+    scope_root = paths.public.parent
+    before = sorted(path.relative_to(scope_root) for path in scope_root.rglob("*"))
+
+    assert _pin(env, "thread-outside", revision, ("alpha",)) is not None
+
+    # Providers mount or upload the scope root; a pin adds nothing to it.
+    assert sorted(path.relative_to(scope_root) for path in scope_root.rglob("*")) == before
+    assert list(projection._pins_dir(scope_root).glob("*.json"))
+    assert ensure_thread_skill_projection(env.storage, "thread-outside", {"alpha"}) == paths
+
+
 @pytest.mark.anyio
-async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches(projection_env, monkeypatch) -> None:
+async def test_batch_item_shares_the_lead_view_only_while_it_holds_a_pin_on_it(projection_env, monkeypatch) -> None:
     import importlib
     import sys
 
@@ -1473,12 +1729,14 @@ async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches
     from deerflow.config.app_config import AppConfig
     from deerflow.config.model_config import ModelConfig
     from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.exceptions import SandboxRuntimeError
     from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
     from deerflow.sandbox.middleware import SandboxMiddleware
     from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
-    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
     from deerflow.sandbox.tools import read_file_tool
-    from deerflow.subagents.batch_service import current_parent_sandbox_skills
+    from deerflow.skills.projection import SkillViewPinnedError
+    from deerflow.subagents.batch_service import pin_parent_sandbox_skill_view
     from deerflow.subagents.config import SubagentConfig
 
     monkeypatch.setattr(subagents, "executor", None, raising=False)
@@ -1490,8 +1748,14 @@ async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches
             return self
 
     class RemoteWorkspaceProvider(LocalSandboxProvider):
-        # Like remote providers, it cannot give a subagent a separate skill view.
+        # Like copy-based providers, it cannot give a subagent a separate skill
+        # view; like OpenSandbox, it can vouch for the revision it shows.
         uses_thread_data_mounts = False
+        supports_skill_view_pinning = True
+        preserves = True
+
+        def can_preserve_skill_view(self, thread_id, *, user_id, view_signature):
+            return self.preserves
 
     app_config = AppConfig(
         models=[ModelConfig(name="test-model", use="langchain_openai:ChatOpenAI", model="test-model")],
@@ -1510,7 +1774,8 @@ async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches
     monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: app_config)
     monkeypatch.setattr("deerflow.agents.middlewares.thread_data_middleware.get_paths", lambda: projection_env.paths)
     monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: projection_env.storage)
-    set_sandbox_provider(RemoteWorkspaceProvider())
+    provider = RemoteWorkspaceProvider()
+    set_sandbox_provider(provider)
 
     def make_model(**_kwargs):
         return ReadModel(
@@ -1524,7 +1789,7 @@ async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches
         context = {"thread_id": thread_id, "user_id": user_id, "is_subagent": is_subagent}
         result = await agent.ainvoke(state, config={"recursion_limit": 100}, context=context)
         read = next(message for message in result["messages"] if isinstance(message, ToolMessage))
-        return read, context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+        return read, context.get(SHARED_THREAD_SKILL_VIEW_KEY), context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
 
     async def lead(available_skills):
         middlewares = build_middlewares({"configurable": {"subagent_enabled": True}}, model_name=None, available_skills=available_skills, app_config=app_config, user_id=user_id)
@@ -1535,42 +1800,69 @@ async def test_batch_item_shares_the_lead_view_only_while_the_projection_matches
         )
         return await run(agent, {"messages": [HumanMessage(content="Read the handoff.")]}, is_subagent=False)
 
-    async def batch_item(recorded_view):
-        # What the durable worker builds: no sandbox state, only the checked view.
-        parent_skills = current_parent_sandbox_skills(recorded_view, thread_id=thread_id, user_id=user_id, app_config=app_config)
+    async def batch_item(recorded_view, owner):
+        # What the durable worker builds: no sandbox state, only the pinned view.
+        pin = pin_parent_sandbox_skill_view(recorded_view, item_skills=["my-skill"], thread_id=thread_id, user_id=user_id, app_config=app_config, owner=owner, holder="batch b-1", ttl_seconds=60)
         executor = executor_module.SubagentExecutor(
             config=SubagentConfig(name="worker", description="Read the handoff.", model="test-model", skills=["my-skill"]),
             tools=[read_file_tool],
             app_config=app_config,
             thread_id=thread_id,
             user_id=user_id,
-            parent_sandbox_skills=parent_skills,
+            parent_sandbox_skills=pin.skills if pin is not None else None,
         )
         state, tools, deferred = await executor._build_initial_state("Read the handoff.")
-        read, _ = await run(await executor._create_agent(tools=tools, deferred_setup=deferred), state, is_subagent=True)
-        return parent_skills, read
+        read, _, _ = await run(await executor._create_agent(tools=tools, deferred_setup=deferred), state, is_subagent=True)
+        return pin, read, executor.shares_parent_sandbox_view
 
     monkeypatch.setattr(executor_module, "create_chat_model", make_model)
     try:
-        lead_read, lead_view = await lead({"my-skill"})
+        lead_read, lead_view, lead_revision = await lead({"my-skill"})
         assert lead_read.status == "success"
         assert lead_view == ("my-skill",)
+        assert lead_revision is not None and lead_revision.policy == ("my-skill",)
+        recorded = {"skills": list(lead_view), "revision": lead_revision.to_json()}
 
-        parent_skills, read = await batch_item(list(lead_view))
-        assert parent_skills == ("my-skill",)
+        pin, read, shares = await batch_item(recorded, "item-1")
+        assert pin is not None and pin.skills == ("my-skill",)
+        assert shares is True
         assert read.status == "success"
         assert read.content == "shared workspace contents"
 
+        # While the item holds the pin, a run with the same view still works,
+        # and a run that would rebuild the view fails instead of changing it.
+        assert (await lead({"my-skill"}))[0].status == "success"
+        with pytest.raises(SandboxRuntimeError, match="batch b-1") as pinned:
+            await lead({"my-skill", "other-skill"})
+        assert isinstance(pinned.value.__cause__, SkillViewPinnedError)
+        assert projection.thread_projection_skill_names(projection.get_thread_skill_projection_paths(projection_env.storage, thread_id)) == {"my-skill"}
+        pin.release()
+
+        # A provider that cannot vouch for its copy keeps the item on its own view.
+        provider.preserves = False
+        pin, read, _ = await batch_item(recorded, "item-4")
+        assert pin is None
+        assert read.status == "error"
+        provider.preserves = True
+
         # Without a recorded view the item needs its own skill view, which this provider cannot give.
-        parent_skills, read = await batch_item(None)
-        assert parent_skills is None
+        pin, read, _ = await batch_item(None, "item-2")
+        assert pin is None
         assert read.status == "error"
         assert "cannot share the thread workspace" in str(read.content)
 
-        # A later lead run rebuilt the projection with more skills: the recorded view is stale.
+        # Once released, a later lead run rebuilds the view: the recorded revision is stale.
         await lead({"my-skill", "other-skill"})
-        parent_skills, read = await batch_item(list(lead_view))
-        assert parent_skills is None
+        pin, read, _ = await batch_item(recorded, "item-3")
+        assert pin is None
         assert read.status == "error"
+
+        # A provider that cannot pin views records no revision, and its items never pin.
+        provider.supports_skill_view_pinning = False
+        _, view, revision = await lead({"my-skill"})
+        assert view == ("my-skill",)
+        assert revision is None
+        recorded = {"skills": list(lead_view), "revision": lead_revision.to_json()}
+        assert (await batch_item(recorded, "item-5"))[0] is None
     finally:
         reset_sandbox_provider()

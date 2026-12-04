@@ -628,18 +628,25 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
     assert request.execution_spec["subagent_config"]["skills"] == expected_skills
 
 
+def _revision():
+    from deerflow.skills.projection import ThreadSkillViewRevision
+
+    return ThreadSkillViewRevision(policy=("my-skill",), source_signature="src", view_signature="view")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("shared_view", "expected"),
+    ("shared_view", "with_revision", "expected_skills"),
     [
-        (("my-skill",), ["my-skill"]),
-        ((), []),
-        (None, _MISSING),
-        (["my-skill"], _MISSING),
+        (("my-skill",), True, ["my-skill"]),
+        ((), True, []),
+        (("my-skill",), False, _MISSING),
+        (None, True, _MISSING),
+        (["my-skill"], True, _MISSING),
     ],
 )
-async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, expected) -> None:
-    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, with_revision, expected_skills) -> None:
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
 
     submitter = AsyncMock()
     submitter.submit.return_value = {"id": "subagent-batch-1", "status": "queued", "total_items": 1}
@@ -654,6 +661,8 @@ async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared
     runtime = _runtime(call_id="call-view")
     if shared_view is not None:
         runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+    if with_revision:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = _revision()
 
     command = await tool_module.batch_task.coroutine(
         runtime=runtime,
@@ -665,5 +674,9 @@ async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared
 
     assert _message(command).status == "success"
     spec = submitter.submit.await_args.args[0].execution_spec
-    assert spec.get("parent_sandbox_skills", _MISSING) == expected
+    recorded = spec.get("parent_sandbox_skill_view", _MISSING)
+    if expected_skills is _MISSING:
+        assert recorded is _MISSING
+    else:
+        assert recorded == {"skills": expected_skills, "revision": _revision().to_json()}
     json.dumps(spec)
