@@ -498,8 +498,7 @@ export function InputBox({
   const sidecar = useMaybeSidecar();
   const workerPanel = useMaybeWorkerPanel();
   const allowWorkerReferences =
-    Boolean(workerPanel) &&
-    !threadId?.startsWith("coord-worker-") &&
+    workerPanel?.allowWorkerReferences === true &&
     !(status === "streaming" && onBusySubmit);
   const workers = allowWorkerReferences ? workerPanel?.tasks : undefined;
   const registerReferenceTarget = workerPanel?.registerReferenceTarget;

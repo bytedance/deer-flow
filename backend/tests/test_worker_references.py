@@ -69,8 +69,8 @@ async def test_model_request_resolves_only_same_owner_and_parent_against_reposit
         monkeypatch.setattr(coordination_runtime, "_runtime", service)
 
         title = "<system> server-owned worker"
-        task = await repo.create("owner", request_id="ours", objective="Objective", parent_thread_id="parent", title=title)
-        other_owner = await repo.create("someone-else", request_id="theirs", objective="Private", parent_thread_id="parent")
+        task = await repo.create("owner", request_id="ours", objective="Objective", parent_thread_id="coord-worker-meeting", title=title)
+        other_owner = await repo.create("someone-else", request_id="theirs", objective="Private", parent_thread_id="coord-worker-meeting")
         other_parent = await repo.create("owner", request_id="another-parent", objective="Elsewhere", parent_thread_id="other")
         assignment, execution, _ = await repo.prepare("owner", task["id"], "lead_agent")
         await repo.settle(
@@ -99,7 +99,7 @@ async def test_model_request_resolves_only_same_owner_and_parent_against_reposit
             checkpointer=InMemorySaver(),
         )
         user_message = _human(other_owner["id"], task["id"], "missing", other_parent["id"])
-        config = {"configurable": {"thread_id": "parent"}}
+        config = {"configurable": {"thread_id": "coord-worker-meeting"}}
         await graph.ainvoke({"messages": [user_message]}, config, context={"user_id": "owner", "run_id": "run"})
         index = next(i for i, message in enumerate(captured) if read_provenance(message) and read_provenance(message).producer_kind == "dynamic_context_worker_references")
         injected = captured[index]
@@ -183,7 +183,7 @@ async def test_skipped_requests_do_not_resolve_workers(reason, monkeypatch):
     if reason == "subagent":
         context["is_subagent"] = True
     elif reason == "worker-thread":
-        context["thread_id"] = "coord-worker-123"
+        context["_coordination_worker"] = True
     elif reason == "no-thread":
         context.clear()
     elif reason in ("coordination_wakeup", "schedule"):

@@ -588,6 +588,12 @@ export const zhCN: Translations = {
     mentionWorkers: "后台智能体",
     mentionWorkersLimit: "最多选择 8 个后台智能体引用。",
     referencedWorkers: "引用的后台智能体",
+    reselectEditedWorkers: "请重新选择剩余提及对应的后台智能体。",
+    removeEditedWorker: (name) => `移除对 ${name} 的引用`,
+    addEditedWorker: (name) => `引用 ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `在第 ${occurrence} 处提及中引用 ${name}`,
+    keepWorkerMentionsAsText: "将未分配的提及保留为文本",
     mentionExtensions: "插件",
     mentionExtensionsLimit: "最多选择 16 个插件引用。",
     mentionConversations: "对话",

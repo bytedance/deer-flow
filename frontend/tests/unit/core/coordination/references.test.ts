@@ -9,6 +9,8 @@ import {
 import {
   buildWorkerReferenceMetadata,
   readWorkerReferences,
+  startWorkerReferenceEdit,
+  updateWorkerReferenceEdit,
   workerDisplayTitle,
 } from "@/core/coordination/references";
 import { type TaskSummary } from "@/core/coordination/types";
@@ -87,6 +89,92 @@ describe("worker references", () => {
       ],
     });
     expect(workerReferenceMetadata("No workers")).toEqual({});
+  });
+
+  it("stores readable UTF-16 spans across all reference kinds and repeat worker mentions", () => {
+    const text = [
+      "🦌",
+      referenceToken("skill", "s", "Skill"),
+      referenceToken("worker", "first", "Build"),
+      referenceToken("file", "f", "🧪.txt"),
+      referenceToken("worker", "report", "Build report"),
+      referenceToken("conversation", "c", "Chat"),
+      referenceToken("worker", "second", "Build"),
+      referenceToken("extension", "e", "📦 Plugin"),
+      referenceToken("worker", "first", "Build"),
+    ].join(" ");
+    const readable =
+      "🦌 @Skill @Build @🧪.txt @Build report @Chat @Build @📦 Plugin @Build";
+    expect(readableReferences(text)).toBe(readable);
+    const refs = workerReferenceMetadata(text).worker_references!;
+    expect(
+      refs.map(({ task_id, mention_spans }) => [task_id, mention_spans]),
+    ).toEqual([
+      [
+        "first",
+        [
+          { start: 10, end: 16 },
+          { start: 63, end: 69 },
+        ],
+      ],
+      ["report", [{ start: 25, end: 38 }]],
+      ["second", [{ start: 45, end: 51 }]],
+    ]);
+    for (const { title, mention_spans } of refs) {
+      expect(
+        mention_spans?.map(({ start, end }) => readable.slice(start, end)),
+      ).toEqual(mention_spans?.map(() => `@${title}`));
+    }
+  });
+
+  it("validates, bounds and sorts stored spans against the authored text", () => {
+    const references = readWorkerReferences(
+      {
+        worker_references: [
+          {
+            task_id: "build",
+            title: "Build",
+            mention_spans: [
+              { start: 8, end: 14 },
+              { start: 0, end: 6 },
+              { start: 0, end: 6 },
+              { start: -1, end: 5 },
+              { start: 0.5, end: 6.5 },
+              { start: 15, end: 21 },
+              { start: 7, end: 13 },
+              { start: 3, end: 3 },
+            ],
+          },
+        ],
+      },
+      "@Build, @Build",
+    );
+    expect(references[0]?.mentionSpans).toEqual([
+      { start: 0, end: 6 },
+      { start: 8, end: 14 },
+    ]);
+  });
+
+  it("asks which legacy worker to keep when a same-title mention is deleted", () => {
+    const refs = [
+      { taskId: "first", title: "Build" },
+      { taskId: "second", title: "Build" },
+    ];
+    const initial = startWorkerReferenceEdit(
+      "Compare @Build with @Build",
+      refs,
+    );
+    expect(initial.references).toEqual(refs);
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      "Compare with @Build",
+      refs,
+    );
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual(refs);
+    expect(
+      updateWorkerReferenceEdit(edited, "Compare workers", refs).ambiguous,
+    ).toEqual([]);
   });
 
   it("rejects invalid IDs and keeps the first eight distinct references in order", () => {

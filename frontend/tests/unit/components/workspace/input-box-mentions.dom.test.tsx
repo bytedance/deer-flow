@@ -128,7 +128,10 @@ function renderComposer(
       />
     </PromptInputProvider>
   );
-  const tree = (currentThreadId: string): ReactNode => (
+  const tree = (
+    currentThreadId: string,
+    allowWorkerReferences = true,
+  ): ReactNode => (
     <I18nProvider initialLocale={DEFAULT_LOCALE}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider
@@ -144,7 +147,11 @@ function renderComposer(
             value={{ thread: { messages: [] } as never, isMock }}
           >
             {workers ? (
-              <WorkerPanelProvider tasks={workers} onOpen={() => undefined}>
+              <WorkerPanelProvider
+                tasks={workers}
+                onOpen={() => undefined}
+                allowWorkerReferences={allowWorkerReferences}
+              >
                 <WorkerTargetStatus />
                 {composer(currentThreadId)}
               </WorkerPanelProvider>
@@ -159,8 +166,10 @@ function renderComposer(
   const rendered = render(tree(threadId));
   return {
     ...rendered,
-    rerenderThread: (currentThreadId: string) =>
-      rendered.rerender(tree(currentThreadId)),
+    rerenderThread: (
+      currentThreadId: string,
+      allowWorkerReferences?: boolean,
+    ) => rendered.rerender(tree(currentThreadId, allowWorkerReferences)),
   };
 }
 
@@ -1191,7 +1200,7 @@ describe("background worker mentions", () => {
       name: "Reference first worker",
     });
     expect(target.disabled).toBe(false);
-    view.rerenderThread("coord-worker-review");
+    view.rerenderThread("coord-worker-review", false);
     expect(target.disabled).toBe(true);
     fireEvent.click(screen.getByTestId("mention-button"));
     expect(
@@ -1270,7 +1279,7 @@ describe("background worker mentions", () => {
   it("submits readable labels and structured, enriched worker metadata", async () => {
     const submit = rs.fn();
     const { container } = renderComposer(
-      "submit-worker",
+      "coord-worker-meeting",
       submit,
       rs.fn(),
       {},
@@ -1293,6 +1302,7 @@ describe("background worker mentions", () => {
           task_id: "review",
           title: "Review稿 🦌",
           worker_thread_id: "coord-worker-review",
+          mention_spans: [{ start: 9, end: 20 }],
         },
       ],
     );

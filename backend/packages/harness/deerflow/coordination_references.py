@@ -14,9 +14,8 @@ from deerflow.agents.middlewares.input_sanitization_middleware import neutralize
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
-from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH, get_coordination_task_runtime, summarize_pending_input
+from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH, get_coordination_task_runtime, is_coordination_worker_context, summarize_pending_input
 from deerflow.persistence.coordination.sql import TaskNotFound
-from deerflow.persistence.coordination.workers import THREAD_PREFIX
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 from deerflow.runtime.user_context import resolve_runtime_user_id
 
@@ -72,7 +71,7 @@ async def assemble_worker_references_request(
 ) -> ModelRequest:
     runtime = getattr(request, "runtime", None)
     context = getattr(runtime, "context", None) or {}
-    if runtime is None or not isinstance(context, Mapping) or context.get("is_subagent"):
+    if runtime is None or not isinstance(context, Mapping) or context.get("is_subagent") or is_coordination_worker_context(context):
         return request
     # Model middleware receives a graph Runtime, whose config is run-scoped.
     config = getattr(runtime, "config", None)
@@ -82,7 +81,7 @@ async def assemble_worker_references_request(
         except RuntimeError:
             config = {}
     thread_id = context.get("thread_id") or (config.get("configurable") or {}).get("thread_id")
-    if not isinstance(thread_id, str) or not thread_id or thread_id.startswith(THREAD_PREFIX) or (config.get("metadata") or {}).get(DEERFLOW_ORIGIN_KEY) is not None:
+    if not isinstance(thread_id, str) or not thread_id or (config.get("metadata") or {}).get(DEERFLOW_ORIGIN_KEY) is not None:
         return request
 
     messages = request.messages

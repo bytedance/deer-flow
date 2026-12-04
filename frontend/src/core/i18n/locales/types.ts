@@ -534,6 +534,11 @@ export interface Translations {
     mentionWorkers: string;
     mentionWorkersLimit: string;
     referencedWorkers: string;
+    reselectEditedWorkers: string;
+    removeEditedWorker: (name: string) => string;
+    addEditedWorker: (name: string) => string;
+    addEditedWorkerAt: (name: string, occurrence: number) => string;
+    keepWorkerMentionsAsText: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
