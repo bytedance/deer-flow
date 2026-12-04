@@ -156,7 +156,7 @@ function WorkspaceChangeFile({
         </CollapsibleTrigger>
         <CollapsibleContent>
           {hasDiff ? (
-            <WorkspaceDiff diff={file.diff} />
+            <WorkspaceDiff diff={file.diff} path={file.path} />
           ) : (
             <div className="border-border/70 text-muted-foreground border-t px-3 py-3 text-xs">
               {unavailableLabel(file.diff_unavailable_reason, t)}
@@ -168,10 +168,10 @@ function WorkspaceChangeFile({
   );
 }
 
-function WorkspaceDiff({ diff }: { diff: string }) {
+function WorkspaceDiff({ diff, path }: { diff: string; path: string }) {
   return (
     <pre className="border-border/70 bg-muted/30 max-h-[520px] overflow-auto border-t p-0 font-mono text-xs leading-5">
-      {classifyWorkspaceDiffLines(diff.split("\n")).map(
+      {classifyWorkspaceDiffLines(diff.split("\n"), path).map(
         ({ line, lineClass }, index) => (
           <div
             key={`${index}:${line}`}

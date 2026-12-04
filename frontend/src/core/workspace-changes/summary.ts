@@ -48,12 +48,31 @@ export function getWorkspaceChangeLineClass(
   return "context";
 }
 
-/** Classify every line of one unified diff, tracking whether a hunk has started. */
+/**
+ * Classify every line of one file's unified diff, tracking whether a hunk has
+ * started.
+ *
+ * The backend writes `path` verbatim into the "--- a<path>" and "+++ b<path>"
+ * headers, so a POSIX filename that contains a newline spreads each header over
+ * several lines, and a continuation such as "@@ notes.sql" would otherwise open
+ * a hunk before the real "+++" header. When the diff starts with exactly the
+ * headers built from `path`, every one of those lines is a header. Otherwise
+ * the headers are recognized by their "--- " / "+++ " prefix before the first
+ * "@@", as for any single-line header.
+ */
 export function classifyWorkspaceDiffLines(
   lines: readonly string[],
+  path: string,
 ): { line: string; lineClass: WorkspaceChangeLineClass }[] {
+  const headers = `--- a${path}\n+++ b${path}`.split("\n");
+  const headerCount = headers.every((header, index) => lines[index] === header)
+    ? headers.length
+    : 0;
   let inHunk = false;
-  return lines.map((line) => {
+  return lines.map((line, index) => {
+    if (index < headerCount) {
+      return { line, lineClass: "meta" };
+    }
     const lineClass = getWorkspaceChangeLineClass(line, inHunk);
     if (lineClass === "hunk") {
       inHunk = true;
