@@ -363,8 +363,14 @@ slot. For a user-requested summary or delivery after background work, the option
 keeps ownership when active. See [batch dependencies and follow-up](../../backend/docs/BATCH_CONTINUATION.md)
 for authorization, cancellation, recovery and result semantics.
 
-When a source run fails or hits a hard stop, the Gateway attempts each batch
-cancellation independently. A failed cancellation logs the batch and run IDs.
+After an ordinary source run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching automatic
+follow-ups and stops any run those follow-ups already launched.
+
+On source run interruption, user rollback, or a token or loop hard stop, the
+Gateway cancels batches with a pending or dispatching automatic follow-up. Each
+cancellation is attempted independently. Use the batch panel to stop batches
+submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
 
