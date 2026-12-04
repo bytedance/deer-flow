@@ -129,6 +129,18 @@ def update_agent(
     if channel_name in _UNTRUSTED_CHANNELS:
         return _err(f"update_agent is disabled on the {channel_name!r} channel. Self-mutation requests must come from an operator-trusted surface (chat UI or the HTTP API), not a webhook fan-out.")
 
+    # Operator kill switch. The lead-agent factory and the configured-tool
+    # loader both skip this tool when the switch is off, but a custom factory
+    # can still re-attach it; refuse at execution so the setting holds no
+    # matter how the tool was registered. A missing config is left to the
+    # existing load path to report.
+    try:
+        operator_enabled = get_app_config().agents_api.self_update_enabled
+    except Exception:
+        operator_enabled = True
+    if not operator_enabled:
+        return _err("update_agent is disabled by the operator (agents_api.self_update_enabled=false).")
+
     if soul is None and description is None and skills is None and tool_groups is None and model is None:
         return _err('No fields provided. Pass at least one of: soul, description, skills, tool_groups, model. Omit unchanged fields instead of passing null-like strings such as "null", "none", or "undefined".')
 

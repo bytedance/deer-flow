@@ -102,6 +102,20 @@ def stub_app_config():
 # --- Validation tests ---
 
 
+def test_update_agent_rejects_when_operator_disabled(patched_paths):
+    """The operator switch holds even if a custom factory re-attaches the tool."""
+    disabled = MagicMock()
+    disabled.agents_api.self_update_enabled = False
+    store = MagicMock()
+    with patch("deerflow.tools.builtins.update_agent_tool.get_app_config", return_value=disabled):
+        with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+            result = update_agent.func(runtime=_runtime(), soul="new soul")
+
+    msg = result.update["messages"][0]
+    assert "disabled by the operator" in msg.content
+    store.update.assert_not_called()
+
+
 def test_update_agent_rejects_missing_agent_name(patched_paths):
     result = update_agent.func(runtime=_runtime(agent_name=None), soul="new soul")
 

@@ -233,6 +233,8 @@ def get_available_tools(
                 cfg.use,
             )
         loaded = _ensure_sync_invocable_tool(loaded)
+        if loaded.name == "update_agent" and not getattr(getattr(config, "agents_api", None), "self_update_enabled", True):
+            continue
         if budget_note is not None and loaded.name == "write_file" and hasattr(loaded, "description"):
             description = getattr(loaded, "description", "") or ""
             if "PER-RESPONSE BUDGET:" not in description:
