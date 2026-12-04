@@ -460,7 +460,7 @@ async def test_overlapping_ownerless_graphs_keep_the_shared_client_until_the_las
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cancel_at", ["executor-before-acquire", "executor-after-acquire", "native-async"])
+@pytest.mark.parametrize("cancel_at", ["executor-before-acquire", "executor-after-acquire", "delegated-executor", "delegated-worker-cancel", "after-delegation", "native-async", "native-async-offload", "overridden-async"])
 async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env, monkeypatch, cancel_at):
     provider = lazy_aio_env.provider
     started = asyncio.Event()
@@ -468,6 +468,7 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
     finish_worker, worker_exited = threading.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     events = []
+    hold_worker = cancel_at in {"executor-after-acquire", "delegated-executor", "delegated-worker-cancel"}
 
     def sync_tool(runtime: ToolRuntime) -> str:
         try:
@@ -475,9 +476,12 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
                 loop.call_soon_threadsafe(started.set)
                 assert finish_worker.wait(timeout=10)
             client = ensure_sandbox_initialized(runtime)
-            if cancel_at == "executor-after-acquire":
+            if hold_worker:
                 loop.call_soon_threadsafe(started.set)
                 assert finish_worker.wait(timeout=10)
+            if cancel_at == "delegated-worker-cancel":
+                # BaseTool.run emits no end/error callback for CancelledError.
+                raise asyncio.CancelledError
             return client.id
         except SandboxRuntimeError:
             events.append("acquire rejected")
@@ -487,7 +491,11 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
             worker_exited.set()
 
     async def async_tool(runtime: ToolRuntime) -> str:
-        client = await ensure_sandbox_initialized_async(runtime)
+        if cancel_at == "native-async":
+            client = await ensure_sandbox_initialized_async(runtime)
+        else:
+            # A coroutine may offload just acquisition, then wait on the loop.
+            client = await asyncio.to_thread(ensure_sandbox_initialized, runtime)
         started.set()
         try:
             await finish_async.wait()
@@ -495,7 +503,21 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         finally:
             events.append("tool exited")
 
-    tool = StructuredTool.from_function(sync_tool, coroutine=async_tool if cancel_at == "native-async" else None, description="Hold the sandbox.")
+    class DelegatingTool(StructuredTool):
+        async def ainvoke(self, input, config=None, **kwargs):
+            result = await super().ainvoke(input)
+            if cancel_at == "after-delegation":
+                started.set()
+            await finish_async.wait()
+            return result
+
+    class NativeOverrideTool(StructuredTool):
+        async def ainvoke(self, input, config=None, **kwargs):
+            content = await async_tool(input["args"]["runtime"])
+            return ToolMessage(content=content, tool_call_id=input["id"])
+
+    tool_class = {"delegated-executor": DelegatingTool, "delegated-worker-cancel": DelegatingTool, "after-delegation": DelegatingTool, "overridden-async": NativeOverrideTool}.get(cancel_at, StructuredTool)
+    tool = tool_class.from_function(sync_tool, coroutine=async_tool if cancel_at in {"native-async", "native-async-offload"} else None, description="Hold the sandbox.")
     manager = get_sandbox_lease_manager(provider)
     release = manager.release_async
 
@@ -521,7 +543,7 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         task = wrapping.result()
         task.cancel()
         run.cancel()
-        if cancel_at == "executor-after-acquire":
+        if hold_worker:
             await asyncio.sleep(0)
             assert not events
             finish_worker.set()

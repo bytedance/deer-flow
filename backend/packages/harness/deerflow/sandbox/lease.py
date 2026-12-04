@@ -1070,7 +1070,7 @@ class _ToolLease:
                 logger.warning("Could not signal cancelled sandbox command", exc_info=True)
         return self.worker_admitted
 
-    async def run_executor_tool[T](self, operation: Awaitable[T]) -> T:
+    async def run_executor_tool[T](self, operation: Awaitable[T], *, drain_workers: Callable[[asyncio.Future[T]], Awaitable[None]] | None = None) -> T:
         task = asyncio.ensure_future(operation)
         try:
             return await asyncio.shield(task)
@@ -1078,6 +1078,9 @@ class _ToolLease:
             # Async middleware can have a lease while it waits for approval.
             # Drain only after a worker has actually entered the sandbox.
             if not self._cancel_worker():
+                task.cancel()
+            elif drain_workers is not None:
+                await _drain_task_after_cancellation(asyncio.ensure_future(drain_workers(task)))
                 task.cancel()
             try:
                 await _drain_task_after_cancellation(task)

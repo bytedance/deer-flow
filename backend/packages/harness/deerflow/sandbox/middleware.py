@@ -1,14 +1,20 @@
 import asyncio
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import Future
+from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, override
+from uuid import UUID
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, Tool
+from langchain_core.tracers.context import register_configure_hook
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -65,6 +71,46 @@ def _tool_uses_executor(tool: BaseTool | None) -> bool:
     if isinstance(tool, (StructuredTool, Tool)):
         return tool.coroutine is None and implementation in (StructuredTool.ainvoke, Tool.ainvoke)
     return implementation is BaseTool.ainvoke and type(tool).arun is BaseTool.arun and type(tool)._arun is BaseTool._arun
+
+
+class _DelegatedToolRuns(BaseCallbackHandler):
+    """Observe sync invocations inside a custom async entry point."""
+
+    run_inline = True  # An async tool's callbacks must stay on the event loop.
+
+    def __init__(self, call_id: str):
+        self.call_id = call_id
+        self.loop_thread = threading.get_ident()
+        self.lock = threading.Lock()
+        self.workers: dict[UUID, Future[None]] = {}
+
+    def on_tool_start(self, serialized, input_str, *, run_id, tool_call_id=None, **kwargs):
+        if tool_call_id == self.call_id and threading.get_ident() != self.loop_thread:
+            with self.lock:
+                self.workers[run_id] = Future()
+
+    def on_tool_end(self, output, *, run_id, **kwargs):
+        with self.lock:
+            worker = self.workers.pop(run_id, None)
+        if worker is not None:
+            worker.set_result(None)
+
+    on_tool_error = on_tool_end
+
+    async def drain(self, operation: asyncio.Future) -> None:
+        with self.lock:
+            workers = list(self.workers.values())
+        if workers:
+            # A failure outside LangChain's callback boundary can end the
+            # operation without an end/error notification.
+            finished = asyncio.gather(*(asyncio.wrap_future(worker) for worker in workers))
+            await asyncio.wait((finished, operation), return_when=asyncio.FIRST_COMPLETED)
+
+
+# LangChain copies this context into its executor, including when a custom
+# ainvoke delegates to super() without explicitly forwarding its config.
+_delegated_runs: ContextVar[_DelegatedToolRuns | None] = ContextVar("sandbox_delegated_tool_runs", default=None)
+register_configure_hook(_delegated_runs, inheritable=False)
 
 
 class SandboxMiddlewareState(AgentState):
@@ -747,6 +793,15 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             operation = handler(request)
             if lease is not None and _tool_uses_executor(request.tool):
                 result = await lease.run_executor_tool(operation)
+            elif lease is not None and isinstance(request.tool, (StructuredTool, Tool)) and request.tool.coroutine is None:
+                # A custom ainvoke can mix native async work with super()'s
+                # executor fallback. Drain just the active sync tool calls.
+                runs = _DelegatedToolRuns(request.tool_call["id"])
+                token = _delegated_runs.set(runs)
+                try:
+                    result = await lease.run_executor_tool(operation, drain_workers=runs.drain)
+                finally:
+                    _delegated_runs.reset(token)
             else:
                 result = await operation
             curr_sandbox_id = self._read_sandbox_id_from_request(request)
