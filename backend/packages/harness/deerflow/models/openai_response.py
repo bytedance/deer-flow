@@ -34,7 +34,12 @@ class _StreamEndTracker:
         if getattr(message, "tool_call_chunks", None):
             self.saw_tool_call = True
         for metadata in (chunk.generation_info, getattr(message, "response_metadata", None)):
-            if isinstance(metadata, dict) and metadata.get("finish_reason"):
+            if not isinstance(metadata, dict):
+                continue
+            # Chat Completions ends a reply with ``finish_reason``; the Responses
+            # API ends it with a terminal event (``response.completed`` /
+            # ``response.incomplete``) that LangChain surfaces as ``status``.
+            if metadata.get("finish_reason") or metadata.get("status"):
                 self.saw_finish_reason = True
 
     def marker(self) -> ChatGenerationChunk | None:
@@ -47,7 +52,8 @@ class OpenAIStreamTruncationMixin:
     """Mark a streamed reply that ended mid tool call.
 
     OpenAI-compatible streams close a reply with a chunk that carries
-    ``finish_reason``. If the body ends without it (dropped connection, proxy
+    ``finish_reason`` (Chat Completions) or with a terminal ``response.*`` event
+    (Responses API). If the body ends without either (dropped connection, proxy
     timeout, provider crash), the SDK ends iteration silently and LangChain
     completes the partial tool-call JSON while merging the chunks, so the
     truncated call looks complete once it reaches graph state. The marker is

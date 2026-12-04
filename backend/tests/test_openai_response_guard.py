@@ -156,3 +156,76 @@ def test_text_stream_without_finish_reason_is_not_marked():
     assert message.content == "Hello there"
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
     assert _after_model(message) is None
+
+
+# The Responses API ends a reply with response.completed, not finish_reason.
+def _responses_stream(*, cut: bool) -> bytes:
+    args = _CUT_ARGS if cut else _ARGS
+    item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "write_file", "arguments": args, "status": "completed"}
+    response = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "test-model",
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "output": [item],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2},
+    }
+    events = [
+        {"type": "response.created", "response": {**response, "status": "in_progress", "output": [], "usage": None}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "arguments": "", "status": "in_progress"}},
+    ]
+    events += [{"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": args[i : i + 40]} for i in range(0, len(args), 40)]
+    if not cut:
+        events += [{"type": "response.output_item.done", "output_index": 0, "item": item}, {"type": "response.completed", "response": response}]
+    for sequence_number, event in enumerate(events):
+        event["sequence_number"] = sequence_number
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+def _invoke_responses(body: bytes, *, use_async: bool = False):
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body))
+    http_client = httpx.Client(transport=transport, trust_env=False)
+    http_async_client = httpx.AsyncClient(transport=transport, trust_env=False)
+    model = GuardedChatOpenAI(
+        model="test-model",
+        api_key="sk-test",
+        base_url="https://provider.invalid/v1",
+        max_retries=0,
+        streaming=True,
+        use_responses_api=True,
+        http_client=http_client,
+        http_async_client=http_async_client,
+    ).bind_tools([_WRITE_FILE])
+    try:
+        if use_async:
+            return asyncio.run(model.ainvoke("Raise the prices in billing.py"))
+        return model.invoke("Raise the prices in billing.py")
+    finally:
+        http_client.close()
+        asyncio.run(http_async_client.aclose())
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_completed_responses_tool_call_stream_still_runs(use_async):
+    message = _invoke_responses(_responses_stream(cut=False), use_async=use_async)
+
+    assert message.response_metadata.get("status") == "completed"
+    assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
+    assert json.loads(_ARGS) == message.tool_calls[0]["args"]
+    assert _after_model(message) is None
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_responses_tool_call_stream_cut_before_completion_is_not_executed(use_async):
+    message = _invoke_responses(_responses_stream(cut=True), use_async=use_async)
+
+    assert message.response_metadata.get(STREAM_TRUNCATED_METADATA_KEY) is True
+    result = _after_model(message)
+    assert result is not None
+    assert result["messages"][0].tool_calls == []
