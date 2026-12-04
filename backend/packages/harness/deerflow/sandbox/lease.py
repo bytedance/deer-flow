@@ -14,6 +14,7 @@ import logging
 import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1026,6 +1027,69 @@ def sandbox_prewarm_cleanup_registered(context: Any) -> bool:
 
 
 @dataclass(slots=True)
+class _ExecutorWorker:
+    lease: _ToolLease
+    finished: Future[None] | None = None
+
+    def run(self, function, *args):
+        previous = getattr(_running_worker, "current", None)
+        _running_worker.current = self
+        try:
+            return function(*args)
+        finally:
+            _running_worker.current = previous
+            if self.finished is not None:
+                self.finished.set_result(None)
+                with self.lease.lock:
+                    self.lease.workers.discard(self.finished)
+
+
+# LangChain itself copies ContextVars inside the submitted callable. Use a
+# thread-local for the lifetime of the work item enclosing that context.
+_running_worker = threading.local()
+_executor_lease: ContextVar[_ToolLease | None] = ContextVar("sandbox_executor_lease", default=None)
+
+
+class _ExecutorSubmissions:
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.submit = loop.run_in_executor
+        self.previous_override = vars(loop).get("run_in_executor")
+        self.users = 0
+
+    def __call__(self, executor, func, *args):
+        lease = _executor_lease.get()
+        if lease is None or executor is not None and not isinstance(executor, ThreadPoolExecutor):
+            return self.submit(executor, func, *args)
+        return self.submit(executor, _ExecutorWorker(lease).run, func, *args)
+
+
+@contextmanager
+def _observe_executor(lease: _ToolLease) -> Iterator[None]:
+    """Track the real worker boundary even when a tool overrides its async entry.
+
+    Concurrent calls on the loop share one interceptor. ContextVars restrict
+    it to this tool's submissions, and only workers that bind the lease count.
+    """
+    loop = asyncio.get_running_loop()
+    observer = loop.run_in_executor
+    if not isinstance(observer, _ExecutorSubmissions):
+        observer = _ExecutorSubmissions(loop)
+        loop.run_in_executor = observer
+    observer.users += 1
+    token = _executor_lease.set(lease)
+    try:
+        yield
+    finally:
+        _executor_lease.reset(token)
+        observer.users -= 1
+        if observer.users == 0 and loop.run_in_executor is observer:
+            if observer.previous_override is None:
+                del loop.run_in_executor
+            else:
+                loop.run_in_executor = observer.previous_override
+
+
+@dataclass(slots=True)
 class _ToolLease:
     runtime: object
     cleanup: ExitStack | AsyncExitStack | None
@@ -1033,8 +1097,7 @@ class _ToolLease:
     managers: set[SandboxLeaseManager] = field(default_factory=set)
     shell_clients: set[SandboxInstanceRef] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
-    caller_thread: int = field(default_factory=threading.get_ident)
-    worker_admitted: bool = False
+    workers: set[Future[None]] = field(default_factory=set)
 
     def bind(self, provider: SandboxProvider) -> str:
         manager = get_sandbox_lease_manager(provider)
@@ -1047,8 +1110,10 @@ class _ToolLease:
                 else:
                     self.cleanup.callback(manager.release, self.owner)
                 self.managers.add(manager)
-            if threading.get_ident() != self.caller_thread:
-                self.worker_admitted = True
+            worker = getattr(_running_worker, "current", None)
+            if worker is not None and worker.lease is self and worker.finished is None:
+                worker.finished = Future()
+                self.workers.add(worker.finished)
         return self.owner
 
     def track_shell(self, sandbox: Sandbox) -> None:
@@ -1057,36 +1122,32 @@ class _ToolLease:
                 raise SandboxRuntimeError("Sandbox tool call has already finished")
             self.shell_clients.add(SandboxInstanceRef(sandbox.id, sandbox))
 
-    def _cancel_worker(self) -> bool:
+    def _cancel_worker(self) -> list[Future[None]]:
         with self.lock:
             # Fence a shell whose worker is still acquiring the client. A shell
             # admitted before this point observes the signal even if it has
             # not yet submitted its command.
             self.cleanup = None
+            workers = list(self.workers)
         for ref in self.shell_clients:
             try:
                 ref.sandbox.request_command_cancel(self.owner)
             except Exception:
                 logger.warning("Could not signal cancelled sandbox command", exc_info=True)
-        return self.worker_admitted
+        return workers
 
-    async def run_executor_tool[T](self, operation: Awaitable[T], *, drain_workers: Callable[[asyncio.Future[T]], Awaitable[None]]) -> T:
-        task = asyncio.ensure_future(operation)
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # Async middleware can have a lease while it waits for approval.
-            # Drain only after a worker has actually entered the sandbox.
-            if self._cancel_worker():
-                await _drain_task_after_cancellation(asyncio.ensure_future(drain_workers(task)))
-            task.cancel()
+    async def drain_workers(self) -> None:
+        workers = self._cancel_worker()
+        if workers:
+            await _drain_task_after_cancellation(asyncio.gather(*(asyncio.wrap_future(worker) for worker in workers)))
+
+    async def run_tool[T](self, operation: Awaitable[T]) -> T:
+        with _observe_executor(self):
             try:
-                await _drain_task_after_cancellation(task)
+                return await operation
             except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.warning("Cancelled sandbox tool failed while draining", exc_info=True)
-            raise
+                await self.drain_workers()
+                raise
 
 
 _tool_lease: ContextVar[_ToolLease | None] = ContextVar("sandbox_tool_lease", default=None)
@@ -1113,6 +1174,10 @@ def _tool_lease_scope(runtime: Any, cleanup: ExitStack | AsyncExitStack) -> Iter
     finally:
         with lease.lock:
             lease.cleanup = None
+            if isinstance(cleanup, AsyncExitStack) and lease.workers:
+                # A tool can handle cancellation and return successfully while
+                # its executor worker is still running. Drain before releasing.
+                cleanup.push_async_callback(lease.drain_workers)
         _tool_lease.reset(token)
 
 

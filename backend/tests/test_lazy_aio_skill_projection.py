@@ -9,6 +9,8 @@ import re
 import shlex
 import threading
 from collections import UserDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock
@@ -19,6 +21,7 @@ from agent_sandbox import Sandbox as AioClient
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -479,7 +482,10 @@ async def test_overlapping_ownerless_graphs_keep_the_shared_client_until_the_las
         "delegated-worker-cancel",
         "after-delegation",
         "base-executor",
+        "forwarded-arun",
         "after-base-delegation",
+        "base-terminal-callback",
+        "base-terminal-callback-offload",
         "native-async",
         "native-async-offload",
         "overridden-async",
@@ -492,7 +498,7 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
     finish_worker, worker_exited = threading.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     events = []
-    hold_worker = cancel_at in {"executor-after-acquire", "delegated-executor", "delegated-worker-cancel", "base-executor"}
+    hold_worker = cancel_at in {"executor-after-acquire", "delegated-executor", "delegated-worker-cancel", "base-executor", "forwarded-arun"}
 
     def sync_tool(runtime: ToolRuntime) -> str:
         try:
@@ -554,13 +560,19 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
             await finish_async.wait()
             return result
 
-    if cancel_at in {"base-executor", "after-base-delegation"}:
+    class ForwardingBaseTool(DelegatingBaseTool):
+        async def _arun(self, *args, **kwargs):
+            return await super()._arun(*args, **kwargs)
+
+    wait_in_callback = cancel_at in {"base-terminal-callback", "base-terminal-callback-offload"}
+    if cancel_at == "forwarded-arun":
+        tool = ForwardingBaseTool()
+    elif cancel_at in {"base-executor", "after-base-delegation"} or wait_in_callback:
         tool = DelegatingBaseTool()
     else:
         tool_class = {"delegated-executor": DelegatingTool, "delegated-worker-cancel": DelegatingTool, "after-delegation": DelegatingTool, "overridden-async": NativeOverrideTool}.get(cancel_at, StructuredTool)
         tool = tool_class.from_function(sync_tool, coroutine=async_tool if cancel_at in {"native-async", "native-async-offload"} else None, description="Hold the sandbox.")
-    manager = get_sandbox_lease_manager(provider)
-    release = manager.release_async
+    release = provider.release_instance
     cancellation_handled = asyncio.Event()
     cancel_worker = sandbox_lease._ToolLease._cancel_worker
 
@@ -569,13 +581,13 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         cancellation_handled.set()
         return admitted
 
-    async def record_release(owner):
+    def record_release(ref):
         events.append("release")
-        cancellation_handled.set()
-        await release(owner)
+        loop.call_soon_threadsafe(cancellation_handled.set)
+        return release(ref)
 
     monkeypatch.setattr(sandbox_lease._ToolLease, "_cancel_worker", record_worker_fence)
-    monkeypatch.setattr(manager, "release_async", record_release)
+    monkeypatch.setattr(provider, "release_instance", record_release)
     # Cancel the task executing the middleware directly so its next turn
     # delivers cancellation while the executor thread is still held.
     wrapping = loop.create_future()
@@ -586,8 +598,32 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         return await awrap(self, request, handler)
 
     monkeypatch.setattr(SandboxMiddleware, "awrap_tool_call", capture_tool_task)
+
+    class WaitingCallback(AsyncCallbackHandler):
+        run_inline = True
+
+        async def on_tool_end(self, output, **kwargs):
+            assert worker_exited.is_set()
+
+            def telemetry():
+                loop.call_soon_threadsafe(started.set)
+                assert finish_worker.wait(timeout=20)
+
+            try:
+                if cancel_at == "base-terminal-callback-offload":
+                    await asyncio.to_thread(telemetry)
+                else:
+                    started.set()
+                    await finish_async.wait()
+            except asyncio.CancelledError:
+                events.append("callback cancelled")
+                raise
+
     graph = _agent_calling_tool(tool)
-    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the sandbox.")]}, config={"configurable": {"thread_id": "cancel-thread"}}))
+    config = {"configurable": {"thread_id": "cancel-thread"}}
+    if wait_in_callback:
+        config["callbacks"] = [WaitingCallback()]
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the sandbox.")]}, config=config))
     try:
         await asyncio.wait_for(started.wait(), timeout=10)
         task = wrapping.result()
@@ -597,6 +633,8 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
             # BaseTool.arun uses another task for _arun: wait until either the
             # cancellation fence ran or lease cleanup started.
             await asyncio.wait_for(cancellation_handled.wait(), timeout=10)
+            task.cancel()
+            await asyncio.sleep(0)  # Deliver repeated cancellation while the worker is still held.
             assert not events
             finish_worker.set()
         with pytest.raises(asyncio.CancelledError):
@@ -607,7 +645,8 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
             assert events == ["acquire rejected", "tool exited"]
             assert not lazy_aio_env.backend.created
         else:
-            assert events == ["tool exited", "release"]
+            expected = ["tool exited", "callback cancelled", "release"] if wait_in_callback else ["tool exited", "release"]
+            assert events == expected
             assert provider._warm_pool
     finally:
         finish_worker.set()
@@ -617,7 +656,75 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("offload", [False, True], ids=["on-loop", "admitted-worker"])
+async def test_native_tool_can_handle_its_own_cancellation(lazy_aio_env, monkeypatch, offload):
+    entered, finish, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finish_worker = threading.Event()
+    loop = asyncio.get_running_loop()
+    middleware_task = loop.create_future()
+    release = Mock(wraps=lazy_aio_env.provider.release_instance)
+    cancel_worker = sandbox_lease._ToolLease._cancel_worker
+
+    def record_close(lease):
+        closing.set()
+        return cancel_worker(lease)
+
+    def record_release(ref):
+        result = release(ref)
+        loop.call_soon_threadsafe(closing.set)
+        return result
+
+    monkeypatch.setattr(sandbox_lease._ToolLease, "_cancel_worker", record_close)
+    monkeypatch.setattr(lazy_aio_env.provider, "release_instance", record_release)
+
+    class CaptureToolTask(AgentMiddleware):
+        async def awrap_tool_call(self, request, handler):
+            middleware_task.set_result(asyncio.current_task())
+            return await handler(request)
+
+    async def use(runtime: ToolRuntime) -> str:
+        def work():
+            ensure_sandbox_initialized(runtime)
+            loop.call_soon_threadsafe(entered.set)
+            assert finish_worker.wait(timeout=20)
+
+        try:
+            if offload:
+                await asyncio.to_thread(work)
+            else:
+                await ensure_sandbox_initialized_async(runtime)
+                entered.set()
+                await finish.wait()
+        except asyncio.CancelledError:
+            return "handled cancellation"
+        return "completed"
+
+    tool = StructuredTool.from_function(coroutine=use, description="Handle cancellation.")
+    graph = _agent_calling_tool(tool, runtime_middlewares=[CaptureToolTask(), SandboxMiddleware()])
+    run = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the tool.")]}, config={"configurable": {"thread_id": "native-cancellation"}}))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        middleware_task.result().cancel()
+        if offload:
+            await asyncio.wait_for(closing.wait(), 10)
+            release.assert_not_called()
+            finish_worker.set()
+        result = await asyncio.wait_for(asyncio.shield(run), 10)
+        assert [message.content for message in result["messages"] if isinstance(message, ToolMessage)] == ["handled cancellation"]
+        release.assert_called_once()
+        assert lazy_aio_env.provider._warm_pool
+    finally:
+        finish.set()
+        finish_worker.set()
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_cancelled_sync_tool_stops_only_its_own_aio_shell_command(lazy_aio_env, monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = Mock(wraps=loop.run_in_executor)
+    monkeypatch.setattr(loop, "run_in_executor", submit)
     polling = threading.Event()
     finish = threading.Event()
     background_started = threading.Event()
@@ -671,6 +778,9 @@ async def test_cancelled_sync_tool_stops_only_its_own_aio_shell_command(lazy_aio
         assert await asyncio.to_thread(background_started.wait, 5)
         run = asyncio.create_task(_agent_calling_tool(tool, command="sleep 600").ainvoke(state, config=config))
         assert await asyncio.to_thread(polling.wait, 5)
+        # Unrelated tasks using this loop keep their original work items.
+        assert await loop.run_in_executor(None, str, "unrelated") == "unrelated"
+        submit.assert_any_call(None, str, "unrelated")
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(run), timeout=5)
@@ -682,12 +792,61 @@ async def test_cancelled_sync_tool_stops_only_its_own_aio_shell_command(lazy_aio
         result = await asyncio.wait_for(previous, timeout=5)
         assert any(isinstance(message, ToolMessage) and message.content == "started" for message in result["messages"])
         assert lazy_aio_env.provider._warm_pool
+        assert loop.run_in_executor is submit
     finally:
         finish.set()
         finish_background_tool.set()
         if run is not None:
             await asyncio.gather(run, return_exceptions=True)
         await asyncio.gather(previous, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_ownerless_graph_cancels_a_queued_executor_submission(lazy_aio_env, monkeypatch):
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    queued = asyncio.Event()
+    unblock_pool = threading.Event()
+    called = threading.Event()
+    route_tool = ContextVar("test_route_tool", default=False)
+
+    class QueueTool(AgentMiddleware):
+        async def awrap_tool_call(self, request, handler):
+            token = route_tool.set(True)
+            try:
+                return await handler(request)
+            finally:
+                route_tool.reset(token)
+
+    def use(runtime: ToolRuntime) -> str:
+        called.set()
+        return ensure_sandbox_initialized(runtime).id
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(unblock_pool.wait, 20)
+
+        def route_submission(executor, func, *args):
+            if route_tool.get() and executor is None:
+                queued.set()
+                executor = pool
+            return submit(executor, func, *args)
+
+        monkeypatch.setattr(loop, "run_in_executor", route_submission)
+        tool = StructuredTool.from_function(use, description="Acquire the sandbox.")
+        graph = _agent_calling_tool(tool, downstream_middleware=[QueueTool()])
+        task = asyncio.create_task(graph.ainvoke({"messages": [HumanMessage(content="Use the tool.")]}, config={"configurable": {"thread_id": "queued"}}))
+        try:
+            await asyncio.wait_for(queued.wait(), 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), 10)
+            assert loop.run_in_executor is route_submission
+        finally:
+            unblock_pool.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert not called.is_set()
+    assert not lazy_aio_env.backend.created
 
 
 @pytest.mark.anyio

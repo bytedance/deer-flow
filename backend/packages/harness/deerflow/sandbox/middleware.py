@@ -1,20 +1,13 @@
 import asyncio
 import logging
-import threading
 from collections.abc import Awaitable, Callable, Mapping
-from concurrent.futures import Future
-from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self, override
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import HumanMessage, ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool, Tool
-from langchain_core.tracers.context import register_configure_hook
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -61,62 +54,6 @@ _NETWORK_POLICY_DECISIONS = frozenset({"deny", "allow_temporary", "allow_sandbox
 
 def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
-
-
-class _ExecutorToolRuns(BaseCallbackHandler):
-    """Observe the tool runs that own LangChain's synchronous worker calls."""
-
-    run_inline = True  # Preserve which thread emitted the start callback.
-
-    def __init__(self, call_id: str, *, executor_in_arun: bool):
-        self.call_id = call_id
-        self.executor_in_arun = executor_in_arun
-        self.loop_thread = threading.get_ident()
-        self.lock = threading.Lock()
-        self.workers: dict[UUID, Future[None]] = {}
-
-    @classmethod
-    def for_request(cls, request: ToolCallRequest) -> Self | None:
-        tool = request.tool
-        if isinstance(tool, (StructuredTool, Tool)) and tool.coroutine is None:
-            # ainvoke offloads invoke. A subclass may also call arun directly,
-            # whose default implementation falls back to BaseTool._arun.
-            executor_in_arun = type(tool)._arun in (BaseTool._arun, StructuredTool._arun, Tool._arun)
-        elif isinstance(tool, BaseTool) and type(tool)._arun is BaseTool._arun:
-            # BaseTool.arun emits the callbacks on the event loop around the
-            # executor call to _run. An ainvoke override can delegate to it.
-            executor_in_arun = True
-        else:
-            return None
-        return cls(request.tool_call["id"], executor_in_arun=executor_in_arun)
-
-    def on_tool_start(self, serialized, input_str, *, run_id, tool_call_id=None, **kwargs):
-        if tool_call_id == self.call_id and (self.executor_in_arun or threading.get_ident() != self.loop_thread):
-            with self.lock:
-                self.workers[run_id] = Future()
-
-    def on_tool_end(self, output, *, run_id, **kwargs):
-        with self.lock:
-            worker = self.workers.pop(run_id, None)
-        if worker is not None:
-            worker.set_result(None)
-
-    on_tool_error = on_tool_end
-
-    async def drain(self, operation: asyncio.Future) -> None:
-        with self.lock:
-            workers = list(self.workers.values())
-        if workers:
-            # A failure outside LangChain's callback boundary can end the
-            # operation without an end/error notification.
-            finished = asyncio.gather(*(asyncio.wrap_future(worker) for worker in workers))
-            await asyncio.wait((finished, operation), return_when=asyncio.FIRST_COMPLETED)
-
-
-# LangChain copies this context into its executor, including when a custom
-# ainvoke delegates to super() without explicitly forwarding its config.
-_executor_runs: ContextVar[_ExecutorToolRuns | None] = ContextVar("sandbox_executor_tool_runs", default=None)
-register_configure_hook(_executor_runs, inheritable=False)
 
 
 class SandboxMiddlewareState(AgentState):
@@ -797,12 +734,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         async with sandbox_tool_lease_scope_async(request.runtime) as lease:
             prev_sandbox_id = self._read_sandbox_id_from_request(request)
             operation = handler(request)
-            if lease is not None and (runs := _ExecutorToolRuns.for_request(request)) is not None:
-                token = _executor_runs.set(runs)
-                try:
-                    result = await lease.run_executor_tool(operation, drain_workers=runs.drain)
-                finally:
-                    _executor_runs.reset(token)
+            if lease is not None:
+                result = await lease.run_tool(operation)
             else:
                 result = await operation
             curr_sandbox_id = self._read_sandbox_id_from_request(request)
