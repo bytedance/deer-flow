@@ -3649,38 +3649,63 @@ class RunManager:
         deadline = loop.time() + timeout
 
         async with self._lock:
-            inflight = [record for record in self._runs.values() if record.status in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
-            # Terminal workers still own finalization, including after the
-            # durable commit (hooks, END and journal/sandbox cleanup). Await them
-            # without cancellation so resource teardown cannot overtake a worker
-            # that settles within this drain's budget.
-            finalizing = [record for record in self._runs.values() if record.status not in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
-            finalizing_ids = {record.run_id for record in finalizing}
-            unsignalled = [record.run_id for record in inflight if not record.abort_event.is_set()]
+            candidates = [record for record in self._runs.values() if record.task is not None and not record.task.done()]
+            unsignalled = [record.run_id for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.abort_event.is_set()]
 
         # Read a cancellation the store accepted before shutdown but the
         # heartbeat never surfaced locally, outside the registry lock (store
         # I/O must not block local mutations). The worker executes
         # abort_action, so it must match the durable winner: overwriting an
         # accepted rollback with interrupt would advertise a restore to peer
-        # retries that this drain then never performs.
+        # retries that this drain then never performs. The lookup only reads:
+        # graceful shutdown is not a user cancel request and must not enter
+        # first-action-wins arbitration — claiming the cancel slot would
+        # reject the completion CAS of a run still finishing its terminal
+        # tail inside this drain.
         pending_winners: dict[str, str] = {}
         if self._store is not None and self.heartbeat_enabled and unsignalled:
-            remaining = max(0.0, deadline - loop.time())
+            # A bounded fraction of the drain budget keeps a slow store from
+            # starving cancellation while still reading a winner the store can
+            # deliver within the drain: an absolute cap below the store's
+            # latency would degrade an accepted rollback to interrupt and
+            # re-open the false-acceptance window this drain must close.
+            # Per-run tasks let a timeout harvest the winners that already
+            # returned instead of discarding them with the whole batch.
+            lookup_budget = max(0.0, deadline - loop.time()) / 2
+            reads = {run_id: asyncio.create_task(self._store.get(run_id)) for run_id in unsignalled}
             try:
-                reads = await asyncio.wait_for(
-                    asyncio.gather(*(self._store.get(run_id) for run_id in unsignalled), return_exceptions=True),
-                    timeout=remaining,
-                )
-            except TimeoutError:
-                # An unresponsive store must not eat the whole drain budget;
-                # fall back to interrupt signalling for the unread rows.
-                reads = []
-            for run_id, fresh in zip(unsignalled, reads):
+                done, _ = await asyncio.wait(reads.values(), timeout=lookup_budget)
+            except BaseException:
+                for task in reads.values():
+                    task.cancel()
+                raise
+            for run_id, task in reads.items():
+                if task not in done:
+                    task.cancel()
+                    continue
+                if task.cancelled():
+                    continue
+                error = task.exception()
+                if error is not None:
+                    # An unreadable row falls back to interrupt signalling,
+                    # the same degradation as an unread row on timeout.
+                    continue
+                fresh = task.result()
                 if isinstance(fresh, dict) and fresh.get("cancel_action") in ("interrupt", "rollback"):
                     pending_winners[run_id] = fresh["cancel_action"]
 
         async with self._lock:
+            # Reclassify under the lock after the store await: a worker that
+            # staged its terminal status during the lookup owns its
+            # finalization and must be drained, not cancelled from the stale
+            # pre-read snapshot.
+            inflight = [record for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.task.done()]
+            inflight_ids = {record.run_id for record in inflight}
+            # Tasks that finished during the lookup stay in the drain so a
+            # crashed terminal tail still gets its exception retrieved and
+            # its finalization failure warned with the run_id.
+            finalizing = [record for record in candidates if record.run_id not in inflight_ids]
+            finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
                 if not record.abort_event.is_set() and (record.metadata or {}).get(RUN_GRANT_METADATA):
                     record.coordination_shutdown = True
