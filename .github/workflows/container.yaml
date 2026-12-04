@@ -57,7 +57,9 @@ jobs:
           # file-based SQLite. sqlite/redis-only single-replica setups still work;
           # this only adds the Postgres driver. `opensandbox` adds the OpenSandbox
           # provider's SDK (pure Python), so Helm deployments can select that
-          # provider without building their own image. See backend/Dockerfile `UV_EXTRAS`.
+          # provider without building their own image. nightly.yaml and the Helm
+          # README's build example must list the same extras
+          # (backend/tests/test_helm_contracts.py). See backend/Dockerfile `UV_EXTRAS`.
           build-args: |
             UV_EXTRAS=postgres,opensandbox
 
