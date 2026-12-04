@@ -132,12 +132,15 @@ def update_agent(
     # Operator kill switch. The lead-agent factory and the configured-tool
     # loader both skip this tool when the switch is off, but a custom factory
     # can still re-attach it; refuse at execution so the setting holds no
-    # matter how the tool was registered. A missing config is left to the
-    # existing load path to report.
+    # matter how the tool was registered. Prefer the run's trusted config
+    # snapshot; if the policy cannot be resolved, fail closed instead of
+    # treating an unreadable config as permission to write.
+    config_snapshot = runtime.context.get("app_config") if runtime.context else None
     try:
-        operator_enabled = get_app_config().agents_api.self_update_enabled
+        resolved_config = config_snapshot if config_snapshot is not None else get_app_config()
+        operator_enabled = resolved_config.agents_api.self_update_enabled
     except Exception:
-        operator_enabled = True
+        return _err("Cannot resolve agents_api.self_update_enabled from the operator configuration; refusing update_agent.")
     if not operator_enabled:
         return _err("update_agent is disabled by the operator (agents_api.self_update_enabled=false).")
 
