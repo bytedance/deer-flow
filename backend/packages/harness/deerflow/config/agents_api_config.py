@@ -12,11 +12,7 @@ class AgentsApiConfig(BaseModel):
     )
     self_update_enabled: bool = Field(
         default=True,
-        description=(
-            "Whether a custom agent may update its own SOUL.md/config through the "
-            "update_agent tool. When false, the tool is not bound and the "
-            "<self_update> prompt guidance is omitted."
-        ),
+        description=("Whether a custom agent may update its own SOUL.md/config through the update_agent tool. When false, the tool is not bound and the <self_update> prompt guidance is omitted."),
     )
 
 
