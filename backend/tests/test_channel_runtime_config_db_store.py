@@ -483,6 +483,32 @@ def test_json_store_can_write_after_link_is_repaired_to_new_directory(tmp_path):
     assert json.loads(target.read_text(encoding="utf-8")) == store.load_all() == {"slack": SLACK}
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX file permission enforcement")
+def test_json_store_keeps_unreadable_target_until_permissions_are_restored(tmp_path):
+    configured = tmp_path / "runtime-config.json"
+    target = configured.with_name("committed.json")
+    telegram = {"enabled": True, "bot_token": "fixture-telegram"}
+    original = {"telegram": telegram}
+    _write_legacy(target, original)
+    symlink_or_skip(configured, target)
+    target.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            target.read_bytes()
+        store = ChannelRuntimeConfigStore(configured)
+        assert store.load_all() == {}
+        with pytest.raises(PermissionError):
+            store.set_provider_config("slack", SLACK)
+        assert configured.readlink() == target
+        assert store.load_all() == {}
+    finally:
+        target.chmod(0o600)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == original
+    store.set_provider_config("slack", SLACK)
+    assert json.loads(target.read_text(encoding="utf-8")) == store.load_all() == {**original, "slack": SLACK}
+
+
 def test_a_memory_database_keeps_the_json_file(tmp_path):
     store = resolve_runtime_config_store(_app_config(tmp_path, "memory"), cipher=_cipher(), path=tmp_path / "runtime-config.json")
 

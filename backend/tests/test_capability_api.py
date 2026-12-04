@@ -91,7 +91,7 @@ def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identi
     elif map_key == "both":
         original["mcp_servers"] = ignored
         map_key = "mcpServers"
-    path.write_text(json.dumps(original), encoding="utf-8")
+    path.write_text(json.dumps(original), encoding="utf-8", newline="\n")
     body = {"plugin_id": "github", "name": "team-code", "configuration": {"enabled": True, "type": "http", "url": "https://example.test/mcp", "headers": {"Authorization": "Bearer team-secret"}}}
     response = client.post("/api/capabilities/installations", json=body)
     assert response.status_code == 200, response.text

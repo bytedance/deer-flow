@@ -178,8 +178,12 @@ class ChannelRuntimeConfigStore:
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             _cleanup_runtime_config_staging(self._path, target)
-            self._data = self._load(target, fallback={}, allow_malformed_providers=True)
-            self._data_path = target
+            try:
+                self._data = self._load(target, fallback={}, allow_malformed_providers=True)
+            except OSError:
+                logger.warning("Cannot read channel runtime config %s; starting with no runtime overrides (file kept)", target, exc_info=True)
+            else:
+                self._data_path = target
 
     @staticmethod
     def _load(
@@ -194,7 +198,7 @@ class ChannelRuntimeConfigStore:
                 raise ValueError("Channel runtime config must contain a JSON object")
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
+        except ValueError:
             if fallback is None:
                 raise
             if fallback:
@@ -208,8 +212,10 @@ class ChannelRuntimeConfigStore:
         return configs
 
     def check_write_target(self) -> None:
-        """Check path resolution before a caller changes live provider state."""
-        _resolve_runtime_config_target(self._path)
+        """Check whether the store can read the current file before changing live provider state."""
+        target = _resolve_runtime_config_target(self._path)
+        with suppress(FileNotFoundError), target.open("rb"):
+            pass
 
     def _update_provider(self, provider: str, config: dict[str, Any] | None) -> bool:
         """Apply one provider change to the destination still backing the configured path."""

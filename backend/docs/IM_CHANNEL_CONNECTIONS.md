@@ -779,9 +779,9 @@ read, startup logs a warning, keeps the entry for repair, and uses the providers
 already in SQL. Startup sweeps stale credential staging
 files beside both the symlink and its destination. With `database.backend: memory` that file (mode `0600`, saves under an
 advisory sidecar lock) remains the store. Use it only where the DeerFlow data
-directory is already trusted as secret storage. If this path cannot be resolved,
-startup logs a warning and continues using the YAML configuration. Runtime
-credential changes return `503` while the path is unresolved. For a symlinked
+directory is already trusted as secret storage. If this path cannot be resolved
+or read, startup logs a warning and continues using the YAML configuration.
+Runtime credential changes return `503` while the file is inaccessible. For a symlinked
 runtime config, keep its destination directory writable. An update checks the destination
 after acquiring its sidecar lock and again before acknowledging the operation.
 If the link changed, the update reloads the live file under its own lock and

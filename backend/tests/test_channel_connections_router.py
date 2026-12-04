@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -763,17 +764,29 @@ def test_runtime_config_endpoints_require_admin(tmp_path):
 
 
 @pytest.mark.parametrize("method", ["POST", "DELETE"])
-def test_runtime_config_rejects_unresolved_path_before_changing_channel(tmp_path, monkeypatch, method):
+@pytest.mark.parametrize("failure", ["loop", "unreadable"])
+def test_runtime_config_rejects_unavailable_path_before_changing_channel(tmp_path, monkeypatch, method, failure):
     import anyio
+
+    if failure == "unreadable" and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("requires POSIX file permission enforcement")
 
     path = tmp_path / "channels" / "runtime-config.json"
     store = ChannelRuntimeConfigStore(path)
     peer = path.with_name("peer.json")
     symlink_or_skip(path, peer)
-    symlink_or_skip(peer, path)
+    original = '{"telegram":{"enabled":true}}'
+    if failure == "loop":
+        symlink_or_skip(peer, path)
+    else:
+        peer.write_text(original, encoding="utf-8", newline="\n")
 
     repo = anyio.run(_make_repo, tmp_path)
     try:
+        if failure == "unreadable":
+            peer.chmod(0)
+            with pytest.raises(PermissionError):
+                peer.read_bytes()
 
         async def seed_connection():
             await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="U123", status="connected")
@@ -793,10 +806,16 @@ def test_runtime_config_rejects_unresolved_path_before_changing_channel(tmp_path
         assert response.status_code == 503
         assert str(path) not in response.text
         assert "xoxb-fixture" not in response.text
-        assert path.readlink() == peer and peer.readlink() == path
+        assert path.readlink() == peer
         assert store.load_all() == {}
     finally:
+        if failure == "unreadable":
+            peer.chmod(0o600)
         anyio.run(close_engine)
+    if failure == "loop":
+        assert peer.readlink() == path
+    else:
+        assert peer.read_text(encoding="utf-8") == original
 
 
 def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tmp_path, monkeypatch):

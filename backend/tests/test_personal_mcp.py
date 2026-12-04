@@ -237,7 +237,7 @@ def test_deployment_alias_is_not_discovered_as_a_personal_installation(personal_
     app.dependency_overrides[get_config] = lambda: SimpleNamespace()
     path = user_mcp_config_path("alice")
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"mcp_servers": {"unlisted": {"type": "http", "url": "https://example.com/mcp"}}}), encoding="utf-8")
+    path.write_text(json.dumps({"mcp_servers": {"unlisted": {"type": "http", "url": "https://example.com/mcp"}}}), encoding="utf-8", newline="\n")
 
     headers = {"test-user": "alice"}
     personal = personal_client.get("/api/mcp/personal/config", headers=headers)

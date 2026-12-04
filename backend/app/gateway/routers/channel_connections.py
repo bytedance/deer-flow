@@ -204,7 +204,7 @@ async def _get_runtime_config_write_store(request: Request) -> RuntimeConfigStor
         try:
             await asyncio.to_thread(store.check_write_target)
         except (OSError, RuntimeError):
-            logger.warning("Cannot resolve the channel runtime config for writing", exc_info=True)
+            logger.warning("Cannot access the channel runtime config for writing", exc_info=True)
             raise HTTPException(status_code=503, detail="Channel runtime configuration is unavailable. Check the Gateway logs.") from None
     return store
 
