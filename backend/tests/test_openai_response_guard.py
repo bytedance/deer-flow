@@ -6,10 +6,12 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
+from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
 
 def test_http_200_with_empty_choices_raises_retryable_response_error():
@@ -159,11 +161,11 @@ def test_text_stream_without_finish_reason_is_not_marked():
 
 
 # The Responses API ends a reply with response.completed, not finish_reason.
-def _responses_stream(*, cut: bool) -> bytes:
+def _responses_stream(*, cut: bool, response_id: str = "resp_1") -> bytes:
     args = _CUT_ARGS if cut else _ARGS
     item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "write_file", "arguments": args, "status": "completed"}
     response = {
-        "id": "resp_1",
+        "id": response_id,
         "object": "response",
         "created_at": 1,
         "model": "test-model",
@@ -229,3 +231,75 @@ def test_responses_tool_call_stream_cut_before_completion_is_not_executed(use_as
     result = _after_model(message)
     assert result is not None
     assert result["messages"][0].tool_calls == []
+
+
+def _chained_requests(*turns: bytes) -> list[dict]:
+    """Run one turn per body with chaining on, through the length guard; return the outgoing request bodies."""
+    requests: list[dict] = []
+    bodies = [*turns, _responses_stream(cut=False)]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=bodies[len(requests) - 1])
+
+    with httpx.Client(transport=httpx.MockTransport(handle), trust_env=False) as http_client:
+        model = GuardedChatOpenAI(
+            model="test-model",
+            api_key="sk-test",
+            base_url="https://provider.invalid/v1",
+            max_retries=0,
+            streaming=True,
+            use_responses_api=True,
+            use_previous_response_id=True,
+            http_client=http_client,
+        ).bind_tools([_WRITE_FILE])
+        history: list = []
+        for number in range(len(bodies)):
+            history.append(HumanMessage(content=f"turn {number + 1}"))
+            reply = model.invoke(history)
+            replaced = _after_model(reply)
+            reply = replaced["messages"][0] if replaced else reply
+            history.append(reply)
+            history += [ToolMessage(content="ok", tool_call_id=call["id"]) for call in reply.tool_calls]
+    return requests
+
+
+def test_interrupted_responses_stream_is_not_chained_to():
+    second = _chained_requests(_responses_stream(cut=True))[1]
+
+    assert "previous_response_id" not in second
+    # With no usable response id the whole sanitized history is replayed.
+    assert "turn 1" in json.dumps(second["input"])
+    assert not [item for item in second["input"] if item.get("type") == "function_call"]
+
+
+def test_interrupted_responses_stream_chains_to_the_last_completed_response():
+    third = _chained_requests(_responses_stream(cut=False), _responses_stream(cut=True, response_id="resp_2"))[2]
+
+    assert third["previous_response_id"] == "resp_1"
+    assert "turn 2" in json.dumps(third["input"])
+    assert not [item for item in third["input"] if item.get("type") == "function_call"]
+
+
+def test_interrupted_stream_is_reported_as_interrupted_not_as_length_cap():
+    middleware = ModelLengthFinishReasonMiddleware()
+    runtime = MagicMock()
+    runtime.context = {"thread_id": "thread-1", "run_id": "run-1"}
+
+    replacement = middleware._apply({"messages": [_invoke(_tool_stream("cut_nofinish"))]}, runtime)["messages"][0]
+
+    assert "interrupted" in replacement.content
+    assert "output limit" not in replacement.content
+    assert runtime.context["stop_reason"] == "model_stream_interrupted"
+    assert middleware.consume_stop_reason("run-1") == "model_stream_interrupted"
+    assert make_subagent_additional_kwargs("completed", result="partial", stop_reason="model_stream_interrupted")["subagent_stop_reason"] == "model_stream_interrupted"
+
+
+def test_length_capped_stream_keeps_the_length_notice():
+    runtime = MagicMock()
+    runtime.context = {"thread_id": "thread-1", "run_id": "run-1"}
+
+    replacement = ModelLengthFinishReasonMiddleware()._apply({"messages": [_invoke(_tool_stream("cut_length"))]}, runtime)["messages"][0]
+
+    assert "output limit" in replacement.content
+    assert runtime.context["stop_reason"] == "model_length_capped"
