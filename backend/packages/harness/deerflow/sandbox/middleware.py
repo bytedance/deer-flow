@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, Self, override
 from uuid import UUID
 
 from langchain.agents import AgentState
@@ -63,29 +63,35 @@ def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
 
 
-def _tool_uses_executor(tool: BaseTool | None) -> bool:
-    """LangChain offloads these synchronous tool implementations to a thread."""
-    if not isinstance(tool, BaseTool):
-        return False
-    implementation = getattr(tool.ainvoke, "__func__", None)
-    if isinstance(tool, (StructuredTool, Tool)):
-        return tool.coroutine is None and implementation in (StructuredTool.ainvoke, Tool.ainvoke)
-    return implementation is BaseTool.ainvoke and type(tool).arun is BaseTool.arun and type(tool)._arun is BaseTool._arun
+class _ExecutorToolRuns(BaseCallbackHandler):
+    """Observe the tool runs that own LangChain's synchronous worker calls."""
 
+    run_inline = True  # Preserve which thread emitted the start callback.
 
-class _DelegatedToolRuns(BaseCallbackHandler):
-    """Observe sync invocations inside a custom async entry point."""
-
-    run_inline = True  # An async tool's callbacks must stay on the event loop.
-
-    def __init__(self, call_id: str):
+    def __init__(self, call_id: str, *, executor_in_arun: bool):
         self.call_id = call_id
+        self.executor_in_arun = executor_in_arun
         self.loop_thread = threading.get_ident()
         self.lock = threading.Lock()
         self.workers: dict[UUID, Future[None]] = {}
 
+    @classmethod
+    def for_request(cls, request: ToolCallRequest) -> Self | None:
+        tool = request.tool
+        if isinstance(tool, (StructuredTool, Tool)) and tool.coroutine is None:
+            # ainvoke offloads invoke. A subclass may also call arun directly,
+            # whose default implementation falls back to BaseTool._arun.
+            executor_in_arun = type(tool)._arun in (BaseTool._arun, StructuredTool._arun, Tool._arun)
+        elif isinstance(tool, BaseTool) and type(tool)._arun is BaseTool._arun:
+            # BaseTool.arun emits the callbacks on the event loop around the
+            # executor call to _run. An ainvoke override can delegate to it.
+            executor_in_arun = True
+        else:
+            return None
+        return cls(request.tool_call["id"], executor_in_arun=executor_in_arun)
+
     def on_tool_start(self, serialized, input_str, *, run_id, tool_call_id=None, **kwargs):
-        if tool_call_id == self.call_id and threading.get_ident() != self.loop_thread:
+        if tool_call_id == self.call_id and (self.executor_in_arun or threading.get_ident() != self.loop_thread):
             with self.lock:
                 self.workers[run_id] = Future()
 
@@ -109,8 +115,8 @@ class _DelegatedToolRuns(BaseCallbackHandler):
 
 # LangChain copies this context into its executor, including when a custom
 # ainvoke delegates to super() without explicitly forwarding its config.
-_delegated_runs: ContextVar[_DelegatedToolRuns | None] = ContextVar("sandbox_delegated_tool_runs", default=None)
-register_configure_hook(_delegated_runs, inheritable=False)
+_executor_runs: ContextVar[_ExecutorToolRuns | None] = ContextVar("sandbox_executor_tool_runs", default=None)
+register_configure_hook(_executor_runs, inheritable=False)
 
 
 class SandboxMiddlewareState(AgentState):
@@ -791,17 +797,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         async with sandbox_tool_lease_scope_async(request.runtime) as lease:
             prev_sandbox_id = self._read_sandbox_id_from_request(request)
             operation = handler(request)
-            if lease is not None and _tool_uses_executor(request.tool):
-                result = await lease.run_executor_tool(operation)
-            elif lease is not None and isinstance(request.tool, (StructuredTool, Tool)) and request.tool.coroutine is None:
-                # A custom ainvoke can mix native async work with super()'s
-                # executor fallback. Drain just the active sync tool calls.
-                runs = _DelegatedToolRuns(request.tool_call["id"])
-                token = _delegated_runs.set(runs)
+            if lease is not None and (runs := _ExecutorToolRuns.for_request(request)) is not None:
+                token = _executor_runs.set(runs)
                 try:
                     result = await lease.run_executor_tool(operation, drain_workers=runs.drain)
                 finally:
-                    _delegated_runs.reset(token)
+                    _executor_runs.reset(token)
             else:
                 result = await operation
             curr_sandbox_id = self._read_sandbox_id_from_request(request)

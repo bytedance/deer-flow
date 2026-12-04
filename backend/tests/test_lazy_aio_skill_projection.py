@@ -21,7 +21,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.runtime import Runtime
 
 from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
@@ -31,6 +31,7 @@ from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
+from deerflow.sandbox import lease as sandbox_lease
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import get_sandbox_lease_manager, sandbox_lease_owner
 from deerflow.sandbox.middleware import SandboxMiddleware
@@ -469,7 +470,21 @@ async def test_overlapping_ownerless_graphs_keep_the_shared_client_until_the_las
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("cancel_at", ["executor-before-acquire", "executor-after-acquire", "delegated-executor", "delegated-worker-cancel", "after-delegation", "native-async", "native-async-offload", "overridden-async"])
+@pytest.mark.parametrize(
+    "cancel_at",
+    [
+        "executor-before-acquire",
+        "executor-after-acquire",
+        "delegated-executor",
+        "delegated-worker-cancel",
+        "after-delegation",
+        "base-executor",
+        "after-base-delegation",
+        "native-async",
+        "native-async-offload",
+        "overridden-async",
+    ],
+)
 async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env, monkeypatch, cancel_at):
     provider = lazy_aio_env.provider
     started = asyncio.Event()
@@ -477,7 +492,7 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
     finish_worker, worker_exited = threading.Event(), threading.Event()
     loop = asyncio.get_running_loop()
     events = []
-    hold_worker = cancel_at in {"executor-after-acquire", "delegated-executor", "delegated-worker-cancel"}
+    hold_worker = cancel_at in {"executor-after-acquire", "delegated-executor", "delegated-worker-cancel", "base-executor"}
 
     def sync_tool(runtime: ToolRuntime) -> str:
         try:
@@ -525,15 +540,41 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
             content = await async_tool(input["args"]["runtime"])
             return ToolMessage(content=content, tool_call_id=input["id"])
 
-    tool_class = {"delegated-executor": DelegatingTool, "delegated-worker-cancel": DelegatingTool, "after-delegation": DelegatingTool, "overridden-async": NativeOverrideTool}.get(cancel_at, StructuredTool)
-    tool = tool_class.from_function(sync_tool, coroutine=async_tool if cancel_at in {"native-async", "native-async-offload"} else None, description="Hold the sandbox.")
+    class DelegatingBaseTool(BaseTool):
+        name: str = "sandbox_id"
+        description: str = "Hold the sandbox."
+
+        def _run(self, runtime: ToolRuntime) -> str:
+            return sync_tool(runtime)
+
+        async def ainvoke(self, input, config=None, **kwargs):
+            result = await super().ainvoke(input, config, **kwargs)
+            if cancel_at == "after-base-delegation":
+                started.set()
+            await finish_async.wait()
+            return result
+
+    if cancel_at in {"base-executor", "after-base-delegation"}:
+        tool = DelegatingBaseTool()
+    else:
+        tool_class = {"delegated-executor": DelegatingTool, "delegated-worker-cancel": DelegatingTool, "after-delegation": DelegatingTool, "overridden-async": NativeOverrideTool}.get(cancel_at, StructuredTool)
+        tool = tool_class.from_function(sync_tool, coroutine=async_tool if cancel_at in {"native-async", "native-async-offload"} else None, description="Hold the sandbox.")
     manager = get_sandbox_lease_manager(provider)
     release = manager.release_async
+    cancellation_handled = asyncio.Event()
+    cancel_worker = sandbox_lease._ToolLease._cancel_worker
+
+    def record_worker_fence(lease):
+        admitted = cancel_worker(lease)
+        cancellation_handled.set()
+        return admitted
 
     async def record_release(owner):
         events.append("release")
+        cancellation_handled.set()
         await release(owner)
 
+    monkeypatch.setattr(sandbox_lease._ToolLease, "_cancel_worker", record_worker_fence)
     monkeypatch.setattr(manager, "release_async", record_release)
     # Cancel the task executing the middleware directly so its next turn
     # delivers cancellation while the executor thread is still held.
@@ -553,7 +594,9 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         task.cancel()
         run.cancel()
         if hold_worker:
-            await asyncio.sleep(0)
+            # BaseTool.arun uses another task for _arun: wait until either the
+            # cancellation fence ran or lease cleanup started.
+            await asyncio.wait_for(cancellation_handled.wait(), timeout=10)
             assert not events
             finish_worker.set()
         with pytest.raises(asyncio.CancelledError):
