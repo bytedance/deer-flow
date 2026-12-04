@@ -2125,6 +2125,13 @@ class RunManager:
             record = self._runs.get(run_id)
             if record is not None:
                 if record.status == RunStatus.interrupted:
+                    # Idempotency covers retries of the accepted action, not a
+                    # different one: a rollback cannot upgrade an interrupt
+                    # after the worker captured no rollback point. Interrupt
+                    # stays idempotent for any cancelled run, and a rollback
+                    # retry stays idempotent while its finalization is pending.
+                    if action == "rollback" and record.abort_action != "rollback":
+                        return CancelOutcome.not_cancellable
                     return CancelOutcome.cancelled  # idempotent
                 if record.status not in (RunStatus.pending, RunStatus.running) and not record.scheduled_goal_cleanup_pending and (not self.heartbeat_enabled or self._store is None):
                     return CancelOutcome.not_cancellable
@@ -2221,6 +2228,12 @@ class RunManager:
 
         store_status = row.get("status")
         if store_status == "interrupted":
+            # Same cross-action rule as the local path: only a rollback retry
+            # of an accepted rollback keeps the idempotent acceptance. Rows
+            # without a recorded action (graceful shutdown, multitask claims)
+            # were not rollback-cancelled, so a rollback fails closed.
+            if action == "rollback" and row.get("cancel_action") != "rollback":
+                return CancelOutcome.not_cancellable
             return CancelOutcome.requested
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable

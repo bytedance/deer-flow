@@ -8,6 +8,26 @@ Existing-run SSE joins are observation-only on `GET`: supplying
 contract exposes `action` and `wait` only on `POST`; the `GET` operation exposes
 only its path parameters.
 
+## Cancel Actions on a Cancelled Run
+
+Cancel idempotency is scoped to what the request asks for. An
+`action=interrupt` request on any already-cancelled run stays a no-op success
+(`202` on `POST /cancel`, `204` with `wait=true`, or the shutdown SSE stream on
+the `POST` stream join) — including a run whose accepted cancellation was a
+rollback. A rollback retry while that rollback is still finalizing also keeps
+its acceptance. A `action=rollback` request on a run cancelled without an
+accepted rollback is a different request, not a retry: the pre-run rollback
+point no longer exists, so both `POST /cancel` and the `POST` stream join
+return `409` instead of silently accepting a rollback that would never run.
+
+To undo the effects of such a run, write the desired state explicitly:
+`POST /api/threads/{thread_id}/state` applies the `values` you supply as a new
+checkpoint — it does not rewind the thread on its own. Read the pre-run values
+from `POST /api/threads/{thread_id}/history` first. On delta threads, target
+the head rather than an older checkpoint; see
+[resume and rollback](../../frontend/src/content/en/harness/checkpoints/resume-and-rollback.mdx)
+for the delta write-ownership rules.
+
 ## Personal Access Tokens
 
 Non-interactive clients (CI pipelines, scripts, server-to-server integrations)
