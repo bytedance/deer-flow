@@ -560,6 +560,7 @@ class DeerFlowClient:
                 model_name=model_name,
                 agent_name=self._agent_name,
                 agent_config=agent_config,
+                run_model=chat_model,
                 available_skills=available_skills,
                 memory_enabled=memory_enabled,
                 custom_middlewares=self._middlewares,

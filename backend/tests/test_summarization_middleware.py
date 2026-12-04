@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRequest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
@@ -145,6 +146,48 @@ async def test_custom_agent_guard_counts_prompt_and_tools_before_model_dispatch(
 def test_custom_agent_context_window_rejects_non_positive_or_noninteger_values(invalid):
     with pytest.raises(ValidationError):
         AgentConfig(name="bounded", context_window_tokens=invalid)
+
+
+def test_agent_budget_reserves_the_limit_after_provider_thinking_overrides(monkeypatch):
+    from deerflow.models import create_chat_model
+
+    _agent_window_config(monkeypatch)
+    selected = ModelConfig(
+        name="shared",
+        model="gpt-4",
+        use="langchain_openai:ChatOpenAI",
+        context_window=8192,
+        supports_thinking=True,
+        when_thinking_enabled={"max_tokens": 1000},
+        api_key="offline-placeholder",
+    )
+    config = AppConfig(models=[selected], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"), summarization=SummarizationConfig(enabled=True))
+    agent = AgentConfig(name="thinker", context_window_tokens=1500, model_settings={"max_tokens": 100})
+    chat_model = create_chat_model(name="shared", thinking_enabled=True, app_config=config, model_overrides={"max_tokens": 100})
+    middleware = create_summarization_middleware(app_config=config, run_model_name="shared", run_model=chat_model, agent_config=agent)
+
+    assert chat_model.max_tokens == 1000
+    assert middleware.release_policy_parameters()["agent_input_budget"] == 500
+
+
+def test_agent_final_request_counts_reasoning_replayed_by_vllm(monkeypatch):
+    config, _ = _agent_window_config(monkeypatch)
+    agent = AgentConfig(name="reasoning", context_window_tokens=400, model_settings={"max_tokens": 100})
+    compaction = create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
+    middlewares = [compaction]
+    attach_agent_context_window_guard(middlewares, "Respond concisely.", [])
+    runtime_model = VllmChatModel(model="qwen3", api_key="dummy")
+    request = ModelRequest(
+        model=runtime_model,
+        messages=[AIMessage("answer", additional_kwargs={"reasoning": "long reasoning " * 160}), HumanMessage("current request")],
+        tools=[],
+    )
+    handler = MagicMock()
+
+    assert runtime_model.replays_reasoning()
+    with pytest.raises(AgentContextWindowExceeded):
+        middlewares[-1].wrap_model_call(request, handler)
+    handler.assert_not_called()
 
 
 def _dynamic_context_reminder(msg_id: str = "reminder-1") -> SystemMessage:

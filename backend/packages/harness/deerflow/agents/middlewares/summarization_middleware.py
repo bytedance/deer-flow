@@ -193,6 +193,14 @@ class AgentContextWindowExceeded(ValueError):
     """The estimated final request exceeds the agent's configured input budget."""
 
 
+def _unbound_model(model: Any) -> Any:
+    seen: set[int] = set()
+    while isinstance(model, RunnableBinding) and id(model) not in seen:
+        seen.add(id(model))
+        model = model.bound
+    return model
+
+
 class _AgentContextWindowGuard(AgentMiddleware):
     """Check the fully composed request after request-only middleware transforms."""
 
@@ -204,7 +212,9 @@ class _AgentContextWindowGuard(AgentMiddleware):
 
     def _check(self, request: ModelRequest) -> None:
         messages = [request.system_message, *request.messages] if request.system_message else request.messages
-        tokens = count_tokens_approximately(messages, tools=request.tools)
+        count = partial(count_tokens_approximately, tools=request.tools)
+        model = _unbound_model(request.model)
+        tokens = count_tokens_with_replayed_reasoning(messages, token_counter=count) if isinstance(model, VllmChatModel) and model.replays_reasoning() else count(messages)
         if tokens > self.input_budget:
             raise AgentContextWindowExceeded(
                 f"Estimated model input ({tokens} tokens) exceeds this agent's usable context budget ({self.input_budget} tokens) after compaction. Reduce the prompt or tool context, or increase the agent's context_window_tokens."
@@ -234,6 +244,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         prebuilt_models: Mapping[str | None, Any | None] | None = None,
         agent_input_budget: int | None = None,
         keep_completed_turns: int | None = None,
+        run_model: Any | None = None,
         extensions=None,
         **kwargs,
     ) -> None:
@@ -241,12 +252,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         self._keep_completed_turns = keep_completed_turns
         self._fixed_input_tokens = 0
         super().__init__(*args, **kwargs)
-        run_model = self.model
-        seen_bindings: set[int] = set()
-        while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
-            seen_bindings.add(id(run_model))
-            run_model = run_model.bound
-        if "token_counter" not in kwargs and isinstance(run_model, VllmChatModel) and run_model.replays_reasoning():
+        counting_model = _unbound_model(run_model if agent_input_budget is not None and run_model is not None else self.model)
+        if "token_counter" not in kwargs and isinstance(counting_model, VllmChatModel) and counting_model.replays_reasoning():
             self.token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self.token_counter)
             self._partial_token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self._partial_token_counter)
             # Preserve LangChain's unscaled suffix estimate.
@@ -1404,7 +1411,15 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _resolve_agent_input_budget(agent_config: AgentConfig | None, profile_model: Any, model_config: Any) -> int | None:
+def _completion_limit(model: Any) -> int | None:
+    for name in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+        value = getattr(model, name, None)
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
+def _resolve_agent_input_budget(agent_config: AgentConfig | None, run_model: Any, profile_anchor: Any, model_config: Any) -> int | None:
     window = getattr(agent_config, "context_window_tokens", None)
     if window is None:
         return None
@@ -1412,16 +1427,14 @@ def _resolve_agent_input_budget(agent_config: AgentConfig | None, profile_model:
     if model_window is not None:
         window = min(window, model_window)
     settings = getattr(agent_config, "model_settings", None)
-    completion_budget = getattr(settings, "max_tokens", None)
-    if completion_budget is None:
-        completion_budget = next(
-            (value for item in (model_config, profile_model) for name in ("max_tokens", "max_completion_tokens", "max_output_tokens") if type(value := getattr(item, name, None)) is int and value > 0),
-            min(1024, max(window // 4, 1)),
-        )
+    run_model = _unbound_model(run_model)
+    # Read the constructed provider first: thinking templates can override the
+    # YAML / agent sampling limit during construction.
+    completion_budget = _completion_limit(run_model) or _completion_limit(settings) or _completion_limit(model_config) or _completion_limit(profile_anchor) or min(1024, max(window // 4, 1))
     budget = window - completion_budget
     if budget <= 0:
         raise ValueError("context_window_tokens must leave room for input after reserving the model's completion budget")
-    native_input = _anchor_profile_max_input_tokens(profile_model)
+    native_input = _anchor_profile_max_input_tokens(run_model if run_model is not None else profile_anchor)
     return min(budget, native_input) if native_input and native_input > 0 else budget
 
 
@@ -1495,6 +1508,7 @@ def create_summarization_middleware(
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
     run_model_name: str | None = None,
+    run_model: Any | None = None,
     agent_config: AgentConfig | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
@@ -1510,6 +1524,10 @@ def create_summarization_middleware(
     the explicit-summary-model fallback. The middleware does not re-derive it from
     ``runtime.context`` / ``get_config()``, which do not carry a custom agent's or a
     subagent's resolved model.
+
+    With an opt-in agent budget, ``run_model`` supplies the live provider's
+    effective completion limit and reasoning-replay policy. Manual compaction
+    has no live provider and uses the selected model's configured defaults.
 
     ``archive_task_history=False`` keeps subagent-internal messages out of the
     parent thread archive, independently of the long-term memory opt-out.
@@ -1577,7 +1595,10 @@ def create_summarization_middleware(
     # profile-less model instead of reporting "compaction is disabled". The factory
     # attaches a profile from a declared ``context_window``, so this path is
     # reached only when the model's capacity is genuinely unknown.
-    agent_input_budget = _resolve_agent_input_budget(agent_config, anchor_model, resolved_app_config.get_model_config(profile_name) if getattr(agent_config, "context_window_tokens", None) is not None and profile_name else None)
+    agent_input_budget = None
+    if getattr(agent_config, "context_window_tokens", None) is not None:
+        selected_model_config = resolved_app_config.get_model_config(profile_name) if profile_name else None
+        agent_input_budget = _resolve_agent_input_budget(agent_config, run_model, anchor_model, selected_model_config)
     agent_keep = custom.keep if custom is not None and keep is None else None
     keep_turns = agent_keep.value if agent_keep is not None and agent_keep.type == "turns" else None
     keep_tuple = keep or ((agent_keep.type, agent_keep.value) if agent_keep is not None and keep_turns is None else config.keep.to_tuple())
@@ -1617,5 +1638,6 @@ def create_summarization_middleware(
         prebuilt_models=prebuilt_models,
         agent_input_budget=agent_input_budget,
         keep_completed_turns=keep_turns,
+        run_model=run_model,
         extensions=extensions,
     )
