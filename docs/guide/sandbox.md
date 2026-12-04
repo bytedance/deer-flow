@@ -455,6 +455,8 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
