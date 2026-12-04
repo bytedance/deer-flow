@@ -89,6 +89,13 @@ _non_atomic_fallback_targets: set[Path] = set()
 _non_atomic_fallback_targets_lock = threading.Lock()
 
 
+def active_mcp_servers_key(config: dict[str, Any]) -> str:
+    """Use the same MCP map as Pydantic, preserving the spelling of stored config."""
+    if "mcp_servers" in config and "mcpServers" not in config:
+        return "mcp_servers"
+    return "mcpServers"
+
+
 def normalize_mcp_transport_alias(data: Any) -> Any:
     """Promote MCP-spec ``transport`` to ``type`` when ``type`` is absent."""
     if isinstance(data, dict):
@@ -711,7 +718,7 @@ class ExtensionsConfig(BaseModel):
         resolved = cls.resolve_env_variables(config)
         legacy_ids: dict[str, str] = {}
         if isinstance(config, dict):
-            active_key = "mcpServers" if "mcpServers" in config else "mcp_servers"
+            active_key = active_mcp_servers_key(config)
             for key in ("mcpServers", "mcp_servers"):
                 servers = config.get(key)
                 if not isinstance(servers, dict):

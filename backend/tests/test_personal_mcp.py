@@ -228,6 +228,26 @@ def test_catalog_listing_and_installation_respect_owner(personal_client, monkeyp
         assert "Bearer alice" not in response.text
 
 
+def test_deployment_alias_is_not_discovered_as_a_personal_installation(personal_client):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+
+    app = personal_client.app
+    app.include_router(capabilities.router)
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcp_servers": {"unlisted": {"type": "http", "url": "https://example.com/mcp"}}}), encoding="utf-8")
+
+    headers = {"test-user": "alice"}
+    personal = personal_client.get("/api/mcp/personal/config", headers=headers)
+    catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers=headers)
+    assert personal.status_code == catalog.status_code == 200
+    assert personal.json()["mcp_servers"] == {}
+    assert catalog.json()["items"] == []
+    assert load_user_mcp_config("alice").mcp_servers == {}
+
+
 def test_tool_assembly_combines_platform_and_only_current_owner(personal_client, monkeypatch, tmp_path):
     from langchain_core.tools import StructuredTool
 

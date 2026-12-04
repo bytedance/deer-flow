@@ -349,7 +349,8 @@ async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
     assert excinfo.value.status_code == 404
 
 
-async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("map_key", ["mcpServers", "mcp_servers", "both"])
+async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, monkeypatch, map_key):
     from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
     from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.config.subagents_config import SubagentOverrideConfig
@@ -379,7 +380,10 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
     }
     monkeypatch.setenv("TEST_BROWSER_OAUTH_ENABLED", "false")
     monkeypatch.setenv("TEST_MCP_INSTALLATION_ID", "ordinary-fixture-id")
-    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+    document = {map_key if map_key != "both" else "mcpServers": servers}
+    if map_key == "both":
+        document["mcp_servers"] = {"ignored": {"enabled": True, "command": "fixture", "capability": {"id": "ignored-id"}}}
+    path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     set_app_config(
         AppConfig(
@@ -399,7 +403,7 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
     body = {"name": "planner", "description": "Planner", "system_prompt": "Plan."}
     stable_id = installation_id("legacy", {})
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        for invalid in ("manifest-id", "legacy", "ambiguous-id", "unknown"):
+        for invalid in ("manifest-id", "legacy", "ambiguous-id", "unknown", "ignored-id"):
             response = await client.post(root, json={**body, "mcp_plugins": [invalid]})
             assert response.status_code == 422
         for selection in (["browser-id"], [stable_id, "browser-id"]):
@@ -433,7 +437,7 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
         assert (await client.put(f"{root}/planner", json={"mcp_plugins": []}, headers={"x-test-role": "member"})).status_code == 403
 
         del servers["legacy"]
-        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+        path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
         for changes, expected in (
             ({"description": "Renamed"}, [stable_id, "disabled-id"]),
             ({"mcp_plugins": None}, None),

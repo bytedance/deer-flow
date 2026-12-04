@@ -37,7 +37,7 @@ async def _owner(request: Request) -> str:
 
 
 def _response(raw: dict) -> mcp.McpConfigResponse:
-    return mcp.McpConfigResponse(mcp_servers={name: mcp._mask_server_config(server) for name, server in mcp._mcp_server_responses_from_raw(raw).items()})
+    return mcp.McpConfigResponse(mcp_servers={name: mcp._mask_server_config(server) for name, server in mcp._mcp_server_responses_from_raw(raw, key="mcpServers").items()})
 
 
 def _read_personal_config(user_id: str, *, locked_path: Path | None = None) -> dict:
@@ -77,7 +77,7 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with extensions_config_write_lock, extensions_config_file_lock(path) as target:
         raw = _read_personal_config(user_id, locked_path=target)
-        servers = mcp._raw_mcp_servers(raw)
+        servers = mcp._raw_mcp_servers(raw, key="mcpServers")
         if operation == "create":
             for name, incoming in body.mcp_servers.items():
                 if name in servers:

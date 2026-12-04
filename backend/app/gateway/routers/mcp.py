@@ -23,6 +23,7 @@ from deerflow.config.extensions_config import (
     McpRoutingConfig,
     McpTaskToolsetConfig,
     McpToolOverride,
+    active_mcp_servers_key,
     atomic_write_extensions_config,
     extensions_config_file_lock,
     extensions_config_write_lock,
@@ -1309,9 +1310,9 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
         raw_skills: dict[str, dict] | None = None
         if isinstance(raw_data.get("skills"), dict):
             raw_skills = raw_data["skills"]
-        # Preserve any top-level keys beyond mcpServers/skills
+        active_key = active_mcp_servers_key(raw_data)
         for key, value in raw_data.items():
-            if key not in ("mcpServers", "skills"):
+            if key not in (active_key, "skills"):
                 raw_other_keys[key] = value
 
         # Merge incoming server configs with raw on-disk secrets
@@ -1330,7 +1331,7 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
 
         # Build config data preserving all top-level keys from the original file
         config_data = dict(raw_other_keys)
-        config_data["mcpServers"] = {name: server.model_dump() for name, server in merged_servers.items()}
+        config_data[active_key] = {name: server.model_dump() for name, server in merged_servers.items()}
         if raw_skills is None:
             current_config = get_extensions_config()
             raw_skills = {name: {"enabled": skill.enabled} for name, skill in current_config.skills.items()}
@@ -1418,16 +1419,18 @@ def _load_raw_extensions_config(config_path: Path, *, create: bool) -> dict:
     return {}
 
 
-def _raw_mcp_servers(raw_data: dict) -> dict[str, dict]:
-    raw_servers = raw_data.get("mcpServers", {})
+def _raw_mcp_servers(raw_data: dict, *, key: str | None = None) -> dict[str, dict]:
+    if key is None:
+        key = active_mcp_servers_key(raw_data)
+    raw_servers = raw_data.get(key, {})
     if not isinstance(raw_servers, dict):
-        _raise_invalid_mcp_configuration("`mcpServers` must be a JSON object")
+        _raise_invalid_mcp_configuration(f"`{key}` must be a JSON object")
     return raw_servers
 
 
-def _mcp_server_responses_from_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
+def _mcp_server_responses_from_raw(raw_data: dict, *, key: str | None = None) -> dict[str, McpServerConfigResponse]:
     """Build editable API models without expanding environment placeholders."""
-    return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data).items()}
+    return {name: _mcp_server_response_from_raw(name, server) for name, server in _raw_mcp_servers(raw_data, key=key).items()}
 
 
 def _mcp_server_responses_from_committed_raw(raw_data: dict) -> dict[str, McpServerConfigResponse]:
@@ -1477,7 +1480,7 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
         for name, incoming in body.mcp_servers.items():
             _ensure_no_masked_secrets(incoming)
             raw_servers[name] = incoming.model_dump()
-        raw_data["mcpServers"] = raw_servers
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
         _ensure_skills_key(raw_data)
         pending = _commit_mcp_config_write(target, raw_data, configured_path=config_path, previous_raw=previous_raw)
 
@@ -1509,7 +1512,7 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
         )
         _ensure_no_masked_secrets(merged)
         raw_servers[body.server_name] = merged.model_dump()
-        raw_data["mcpServers"] = raw_servers
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
         pending = _commit_mcp_config_write(target, raw_data, configured_path=config_path, previous_raw=previous_raw)
 
     try:
@@ -1533,7 +1536,7 @@ def _apply_mcp_server_delete(server_name: str) -> dict:
             )
 
         del raw_servers[server_name]
-        raw_data["mcpServers"] = raw_servers
+        raw_data[active_mcp_servers_key(raw_data)] = raw_servers
         # Removal cannot introduce an ID collision; permit incremental recovery
         # even when another legacy collision pair remains. Keep schema validation.
         pending = _commit_mcp_config_write(

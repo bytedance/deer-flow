@@ -466,6 +466,10 @@ Middleware tool declarations follow LangChain's `Sequence` contract, including l
 
 ## MCP tool selection
 
+Deployment MCP installations use the active map in `extensions_config.json`.
+Both `mcpServers` and `mcp_servers` are accepted. When both keys are present,
+the Gateway and runtime use `mcpServers`.
+
 In a custom or managed subagent definition, omit `mcp_plugins` or set it to
 `null` to inherit the lead agent's selection. An empty list selects no MCP
 tools. A nonempty list selects those installation IDs independently of the lead
