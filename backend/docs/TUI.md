@@ -25,7 +25,7 @@ Launch modes:
 | `deerflow --cli` | Force headless/classic mode for one invocation |
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
-| `deerflow --resume THREAD` | Resume a thread by id |
+| `deerflow --resume THREAD` | Resume a saved thread by ID or exact title |
 | `deerflow --print "question"` | Headless one-shot answer to stdout; on failure a concise stderr line and exit 1 |
 | `deerflow --json "question"` | Headless newline-delimited `StreamEvent`s; on failure one terminal `{"type": "error"}` record and exit 1 |
 | `deerflow --recursion-limit 250 --print "question"` | Set the headless agent-loop super-step limit |
@@ -117,8 +117,11 @@ show thread titles and model names exactly as written, square brackets included.
 
 `/clear` removes the current transcript rows from the terminal display only; it keeps the active thread and persisted conversation intact. During an active run, `/new` and `/clear` ask you to wait for the run to finish instead of resetting in-flight display state.
 
-`/resume <id-or-title>` switches conversations, while `/resume` without an argument
-opens the thread picker. During an active run, `/resume`, `/threads`, and `/switch`
+`/resume <id-or-title>` checks for an exact ID first, then searches current titles
+across all saved threads. If titles repeat, the newest-created match wins.
+You can keep typing during the search. Starting a run, creating a new thread,
+opening the thread picker, or submitting another resume request supersedes the pending lookup.
+`/resume` without an argument opens the recent-thread picker. During an active run, `/resume`, `/threads`, and `/switch`
 ask you to wait instead of switching away from in-flight output. An invalid
 `/resume` reference displays an error and leaves the current conversation intact.
 After an interrupt, late stream actions from the previous run are discarded when

@@ -43,15 +43,10 @@ class Session:
         canonical thread ID contract.
         """
         try:
-            threads = self.client.list_threads(limit=100).get("thread_list", [])
+            thread_id = self.client.find_thread_id(ref)
         except Exception:  # noqa: BLE001 - resolution is best-effort
-            return self._validated_literal_ref(ref)
-        if any(t.get("thread_id") == ref for t in threads):
-            return ref
-        for thread in threads:
-            if (thread.get("title") or "") == ref:
-                return thread.get("thread_id") or self._validated_literal_ref(ref)
-        return self._validated_literal_ref(ref)
+            thread_id = None
+        return thread_id or self._validated_literal_ref(ref)
 
     @staticmethod
     def _validated_literal_ref(ref: str) -> str:

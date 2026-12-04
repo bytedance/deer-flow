@@ -9,7 +9,10 @@ class _Client:
         self._threads = threads
 
     def list_threads(self, limit=10, *, sort_by="created_at"):
-        return {"thread_list": self._threads}
+        return {"thread_list": self._threads[:limit]}
+
+    def find_thread_id(self, ref):
+        return next((row["thread_id"] for row in self._threads if ref in (row["thread_id"], row["title"])), None)
 
 
 def _session(threads):

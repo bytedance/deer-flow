@@ -26,6 +26,9 @@ class _ControlledClient:
     def list_threads(self, **kwargs):
         return {"thread_list": [{"thread_id": "thread-b", "title": "Other thread"}, {"thread_id": "thread-a", "title": "Original thread"}]}
 
+    def find_thread_id(self, ref):
+        return next((row["thread_id"] for row in self.list_threads()["thread_list"] if ref in (row["thread_id"], row["title"])), None)
+
     def stream(self, message, *, thread_id=None, **kwargs):
         self.calls.append((message, thread_id))
         yield StreamEvent(type="messages-tuple", data={"type": "ai", "content": "before ", "id": "answer"})
@@ -154,7 +157,7 @@ async def test_invalid_resume_shows_error_and_keeps_app_usable(ref):
         await pilot.pause()
         app.query_one("#composer").value = f"/resume {ref}"
         await pilot.press("enter")
-        await pilot.pause()
+        await _settle(pilot, lambda: any(row.tone == "error" for row in app.state.rows))
         assert app._conv_thread_id == "thread-a"
         assert any(row.kind == "system" and row.tone == "error" and "not a valid thread id" in row.text for row in app.state.rows)
 
@@ -176,3 +179,60 @@ async def test_idle_resume_preserves_title_id_and_new_namespace_resolution(ref):
         expected = "new-valid-id" if ref == "new-valid-id" else "thread-b"
         await _settle(pilot, lambda: app._conv_thread_id == expected)
         assert any(row.kind == "system" and "Resumed thread" in row.text for row in app.state.rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "next_input", "expected"),
+    [
+        ("Other thread", "/new", None),
+        ("Other thread", "/resume thread-a", "thread-a"),
+        ("missing title", "/threads", "thread-b"),
+        ("Other thread", "another question", "thread-a"),
+    ],
+)
+async def test_slow_resume_yields_to_later_input(monkeypatch, ref, next_input, expected):
+    client = _ControlledClient()
+    client.release.set()
+    # /new can supersede a lookup even when both selections have no ID yet.
+    initial = None if next_input == "/new" else "thread-a"
+    app = DeerFlowTUI(Session(client=client), LaunchPlan(mode="tui", thread_id=initial))
+    find = client.find_thread_id
+    release = threading.Event()
+    ui_thread = threading.current_thread()
+    lookup_thread = None
+
+    def delayed_find(value):
+        nonlocal lookup_thread
+        if value == ref:
+            lookup_thread = threading.current_thread()
+            if lookup_thread is not ui_thread:
+                release.wait()
+        return find(value)
+
+    monkeypatch.setattr(client, "find_thread_id", delayed_find)
+    async with app.run_test() as pilot:
+        try:
+            composer = app.query_one("#composer")
+            composer.value = f"/resume {ref}"
+            await pilot.press("enter")
+            await _settle(pilot, lambda: lookup_thread is not None)
+            assert lookup_thread is not ui_thread
+
+            composer.value = next_input
+            await pilot.press("enter")
+            if next_input == "/threads":
+                assert isinstance(app.screen, SelectScreen)
+                await pilot.press("enter")
+            if next_input == "another question":
+                await _settle(pilot, lambda: client.calls and not app._streaming)
+            await _settle(pilot, lambda: app._conv_thread_id == expected and app.state.rows)
+            rows = app.state.rows
+        finally:
+            release.set()
+            if lookup_thread is not None and lookup_thread is not ui_thread:
+                await asyncio.to_thread(lookup_thread.join, 10)
+                assert not lookup_thread.is_alive()
+        await pilot.pause()
+        assert app._conv_thread_id == expected
+        assert app.state.rows == rows
