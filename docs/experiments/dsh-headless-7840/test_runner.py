@@ -208,10 +208,33 @@ class HeadlessTests(unittest.IsolatedAsyncioTestCase):
         def turn_ends(events):
             return [e["data"]["reason"]["kind"] for e in events if e["type"] == "turn/end"]
 
+        def lifecycle(events):
+            return [
+                (e["type"], e["data"]["turn"], e["data"]["reason"]["kind"] if e["type"] == "turn/end" else None)
+                for e in events
+                if e["type"] in {"turn/start", "turn/end"}
+            ]
+
+        def new_turn(events, previous_turns):
+            starts = [e["data"]["turn"] for e in events if e["type"] == "turn/start"]
+            self.assertEqual(len(starts), 1, lifecycle(events))
+            self.assertNotIn(starts[0], previous_turns)
+            return starts[0]
+
         before = events_on_disk()
         self.assertIn(marker, json.dumps(before))
-        self.assertEqual(sum(e["type"] == "turn/start" for e in before), 2)
-        self.assertEqual(turn_ends(before), ["completed"])
+        starts = [e["data"]["turn"] for e in before if e["type"] == "turn/start"]
+        self.assertEqual(len(starts), 2)
+        completed_turn, crashed_turn = starts
+        self.assertNotEqual(completed_turn, crashed_turn)
+        self.assertEqual(
+            lifecycle(before),
+            [
+                ("turn/start", completed_turn, None),
+                ("turn/end", completed_turn, "completed"),
+                ("turn/start", crashed_turn, None),
+            ],
+        )
 
         def verify_recall(result, events):
             self.assertEqual(result.status, "success", events)
@@ -224,13 +247,27 @@ class HeadlessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(crash_events[0]["run_id"], recovered_events[0]["run_id"])
         after = events_on_disk()
         self.assertEqual(after[: len(before)], before)
-        self.assertEqual(turn_ends(after), ["completed", "interrupted", "completed"])
+        appended = after[len(before) :]
+        recovered_turn = new_turn(appended, {completed_turn, crashed_turn})
+        self.assertEqual(
+            lifecycle(appended),
+            [
+                ("turn/end", crashed_turn, "interrupted"),
+                ("turn/start", recovered_turn, None),
+                ("turn/end", recovered_turn, "completed"),
+            ],
+        )
 
         reopened, reopened_events = await self.invoke("Probe: recall quote", session=session)
         verify_recall(reopened, reopened_events)
         again = events_on_disk()
         self.assertEqual(again[: len(after)], after)
-        self.assertEqual(turn_ends(again), ["completed", "interrupted", "completed", "completed"])
+        appended = again[len(after) :]
+        reopened_turn = new_turn(appended, {completed_turn, crashed_turn, recovered_turn})
+        self.assertEqual(
+            lifecycle(appended),
+            [("turn/start", reopened_turn, None), ("turn/end", reopened_turn, "completed")],
+        )
 
         fresh, fresh_events = await self.invoke("Probe: recall quote")
         self.assertEqual(fresh.status, "success", fresh_events)
