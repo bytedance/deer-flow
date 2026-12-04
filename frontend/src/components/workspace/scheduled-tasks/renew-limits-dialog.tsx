@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   editedZonedLocalToUtcIso,
+  storedScheduleSpec,
   utcToZonedLocalInput,
 } from "@/core/scheduled-tasks/cron";
 import { ErrorDetails } from "@/core/scheduled-tasks/error-toast";
@@ -121,7 +122,7 @@ export function RenewLimitsDialog({
   const endPassed = hasEndCap && Date.parse(task.end_at ?? "") <= Date.now();
   const needsCap =
     task.origin_thread_id != null &&
-    isFrequentSchedule(task.schedule_type, task.schedule_spec);
+    isFrequentSchedule(task.schedule_type, storedScheduleSpec(task));
   // Removing a cap is blocked when the other one is absent or removed too.
   const removeRunsBlocked = needsCap && (!hasEndCap || removeEndAt);
   const removeEndBlocked = needsCap && (!hasRunsCap || removeMaxRuns);

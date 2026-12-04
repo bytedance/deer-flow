@@ -370,12 +370,31 @@ async def test_gateway_wait_finishes_from_terminal_state_after_retirement(store_
         else:
             await manager.set_status(record.run_id, RunStatus.success)
         await bridge.cleanup(record.run_id)
-        return False
 
-    request = SimpleNamespace(headers={}, is_disconnected=retire_after_first_delivery)
+    class RetireAfterFirstDelivery:
+        """Bridge proxy that retires the stream once the first entry is consumed."""
+
+        def __getattr__(self, name):
+            return getattr(bridge, name)
+
+        def subscribe(self, run_id, **kwargs):
+            async def _entries():
+                retired = False
+                async for entry in bridge.subscribe(run_id, **kwargs):
+                    yield entry
+                    if not retired:
+                        retired = True
+                        await retire_after_first_delivery()
+
+            return _entries()
+
+    async def connected_receive():
+        await asyncio.Event().wait()
+
+    request = SimpleNamespace(headers={}, receive=connected_receive)
     await bridge.publish(record.run_id, "messages", "last update")
     try:
-        assert await asyncio.wait_for(wait_for_run_completion(bridge, record, request, manager), 0.5)
+        assert await asyncio.wait_for(wait_for_run_completion(RetireAfterFirstDelivery(), record, request, manager, apply_on_disconnect=False), 0.5)
     finally:
         await bridge.close()
         await manager.shutdown()

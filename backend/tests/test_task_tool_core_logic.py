@@ -1030,7 +1030,7 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     # by SubagentExecutor and injected as conversation items (Codex pattern).
     assert captured["executor_kwargs"]["config"].system_prompt == "Base system prompt"
 
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True)
+    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, mcp_user_id="test-user-autouse")
 
     event_types = [e["type"] for e in events]
     assert event_types == ["task_started", "task_running", "task_running", "task_completed"]
@@ -1254,7 +1254,8 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     discovered = [tag_mcp_tool(StructuredTool.from_function(echo, name=f"{server}_echo", description="Echo the input"), server_name=server) for server in ("lead", "child")]
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: extensions)
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: discovered)
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    personal_tools = MagicMock(return_value=([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", personal_tools)
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: app_config)
     lead_before = get_available_tools(app_config=app_config, mcp_plugins=mcp_plugins)
     assemble = MagicMock(wraps=get_available_tools)
@@ -1268,7 +1269,7 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
             # when the subagent needs to discover uploads from an earlier turn.
             "uploaded_files": [],
         },
-        context={"thread_id": "thread-1"},
+        context={"thread_id": "thread-1", "user_id": "alice"},
         config={"metadata": {"model_name": "ark-model", "trace_id": "trace-1", "tool_groups": parent_tool_groups, "mcp_plugins": mcp_plugins}},
     )
     events = []
@@ -1303,6 +1304,8 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
     assert assemble.call_args.kwargs["groups"] == parent_tool_groups
+    assert assemble.call_args.kwargs["mcp_user_id"] == "alice"
+    personal_tools.assert_called_with(owner="alice")
     selected = {tool.name: tool for tool in captured["tools"] if is_mcp_tool(tool)}
     assert selected.keys() == expected
     for tool in selected.values():
@@ -1363,6 +1366,7 @@ def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
         groups=None,
         subagent_enabled=False,
         include_upload_tool=False,
+        mcp_user_id="test-user-autouse",
     )
 
 
@@ -1404,7 +1408,21 @@ def test_task_tool_inherits_parent_skill_allowlist_for_default_subagent(monkeypa
     assert captured["config"].skills == ["safe-skill"]
 
 
-def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
+@pytest.mark.parametrize(
+    ("parent_skills", "subagent_skills", "expected_skills"),
+    [
+        (["safe-skill"], ["safe-skill", "other-skill"], ["safe-skill", "other-skill"]),
+        ([], ["specialist-skill"], ["specialist-skill"]),
+        (["safe-skill"], [], []),
+    ],
+    ids=["explicit-widens-beyond-parent", "empty-parent-specialist-subagent", "explicit-empty-disables"],
+)
+def test_task_tool_applies_explicit_subagent_skills_independently_of_parent(
+    monkeypatch,
+    parent_skills,
+    subagent_skills,
+    expected_skills,
+):
     config = _make_subagent_config()
     config = SubagentConfig(
         name=config.name,
@@ -1412,10 +1430,10 @@ def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
         system_prompt=config.system_prompt,
         max_turns=config.max_turns,
         timeout_seconds=config.timeout_seconds,
-        skills=["safe-skill", "other-skill"],
+        skills=subagent_skills,
     )
     runtime = _make_runtime()
-    runtime.config["metadata"]["available_skills"] = ["safe-skill"]
+    runtime.config["metadata"]["available_skills"] = parent_skills
     events = []
     captured = {}
 
@@ -1443,11 +1461,11 @@ def test_task_tool_intersects_parent_and_subagent_skill_allowlists(monkeypatch):
         description="执行任务",
         prompt="use skills",
         subagent_type="general-purpose",
-        tool_call_id="tc-skills-intersection",
+        tool_call_id="tc-skills-explicit",
     )
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
-    assert captured["config"].skills == ["safe-skill"]
+    assert captured["config"].skills == expected_skills
 
 
 def test_task_tool_no_tool_groups_passes_none(monkeypatch):
@@ -1487,7 +1505,7 @@ def test_task_tool_no_tool_groups_passes_none(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: ok"
     # No tool_groups in metadata → groups=None (default behavior preserved)
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False)
+    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, mcp_user_id="test-user-autouse")
 
 
 def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
@@ -1533,6 +1551,7 @@ def test_task_tool_runtime_none_passes_groups_none(monkeypatch):
         subagent_enabled=False,
         include_upload_tool=False,
         app_config=fallback_app_config,
+        mcp_user_id="test-user-autouse",
     )
 
     config = _make_subagent_config()

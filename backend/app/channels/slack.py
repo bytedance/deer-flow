@@ -8,6 +8,7 @@ import logging
 import math
 import re
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 import httpx
@@ -30,6 +31,7 @@ from deerflow.uploads.manager import is_upload_staging_file, normalize_filename
 
 logger = logging.getLogger(__name__)
 SLACK_STOP_TIMEOUT_SECONDS = 5.0
+SLACK_OUTBOUND_MAX_ATTEMPTS = 3
 # Outbound sends run inline on the shared inbound workers, so a long wait would
 # hold a worker that other providers also need. A 429 Retry-After up to this
 # budget is waited out; a longer one abandons the reply (logged) instead of
@@ -48,6 +50,14 @@ SLACK_ALLOWED_FILE_HOST_SUFFIXES = frozenset({"files.slack.com"})
 _SLACK_ACCEPTED_MESSAGE_SUBTYPES = frozenset({"file_share"})
 
 _slack_md_converter = SlackMarkdownConverter()
+
+
+def _slack_rate_limit_response(exc: Exception) -> Any | None:
+    # The SDK uses urllib directly for the byte transfer between Web API calls.
+    if isinstance(exc, HTTPError):
+        return exc if exc.code == 429 else None
+    response = getattr(exc, "response", None)
+    return response if getattr(response, "status_code", None) == 429 else None
 
 
 def _escape_slack_text(text: str) -> str:
@@ -236,7 +246,7 @@ class SlackChannel(Channel):
         if self._socket_connect_future is connect_future:
             self._socket_connect_future = None
 
-    async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
+    async def send(self, msg: OutboundMessage, *, _max_retries: int = SLACK_OUTBOUND_MAX_ATTEMPTS) -> None:
         web_client = await self._get_web_client_for_message(msg)
         if not web_client:
             return
@@ -282,13 +292,13 @@ class SlackChannel(Channel):
             raise
 
     def _outbound_retry_delay(self, attempt: int, exc: Exception) -> float:
-        """Wait out a Slack HTTP 429 before the next ``chat.postMessage``.
+        """Wait out a Slack HTTP 429 before the next outbound attempt.
 
         ``WebClient`` keeps the SDK's default handlers, which retry connection
-        errors only, so a 429 reaches this shared loop. The header is seconds.
+        errors only, so the channel handles rate limits. The header is seconds.
         A missing or unusable hint keeps ``2**attempt``, and a shorter hint
         does not shrink it. A hint above ``SLACK_MAX_OUTBOUND_RETRY_DELAY_SECONDS``
-        re-raises the 429 so the shared loop stops retrying: sleeping that long
+        re-raises the 429 to stop retries: sleeping that long
         would occupy a shared inbound worker, and retrying sooner would be
         rejected again.
         """
@@ -307,9 +317,7 @@ class SlackChannel(Channel):
 
     @staticmethod
     def _slack_retry_after_seconds(exc: Exception) -> float | None:
-        response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) != 429:
-            return None
+        response = _slack_rate_limit_response(exc)
         headers = getattr(response, "headers", None)
         items = getattr(headers, "items", None)
         if not callable(items):
@@ -339,14 +347,26 @@ class SlackChannel(Channel):
         try:
             kwargs: dict[str, Any] = {
                 "channel": msg.chat_id,
-                "file": str(attachment.actual_path),
+                # Reuse these bytes if the sandbox replaces the file during backoff.
+                "file": await asyncio.to_thread(attachment.actual_path.read_bytes),
                 "filename": attachment.filename,
                 "title": attachment.filename,
             }
             if msg.thread_ts:
                 kwargs["thread_ts"] = msg.thread_ts
 
-            await asyncio.to_thread(web_client.files_upload_v2, **kwargs)
+            for attempt in range(SLACK_OUTBOUND_MAX_ATTEMPTS):
+                try:
+                    await asyncio.to_thread(web_client.files_upload_v2, **kwargs)
+                    break
+                except Exception as exc:
+                    # A lost response from completeUploadExternal can follow a
+                    # successful share. Only replay a confirmed rate-limit rejection.
+                    if attempt + 1 == SLACK_OUTBOUND_MAX_ATTEMPTS or _slack_rate_limit_response(exc) is None:
+                        raise
+                    delay = self._outbound_retry_delay(attempt, exc)
+                    logger.warning("[Slack] File upload rate limited, retrying in %ss", delay)
+                    await asyncio.sleep(delay)
             logger.info("[Slack] file uploaded: %s to channel=%s", attachment.filename, msg.chat_id)
             return True
         except Exception:

@@ -18,7 +18,8 @@ export type ScheduledTask = {
   /** The user's task instructions exactly as stored; never contains the stop rule. */
   prompt: string;
   schedule_type: "once" | "cron" | "interval";
-  schedule_spec: Record<string, unknown>;
+  /** Older persisted rows can contain a non-object JSON value. */
+  schedule_spec: unknown;
   timezone: string;
   status: ScheduledTaskStatus;
   next_run_at: string | null;
