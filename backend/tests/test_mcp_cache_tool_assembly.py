@@ -17,6 +17,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
     shared_tool = StructuredTool.from_function(lambda: "shared", name="shared_tool", description="Shared tool")
     cache = [shared_tool]
     owners = []
+    personal_owners = []
 
     async def discover(_config, user_id, selected, discovery_status=None):
         owners.append((user_id, selected))
@@ -24,9 +25,13 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         tag_mcp_tool(tool, server_name="shared", transport="stdio")
         return [tool]
 
+    def discover_personal(*, owner):
+        personal_owners.append(owner)
+        return [], ExtensionsConfig()
+
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: cache)
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", discover_personal)
     monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.tools.tools.resolve_variable", lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"))
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", _make_config)
@@ -37,6 +42,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         assert private.invoke({}) == owner
         assert cache == [shared_tool]
     assert owners == [("alice", None), ("bob", None), ("alice", None)]
+    assert personal_owners == ["alice", "bob", "alice"]
 
 
 def _make_config():
