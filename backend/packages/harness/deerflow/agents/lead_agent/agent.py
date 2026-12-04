@@ -1037,7 +1037,7 @@ def _assemble_lead_agent(
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
     from deerflow.agents.factory import coordination_task_tools
-    from deerflow.persistence.coordination.workers import THREAD_PREFIX
+    from deerflow.coordination_runtime import is_coordination_worker_context
     from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
@@ -1066,7 +1066,8 @@ def _assemble_lead_agent(
     is_plan_mode = cfg.get("is_plan_mode", False)
     wakeup = any(origin_kind_of(config.get(section)) == "coordination_wakeup" for section in ("metadata", "configurable"))
     requested_subagent_enabled = cfg.get("subagent_enabled", False) and not wakeup
-    batch_options = {"batch_enabled": False} if str(cfg.get("thread_id") or "").startswith(THREAD_PREFIX) else {}
+    runtime_context = config.get("context")
+    batch_options = {"batch_enabled": False} if is_coordination_worker_context(runtime_context) else {}
     subagent_execution_capacity = configured_subagent_max_running()
     max_concurrent_subagents = effective_subagent_concurrency(
         cfg.get("max_concurrent_subagents"),
@@ -1078,7 +1079,6 @@ def _assemble_lead_agent(
     interaction_policy = resolve_run_interaction_policy(config)
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
-    runtime_context = config.get("context")
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None

@@ -50,6 +50,8 @@ class ResumeWorkerTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_id: RequestId
+    expected_execution_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    expected_interrupt_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
     value: TaskText | dict[str, Any]
 
     @field_validator("value")
@@ -74,20 +76,20 @@ class CancelTask(BaseModel):
 async def create_worker_task(body: CreateWorkerTask, request: Request):
     service, owner, runs = worker_context(request)
 
-    async def dispatch():
-        task = await service.repo.create(
-            owner,
-            request_id=body.request_id,
-            objective=body.objective,
-            project_id=body.project_id,
-            require_active_project=True,
-            coordinator=body.coordinator,
-            run_settings=body.run.model_dump(exclude_none=True) if body.run is not None else None,
-        )
-        return await service.dispatch(runs, owner, task["id"], body.assistant_id)
-
     try:
-        return await await_drained(dispatch())
+        return await await_drained(
+            service.create_and_dispatch(
+                runs,
+                owner,
+                body.assistant_id,
+                request_id=body.request_id,
+                objective=body.objective,
+                project_id=body.project_id,
+                require_active_project=True,
+                coordinator=body.coordinator,
+                run_settings=body.run.model_dump(exclude_none=True) if body.run is not None else None,
+            )
+        )
     except ProjectNotAssignableError as exc:
         raise HTTPException(404, "Project not found") from exc
     except (TaskConflict, TaskNotFound, AgentRunError) as exc:
@@ -130,9 +132,18 @@ async def add_worker_input(task_id: str, body: WorkerInput, request: Request):
 @router.post("/{task_id}/resume")
 @require_permission("runs", "create")
 async def resume_worker_task(task_id: str, body: ResumeWorkerTask, request: Request):
-    service, owner, runs = worker_context(request)
+    service, owner, _runs = worker_context(request)
     try:
-        return await await_drained(service.resume_task(request, runs, owner, task_id, request_id=body.request_id, value=body.value))
+        return await await_drained(
+            service.resume_task(
+                owner,
+                task_id,
+                request_id=body.request_id,
+                value=body.value,
+                expected_execution_id=body.expected_execution_id,
+                expected_interrupt_id=body.expected_interrupt_id,
+            )
+        )
     except (TaskNotFound, TaskConflict, AgentRunError) as exc:
         raise worker_error(exc) from exc
 

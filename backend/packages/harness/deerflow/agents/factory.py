@@ -557,12 +557,11 @@ def coordination_task_tools(*, subagent_enabled: bool, context, thread_id) -> tu
     """The lead graph pins this capability before authorizing its tool set."""
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
-    from deerflow.coordination_runtime import is_coordination_task_runtime_available
-    from deerflow.persistence.coordination.workers import THREAD_PREFIX
+    from deerflow.coordination_runtime import is_coordination_task_runtime_available, is_coordination_worker_context
 
     if not subagent_enabled or not context or context.get(AGENT_RUNS_CONTEXT_KEY) is None or context.get("is_subagent"):
         return ()
-    if not isinstance(thread_id, str) or thread_id.startswith(THREAD_PREFIX) or not is_coordination_task_runtime_available():
+    if not isinstance(thread_id, str) or is_coordination_worker_context(context) or not is_coordination_task_runtime_available():
         return ()
     from deerflow.tools.builtins.background_task_tool import COORDINATION_TASK_TOOLS
 

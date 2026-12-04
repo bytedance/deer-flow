@@ -60,6 +60,7 @@ from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUT
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
+from deerflow.coordination_runtime import COORDINATION_WORKER_CONTEXT_KEY
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -1263,6 +1264,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             # at admission from threads_meta; a client-supplied value must
             # never survive in either run-config section.
             PROJECT_CONTEXT_KEY,
+            COORDINATION_WORKER_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
@@ -3063,6 +3065,8 @@ async def start_run_reporting_reuse(
                 owner_input=admitted_origin == "interactive" and not is_internal_caller and origin is None and not replay_kind,
             )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
+        if getattr(request.state, "coordination_execution_id", None):
+            config["context"][COORDINATION_WORKER_CONTEXT_KEY] = True
 
         async def run_after_metadata(record: RunRecord) -> None:
             metadata_task = asyncio.create_task(
