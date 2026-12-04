@@ -96,3 +96,9 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   findings to a diff.
 - **`detect-thread-boundaries --runtime-config` imports configured tools and
   models.** It does not call models or external services.
+
+## Website deployment
+
+- **`deploy_website.py` uses the standard library only.** The release job holds
+  the BytePlus key and installs nothing, so no dependency can read it. Project
+  code and `pnpm` run in the build job, which has no secrets.
