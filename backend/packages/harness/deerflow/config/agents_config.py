@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from deerflow.config.paths import get_paths
+from deerflow.config.summarization_config import ContextSize
 from deerflow.knowledge_scope import KnowledgeScope
 from deerflow.runtime.user_context import get_effective_user_id
 
@@ -248,6 +249,22 @@ class AgentModelSettings(BaseModel):
     )
 
 
+class AgentTurnRetention(BaseModel):
+    """Retain completed turns before the latest genuine user request."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["turns"]
+    value: int = Field(ge=0, strict=True)
+
+
+class AgentSummarizationConfig(BaseModel):
+    """Optional overrides for an agent's inherited compaction policy."""
+
+    model_config = ConfigDict(extra="forbid")
+    trigger: ContextSize | list[ContextSize] | None = None
+    keep: AgentTurnRetention | ContextSize | None = None
+
+
 class AgentConfig(BaseModel):
     """Configuration for a custom agent."""
 
@@ -277,6 +294,8 @@ class AgentConfig(BaseModel):
     # Per-agent LLM sampling overrides (temperature / max_tokens) layered on top
     # of the referenced model profile. None = no overrides (issue #4336).
     model_settings: AgentModelSettings | None = None
+    context_window_tokens: int | None = Field(default=None, gt=0, strict=True, description="Effective total context window, including completion tokens.")
+    summarization: AgentSummarizationConfig | None = None
     # Per-agent thinking-mode default. None = do not override the runtime
     # default (a request-supplied thinking flag still wins over this).
     thinking_enabled: bool | None = None

@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Syst
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableBinding
+from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.constants import TAG_NOSTREAM
 from pydantic import Field, ValidationError
@@ -20,8 +21,9 @@ from pydantic import Field, ValidationError
 from deerflow.agents.assembly_descriptor import describe_middleware
 from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, DynamicContextMiddleware, is_dynamic_context_reminder
-from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummarizationEvent, SummaryGenerationError, create_summarization_middleware
+from deerflow.agents.middlewares.summarization_middleware import AgentContextWindowExceeded, DeerFlowSummarizationMiddleware, SummarizationEvent, SummaryGenerationError, attach_agent_context_window_guard, create_summarization_middleware
 from deerflow.agents.thread_state import ThreadState
+from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
 from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
@@ -54,6 +56,95 @@ class _StaticChatModel(BaseChatModel):
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def _agent_window_config(monkeypatch, *, provider_window=8192):
+    model = _StaticChatModel(profile={"max_input_tokens": provider_window})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kwargs: model)
+    config = _factory_app_config(("shared",), summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8)})
+    config.models[0].context_window = provider_window
+    return config, model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_custom_agents_sharing_one_model_compact_at_different_windows(monkeypatch, asynchronous):
+    config, model = _agent_window_config(monkeypatch)
+    results = []
+    for window in (1024, 4096):
+        agent = AgentConfig(
+            name=f"window-{window}",
+            context_window_tokens=window,
+            model_settings={"max_tokens": 100},
+            summarization={"keep": {"type": "turns", "value": 0}},
+        )
+        compaction = create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
+        middlewares = [compaction]
+        attach_agent_context_window_guard(middlewares, "Answer the user.", [])
+        graph = create_agent(model=model, middleware=middlewares, state_schema=ThreadState, system_prompt="Answer the user.")
+        data = {"messages": [HumanMessage("old " * 910), AIMessage("old answer"), HumanMessage("current request")]}
+        results.append(await graph.ainvoke(data) if asynchronous else graph.invoke(data))
+
+    assert results[0]["summary_text"] == "ok"
+    assert [message.content for message in results[0]["messages"] if isinstance(message, HumanMessage)] == ["current request"]
+    assert not results[1].get("summary_text")
+    assert len(results[1]["messages"]) == 4
+    assert model.profile == {"max_input_tokens": 8192}
+
+
+def test_custom_agent_budget_evicts_prior_turns_then_preserves_current_tool_exchange(monkeypatch):
+    config, _ = _agent_window_config(monkeypatch, provider_window=1000)
+    agent = AgentConfig(
+        name="research",
+        context_window_tokens=2048,
+        model_settings={"max_tokens": 100},
+        summarization={"keep": {"type": "turns", "value": 3}},
+    )
+    middleware = create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
+    messages = [HumanMessage("prior " * 800), AIMessage("prior answer"), HumanMessage("active question", id="question")]
+    for index in range(8):
+        call_id = f"read-{index}"
+        messages.extend(
+            [
+                AIMessage("", tool_calls=[{"name": "read", "args": {}, "id": call_id}]),
+                ToolMessage("old tool output " * 210 if index < 7 else "latest result", tool_call_id=call_id),
+            ]
+        )
+    result = middleware.compact_state({"messages": messages}, _runtime())
+
+    assert middleware.release_policy_parameters()["agent_input_budget"] == 900
+    assert result is not None
+    assert result.preserved_messages[0].id == "question"
+    assert [call["id"] for msg in result.preserved_messages if isinstance(msg, AIMessage) for call in msg.tool_calls] == ["read-7"]
+    assert [msg.tool_call_id for msg in result.preserved_messages if isinstance(msg, ToolMessage)] == ["read-7"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_custom_agent_guard_counts_prompt_and_tools_before_model_dispatch(monkeypatch, asynchronous):
+    config, model = _agent_window_config(monkeypatch)
+    agent = AgentConfig(name="bounded", context_window_tokens=320, model_settings={"max_tokens": 100})
+    compaction = create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
+
+    @tool(description="Read bounded records. " * 60)
+    def catalog() -> str:
+        return "example"
+
+    middlewares = [compaction]
+    prompt = "Preserve this instruction."
+    attach_agent_context_window_guard(middlewares, prompt, [catalog])
+    graph = create_agent(model=model, middleware=middlewares, tools=[catalog], state_schema=ThreadState, system_prompt=prompt)
+    with pytest.raises(AgentContextWindowExceeded, match="usable context budget"):
+        if asynchronous:
+            await graph.ainvoke({"messages": [HumanMessage("preserve this request")]})
+        else:
+            graph.invoke({"messages": [HumanMessage("preserve this request")]})
+
+
+@pytest.mark.parametrize("invalid", [True, 0, -1, 10.5, "1024"])
+def test_custom_agent_context_window_rejects_non_positive_or_noninteger_values(invalid):
+    with pytest.raises(ValidationError):
+        AgentConfig(name="bounded", context_window_tokens=invalid)
 
 
 def _dynamic_context_reminder(msg_id: str = "reminder-1") -> SystemMessage:

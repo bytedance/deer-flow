@@ -44,7 +44,7 @@ from deerflow.agents.middlewares.model_content_compatibility_middleware import M
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
 from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
-from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, create_summarization_middleware
+from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, attach_agent_context_window_guard, create_summarization_middleware
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 from deerflow.agents.middlewares.title_middleware import TitleMiddleware
 from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
@@ -58,7 +58,7 @@ from deerflow.authz.principal import build_principal_from_context
 from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
-from deerflow.config.agents_config import load_agent_config, validate_agent_name
+from deerflow.config.agents_config import AgentConfig, load_agent_config, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
@@ -338,6 +338,7 @@ def _create_summarization_middleware(
     *,
     app_config: AppConfig | None = None,
     run_model_name: str | None = None,
+    agent_config: AgentConfig | None = None,
     skip_memory_flush: bool = False,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
@@ -350,6 +351,7 @@ def _create_summarization_middleware(
     return create_summarization_middleware(
         app_config=app_config,
         run_model_name=run_model_name,
+        agent_config=agent_config,
         skip_memory_flush=skip_memory_flush,
         extensions=extensions,
     )
@@ -486,6 +488,7 @@ def build_middlewares(
     agent_name: str | None = None,
     custom_middlewares: list[AgentMiddleware] | None = None,
     *,
+    agent_config: AgentConfig | None = None,
     available_skills: set[str] | None = None,
     memory_enabled: bool = True,
     owns_agent_skill_projection: bool = True,
@@ -633,6 +636,7 @@ def build_middlewares(
     summarization_middleware = _create_summarization_middleware(
         app_config=resolved_app_config,
         run_model_name=model_name,
+        agent_config=agent_config,
         skip_memory_flush=not memory_enabled,
         extensions=resolved_extensions,
     )
@@ -1450,6 +1454,7 @@ def _assemble_lead_agent(
         config,
         model_name=model_name,
         agent_name=agent_name,
+        agent_config=agent_config,
         available_skills=available_skills,
         memory_enabled=memory_enabled,
         app_config=resolved_app_config,
@@ -1488,6 +1493,7 @@ def _assemble_lead_agent(
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
     )
+    attach_agent_context_window_guard(middlewares, system_prompt, final_tools, setup.deferred_names)
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
     graph = create_agent(

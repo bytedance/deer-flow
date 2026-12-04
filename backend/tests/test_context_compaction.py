@@ -590,9 +590,11 @@ async def test_manual_compaction_skips_memory_flush_for_opted_out_agent(monkeypa
 
     config_reads: list[tuple[str, str | None]] = []
 
+    policy = SimpleNamespace(model="agent-model", memory_enabled=False, context_window_tokens=32768, summarization={"keep": {"type": "turns", "value": 3}})
+
     def _load_agent_config(name, *, user_id=None):
         config_reads.append((name, user_id))
-        return SimpleNamespace(model="agent-model", memory_enabled=False)
+        return policy
 
     monkeypatch.setattr(
         agents_config,
@@ -623,6 +625,7 @@ async def test_manual_compaction_skips_memory_flush_for_opted_out_agent(monkeypa
 
     assert result.compacted is True
     assert captured["run_model_name"] == "requested-model"
+    assert captured["agent_config"] is policy
     assert captured["skip_memory_flush"] is True
     assert config_reads == [("stateless-worker", "user-1")]
 

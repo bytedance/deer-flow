@@ -7,18 +7,20 @@ import hashlib
 import html
 import logging
 import threading
+from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
-from typing import Any, Protocol, override, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, override, runtime_checkable
 
 from deerflow_extension_api import CompactionEvent, ExtensionData, canonical_hash, task_store_from_runtime
 from langchain.agents import AgentState
-from langchain.agents.middleware import SummarizationMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, SummarizationMiddleware
 from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
 from langchain_core.messages import AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
+from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableBinding
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
@@ -40,6 +42,9 @@ from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_repla
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
+
+if TYPE_CHECKING:
+    from deerflow.config.agents_config import AgentConfig
 
 logger = logging.getLogger(__name__)
 _SUMMARY_TRIGGER_MESSAGE_NAME = "summary"
@@ -184,6 +189,36 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+class AgentContextWindowExceeded(ValueError):
+    """The estimated final request exceeds the agent's configured input budget."""
+
+
+class _AgentContextWindowGuard(AgentMiddleware):
+    """Check the fully composed request after request-only middleware transforms."""
+
+    def __init__(self, input_budget: int) -> None:
+        self.input_budget = input_budget
+
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"input_budget": self.input_budget, "counter": "approximate_messages_and_tools"}
+
+    def _check(self, request: ModelRequest) -> None:
+        messages = [request.system_message, *request.messages] if request.system_message else request.messages
+        tokens = count_tokens_approximately(messages, tools=request.tools)
+        if tokens > self.input_budget:
+            raise AgentContextWindowExceeded(
+                f"Estimated model input ({tokens} tokens) exceeds this agent's usable context budget ({self.input_budget} tokens) after compaction. Reduce the prompt or tool context, or increase the agent's context_window_tokens."
+            )
+
+    def wrap_model_call(self, request, handler):
+        self._check(request)
+        return handler(request)
+
+    async def awrap_model_call(self, request, handler):
+        self._check(request)
+        return await handler(request)
+
+
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     """Summarization middleware with pre-compression hook dispatch."""
 
@@ -197,9 +232,14 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         run_model_name: str | None = None,
         anchor_model_name: str | None = _UNSET,  # type: ignore[assignment]
         prebuilt_models: Mapping[str | None, Any | None] | None = None,
+        agent_input_budget: int | None = None,
+        keep_completed_turns: int | None = None,
         extensions=None,
         **kwargs,
     ) -> None:
+        self._agent_input_budget = agent_input_budget
+        self._keep_completed_turns = keep_completed_turns
+        self._fixed_input_tokens = 0
         super().__init__(*args, **kwargs)
         run_model = self.model
         seen_bindings: set[int] = set()
@@ -275,7 +315,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
 
         return {
             "trigger": plain_size(self.trigger),
-            "keep": plain_size(self.keep),
+            "keep": plain_size(("turns", self._keep_completed_turns) if self._keep_completed_turns is not None else self.keep),
+            **({"agent_input_budget": self._agent_input_budget} if self._agent_input_budget is not None else {}),
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
             "source_coverage": "chronological_chunks",
             "max_summary_chunks": _MAX_SUMMARY_CHUNKS,
@@ -843,6 +884,42 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     async def abefore_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return await self._amaybe_summarize(state, runtime)
 
+    def _get_profile_limits(self) -> int | None:
+        return self._agent_input_budget if self._agent_input_budget is not None else super()._get_profile_limits()
+
+    def _fit_agent_cutoff(
+        self,
+        messages: list[AnyMessage],
+        cutoff: int,
+        turn_starts: list[int],
+        latest_user_id: str | None,
+        replayed: list[AnyMessage],
+        previous_summary: str | None,
+    ) -> int:
+        """Drop oldest turns first, then complete exchanges within the current turn."""
+        assert self._agent_input_budget is not None
+        # A generated summary is not yet available. Reserve for carry and keep
+        # the final-request check authoritative if the new summary is larger.
+        carried = self.token_counter([self._summary_count_message(previous_summary)]) if previous_summary else 0
+        reserve = max(carried, self._agent_input_budget // 8)
+        target = self._agent_input_budget - self._fixed_input_tokens - self.token_counter(replayed) - reserve
+
+        def fits(index: int) -> bool:
+            _, retained = self._preserve_required_context(messages[:index], messages[index:], latest_user_id=latest_user_id)
+            return self._partial_token_counter(retained) <= target
+
+        if fits(cutoff):
+            return cutoff
+        complete_turns = [index for index in turn_starts if index > cutoff]
+        at = bisect_left(complete_turns, True, key=fits)
+        if at < len(complete_turns):
+            return complete_turns[at]
+
+        active_start = turn_starts[-1] if turn_starts else 0
+        exchanges = [index for index in range(max(cutoff, active_start) + 1, len(messages)) if not isinstance(messages[index], ToolMessage)]
+        at = bisect_left(exchanges, True, key=fits)
+        return exchanges[at] if at < len(exchanges) else len(messages)
+
     def _token_trigger_budget(self) -> int | None:
         """Return the smallest token threshold among the trigger clauses, if any."""
         budgets: list[int] = []
@@ -912,8 +989,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
 
         replayed = replayed_slash_activation_messages(messages, getattr(runtime, "context", None))
         trigger_messages = [*trigger_messages, *replayed]
-        total_tokens = self.token_counter(trigger_messages)
-        if not force and not self._should_summarize(trigger_messages, total_tokens):
+        total_tokens = self.token_counter(trigger_messages) + self._fixed_input_tokens
+        over_budget = self._agent_input_budget is not None and total_tokens >= self._agent_input_budget
+        if not force and not over_budget and not self._should_summarize(trigger_messages, total_tokens):
             return None
 
         # Todo reminders are snapshots of state["todos"], not conversation history.
@@ -923,23 +1001,26 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # is skipped or summary generation fails.
         messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
 
-        cutoff_index = self._determine_cutoff_index(messages)
-        if replayed:
-            cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
-        if cutoff_index <= 0:
-            return None
-
         # The latest real user message (the current request) must survive: peer
         # rescue no longer covers it (see _preserve_required_context), so
         # lock its id here and rescue by exact id. This keeps the current request
         # without "moving cutoff" — which would also retain early AI/Tool turns and
         # never compress a first-turn long analysis. A Human Input Card reply is
         # hidden from the UI but is still the user's current request.
-        latest_user_id: str | None = None
-        for msg in reversed(messages):
-            if is_genuine_user_message(msg):
-                latest_user_id = msg.id
-                break
+        turn_starts = [index for index, msg in enumerate(messages) if is_genuine_user_message(msg)]
+        latest_user_id = messages[turn_starts[-1]].id if turn_starts else None
+        if self._keep_completed_turns is None:
+            cutoff_index = self._determine_cutoff_index(messages)
+        elif len(turn_starts) > self._keep_completed_turns:
+            cutoff_index = turn_starts[-(self._keep_completed_turns + 1)]
+        else:
+            cutoff_index = 0
+        if self._agent_input_budget is not None:
+            cutoff_index = self._fit_agent_cutoff(messages, cutoff_index, turn_starts, latest_user_id, replayed, previous_summary)
+        elif replayed:
+            cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
+        if cutoff_index <= 0:
+            return None
 
         messages_to_summarize, preserved_messages = self._partition_messages(messages, cutoff_index)
         messages_to_summarize, preserved_messages = self._preserve_required_context(messages_to_summarize, preserved_messages, latest_user_id=latest_user_id)
@@ -1323,6 +1404,37 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
+def _resolve_agent_input_budget(agent_config: AgentConfig | None, profile_model: Any, model_config: Any) -> int | None:
+    window = getattr(agent_config, "context_window_tokens", None)
+    if window is None:
+        return None
+    model_window = getattr(model_config, "context_window", None)
+    if model_window is not None:
+        window = min(window, model_window)
+    settings = getattr(agent_config, "model_settings", None)
+    completion_budget = getattr(settings, "max_tokens", None)
+    if completion_budget is None:
+        completion_budget = next(
+            (value for item in (model_config, profile_model) for name in ("max_tokens", "max_completion_tokens", "max_output_tokens") if type(value := getattr(item, name, None)) is int and value > 0),
+            min(1024, max(window // 4, 1)),
+        )
+    budget = window - completion_budget
+    if budget <= 0:
+        raise ValueError("context_window_tokens must leave room for input after reserving the model's completion budget")
+    native_input = _anchor_profile_max_input_tokens(profile_model)
+    return min(budget, native_input) if native_input and native_input > 0 else budget
+
+
+def attach_agent_context_window_guard(middlewares: list, system_prompt: str, tools: list, deferred_names=()) -> None:
+    """Reserve the base prompt and initial tool schemas, then check the final request."""
+    for middleware in middlewares:
+        if isinstance(middleware, DeerFlowSummarizationMiddleware) and middleware._agent_input_budget is not None:
+            initial_tools = [tool for tool in tools if getattr(tool, "name", None) not in deferred_names]
+            middleware._fixed_input_tokens = count_tokens_approximately([SystemMessage(content=system_prompt)], tools=initial_tools)
+            middlewares.append(_AgentContextWindowGuard(middleware._agent_input_budget))
+            return
+
+
 def _drop_unusable_fraction_clauses(
     profile_model: Any,
     trigger: Any,
@@ -1383,6 +1495,7 @@ def create_summarization_middleware(
     skip_memory_flush: bool = False,
     archive_task_history: bool = True,
     run_model_name: str | None = None,
+    agent_config: AgentConfig | None = None,
     extensions=None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create the configured summarization middleware.
@@ -1417,11 +1530,13 @@ def create_summarization_middleware(
         return None
 
     trigger = None
-    if config.trigger is not None:
-        if isinstance(config.trigger, list):
-            trigger = [item.to_tuple() for item in config.trigger]
+    custom = getattr(agent_config, "summarization", None)
+    trigger_config = custom.trigger if custom is not None and custom.trigger is not None else config.trigger
+    if trigger_config is not None:
+        if isinstance(trigger_config, list):
+            trigger = [item.to_tuple() for item in trigger_config]
         else:
-            trigger = config.trigger.to_tuple()
+            trigger = trigger_config.to_tuple()
 
     default_name = resolved_app_config.models[0].name if getattr(resolved_app_config, "models", None) else None
     # The parent middleware uses one model for token counting and profile lookup.
@@ -1462,7 +1577,13 @@ def create_summarization_middleware(
     # profile-less model instead of reporting "compaction is disabled". The factory
     # attaches a profile from a declared ``context_window``, so this path is
     # reached only when the model's capacity is genuinely unknown.
-    trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep or config.keep.to_tuple())
+    agent_input_budget = _resolve_agent_input_budget(agent_config, anchor_model, resolved_app_config.get_model_config(profile_name) if getattr(agent_config, "context_window_tokens", None) is not None and profile_name else None)
+    agent_keep = custom.keep if custom is not None and keep is None else None
+    keep_turns = agent_keep.value if agent_keep is not None and agent_keep.type == "turns" else None
+    keep_tuple = keep or ((agent_keep.type, agent_keep.value) if agent_keep is not None and keep_turns is None else config.keep.to_tuple())
+    has_usable_trigger = True
+    if agent_input_budget is None:
+        trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep_tuple)
     if not has_usable_trigger:
         logger.warning(
             "Every configured summarization trigger is fraction-based but run model %r "
@@ -1494,5 +1615,7 @@ def create_summarization_middleware(
         run_model_name=run_model_name,
         anchor_model_name=anchor_name,
         prebuilt_models=prebuilt_models,
+        agent_input_budget=agent_input_budget,
+        keep_completed_turns=keep_turns,
         extensions=extensions,
     )

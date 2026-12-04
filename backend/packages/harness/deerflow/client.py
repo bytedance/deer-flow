@@ -38,6 +38,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from deerflow.agents.lead_agent.agent import _authorize_model_name, _resolve_model_name, build_middlewares
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, get_enabled_skills_for_config, has_bash_tool
+from deerflow.agents.middlewares.summarization_middleware import attach_agent_context_window_guard
 from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
@@ -558,6 +559,7 @@ class DeerFlowClient:
                 config,
                 model_name=model_name,
                 agent_name=self._agent_name,
+                agent_config=agent_config,
                 available_skills=available_skills,
                 memory_enabled=memory_enabled,
                 custom_middlewares=self._middlewares,
@@ -574,6 +576,22 @@ class DeerFlowClient:
             app_config=self._app_config,
             authorization_provider=_authz_provider,
         )
+        system_prompt = apply_prompt_template(
+            subagent_enabled=subagent_enabled,
+            max_concurrent_subagents=max_concurrent_subagents,
+            max_total_subagents=max_total_subagents,
+            agent_name=self._agent_name,
+            available_skills=available_skills,
+            app_config=self._app_config,
+            deferred_names=deferred_setup.deferred_names,
+            mcp_routing_hints_section=mcp_routing_hints_section,
+            user_id=effective_user_id,
+            skill_names=skill_setup.skill_names or None,
+            subagent_execution_capacity=subagent_execution_capacity,
+            memory_enabled=memory_enabled,
+            bash_available=has_bash_tool(authorized_tools),
+        )
+        attach_agent_context_window_guard(middlewares, system_prompt, final_tools, deferred_setup.deferred_names)
         bound_middlewares = normalize_middleware_state_schemas(
             middlewares,
             self._checkpoint_channel_mode,
@@ -585,21 +603,7 @@ class DeerFlowClient:
             "model": chat_model,
             "tools": final_tools,
             "middleware": bound_middlewares,
-            "system_prompt": apply_prompt_template(
-                subagent_enabled=subagent_enabled,
-                max_concurrent_subagents=max_concurrent_subagents,
-                max_total_subagents=max_total_subagents,
-                agent_name=self._agent_name,
-                available_skills=available_skills,
-                app_config=self._app_config,
-                deferred_names=deferred_setup.deferred_names,
-                mcp_routing_hints_section=mcp_routing_hints_section,
-                user_id=effective_user_id,
-                skill_names=skill_setup.skill_names or None,
-                subagent_execution_capacity=subagent_execution_capacity,
-                memory_enabled=memory_enabled,
-                bash_available=has_bash_tool(authorized_tools),
-            ),
+            "system_prompt": system_prompt,
             "state_schema": get_thread_state_schema(self._checkpoint_channel_mode, self._checkpoint_snapshot_frequency),
         }
         checkpointer = self._checkpointer
