@@ -161,7 +161,8 @@ def _description(body: Any) -> str:
         elif node_type in ("status", "mention"):
             value = _text(_object(node.get("attrs")).get("text"), remaining)
         elif node_type == "inlineCard":
-            value = _text(_object(node.get("attrs")).get("url"), remaining)
+            attrs = _object(node.get("attrs"))
+            value = _text(attrs.get("url"), remaining) or _text(_object(attrs.get("data")).get("url"), remaining)
         elif node_type == "date":
             value = _adf_date_text(_object(node.get("attrs")).get("timestamp"))[:remaining]
         else:

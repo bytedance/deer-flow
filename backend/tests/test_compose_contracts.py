@@ -130,7 +130,7 @@ def test_gateway_trusts_the_bundled_nginx_service_by_default(variant: str):
     assert set(services["nginx"]["networks"]) & set(services["gateway"]["networks"])
 
 
-def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
+def _render_gateway(tmp_path: Path, variant: str, env_file: str | None) -> dict:
     """Render the compose file the way deploy.sh calls it (``--env-file ../.env``)."""
     docker_dir = tmp_path / "docker"
     shutil.copytree(REPO_ROOT / "docker", docker_dir)
@@ -149,10 +149,10 @@ def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
     if env_file is not None:
         (tmp_path / ".env").write_text(env_file, encoding="utf-8")
         command += ["--env-file", str(tmp_path / ".env")]
-    command += ["-p", "deer-flow-trusted-proxies-test", "-f", str(docker_dir / COMPOSE_PATHS[variant].name), "config", "--format", "json"]
+    command += ["-p", "deer-flow-compose-contract-test", "-f", str(docker_dir / COMPOSE_PATHS[variant].name), "config", "--format", "json"]
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120, check=False)
     assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)["services"]["gateway"]["environment"]
+    return json.loads(result.stdout)["services"]["gateway"]
 
 
 @requires_docker_compose
@@ -165,7 +165,7 @@ def _render(tmp_path: Path, variant: str, env_file: str | None) -> dict:
     ids=["default", "explicitly-empty", "operator-override"],
 )
 def test_real_compose_renders_the_default_and_keeps_an_operator_override(tmp_path, variant: str, env_file: str | None, expected: str):
-    assert _render(tmp_path, variant, env_file)["AUTH_TRUSTED_PROXIES"] == expected
+    assert _render_gateway(tmp_path, variant, env_file)["environment"]["AUTH_TRUSTED_PROXIES"] == expected
 
 
 @requires_docker_compose
@@ -375,6 +375,23 @@ def test_gateway_worker_count_remains_overridable():
     """The worker count must stay configurable, not hard-coded to 1."""
     command = _gateway_command()
     assert "${GATEWAY_WORKERS:-1}" in command, f"worker count must use ${{GATEWAY_WORKERS:-1}} so operators can override it; got: {command}"
+
+
+@requires_docker_compose
+@pytest.mark.parametrize(
+    ("env_file", "shell_value", "expected"),
+    [("", None, "1"), ("", "2", "2"), ("GATEWAY_WORKERS=3\n", None, "3"), ("GATEWAY_WORKERS=3\n", "2", "2")],
+    ids=["default", "shell-only", "dotenv-only", "shell-export-wins"],
+)
+def test_real_compose_keeps_gateway_worker_count_in_sync(tmp_path, monkeypatch, env_file: str, shell_value: str | None, expected: str):
+    if shell_value is None:
+        monkeypatch.delenv("GATEWAY_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("GATEWAY_WORKERS", shell_value)
+
+    gateway = _render_gateway(tmp_path, "prod", env_file)
+    assert f"--workers {expected} " in gateway["command"][-1]
+    assert gateway["environment"].get("GATEWAY_WORKERS") == expected
 
 
 def _graceful_shutdown_bound(launch: str) -> int:

@@ -66,7 +66,9 @@ The bot mention must be present when the comment is created. Adding the mention
 in a later edit is ignored. The worker re-reads the canonical issue and comment
 before calling the model. Jira mentions, status labels, inline card URLs and
 date-picker dates remain plain text in the summary input. Dates use the
-`YYYY-MM-DD` format in UTC. The extension does not fetch any card URL.
+`YYYY-MM-DD` format in UTC. The extension copies inline card URLs from `attrs.url`
+or `attrs.data.url` as text within the description length limit. The extension
+does not fetch any card URL.
 Issue text is sent to your configured model provider, so use a project whose
 data you are permitted to share with that provider. Jira credentials are
 used only by the Gateway. The webhook requires a valid HMAC-SHA256 signature
@@ -76,10 +78,11 @@ The webhook acknowledges queue admission, not successful delivery. The
 bounded queue and duplicate tracking are process-local; a restart can drop
 queued work or forget recent deliveries. On graceful shutdown, the worker stops
 accepting deliveries and has up to five seconds to finish accepted work before
-its model grant is revoked. The Gateway refuses admission in
-declared multi-process deployments. When a reply fails with an uncertain
-outcome, DeerFlow does not automatically retry the comment POST. Check the
-issue before asking the bot again.
+its model grant is revoked. The Gateway refuses admission in declared
+multi-process deployments. Keep `GATEWAY_WORKERS=1` when using this extension
+with production Docker Compose. When a reply fails with an uncertain outcome,
+DeerFlow does not automatically retry the comment POST. Check the issue before
+asking the bot again.
 
 ## Verify locally
 

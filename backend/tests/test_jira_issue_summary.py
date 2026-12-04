@@ -219,7 +219,8 @@ def integration_app(jira_env, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple
 
     monkeypatch.setattr(gateway, "lifespan", _isolated_extension_lifespan)
     monkeypatch.setattr(gateway, "get_app_config", lambda: config)
-    monkeypatch.setattr(gateway, "multi_process_deployment", lambda _config: False)
+    monkeypatch.setenv("GATEWAY_WORKERS", "1")
+    monkeypatch.delenv("DEER_FLOW_MULTI_INSTANCE", raising=False)
     monkeypatch.setattr(model_invocation, "create_chat_model", lambda name, **kwargs: SimpleNamespace(ainvoke=summarize))
     monkeypatch.setattr(
         summary,
@@ -484,7 +485,7 @@ async def test_jira_hook_rejects_oversize_before_dispatch(integration_app):
 
 @pytest.mark.asyncio
 async def test_jira_worker_is_not_started_in_multi_gateway_deployment(integration_app, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(gateway, "multi_process_deployment", lambda _config: True)
+    monkeypatch.setenv("GATEWAY_WORKERS", "2")
     _, jira, summarize = integration_app
     app = gateway.create_app()
     async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gateway.test") as client:
@@ -601,6 +602,23 @@ async def test_project_type_fallback_uses_id_from_canonical_issue_and_summarizes
         ),
         (
             _doc(
+                {"type": "text", "text": "Blocked by "},
+                {"type": "inlineCard", "attrs": {"data": {"@context": "https://schema.org", "url": "https://jira.example.test/browse/DEMO-12"}}},
+                {"type": "inlineCard", "attrs": {"data": "invalid"}},
+                {"type": "inlineCard", "attrs": {"data": {"url": 42}}},
+            ),
+            "Blocked by https://jira.example.test/browse/DEMO-12",
+        ),
+        (
+            _doc(
+                {"type": "text", "text": "x" * 5995},
+                {"type": "inlineCard", "attrs": {"data": {"url": "https://jira.example.test/browse/DEMO-12"}}},
+                {"type": "text", "text": "continued"},
+            ),
+            "x" * 5995 + "https",
+        ),
+        (
+            _doc(
                 {"type": "text", "text": "Cutover date: "},
                 {"type": "date", "attrs": {"timestamp": "1767225600000"}},
                 {"type": "date", "attrs": {"timestamp": "not-a-timestamp"}},
@@ -614,7 +632,17 @@ async def test_project_type_fallback_uses_id_from_canonical_issue_and_summarizes
             "x" * 5992 + "2026-01-",
         ),
     ],
-    ids=["inline-and-block-separators", "length-budget", "inline-status-label", "status-label-length-budget", "mention-and-inline-card", "inline-date", "date-length-budget"],
+    ids=[
+        "inline-and-block-separators",
+        "length-budget",
+        "inline-status-label",
+        "status-label-length-budget",
+        "mention-and-inline-card",
+        "json-ld-inline-card",
+        "json-ld-inline-card-length-budget",
+        "inline-date",
+        "date-length-budget",
+    ],
 )
 async def test_adf_description_keeps_inline_text_and_breaks_within_budget(integration_app, description, expected):
     app, jira, summarize = integration_app
