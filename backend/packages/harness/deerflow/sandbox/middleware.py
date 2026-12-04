@@ -38,7 +38,12 @@ from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
+from deerflow.sandbox.skill_view import (
+    DEFERRED_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY,
+    DeferredSkillView,
+)
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
@@ -112,6 +117,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         thread_id = (context or {}).get("thread_id")
         if isinstance(context, dict):
             context.pop(SHARED_THREAD_SKILL_VIEW_KEY, None)
+            context.pop(SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY, None)
         if not self._isolate_skill_files:
             if isinstance(context, dict):
                 context.pop(SKILL_SANDBOX_SCOPE_KEY, None)
@@ -128,35 +134,37 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         self,
         runtime: Runtime,
         shared_view: tuple[str, ...] | None,
+        signature: str | None = None,
     ) -> None:
-        if shared_view is not None and isinstance(runtime.context, dict):
+        if not isinstance(runtime.context, dict):
+            return
+        if shared_view is not None:
             runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+        # A name list without the projected identity is not enough to reuse a
+        # sandbox later, so the signature is recorded and cleared together.
+        if shared_view is not None and signature is not None:
+            runtime.context[SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY] = signature
 
     def _prepare_projection_and_shared_view(
         self,
         thread_id: str,
         *,
         user_id: str,
-    ) -> tuple[object, tuple[str, ...] | None]:
+    ) -> tuple[object, tuple[str, ...] | None, str | None]:
         projection = self._prepare_agent_skill_projection(thread_id, user_id=user_id)
         # Request-scoped stores may resolve the same names to different files.
         if projection is None or self._isolate_skill_files or self._skill_storage is not None or self._available_skills is None:
-            return projection, None
-        if not self._available_skills:
-            return projection, ()
-        from deerflow.skills.parser import parse_skill_file
-        from deerflow.skills.projection import SkillProjectionPaths
-        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+            return projection, None, None
+        from deerflow.skills.projection import SkillProjectionPaths, projected_skill_names, recorded_thread_skill_view_signature
 
         if not isinstance(projection, SkillProjectionPaths):
-            return projection, tuple(sorted(self._available_skills))
-        view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=self._app_config)
-        projected_names: set[str] = set()
-        for category, category_root, skill_file in view_storage._iter_skill_files():
-            parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
-            if parsed is not None:
-                projected_names.add(parsed.name)
-        return projection, tuple(sorted(self._available_skills & projected_names))
+            return projection, tuple(sorted(self._available_skills)), None
+        # The published view identity lets a later execution tell whether the
+        # projection it reads is still the one this run recorded.
+        signature = recorded_thread_skill_view_signature(projection)
+        if not self._available_skills:
+            return projection, (), signature
+        return projection, tuple(sorted(self._available_skills & set(projected_skill_names(projection)))), signature
 
     def _defer_isolated_view(self, state: SandboxMiddlewareState, runtime: Runtime, scope: SkillSandboxScope) -> dict | None:
         user_id = resolve_runtime_user_id(runtime)
@@ -356,8 +364,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if not self._isolate_skill_files:
             self._apply_network_policy_response(state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        projection, shared_view = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        projection, shared_view, view_signature = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
+        self._record_shared_thread_skill_view(runtime, shared_view, view_signature)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
@@ -487,8 +495,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if not self._isolate_skill_files:
             await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
         user_id = resolve_runtime_user_id(runtime)
-        projection, shared_view = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        projection, shared_view, view_signature = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
+        self._record_shared_thread_skill_view(runtime, shared_view, view_signature)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):

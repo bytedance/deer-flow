@@ -106,6 +106,55 @@ def thread_skill_projection_exists(storage: SkillStorage, thread_id: str) -> boo
     return paths.public.parent.exists()
 
 
+def projected_skill_names(paths: SkillProjectionPaths) -> tuple[str, ...]:
+    """Names of the skills a sandbox actually sees in this projection."""
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+
+    view_storage = LocalSkillStorage(host_path=str(paths.public.parent))
+    names: set[str] = set()
+    for category, category_root, skill_file in view_storage._iter_skill_files():
+        parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
+        if parsed is not None:
+            names.add(parsed.name)
+    return tuple(sorted(names))
+
+
+def thread_skill_view_signature(paths: SkillProjectionPaths) -> str:
+    """Identity of the projected bytes and layout, stable across processes."""
+    return _thread_view_signature(paths)
+
+
+def recorded_thread_skill_view_signature(paths: SkillProjectionPaths) -> str | None:
+    """The identity this view was published with, or ``None`` when unrecorded.
+
+    Reading the manifest keeps a run cheap; callers that must trust the view
+    later compare this value with a freshly computed signature.
+    """
+    manifest = _read_manifest(paths.public.parent)
+    if manifest is None or manifest.get("version") != _MANIFEST_VERSION:
+        return None
+    signature = manifest.get("view_signature")
+    return signature if isinstance(signature, str) and signature else None
+
+
+def shared_thread_skill_view(
+    storage: SkillStorage,
+    thread_id: str,
+    *,
+    projection_user_id: str | None = None,
+) -> tuple[tuple[str, ...], str] | None:
+    """Read one thread's current shared skill view without rebuilding it.
+
+    Returns the projected skill names and the view signature, or ``None`` when
+    the thread has no projection. Callers that must not reuse a view they did
+    not verify compare the signature with the one they recorded.
+    """
+    paths = get_thread_skill_projection_paths(storage, thread_id, projection_user_id=projection_user_id)
+    if not paths.public.parent.exists():
+        return None
+    return projected_skill_names(paths), thread_skill_view_signature(paths)
+
+
 @contextmanager
 def _hold_process_lock(key: Path, *, deadline: float | None, check=None) -> Iterator[None]:
     with _locks_guard:

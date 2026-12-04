@@ -177,6 +177,18 @@ def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
 _TRUSTED = object()
 
 
+def _live_shared_thread_skill_view(
+    user_id: str,
+    thread_id: str,
+    app_config,
+) -> tuple[tuple[str, ...], str] | None:
+    from deerflow.skills.projection import shared_thread_skill_view
+    from deerflow.skills.storage import get_or_new_user_skill_storage
+
+    storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
+    return shared_thread_skill_view(storage, thread_id, projection_user_id=user_id)
+
+
 class SubagentBatchService:
     """Lease, execute, and recover durable native-subagent batch items."""
 
@@ -548,6 +560,46 @@ class SubagentBatchService:
 
         return resolve_on_owner_loop
 
+    async def _verified_parent_sandbox_skills(
+        self,
+        spec: dict[str, Any],
+        batch: dict[str, Any],
+        app_config,
+    ) -> tuple[str, ...] | None:
+        """Return the shared view names only when the live projection still matches.
+
+        The recorded signature covers the projected bytes, so a thread whose
+        catalog, allowlist or skill files changed since submission keeps the
+        item isolated instead of running against a view nobody verified.
+        """
+        recorded = spec.get("parent_sandbox_skills")
+        recorded_signature = spec.get("parent_sandbox_skills_signature")
+        if not isinstance(recorded, list) or not all(isinstance(name, str) for name in recorded):
+            return None
+        if not isinstance(recorded_signature, str) or not recorded_signature:
+            return None
+        try:
+            live_view = await run_assembly(
+                _live_shared_thread_skill_view,
+                batch["user_id"],
+                batch["thread_id"],
+                app_config,
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the thread skill projection for durable batch item %s; keeping it isolated",
+                spec.get("item_id"),
+                exc_info=True,
+            )
+            return None
+        if live_view is None or live_view[1] != recorded_signature:
+            logger.info(
+                "Thread skill projection changed since durable batch submission (item %s); keeping it isolated",
+                spec.get("item_id"),
+            )
+            return None
+        return tuple(recorded)
+
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
         item_id = item["id"]
         execution_id: str | None = None
@@ -597,12 +649,13 @@ class SubagentBatchService:
                 )
                 return
             executor_kwargs = {}
-            # The batch recorded the lead's shared skill view at submission, so
-            # an item whose explicit skills match it can reuse the thread
-            # sandbox even though this worker never saw the live lead.
-            parent_sandbox_skills = spec.get("parent_sandbox_skills")
-            if isinstance(parent_sandbox_skills, list) and all(isinstance(name, str) for name in parent_sandbox_skills):
-                executor_kwargs["parent_sandbox_skills"] = tuple(parent_sandbox_skills)
+            # An item reuses the thread's shared skill view only when the live
+            # projection still carries the identity the submitting run
+            # recorded. A stored name list alone describes the lead's view, not
+            # the sandbox this worker leases, so it never decides on its own.
+            parent_sandbox_skills = await self._verified_parent_sandbox_skills(spec, batch, app_config)
+            if parent_sandbox_skills is not None:
+                executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
             if "mcp_agent_auth" in spec:

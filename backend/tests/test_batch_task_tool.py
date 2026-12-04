@@ -27,7 +27,7 @@ from deerflow.mcp_scope import (
 )
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
@@ -630,17 +630,19 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("parent_skills", "expected"),
+    ("parent_skills", "signature", "expected"),
     [
-        (("safe-skill",), ["safe-skill"]),
-        ((), []),
-        (None, None),
+        (("safe-skill",), "view-signature-1", ["safe-skill"]),
+        ((), "view-signature-1", []),
+        (None, None, None),
+        (("safe-skill",), None, None),
     ],
-    ids=["recorded", "recorded-empty", "isolated-lead"],
+    ids=["recorded", "recorded-empty", "isolated-lead", "names-without-signature"],
 )
 async def test_batch_task_records_the_lead_skill_view_for_durable_items(
     monkeypatch,
     parent_skills,
+    signature,
     expected,
 ) -> None:
     submitter = _explicit_submitter()
@@ -664,6 +666,8 @@ async def test_batch_task_records_the_lead_skill_view_for_durable_items(
     runtime = _runtime(call_id=tool_call_id)
     if parent_skills is not None:
         runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = parent_skills
+    if signature is not None:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY] = signature
 
     command = await tool_module.batch_task.coroutine(
         runtime=runtime,
@@ -677,5 +681,7 @@ async def test_batch_task_records_the_lead_skill_view_for_durable_items(
     request = submitter.submit.await_args.args[0]
     if expected is None:
         assert "parent_sandbox_skills" not in request.execution_spec
+        assert "parent_sandbox_skills_signature" not in request.execution_spec
     else:
         assert request.execution_spec["parent_sandbox_skills"] == expected
+        assert request.execution_spec["parent_sandbox_skills_signature"] == "view-signature-1"

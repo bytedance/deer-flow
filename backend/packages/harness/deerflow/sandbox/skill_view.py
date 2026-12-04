@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DEFERRED_SKILL_VIEW_KEY = "__deferred_sandbox_skill_view"
 SHARED_THREAD_SKILL_VIEW_KEY = "__shared_thread_skill_view"
+SHARED_THREAD_SKILL_VIEW_SIGNATURE_KEY = "__shared_thread_skill_view_signature"
 
 
 class DeferredSkillView:
