@@ -433,6 +433,10 @@ administrator action that stops the deployment's bot and revokes all its
 connections after confirmation. In auth-disabled local mode, a configured bot
 can run without any personal binding.
 
+If the account list fails to load, Settings shows an error and keeps the last
+known list. Until the first list is available, the badge and connect button
+use the channel's reported status.
+
 The connect response includes an opaque `attempt_id`. While the user confirms
 in the IM, the browser polls `GET /api/channels/{provider}/connect/{attempt_id}`
 for the connection produced by that attempt. An existing binding to another

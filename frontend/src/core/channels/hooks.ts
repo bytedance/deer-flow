@@ -43,7 +43,12 @@ export function useChannelConnections() {
     queryKey: channelConnectionsQueryKey,
     queryFn: () => listChannelConnections(),
   });
-  return { connections: data ?? [], isLoading, error };
+  return {
+    connections: data ?? [],
+    hasConnectionList: data !== undefined,
+    isLoading,
+    error,
+  };
 }
 
 export function useConnectChannelProvider() {

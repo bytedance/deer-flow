@@ -90,11 +90,13 @@ function PersonalConnection({ connection }: { connection: ChannelConnection }) {
 
 function ChannelProviderItem({
   group: { id, provider, connections },
+  hasConnectionList,
   flow,
   isAdmin,
   onDisable,
 }: {
   group: ChannelConnectionGroup;
+  hasConnectionList: boolean;
   flow: ReturnType<typeof useChannelConnectFlow>;
   isAdmin: boolean;
   onDisable: (provider: ChannelProvider) => void;
@@ -105,7 +107,10 @@ function ChannelProviderItem({
     t,
   );
   const hasConnection = connections.length > 0;
-  const status = channelProviderStatus(provider, hasConnection);
+  const status = channelProviderStatus(
+    provider,
+    hasConnectionList ? hasConnection : undefined,
+  );
   const isConnected = status === "connected";
   const reason = provider && providerUnavailableReason(provider, isAdmin, t);
   const description = [
@@ -167,7 +172,7 @@ function ChannelProviderItem({
             ) : (
               <PlugIcon />
             )}
-            {hasConnection && canConnect
+            {isConnected && canConnect
               ? t.channels.addConnection
               : status === "revoked"
                 ? t.channels.reconnect
@@ -233,6 +238,7 @@ export function ChannelsSettingsPage() {
   } = useChannelProviders();
   const {
     connections,
+    hasConnectionList,
     isLoading: connectionsLoading,
     error: connectionsError,
   } = useChannelConnections();
@@ -280,6 +286,7 @@ export function ChannelsSettingsPage() {
             <ChannelProviderItem
               key={group.id}
               group={group}
+              hasConnectionList={hasConnectionList}
               flow={flow}
               isAdmin={isAdmin}
               onDisable={setDisableTarget}

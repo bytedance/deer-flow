@@ -97,6 +97,46 @@ function mockChannelsAPI(
 }
 
 test.describe("IM channels", () => {
+  test("uses the provider summary until the first connection list is available", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page);
+    const slack = defaultProviders().find((p) => p.provider === "slack")!;
+    mockChannelsAPI(page, [{ ...slack, personal_binding_enabled: true }]);
+    let listUnavailable = true;
+    await page.route("**/api/channels/connections", (route) =>
+      listUnavailable
+        ? route.fulfill({ status: 503 })
+        : route.fulfill({ json: { connections: [] } }),
+    );
+
+    await page.goto("/workspace/chats/new?settings=channels");
+    const settings = page.getByRole("dialog", {
+      name: "Settings",
+      exact: true,
+    });
+    const button = (name: string) =>
+      settings.getByRole("button", { name, exact: true });
+    await expect(settings.getByRole("alert")).toHaveText(
+      "Could not load your connected accounts.",
+      { timeout: 15_000 },
+    );
+    await expect(
+      settings.getByText("Connected", { exact: true }),
+    ).toBeVisible();
+    await expect(button("Add connection")).toBeVisible();
+    await expect(button("Unlink my account")).toHaveCount(0);
+
+    listUnavailable = false;
+    await button("Appearance").click();
+    await button("Channels").click();
+    await expect(settings.getByRole("alert")).toHaveCount(0);
+    await expect(
+      settings.getByText("Not connected", { exact: true }),
+    ).toBeVisible();
+    await expect(button("Connect")).toBeVisible();
+  });
+
   for (const role of ["user", "admin"] as const) {
     test(`add a second Slack workspace and unlink only the first as ${role}`, async ({
       page,
