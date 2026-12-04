@@ -31,6 +31,9 @@ Architecture (docker-compose-dev):
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
+import ipaddress
 import logging
 import ntpath
 import os
@@ -41,6 +44,7 @@ import time
 from contextlib import asynccontextmanager
 from decimal import Decimal, DecimalException, localcontext
 from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
 
 import urllib3
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -257,6 +261,11 @@ def _is_abs_host_path(path: str) -> bool:
     if _is_windows_host_path(path):
         return ntpath.isabs(path)
     return posixpath.isabs(path)
+
+
+def _thread_directory_name(thread_id: str) -> str:
+    """Mirror deerflow.config.paths for this standalone image."""
+    return thread_id if thread_id == thread_id.lower() else "~" + thread_id.encode("ascii").hex()
 
 
 def _host_base_dir_for_extra_mounts() -> str:
@@ -478,17 +487,224 @@ def _extra_mount_pvc_sub_path(host_path: str) -> str:
 core_v1: k8s_client.CoreV1Api | None = None
 
 
+_INSECURE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _INSECURE_ENV_VALUES
+
+
+def _url_hostname(url: str | None) -> str | None:
+    """Return the hostname of ``url``, or None when it is missing or malformed."""
+    try:
+        return urlsplit(url or "").hostname
+    except ValueError:
+        return None
+
+
+def _is_unspecified_address(hostname: str) -> bool:
+    try:
+        return ipaddress.ip_address(hostname).is_unspecified
+    except ValueError:
+        return False
+
+
+def _certificate_name(hostname: str, source: str) -> str:
+    """Normalize ``hostname`` the way the client does before matching a certificate.
+
+    urllib3 IDNA-encodes and lowercases the host when it builds the pool, then
+    strips trailing dots before the handshake.  ``assert_hostname`` bypasses both
+    steps, so a kubeconfig with a trailing-dot or internationalized name would
+    otherwise be matched raw and a valid certificate rejected.  A name the client
+    cannot parse fails here, with the setting that supplied it.
+    """
+    try:
+        normalized = urllib3.util.url._normalize_host(hostname, scheme="https") or hostname
+    except ValueError as exc:
+        raise RuntimeError(f"{source} is not a usable certificate name: {hostname!r} ({exc})") from exc
+    return normalized.rstrip(".")
+
+
+def _configure_k8s_api_tls(configuration: k8s_client.Configuration, api_server: str) -> None:
+    """Point the client at ``api_server`` without also trusting every certificate.
+
+    The kubeconfig usually carries a CA and verifies the server certificate, but
+    its address (often ``127.0.0.1`` or ``localhost``) is unreachable from inside
+    the container.  Rewriting the host also changes the name the certificate must
+    match, so we reuse the kubeconfig's own TLS material and keep verification on.
+    Only an explicit opt-in disables verification.
+    """
+    try:
+        parsed = urlsplit(api_server)
+    except ValueError as exc:
+        raise RuntimeError(f"K8S_API_SERVER is not a valid URL: {exc}") from exc
+    insecure = _env_flag("K8S_API_SERVER_INSECURE")
+
+    if parsed.scheme != "https":
+        raise RuntimeError(
+            "K8S_API_SERVER must use the https:// scheme; the Kubernetes API credential "
+            "would otherwise be sent in cleartext. K8S_API_SERVER_INSECURE only disables "
+            "certificate verification, which a self-signed local cluster still serves over "
+            "TLS, so it does not allow a cleartext address."
+        )
+    if not parsed.hostname:
+        raise RuntimeError("K8S_API_SERVER must include a host, for example https://host.docker.internal:26443")
+
+    # The kubeconfig address is the name the client verified before the rewrite,
+    # so it is the name to keep verifying against unless told otherwise.
+    original_hostname = _url_hostname(configuration.host)
+    configuration.host = api_server
+
+    if insecure:
+        if os.environ.get("K8S_API_SERVER_CA_FILE"):
+            logger.warning("K8S_API_SERVER_INSECURE is set; K8S_API_SERVER_CA_FILE is not used for verification")
+        if os.environ.get("K8S_API_SERVER_TLS_SERVER_NAME"):
+            logger.warning("K8S_API_SERVER_INSECURE is set; ignoring K8S_API_SERVER_TLS_SERVER_NAME")
+        configuration.verify_ssl = False
+        logger.warning(
+            "K8S_API_SERVER_INSECURE is set: TLS verification for the Kubernetes API is "
+            "disabled. Use this only for a trusted local cluster."
+        )
+        return
+
+    if not configuration.verify_ssl:
+        logger.warning(
+            "The kubeconfig disables TLS verification, but K8S_API_SERVER rewrites the "
+            "address to a different network path, so verification is re-enabled. Set "
+            "K8S_API_SERVER_INSECURE=1 to keep it disabled."
+        )
+    configuration.verify_ssl = True
+
+    ca_file = (os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip()
+    if ca_file:
+        # Keep one absolute path whether the client opens it now or the pool
+        # opens it on the first request; relative paths are relative to the
+        # provisioner working directory in both cases.
+        ca_file = os.path.abspath(ca_file)
+        if not os.path.isfile(ca_file):
+            raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
+        configuration.ssl_ca_cert = ca_file
+
+    tls_server_name = (os.environ.get("K8S_API_SERVER_TLS_SERVER_NAME") or "").strip()
+    name_source = "K8S_API_SERVER_TLS_SERVER_NAME"
+    if not tls_server_name:
+        # Respect a tls-server-name already configured in the kubeconfig.
+        tls_server_name = getattr(configuration, "tls_server_name", None)
+        name_source = "The kubeconfig tls-server-name"
+    if not tls_server_name and original_hostname and original_hostname != parsed.hostname:
+        # A privately issued certificate can carry any address as an IP SAN,
+        # including a wildcard bind address, so keep the name the client used.
+        tls_server_name = original_hostname
+        name_source = "The kubeconfig address"
+        if _is_unspecified_address(original_hostname):
+            # A wildcard address is only usable when the certificate lists it.
+            # Say so, because a DNS-only certificate fails the match here.
+            logger.warning(
+                "Verifying the Kubernetes API certificate against the kubeconfig address %s. "
+                "If the certificate does not list that address, set "
+                "K8S_API_SERVER_TLS_SERVER_NAME to a name it does list.",
+                original_hostname,
+            )
+
+    if tls_server_name:
+        # For DNS names ``tls_server_name`` also sets SNI; ``assert_hostname`` is
+        # what urllib3 matches the certificate against, including for IP addresses.
+        # Both go through the client's own normalization, which assert_hostname
+        # would otherwise skip.
+        tls_server_name = _certificate_name(tls_server_name, name_source)
+        if hasattr(configuration, "tls_server_name"):
+            configuration.tls_server_name = tls_server_name
+        configuration.assert_hostname = tls_server_name
+
+
+def _refresh_credentials_only(configuration: k8s_client.Configuration, refresh_api_key) -> None:
+    """Refresh credentials without letting the kubeconfig undo the address override.
+
+    Token, exec and auth-provider kubeconfigs refresh through a hook that copies
+    host and TLS settings from the kubeconfig onto whatever configuration it is
+    given, and reinstalls itself on it.  Running it on the live configuration
+    therefore reverts ``K8S_API_SERVER`` and races with concurrent requests.  Run
+    it on a private copy instead and carry back only the credentials.
+
+    The loader also rebinds host and TLS settings on the copy; those rebinds are
+    deliberately discarded, and ``api_key`` and ``api_key_prefix`` are the only
+    credential fields worth carrying back.  Re-check that when upgrading the
+    client.  The copy carries no hook, so a loader that reads a key through the
+    configuration cannot re-enter this refresh.
+    """
+    scratch = copy.copy(configuration)
+    scratch.api_key = dict(configuration.api_key)
+    scratch.api_key_prefix = dict(configuration.api_key_prefix)
+    scratch.refresh_api_key_hook = None
+    refresh_api_key(scratch)
+    configuration.api_key = scratch.api_key
+    configuration.api_key_prefix = scratch.api_key_prefix
+
+
+def _load_kubeconfig(path: str, ca_file: str | None) -> None:
+    """Load ``path``, optionally substituting the cluster CA before it is read.
+
+    The loader resolves ``certificate-authority`` while loading, so a host-only
+    path aborts startup before any later override could run.  Embedding the
+    mounted bundle in the merged config lets it take effect and puts it in the
+    cluster info the exec credential plugin receives.  The merge is a private
+    copy: the kubeconfig on disk is never rewritten, and no config persister is
+    installed, so a credential refresh cannot write the substitution back.
+    """
+    if not ca_file:
+        k8s_config.load_kube_config(config_file=path)
+        return
+
+    merger = k8s_config.kube_config.KubeConfigMerger(path)
+    config = merger.config
+    current_context = config.value.get("current-context")
+    if not current_context:
+        raise RuntimeError("the kubeconfig has no current-context, so no cluster can be selected")
+    context = config["contexts"].get_with_name(current_context)["context"]
+    cluster = config["clusters"].get_with_name(context.value["cluster"])["cluster"]
+    # The exec credential plugin receives this cluster dict in
+    # KUBERNETES_EXEC_INFO and reads the cluster CA from
+    # ``certificate-authority-data``; embed the mounted bundle so the plugin
+    # gets it too, instead of a path it may not be able to open.  Embedded data
+    # also wins over ``certificate-authority`` in the loader.
+    with open(ca_file, "rb") as ca_stream:
+        ca_data = base64.b64encode(ca_stream.read()).decode("ascii")
+    cluster.value.pop("certificate-authority", None)
+    cluster.value["certificate-authority-data"] = ca_data
+    loader = k8s_config.kube_config.KubeConfigLoader(config_dict=config, config_base_path=None)
+    configuration = k8s_client.Configuration()
+    loader.load_and_set(configuration)
+    k8s_client.Configuration.set_default(configuration)
+
+
 def _init_k8s_client() -> k8s_client.CoreV1Api:
     """Load kubeconfig from the mounted host config and return a CoreV1Api.
 
     Tries the mounted kubeconfig first, then falls back to in-cluster
     config (useful if the provisioner itself runs inside K8s).
     """
+    k8s_api_server = os.environ.get("K8S_API_SERVER")
+    # The variable only means anything with an address override, so an unused one
+    # must not fail startup.
+    ca_file = ((os.environ.get("K8S_API_SERVER_CA_FILE") or "").strip() if k8s_api_server else "")
+    if ca_file:
+        # The loader resolves a relative certificate-authority against the
+        # kubeconfig's directory, while the check below uses the working
+        # directory; pass one absolute path so both open the same file.
+        ca_file = os.path.abspath(ca_file)
+    if ca_file and not os.path.isfile(ca_file):
+        if _env_flag("K8S_API_SERVER_INSECURE"):
+            # Verification is off, so a missing bundle cannot break the connection;
+            # leave it for the warning in _configure_k8s_api_tls.
+            ca_file = ""
+        else:
+            raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
+
     if os.path.exists(KUBECONFIG_PATH):
         if os.path.isdir(KUBECONFIG_PATH):
             raise RuntimeError(f"KUBECONFIG_PATH points to a directory, expected a file: {KUBECONFIG_PATH}")
         try:
-            k8s_config.load_kube_config(config_file=KUBECONFIG_PATH)
+            _load_kubeconfig(KUBECONFIG_PATH, ca_file if k8s_api_server else None)
             logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
         except Exception as exc:
             raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
@@ -502,12 +718,23 @@ def _init_k8s_client() -> k8s_client.CoreV1Api:
     # When connecting from inside Docker to the host's K8s API, the
     # kubeconfig may reference ``localhost`` or ``127.0.0.1``.  We
     # optionally rewrite the server address so it reaches the host.
-    k8s_api_server = os.environ.get("K8S_API_SERVER")
     if k8s_api_server:
         configuration = k8s_client.Configuration.get_default_copy()
-        configuration.host = k8s_api_server
-        # Self-signed certs are common for local clusters
-        configuration.verify_ssl = False
+        _configure_k8s_api_tls(configuration, k8s_api_server)
+
+        # Keep the kubeconfig's credential refresh, but run it off the live
+        # configuration.  No lock: each credential dict is published whole, and
+        # the kubeconfig loader only ever writes api_key, so a request thread
+        # never reads a half-updated credential.  An exec plugin runs an
+        # unbounded subprocess that must not serialize every request thread.
+        refresh_api_key = configuration.refresh_api_key_hook
+        if refresh_api_key is not None:
+
+            def _refresh_credentials(cfg, _refresh=refresh_api_key):
+                _refresh_credentials_only(cfg, _refresh)
+
+            configuration.refresh_api_key_hook = _refresh_credentials
+
         api_client = k8s_client.ApiClient(configuration)
         return k8s_client.CoreV1Api(api_client)
 
@@ -848,7 +1075,7 @@ def _build_volumes(
         userdata_vol = k8s_client.V1Volume(
             name=USERDATA_VOLUME_NAME,
             host_path=k8s_client.V1HostPathVolumeSource(
-                path=join_host_path(THREADS_HOST_PATH, thread_id, "user-data"),
+                path=join_host_path(THREADS_HOST_PATH, _thread_directory_name(thread_id), "user-data"),
                 type="DirectoryOrCreate",
             ),
         )
@@ -972,7 +1199,7 @@ def _build_volume_mounts(
         read_only=False,
     )
     if USERDATA_PVC_NAME:
-        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{thread_id}/user-data"
+        userdata_mount.sub_path = f"deer-flow/users/{user_id}/threads/{_thread_directory_name(thread_id)}/user-data"
     mounts.append(userdata_mount)
     mounts.extend(
         _build_extra_volume_mounts(

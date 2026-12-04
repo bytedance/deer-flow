@@ -12,13 +12,14 @@ from langchain_core.messages import (
     convert_to_messages,
     message_chunk_to_message,
 )
-from langgraph.channels import DeltaChannel
+from langgraph.channels import DeltaChannel, LastValue
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 import deerflow.checkpoint_patches as _checkpoint_patches  # noqa: F401 - import-time saver fixes
 from deerflow.agents.goal_state import GoalOutcomeState, GoalState
 from deerflow.agents.task_continuity.state import TaskNotesChannel, merge_task_notes
 from deerflow.config.database_config import DEFAULT_CHECKPOINT_SNAPSHOT_FREQUENCY, CheckpointChannelMode
+from deerflow.config.paths import current_thread_file_path
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -41,6 +42,27 @@ class ThreadDataState(TypedDict):
     workspace_path: NotRequired[str | None]
     uploads_path: NotRequired[str | None]
     outputs_path: NotRequired[str | None]
+
+
+class _ThreadDataChannel(LastValue):
+    """Rebind user-scoped paths saved before the directory upgrade, including on tool resume."""
+
+    def get(self):
+        data = super().get()
+        if not isinstance(data, dict):
+            return data
+        for area in ("workspace", "uploads", "outputs"):
+            key = f"{area}_path"
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            current = current_thread_file_path(value, area)
+            if current != value:
+                data = {**data, key: current}
+        return data
+
+
+ThreadDataStateField = Annotated[NotRequired[ThreadDataState | None], _ThreadDataChannel]
 
 
 class BackgroundTaskState(TypedDict):
@@ -463,7 +485,7 @@ def merge_tool_artifacts(existing: list[ArtifactEntry] | None, new: list[Artifac
 
 class ThreadState(AgentState):
     sandbox: SandboxStateField
-    thread_data: NotRequired[ThreadDataState | None]
+    thread_data: ThreadDataStateField
     title: NotRequired[str | None]
     artifacts: Annotated[list[str], merge_artifacts]
     todos: Annotated[list | None, merge_todos]

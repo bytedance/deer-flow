@@ -54,10 +54,12 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, rewrite_messages_tool_call_args
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result, stamp_exception_meta
 from deerflow.config.read_before_write_config import ReadBeforeWriteConfig
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines, is_read_error_text
 from deerflow.sandbox.read_snapshot import ReadSnapshotCapture, capture_read_snapshot
 from deerflow.sandbox.tools import (
+    elision_placeholder_error,
     read_current_file_content,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
@@ -79,7 +81,7 @@ _PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
 }
 # Deterministic for a given payload so repeated model calls keep the same
 # request prefix (prompt caching) instead of drifting.
-_ELIDED_PAYLOAD_TEMPLATE = "[payload elided: {chars} chars; this {tool_name} call was blocked by the read-before-write gate and nothing was written]"
+_ELIDED_PAYLOAD_TEMPLATE = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 
 _BLOCK_MESSAGE = "Error: {tool_name} blocked — {path} already exists ({line_desc}) and you have not read its current version. Any write invalidates earlier reads, so re-read before every modification. {read_hint}"
 _TOO_LARGE_MESSAGE = "Error: {tool_name} blocked — {path} already exists and is too large to read, so its current version cannot be checked ({detail}). Inspect or change it with bash instead."
@@ -348,6 +350,10 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         if path is None:
             return None
         tool_name = str(tool_call.get("name", "write"))
+        if tool_name == "str_replace":
+            new_str = tool_call["args"].get("new_str")
+            if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
+                return ToolMessage(content=error, tool_call_id=str(tool_call.get("id", "")), name=tool_name, status="error")
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:

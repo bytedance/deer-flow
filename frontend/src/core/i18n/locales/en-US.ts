@@ -1013,6 +1013,36 @@ export const enUS: Translations = {
     memoryLoadFailed: "Couldn’t load project memory.",
     memoryActionFailed:
       "Couldn’t update project memory. Refresh and try again.",
+    ruleTracking: {
+      track: "Track as rule",
+      tracked: "Tracking this rule",
+      history: "Tracked rules",
+      pending: "Changes to review",
+      pendingHint: "The current rule still applies until you confirm a change.",
+      current: "Current rule",
+      quote: "Conversation excerpt",
+      effectiveDate: "Effective date",
+      retirementDate: "Withdrawal date",
+      replacement: "Replacement text",
+      replacementHint:
+        "Use up to 300 characters from the quote above to replace this rule.",
+      replace: "Replace rule",
+      withdraw: "Withdraw only",
+      ignore: "Ignore suggestion",
+      more: "Load more rules and changes",
+      unavailable: "Source text is no longer available.",
+      active: "Active",
+      superseded: "Replaced",
+      withdrawn: "Withdrawn",
+      delete: "Delete tracked rule",
+      deleteLabel: (content) =>
+        content
+          ? `Delete tracked rule: ${content}`
+          : "Delete tracked rule with unavailable source",
+      deleteTitle: "Delete this tracked rule?",
+      deleteDescription:
+        "This removes this rule version from project memory and its history. You can’t undo this.",
+    },
   },
 
   trash: {

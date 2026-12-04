@@ -367,13 +367,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             return "execution-1"
 
     repository = Repository()
+    assembled_tool_kwargs = {}
+
+    def assemble_tools(**kwargs):
+        assembled_tool_kwargs.update(kwargs)
+        return []
+
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
     monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
     monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
     monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble_tools)
     service = SubagentBatchService(
         repository=repository,
         config=SubagentBatchesConfig(),
@@ -389,6 +395,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert repository.finalized["succeeded"] is True
     assert repository.finalized["result"] == "done"
     assert executor_kwargs["execution_capacity"] is execution_capacity
+    assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
     assert executor_kwargs["knowledge_scope"] == {
         "version": 1,
         "mode": "selected",

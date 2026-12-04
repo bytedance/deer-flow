@@ -308,6 +308,10 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
             scope = _normalize_gate_label(entry.get("scope"))
             if scope is not None:
                 normalized_removal["scope"] = scope
+            if scope == "project":
+                for key in ("sourceQuote", "effectiveOn"):
+                    if key in entry:
+                        normalized_removal[key] = entry[key]
             reason = entry.get("reason")
             if isinstance(reason, str) and reason.strip():
                 normalized_removal["reason"] = reason.strip()

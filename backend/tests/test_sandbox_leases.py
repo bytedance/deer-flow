@@ -10,9 +10,11 @@ import pytest
 from deerflow.sandbox.exceptions import SandboxNotFoundError
 from deerflow.sandbox.lease import (
     SandboxLeaseManager,
+    acquire_sandbox_client_lease,
     discard_sandbox_lease_manager,
     get_sandbox_lease_manager,
 )
+from deerflow.sandbox.recovery import SandboxInstanceRef, SandboxRecoveryDrainRequired
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
 from deerflow.sandbox.search import GrepMatch
@@ -79,6 +81,24 @@ class _LeaseProvider(SandboxProvider):
 
     def release(self, sandbox_id):
         self.release_calls.append(sandbox_id)
+
+
+class _InstanceProvider(_LeaseProvider):
+    supports_instance_recovery = True
+
+    def __init__(self):
+        super().__init__()
+        self.released_refs = []
+
+    def acquire_instance(self, thread_id=None, *, user_id=None):
+        self.acquire_calls.append((thread_id, user_id))
+        return SandboxInstanceRef(self.sandbox.id, self.sandbox)
+
+    async def acquire_instance_async(self, thread_id=None, *, user_id=None):
+        return self.acquire_instance(thread_id, user_id=user_id)
+
+    def release_instance(self, ref):
+        self.released_refs.append(ref)
 
 
 @dataclass
@@ -1029,3 +1049,267 @@ def test_new_acquire_waits_until_last_release_transition_finishes() -> None:
     assert not acquire_thread.is_alive()
     assert provider.release_calls == ["shared"]
     assert manager.binding_for("second") == "shared"
+
+
+@pytest.mark.anyio
+async def test_reused_id_keeps_old_cancellation_and_pending_release_with_its_client():
+    provider = _InstanceProvider()
+    manager = SandboxLeaseManager(provider)
+    args = {"thread_id": "thread", "user_id": "user"}
+    old = manager.acquire_ref("lead", **args)
+    fork = manager.reuse_or_acquire_ref("fork", old.sandbox_id, thread_id="child", user_id="user", allow_unscoped_borrow=True, release_on_last=False)
+    assert fork == old
+
+    # This backend replaced its client between tool calls, retaining the logical id.
+    provider.sandbox = _LeaseSandbox(old.sandbox_id)
+    new = await manager.reuse_or_acquire_ref_async("lead", old.sandbox_id, **args)
+    assert new.sandbox_id == old.sandbox_id
+    assert new.sandbox is provider.sandbox and new != old
+    assert provider.released_refs == []  # the fork still holds the previous generation
+
+    # A late cleanup for this same owner must not unbind its new lease.
+    await manager.release_async("lead", expected_ref=old)
+    assert manager.binding_for("lead") == new.sandbox_id
+    manager.cancel("fork", reset=True)
+    await manager.release_async("fork")
+    assert old.sandbox.released_scopes == ["fork", "fork"]
+    assert new.sandbox.released_scopes == []
+    assert provider.released_refs == [old]
+
+    manager.release("lead")
+    await manager.release_async("lead")
+    assert new.sandbox.released_scopes == ["lead"]
+    assert provider.released_refs == [old, new]
+    assert provider.release_calls == []
+    manager.close()
+
+
+@pytest.mark.anyio
+async def test_old_release_during_scoped_lookup_keeps_the_new_generation_admissible(monkeypatch):
+    provider = _InstanceProvider()
+    manager = SandboxLeaseManager(provider)
+    old = manager.acquire_ref("old", "thread", user_id="user")
+    provider.sandbox = _LeaseSandbox(old.sandbox_id)
+    lookup_started = threading.Event()
+    return_client = threading.Event()
+    original_lookup = provider.get_scoped
+
+    def paused_lookup(sandbox_id, *, thread_id, user_id):
+        sandbox = original_lookup(sandbox_id, thread_id=thread_id, user_id=user_id)
+        lookup_started.set()
+        assert return_client.wait(timeout=3)
+        return sandbox
+
+    monkeypatch.setattr(provider, "get_scoped", paused_lookup)
+    # Fork/parent admissions can hold different per-thread serializers.
+    waiter = asyncio.create_task(asyncio.to_thread(manager.reuse_or_acquire_ref, "new", old.sandbox_id, thread_id="other", user_id="user"))
+    try:
+        assert await asyncio.to_thread(lookup_started.wait, 2)
+        await manager.release_async("old")
+    finally:
+        return_client.set()
+    try:
+        new = await waiter
+        assert new.sandbox is provider.sandbox
+        assert provider.acquire_calls == [("thread", "user")]
+        assert provider.released_refs == [old]
+    finally:
+        manager.release("new")
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_cancelled_unbound_acquire_rolls_back_only_its_returned_generation(monkeypatch):
+    provider = _InstanceProvider()
+    manager = SandboxLeaseManager(provider)
+    captured = asyncio.Event()
+    finish_acquire = asyncio.Event()
+    old = SandboxInstanceRef(provider.sandbox.id, provider.sandbox)
+
+    async def delayed_acquire(thread_id=None, *, user_id=None):
+        ref = provider.acquire_instance(thread_id, user_id=user_id)
+        captured.set()
+        await finish_acquire.wait()
+        return ref
+
+    monkeypatch.setattr(provider, "acquire_instance_async", delayed_acquire)
+    waiter = asyncio.create_task(manager.acquire_ref_async("cancelled", "parent", user_id="user"))
+    try:
+        await asyncio.wait_for(captured.wait(), timeout=2)
+        waiter.cancel()
+        provider.sandbox = _LeaseSandbox(old.sandbox_id)
+        new = manager.reuse_or_acquire_ref("live", old.sandbox_id, thread_id="child", user_id="user", allow_unscoped_borrow=True)
+        finish_acquire.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert provider.released_refs == [old]
+        assert manager.binding_for("cancelled") is None
+        assert manager.binding_for("live") == new.sandbox_id
+        assert new.sandbox.released_scopes == []
+        manager.release("live")
+        assert provider.released_refs == [old, new]
+    finally:
+        finish_acquire.set()
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_failed_admission_during_teardown_settles_its_unbound_generation():
+    from deerflow.sandbox.lease import SandboxClientTeardownInProgressError
+
+    provider = _InstanceProvider()
+    manager = SandboxLeaseManager(provider)
+    old = SandboxInstanceRef(provider.sandbox.id, provider.sandbox)
+    reserved = threading.Event()
+    finish_teardown = threading.Event()
+
+    def exclusive_cleanup():
+        with manager.reserve_idle_teardown(old) as granted:
+            assert granted
+            reserved.set()
+            assert finish_teardown.wait(timeout=3)
+
+    worker = asyncio.create_task(asyncio.to_thread(exclusive_cleanup))
+    try:
+        assert await asyncio.to_thread(reserved.wait, 2)
+        with pytest.raises(SandboxClientTeardownInProgressError):
+            await manager.acquire_ref_async("racing-acquire", "thread", user_id="user")
+        assert manager.binding_for("racing-acquire") is None
+        assert not provider.released_refs
+    finally:
+        finish_teardown.set()
+        await worker
+        manager.close()
+    # No holder was admitted. The competing reservation has now drained, so
+    # cleanup can finish even when this scope is never acquired again.
+    assert provider.released_refs == [old]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_owner_can_relinquish_a_sealed_generation_and_acquire_once(asynchronous):
+    class DrainingProvider(_InstanceProvider):
+        sealed: SandboxInstanceRef | None = None
+
+        def get(self, sandbox_id):
+            return None if self.sealed is not None else super().get(sandbox_id)
+
+        def acquire_instance(self, thread_id=None, *, user_id=None):
+            if self.sealed is not None and self.sealed not in self.released_refs:
+                self.acquire_calls.append((thread_id, user_id))
+                raise SandboxRecoveryDrainRequired(self.sealed)
+            if self.sealed is not None:
+                self.sandbox = _LeaseSandbox(self.sealed.sandbox_id)
+                self.sealed = None
+            return super().acquire_instance(thread_id, user_id=user_id)
+
+    provider = DrainingProvider()
+    manager = SandboxLeaseManager(provider)
+    args = {"thread_id": "thread", "user_id": "user"}
+    old = manager.acquire_ref("first", **args)
+    manager.reuse_or_acquire_ref("second", old.sandbox_id, **args)
+    provider.sealed = old
+    try:
+        # Each execution can relinquish only its own copy of the sealed client.
+        # The first cannot start a replacement over the second holder.
+        with pytest.raises(SandboxRecoveryDrainRequired) as deferred:
+            if asynchronous:
+                await manager.acquire_ref_async("first", **args)
+            else:
+                manager.acquire_ref("first", **args)
+        assert deferred.value.ref == old
+        assert manager.binding_for("first") is None
+        assert manager.binding_for("second") == old.sandbox_id
+        assert provider.released_refs == []
+        assert len(provider.acquire_calls) == 2
+
+        if asynchronous:
+            new = await manager.reuse_or_acquire_ref_async("second", old.sandbox_id, **args)
+        else:
+            new = manager.reuse_or_acquire_ref("second", old.sandbox_id, **args)
+        assert new.sandbox_id == old.sandbox_id
+        assert new.sandbox is not old.sandbox
+        assert old.sandbox.released_scopes == []  # no cleanup RPC to the stale endpoint
+        assert provider.released_refs == [old]
+        assert len(provider.acquire_calls) == 4  # one deferred attempt and one retry
+    finally:
+        manager.release("second")
+        manager.close()
+
+
+@pytest.mark.anyio
+async def test_failed_client_return_remains_retryable_after_same_id_replacement(monkeypatch):
+    provider = _InstanceProvider()
+    lease = await acquire_sandbox_client_lease(provider, "thread", user_id="user", owner_prefix="upload")
+    original_owner = lease.owner_id
+    old = SandboxInstanceRef(lease.sandbox_id, lease.sandbox)
+    original_release = provider.release_instance
+    attempts = []
+
+    def fail_once(ref):
+        attempts.append(ref)
+        if len(attempts) == 1:
+            raise OSError("temporary cleanup failure")
+        original_release(ref)
+
+    monkeypatch.setattr(provider, "release_instance", fail_once)
+    manager = get_sandbox_lease_manager(provider)
+    try:
+        with pytest.raises(OSError, match="temporary cleanup failure"):
+            await lease.release()
+        assert lease.owner_id == original_owner
+        assert manager.binding_for(original_owner) is None
+        provider.sandbox = _LeaseSandbox(old.sandbox_id)
+        new = await manager.acquire_ref_async("replacement", "thread", user_id="user")
+        assert new != old
+        await lease.release()
+        await lease.release()
+        assert attempts == [old, old]
+        assert lease.owner_id is None
+        assert provider.released_refs == [old]
+        assert manager.binding_for("replacement") == new.sandbox_id
+        assert new.sandbox.released_scopes == []
+        assert old.sandbox.released_scopes == [original_owner]
+        manager.release("replacement")
+        assert provider.released_refs == [old, new]
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+async def test_later_same_scope_acquire_finishes_an_abandoned_failed_return(monkeypatch):
+    provider = _InstanceProvider()
+    manager = SandboxLeaseManager(provider)
+    old = manager.acquire_ref("gone-request", "thread", user_id="alice")
+    replacement = _LeaseSandbox("shared")
+    attempts = []
+    blocked = True
+
+    def release(ref):
+        attempts.append(ref)
+        if blocked:
+            raise OSError("persistent cleanup failure")
+        if ref == old:
+            provider.sandbox = replacement
+
+    monkeypatch.setattr(provider, "release_instance", release)
+    try:
+        with pytest.raises(OSError):
+            manager.release("gone-request")
+        for owner in ("next-request", "another-request"):
+            with pytest.raises(OSError, match="persistent cleanup failure"):
+                await manager.reuse_or_acquire_ref_async(owner, old.sandbox_id, thread_id="thread", user_id="alice")
+            assert manager.binding_for(owner) is None
+        assert attempts == [old] * 3
+        assert len(provider.acquire_calls) == 1
+
+        blocked = False
+        new = manager.acquire_ref("successful-request", "thread", user_id="alice")
+        assert new.sandbox is replacement
+        assert attempts == [old] * 4
+        manager.release("gone-request", expected_ref=old)
+        assert attempts == [old] * 4
+        manager.release("successful-request")
+        assert attempts[-1] == new
+    finally:
+        manager.close()
