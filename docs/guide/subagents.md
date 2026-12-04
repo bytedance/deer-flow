@@ -465,6 +465,12 @@ Gateways to write to that catalog.
 
 ### Upgrading gateways with shared managed-subagent storage
 
+When Gateway versions share a batch store, drain and stop older workers
+before enabling personal MCP selections in durable batches. An older worker
+can claim a batch but will miss the submitting owner's personal tools on
+recovery. Keep older workers drained until batches that need those tools
+finish, including before a rollback.
+
 During a rolling upgrade, leave managed bindings set to inherit until every
 Gateway that reads the shared catalog supports independent bindings. A saved
 empty or nonempty list is an explicit binding and requires the new version.
