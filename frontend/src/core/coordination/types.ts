@@ -33,6 +33,11 @@ export type TaskSummary = {
     error?: string | null;
     pending_input?: {
       kind: "clarification" | "hitl_approval" | "interrupt";
+      interrupt_id?: string | null;
+      request?: {
+        request_id?: string;
+        actions?: Array<{ request_id?: string }>;
+      } | null;
     } | null;
     artifacts?: TaskArtifact[];
   } | null;

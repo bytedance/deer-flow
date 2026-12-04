@@ -24,6 +24,7 @@ import {
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import {
+  authorizeCoordinationTask,
   cancelCoordinationTask,
   COORDINATION_TASKS_QUERY_KEY,
   coordinationArtifactUrl,
@@ -43,6 +44,7 @@ import {
 import { useThreadSettings } from "@/core/settings";
 import { useThreadMetadata, useThreadStream } from "@/core/threads/hooks";
 import { pathOfThread } from "@/core/threads/utils";
+import { uuid } from "@/core/utils/uuid";
 
 import { ArtifactsProvider } from "../artifacts/context";
 import { MessageList } from "../messages";
@@ -54,6 +56,7 @@ import {
   workerStatus,
   WorkerStatusDot,
 } from "./session-relations-card";
+import { WorkerAuthorizationAlert } from "./worker-authorization-alert";
 
 export function WorkerThreadPanel() {
   const { selectedTaskId, tasks, close } = useWorkerPanel();
@@ -143,15 +146,21 @@ function WorkerConversation({
     execution?.pending_input?.kind === "hitl_approval";
   const status = workerStatus(item);
   const statusLabel = useWorkerStatusLabel(status);
+  const authorizationRequired = item.authorization_required;
+  const canCreateRuns = hasPermission(user, PERMISSIONS.RUNS_CREATE);
   const editable =
-    hasPermission(user, PERMISSIONS.RUNS_CREATE) &&
+    canCreateRuns &&
+    !authorizationRequired &&
     !["cancelling", "cancelled"].includes(task.status);
   const canCancel =
     hasPermission(user, PERMISSIONS.RUNS_CANCEL) &&
     ["queued", "running"].includes(task.status);
   const title = task.title ?? task.objective;
 
-  async function runAction(action: () => Promise<unknown>) {
+  async function runAction(
+    action: () => Promise<unknown>,
+    { waitForRefresh = false } = {},
+  ) {
     if (actionInFlight.current) throw new Error("A worker action is pending");
     actionInFlight.current = true;
     setBusy(true);
@@ -161,29 +170,42 @@ function WorkerConversation({
       toast.error(t.coordinationTasks.actionFailed);
       throw error;
     } finally {
-      void queryClient.invalidateQueries({
+      const refresh = queryClient.invalidateQueries({
         queryKey: COORDINATION_TASKS_QUERY_KEY,
       });
+      if (waitForRefresh) await refresh;
       actionInFlight.current = false;
       setBusy(false);
     }
   }
 
   async function send(
-    value: string | { responses: HitlApprovalResponse[] },
-    resume: boolean,
+    input:
+      | { content: string }
+      | {
+          value: string | { responses: HitlApprovalResponse[] };
+          expectedInterruptId?: string;
+        },
   ) {
     await runAction(async () => {
-      const payload = JSON.stringify({ value, resume });
+      const expectedExecutionId = "value" in input ? execution?.id : undefined;
+      const payload = JSON.stringify({ ...input, expectedExecutionId });
       const requestId =
-        retry.current?.payload === payload
-          ? retry.current.requestId
-          : crypto.randomUUID();
+        retry.current?.payload === payload ? retry.current.requestId : uuid();
       retry.current = { payload, requestId };
-      if (resume || typeof value !== "string") {
-        await resumeCoordinationTask(task.id, { requestId, value });
+      if ("value" in input) {
+        if (!expectedExecutionId)
+          throw new Error("Worker pause is unavailable");
+        await resumeCoordinationTask(task.id, {
+          ...input,
+          requestId,
+          expectedExecutionId,
+        });
       } else {
-        await submitCoordinationInput(task.id, { requestId, content: value });
+        await submitCoordinationInput(task.id, {
+          requestId,
+          content: input.content,
+        });
       }
       retry.current = null;
     });
@@ -194,7 +216,10 @@ function WorkerConversation({
     response: HumanInputResponse,
   ) {
     try {
-      await send(buildHumanInputResponseText(request, response), true);
+      await send({
+        value: buildHumanInputResponseText(request, response),
+        expectedInterruptId: request.request_id,
+      });
       return true;
     } catch {
       return false;
@@ -208,7 +233,13 @@ function WorkerConversation({
     if (request.transport === "live" && threadId)
       return stream.submitHitlApproval(threadId, request, responses);
     try {
-      await send({ responses }, true);
+      await send({
+        value: { responses },
+        expectedInterruptId:
+          request.actions[0]?.request_id ??
+          execution?.pending_input?.interrupt_id ??
+          undefined,
+      });
       return true;
     } catch {
       return false;
@@ -307,6 +338,19 @@ function WorkerConversation({
         </Button>
       </header>
 
+      {authorizationRequired && (
+        <div className="border-b px-3 py-2">
+          <WorkerAuthorizationAlert
+            canRenew={canCreateRuns}
+            busy={busy}
+            onRenew={() =>
+              void runAction(() => authorizeCoordinationTask(task.id), {
+                waitForRefresh: true,
+              }).catch(() => undefined)
+            }
+          />
+        </div>
+      )}
       {execution?.error && (
         <p
           role="alert"
@@ -392,12 +436,21 @@ function WorkerConversation({
               const message = text.trim();
               if (!message || busy || !editable || needsApproval)
                 throw new Error("Worker input is unavailable");
-              await send(
-                message,
+              const pendingInput = execution?.pending_input;
+              if (
                 item.waiting_for_input &&
-                  (execution?.pause_kind === "clarification" ||
-                    execution?.pending_input?.kind === "interrupt"),
-              );
+                (execution?.pause_kind === "clarification" ||
+                  pendingInput?.kind === "interrupt")
+              ) {
+                await send({
+                  value: message,
+                  expectedInterruptId:
+                    pendingInput?.interrupt_id ??
+                    pendingInput?.request?.request_id,
+                });
+              } else {
+                await send({ content: message });
+              }
             }}
           >
             <PromptInputBody>
@@ -406,9 +459,11 @@ function WorkerConversation({
                 maxLength={16384}
                 disabled={!editable || needsApproval}
                 placeholder={
-                  needsApproval
-                    ? t.coordinationTasks.needsApproval
-                    : t.coordinationTasks.followUp
+                  authorizationRequired
+                    ? t.coordinationTasks.authorizationRequired
+                    : needsApproval
+                      ? t.coordinationTasks.needsApproval
+                      : t.coordinationTasks.followUp
                 }
                 aria-label={t.coordinationTasks.followUp}
               />

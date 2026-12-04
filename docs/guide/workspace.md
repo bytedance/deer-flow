@@ -39,6 +39,10 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
+If a background worker’s authorization expires, select **Renew authorization**
+in its panel or full conversation to resume sending messages and replying to
+requests. Use a follow-up message to continue a worker’s conversation.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and
