@@ -17,6 +17,7 @@ import pytest
 from deerflow.config.extensions_config import ExtensionsConfig, SkillStateConfig
 from deerflow.config.paths import Paths
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.skills import projection
 from deerflow.skills.projection import (
     ensure_public_skill_projection,
     ensure_skill_projections,
@@ -503,6 +504,180 @@ def test_subagent_non_owner_preserves_restricted_lead_projection(
     )
     assert (projected.public / "allowed" / "SKILL.md").is_file()
     assert not (projected.public / "omitted").exists()
+
+
+@pytest.mark.anyio
+async def test_delegated_skill_files_are_available_only_to_the_matching_agent(projection_env, monkeypatch) -> None:
+    import importlib
+    import sys
+
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from deerflow import subagents
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_ENTRY_KEY
+    from deerflow.agents.middlewares.thread_data_middleware import ThreadDataMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
+    from deerflow.sandbox.local.local_sandbox_provider import LocalSandboxProvider
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+    from deerflow.sandbox.tools import read_file_tool
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+    from deerflow.subagents.config import SubagentConfig
+
+    # Restore the suite-level import stub after exercising the real assembly.
+    monkeypatch.setattr(subagents, "executor", None, raising=False)
+    monkeypatch.delitem(sys.modules, "deerflow.subagents.executor", raising=False)
+    executor_module = importlib.import_module("deerflow.subagents.executor")
+
+    class ReadModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    app_config = AppConfig(
+        models=[ModelConfig(name="test-model", use="langchain_openai:ChatOpenAI", model="test-model")],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False),
+        subagents=SubagentsAppConfig(custom_agents={"specialist": CustomSubagentConfig(description="Specialist", system_prompt="Read skills.", skills=["specialist-skill"])}),
+    )
+    app_config.authorization.enabled = False
+    app_config.skills.path = str(projection_env.skills_root)
+    skill = _write_skill(projection_env.skills_root / "public", "specialist-skill")
+    (skill.parent / "helper.py").write_text("support contents", encoding="utf-8")
+    _write_skill(projection_env.skills_root / "public", "other-skill")
+
+    thread_id = "thread-delegation"
+    user_id = "alice"
+    projection_env.paths.ensure_thread_dirs(thread_id, user_id=user_id)
+    workspace = projection_env.paths.sandbox_work_dir(thread_id, user_id=user_id)
+    (workspace / "handoff.txt").write_text("shared workspace contents", encoding="utf-8")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.sandbox.security.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.agents.middlewares.thread_data_middleware.get_paths", lambda: projection_env.paths)
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: projection_env.storage)
+    provider = LocalSandboxProvider()
+    set_sandbox_provider(provider)
+
+    paths = {
+        "skill": "/mnt/skills/public/specialist-skill/SKILL.md",
+        "support": "/mnt/skills/public/specialist-skill/helper.py",
+        "handoff": "/mnt/user-data/workspace/handoff.txt",
+    }
+
+    def make_model(**_kwargs):
+        return ReadModel(
+            responses=[
+                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": path}, "id": name} for name, path in paths.items()]),
+                AIMessage(content="Done"),
+            ]
+        )
+
+    async def read_with(agent, state, *, is_subagent=False):
+        context = {"thread_id": thread_id, "user_id": user_id, "is_subagent": is_subagent}
+        result = await agent.ainvoke(
+            state,
+            config={"recursion_limit": 100},
+            context=context,
+        )
+        reads = {message.tool_call_id: message for message in result["messages"] if isinstance(message, ToolMessage)}
+        return result["sandbox"], reads, context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+
+    async def read_as_lead(middlewares, inherited=None):
+        agent = create_agent(
+            model=make_model(),
+            tools=[read_file_tool],
+            middleware=[mw for mw in middlewares if isinstance(mw, (ThreadDataMiddleware, SandboxMiddleware, ToolErrorHandlingMiddleware))],
+        )
+        state = {"messages": [HumanMessage(content="Read the assigned files.")]}
+        if inherited is not None:
+            state["sandbox"] = inherited
+        return await read_with(agent, state)
+
+    async def read_as_subagent(name, skills, inherited, *, parent_skills=None):
+        executor = executor_module.SubagentExecutor(
+            config=SubagentConfig(name=name, description="Read skills.", model="test-model", skills=skills),
+            tools=[read_file_tool],
+            app_config=app_config,
+            sandbox_state=inherited,
+            thread_id=thread_id,
+            user_id=user_id,
+            parent_sandbox_skills=parent_skills,
+        )
+        state, tools, deferred_setup = await executor._build_initial_state("Read the assigned files.")
+        agent = await executor._create_agent(tools=tools, deferred_setup=deferred_setup)
+        return await read_with(agent, state, is_subagent=True)
+
+    monkeypatch.setattr(executor_module, "create_chat_model", make_model)
+
+    try:
+        lead_middlewares = build_middlewares(
+            {"configurable": {"subagent_enabled": True}, "metadata": {"allowed_subagents": ["specialist"]}},
+            model_name=None,
+            available_skills=set(),
+            app_config=app_config,
+            user_id=user_id,
+        )
+        lead, lead_reads, lead_view = await read_as_lead(lead_middlewares)
+        assert lead_view == ()
+        specialist, specialist_reads, _ = await read_as_subagent("specialist", ["specialist-skill"], lead, parent_skills=lead_view)
+        other, other_reads, _ = await read_as_subagent("other", ["other-skill"], lead, parent_skills=lead_view)
+        matching, matching_reads, _ = await read_as_subagent("matching", [], lead, parent_skills=lead_view)
+        _, lead_reads_after, _ = await read_as_lead(lead_middlewares, lead)
+
+        assert len({s["sandbox_id"] for s in (lead, specialist, other)}) == 3
+        assert matching["sandbox_id"] == lead["sandbox_id"]
+        for reads in (lead_reads, lead_reads_after, other_reads, matching_reads):
+            assert reads["skill"].status == reads["support"].status == "error"
+            assert SKILL_CONTEXT_ENTRY_KEY not in reads["skill"].additional_kwargs
+        assert specialist_reads["skill"].status == specialist_reads["support"].status == "success"
+        assert specialist_reads["skill"].additional_kwargs[SKILL_CONTEXT_ENTRY_KEY]["path"] == paths["skill"]
+        assert specialist_reads["support"].content == "support contents"
+        for reads in (lead_reads, specialist_reads, other_reads, matching_reads):
+            assert reads["handoff"].content == "shared workspace contents"
+
+        injected_root = projection_env.root / "request-skills"
+        injected_skill = _write_skill(injected_root / "public", "specialist-skill", "injected content")
+        (injected_skill.parent / "helper.py").write_text("injected support", encoding="utf-8")
+        injected_middlewares = build_middlewares(
+            {"configurable": {"subagent_enabled": True}},
+            model_name=None,
+            available_skills={"specialist-skill"},
+            app_config=app_config,
+            user_id=user_id,
+            skill_storage=LocalSkillStorage(host_path=str(injected_root), app_config=app_config),
+        )
+        injected_lead, injected_reads, injected_view = await read_as_lead(injected_middlewares)
+        assert injected_view is None
+        assert injected_reads["support"].content == "injected support"
+        child, child_reads, _ = await read_as_subagent("specialist", ["specialist-skill"], injected_lead, parent_skills=injected_view)
+        assert child["sandbox_id"] != injected_lead["sandbox_id"]
+        assert child_reads["support"].content == "support contents"
+
+        stale_name_middlewares = build_middlewares(
+            {"configurable": {"subagent_enabled": True}},
+            model_name=None,
+            available_skills={"specialist-skill", "missing-or-disabled"},
+            app_config=app_config,
+            user_id=user_id,
+        )
+        stale_lead, _, stale_view = await read_as_lead(stale_name_middlewares)
+        assert stale_view == ("specialist-skill",)
+        inherited_child, inherited_reads, _ = await read_as_subagent(
+            "inherited",
+            ["specialist-skill", "missing-or-disabled"],
+            stale_lead,
+            parent_skills=stale_view,
+        )
+        assert inherited_child["sandbox_id"] == stale_lead["sandbox_id"]
+        assert inherited_reads["support"].content == "support contents"
+    finally:
+        reset_sandbox_provider()
 
 
 def test_thread_projection_revokes_removed_skill_before_repopulation(projection_env, monkeypatch) -> None:
@@ -1163,3 +1338,120 @@ def test_undecodable_skill_states_file_is_treated_as_empty(projection_env) -> No
     state_file.write_bytes(b"\xff\xfe")
 
     assert projection_env.storage._read_skill_states() == {}
+
+
+@pytest.fixture
+def projection_locks(monkeypatch):
+    locks = {}
+    monkeypatch.setattr(projection, "_process_locks", locks)
+    return locks
+
+
+def test_completed_thread_projections_reclaim_idle_locks(projection_env, projection_locks):
+    for index in range(4):
+        paths = ensure_thread_skill_projection(projection_env.storage, f"thread-{index}", set())
+        assert paths is not None and paths.public.is_dir()
+    assert not projection_locks
+
+
+def test_waiter_and_late_arrival_share_the_same_projection_lock(tmp_path, projection_locks):
+    root = tmp_path / "view"
+    waiting, retry_waiter, waiter_blocked_again = Event(), Event(), Event()
+    late_holding, release_late = Event(), Event()
+
+    def check_waiter():
+        if not waiting.is_set():
+            waiting.set()
+            assert retry_waiter.wait(5)
+        else:
+            waiter_blocked_again.set()
+
+    def waiter():
+        with projection._projection_lock(root, check=check_waiter):
+            assert not late_holding.is_set()
+
+    def late_arrival():
+        with projection._projection_lock(root):
+            late_holding.set()
+            try:
+                assert release_late.wait(5)
+            finally:
+                late_holding.clear()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            with projection._projection_lock(root):
+                (entry,) = projection_locks.values()
+                queued = executor.submit(waiter)
+                assert waiting.wait(5)
+
+            late = executor.submit(late_arrival)
+            assert late_holding.wait(5)
+            (late_entry,) = projection_locks.values()
+            assert late_entry is entry
+            retry_waiter.set()
+            assert waiter_blocked_again.wait(5)
+        finally:
+            retry_waiter.set()
+            release_late.set()
+        queued.result(timeout=5)
+        late.result(timeout=5)
+    assert not projection_locks
+
+
+def test_nested_projection_lock_keeps_entry_until_outer_exit(tmp_path, projection_locks):
+    root = tmp_path / "view"
+    with projection._projection_lock(root):
+        (entry,) = projection_locks.values()
+        with projection._projection_lock(root, timeout=0):
+            (nested_entry,) = projection_locks.values()
+            assert nested_entry is entry
+        (remaining_entry,) = projection_locks.values()
+        assert remaining_entry is entry
+    assert not projection_locks
+
+
+@pytest.mark.parametrize("abort_wait", [False, True], ids=["timeout", "check-error"])
+def test_projection_lock_reclaims_entry_after_failed_wait(tmp_path, projection_locks, abort_wait):
+    root = tmp_path / "view"
+    checked = Event()
+
+    def check():
+        checked.set()
+        if abort_wait:
+            raise RuntimeError("stop waiting")
+
+    def waiter():
+        with projection._projection_lock(root, timeout=0, check=check):
+            pytest.fail("waiter entered while the lock was held")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with projection._projection_lock(root):
+            future = executor.submit(waiter)
+            expected = RuntimeError if abort_wait else TimeoutError
+            with pytest.raises(expected, match="stop waiting" if abort_wait else "Skill projection lock timeout"):
+                future.result(timeout=5)
+            assert checked.is_set()
+    assert not projection_locks
+
+
+def test_projection_lock_reclaims_entry_when_body_raises(tmp_path, projection_locks):
+    with pytest.raises(RuntimeError, match="projection failed"):
+        with projection._projection_lock(tmp_path / "view"):
+            raise RuntimeError("projection failed")
+    assert not projection_locks
+
+
+def test_distinct_projection_paths_can_hold_locks_in_parallel(tmp_path, projection_locks):
+    both_holding = Barrier(2, timeout=5)
+
+    def acquire(root):
+        with projection._projection_lock(root):
+            both_holding.wait()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(acquire, tmp_path / "first")
+        second = executor.submit(acquire, tmp_path / "second")
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert not projection_locks

@@ -174,6 +174,8 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
+    mcp_user_id: str | None = None,
+    mcp_discovery_status: dict[str, bool] | None = None,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -286,10 +288,25 @@ def get_available_tools(
                 # Only this call carries the resolved-credential risk:
                 # from_file() resolves $VAR values before validation, so a
                 # ValidationError message can embed secrets. Log the type only.
+                if mcp_discovery_status is not None:
+                    mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
                 if extensions_config.get_discoverable_mcp_servers():
-                    mcp_tools = get_cached_mcp_tools()
+                    if mcp_discovery_status is not None:
+                        from deerflow.capabilities.runtime import selected_mcp_server_names
+                        from deerflow.runtime.user_context import resolve_runtime_user_id
+
+                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
+                        discovery_user_id = mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None)
+                        expected_user_servers = [
+                            name
+                            for name, server in extensions_config.get_discoverable_mcp_servers().items()
+                            if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(discovery_user_id, "")
+                        ]
+                        mcp_discovery_status["complete"] = not expected_user_servers
+
+                    mcp_tools = list(get_cached_mcp_tools())
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 
@@ -316,6 +333,28 @@ def get_available_tools(
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                     personal_tools, personal_config = [], ExtensionsConfig()
+                if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
+                    from deerflow.capabilities.runtime import selected_mcp_server_names
+                    from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
+                    from deerflow.runtime.user_context import resolve_runtime_user_id
+
+                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
+                    if mcp_discovery_status is not None:
+                        mcp_discovery_status["complete"] = False
+                    try:
+                        user_stdio_tools = make_sync_tool_wrapper(
+                            get_user_scoped_stdio_mcp_tools,
+                            "user-scoped stdio MCP discovery",
+                        )(
+                            extensions_config,
+                            mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None),
+                            selected,
+                            mcp_discovery_status,
+                        )
+                    except Exception as exc:
+                        logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
+                        user_stdio_tools = []
+                    mcp_tools.extend(user_stdio_tools)
                 colliding_names = extensions_config.mcp_servers.keys() & personal_config.mcp_servers.keys()
                 if colliding_names:
                     # A deployment name can match a generated personal runtime

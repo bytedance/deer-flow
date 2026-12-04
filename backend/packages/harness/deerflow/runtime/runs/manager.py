@@ -38,6 +38,7 @@ from .store.base import (
 if TYPE_CHECKING:
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.runtime.events.store.base import RunEventStore
+    from deerflow.scheduler.runtime import ScheduledLaunchClaim
 
 logger = logging.getLogger(__name__)
 
@@ -2321,6 +2322,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically admit a normal agent run for a thread."""
 
@@ -2341,6 +2343,7 @@ class RunManager:
                 idempotency_request=idempotency_request,
                 run_id=run_id,
                 execution_fence=execution_fence,
+                scheduled_launch_claim=scheduled_launch_claim,
             )
 
         try:
@@ -2429,6 +2432,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically check for inflight runs and create a new one.
 
@@ -2458,6 +2462,8 @@ class RunManager:
 
         grace_seconds = self._run_ownership_config.grace_seconds if self._run_ownership_config else 10
 
+        if scheduled_launch_claim is not None and (self._store is None or "scheduled_launch_claim" not in inspect.signature(self._store.create_thread_operation_atomic).parameters or multitask_strategy != "reject"):
+            raise RunIdempotencyUnsupported("The configured RunStore cannot validate a scheduled launch claim")
         if execution_fence is not None and (self._store is None or not _store_accepts_idempotency_parameter(self._store, "execution_fence") or multitask_strategy != "reject"):
             raise RunIdempotencyUnsupported("The configured RunStore does not support execution fencing")
 
@@ -2560,6 +2566,8 @@ class RunManager:
                         "created_at": now,
                         "grace_seconds": grace_seconds,
                     }
+                    if scheduled_launch_claim is not None:
+                        create_kwargs["scheduled_launch_claim"] = scheduled_launch_claim
                     if execution_fence is not None:
                         create_kwargs["execution_fence"] = execution_fence
                     if idempotency_key is not None:
@@ -3049,7 +3057,7 @@ class RunManager:
         return self._store if getattr(self._store, "supports_run_inputs", False) is True else None
 
     async def owns_active_admission(self, record: RunRecord) -> bool:
-        """Confirm the existing run slot without holding a SQL writer transaction."""
+        """Confirm a run or thread operation still owns its slot without holding a SQL writer transaction."""
         async with self._run_registry_lock(record.run_id):
             if self._runs.get(record.run_id) is not record or record.ownership_lost:
                 return False
@@ -3061,7 +3069,7 @@ class RunManager:
         if self.heartbeat_enabled:
             deadline = self._parse_lease_deadline(row.get("lease_expires_at"))
             if deadline is None or deadline <= datetime.now(UTC):
-                await self._mark_ownership_lost(record, reason="Scheduled goal cleanup lost its active run lease.", require_active=False)
+                await self._mark_ownership_lost(record, reason="The active admission lease is missing or expired.", require_active=False)
                 return False
         return not record.ownership_lost
 

@@ -7,7 +7,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import requests
@@ -30,6 +30,26 @@ sandbox_http_trust_env = control_plane_trust_env
 # validate the shipped image must use this same budget: a longer one can
 # pass while every real acquisition still fails.
 SANDBOX_LOCAL_PROVIDER_READY_TIMEOUT = 60
+
+InstanceProbe = Literal["ready", "gone", "replaced", "stopped", "incompatible", "unknown"]
+
+
+def compare_generation(expected: SandboxInfo, observed_id: object) -> InstanceProbe | None:
+    """Only compare immutable generations. A missing identifier cannot attest continuity."""
+    if not expected.generation or not isinstance(observed_id, str) or not observed_id.strip():
+        return "unknown"
+    return None if expected.generation == observed_id else "replaced"
+
+
+def probe_endpoint(info: SandboxInfo) -> InstanceProbe:
+    """Make one bounded request to the verified generation's existing data plane."""
+    with requests.Session() as session:
+        session.trust_env = sandbox_http_trust_env(info.sandbox_url)
+        try:
+            response = session.get(f"{info.sandbox_url}/v1/sandbox", headers=info.request_headers, timeout=3, allow_redirects=False)
+        except requests.RequestException:
+            return "unknown"
+        return "ready" if response.status_code == 200 else "unknown"
 
 
 class SandboxCreationError(RuntimeError):
@@ -252,6 +272,10 @@ class SandboxBackend(ABC):
         """
         ...
 
+    def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
+        """Check a suspect client's generation and endpoint before returning it to service."""
+        return "unknown"
+
     def is_absent(self, sandbox_id: str) -> bool:
         """Prove that no runtime exists under this logical ID, even if stopped.
 
@@ -270,6 +294,9 @@ class SandboxBackend(ABC):
         retained and cleanup can be retried before creating a replacement.
         Backends without pending cleanup require no completion work.
         """
+
+    def retire_replaced_instance(self, info: SandboxInfo) -> None:
+        """Return process-local resources held for a verified obsolete generation."""
 
     def inspect_runtime(self, sandbox_id: str) -> SandboxInfo | None:
         """Inspect the runtime generation independently of endpoint readiness.

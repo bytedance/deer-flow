@@ -30,6 +30,14 @@ new run sees the latest saved instructions. Instructions are capped at
 multi-byte characters count as their UTF-8 byte length. Oversized instructions
 are rejected with a `422` at write time and are never silently truncated.
 
+If another tab changes the instructions or promotes a memory while you are
+editing, the editor keeps your draft and shows the saved text below it. Merge
+the changes you want to keep into your draft, confirm that you have reviewed
+the saved version, then save. If the editor cannot load the saved version
+after a rejected save, use **Reload saved instructions**. Your draft stays
+in the editor while you retry, and Save stays disabled until you can review
+the saved version.
+
 ## Project memory
 
 With DeerMem automatic memory enabled, project conversations also accumulate
@@ -59,6 +67,92 @@ one removes it from subsequent runs. Promotion saves the instruction and removes
 the fact atomically; save any pending instruction edits first. User edits fence
 already-queued extraction so old results cannot undo them. Archived projects
 retain their facts for reading and do not collect new ones.
+
+### Confirmed rule changes
+
+Open **Projects → Instructions → Project memory** and choose **Track as rule**
+beside a fact you want to manage. Tracked rules stay visible in this section
+after they leave the ordinary memory list.
+
+When extraction links a change to a tracked rule and the Gateway can verify
+the original user message, **Changes to review** shows the current rule and
+your words side by side. The old rule applies while you review the suggestion.
+Choose an effective date that has already arrived. Use **Replace rule** with
+an exact excerpt of the quoted decision, **Withdraw only** when the decision
+has no successor, or **Ignore suggestion** to keep the current rule.
+An uncertain date or replacement is left for you to fill in. A hidden or
+deleted source cannot be used to confirm a suggestion.
+
+A project owner can track a project memory fact and approve its retirement
+through `PUT /api/projects/{project_id}/memory/{fact_id}/lifecycle`. A change
+applies to the selected rule's full scope. Use a separate tracked fact for an
+adjacent procedure or an exception with narrower conditions.
+
+1. Use `operation: track` to keep an admitted project's rule addressable after
+   the working set trims it. Supply `effective_on` if the original start date
+   is known. When extraction explicitly pairs a replacement with a tracked
+   fact ID, the owner must confirm the change. A paraphrase of the same
+   decision can also be held for review. An unrelated fact can stay in ordinary
+   project memory even between two copies of a decision in the same message.
+   Repeating the proposed replacement in that message leaves it pending. A
+   separate extraction can independently support the fact, including a spelling
+   that differs in case. The extractor receives the ID and text of each active
+   rule verified for the originating turn, even after the ordinary memory
+   list trims it.
+2. Use `operation: retire` with `effective_on`, `source_thread_id`,
+   `source_message_seq` and an exact `source_quote` from that user message.
+   The source must be visible inside the same project. For a full replacement,
+   supply `successor_fact_id` for an accepted fact, or `successor_text` for an
+   exact excerpt of the decision quote. The response returns the confirmed
+   `successor_fact_id`. A new excerpt enters the same bounded working set as
+   other facts. Omit both successor fields for a withdrawal.
+
+After a reload, owners with `runs:read` can use
+`GET /api/projects/{project_id}/memory` to find a retained rule by its text
+and ID, even after it leaves the working set. `retained_rules` reports active,
+withdrawn and superseded versions, their dates and recorded successor IDs. Text
+is null when its sources cannot be verified. Active rules come first. The
+default page holds 30 rules. Set `rules_limit` from 1 to 100 and pass
+`next_rules_offset` as `rules_offset` to fetch another page.
+
+Each page also returns source-verified `pending_rule_changes`. The same
+`rules_limit` and `rules_offset` apply to this list. When
+`next_proposals_offset` is set, pass it as `rules_offset` to read the next page
+of suggestions, even if the tracked-rule history is already exhausted.
+An unresolved suggestion stays available while its rule is active. To confirm
+one, include its `proposal_id` and the quoted message and sequence displayed
+on the card. To ignore it, use
+`DELETE /api/projects/{project_id}/memory/rule-proposals/{proposal_id}`.
+Later suggestions do not undo that choice when the same source is reprocessed.
+
+The ordinary `facts` list and its promotion action exclude retained versions
+and case-insensitive copies of their text. Deleting a retained ID also removes
+its ordinary copies in the same transaction.
+
+The Gateway stores approved versions and their sources alongside the project's
+working set. A later decision can attach a successor to a withdrawal while
+preserving the interval during which the old rule was unavailable. A lookup
+crossing that transition verifies both decisions. When a user
+asks for the rule in effect `as of YYYY-MM-DD`, `截至 YYYY-MM-DD`, or
+`YYYY-MM-DD 当时`, the Gateway looks up that date. Current queries use the
+current UTC day. With an unknown initial effective date, the initial version
+covers the period before its first recorded retirement.
+
+Resumed runs recover the active turn's requested date from the selected
+checkpoint. Clarification replies use the originating task and the user's
+answers, including the latest explicit date. If compaction removed an earlier
+question, the Gateway follows the card or reply in that checkpoint back through
+the owner's visible transcript. Scheduled runs use the owner's current permission
+to read runs.
+
+New runs select at most two distinct rules. Historical wording participates
+in ranking, and versions in the same chain share a place. The highest-ranked
+withdrawn or unavailable rule produces a status and any accessible withdrawal
+evidence. The lookup stops before it can
+supply values from a different rule. Moving or deleting a source thread makes
+the corresponding evidence unavailable to later runs. Deleting the project
+memory fact by its ID also removes its retained version. Project memory
+continues to follow the global and per-agent injection settings.
 
 ## Document shelf
 
@@ -144,6 +238,32 @@ Deleting a project moves its entire shelf to trash in the same step.
 If the retention configuration cannot be read, automatic cleanup is deferred
 and the trash listing remains available. Cleanup resumes with the current
 configured retention window once the configuration is readable again.
+
+The Gateway removes temporary uploads from `.staging` after 24 hours, including
+for deleted projects. A fresh or older SQLite database can share the same data
+directory and lack records for documents that still exist. The storage scan
+therefore preserves original and converted files in published document
+directories. If an upload crashes after placing its original but before the
+database commit, that directory can remain on disk.
+
+A restore that merges identical documents can also leave a directory behind.
+The merge commits before the Gateway removes the discarded copy. If removal
+fails, the target document stays available and the source has no Trash entry
+to retry. Look for `Merge cleanup failed for discarded document` in the Gateway
+log. Its `user_id` and `stored_relpath` identify the directory under
+`DEER_FLOW_HOME/users/<user_id>/projects/<stored_relpath>`. The log also
+includes the filesystem error.
+
+Before removing that directory, check the `project_documents` table in every
+database that uses this storage for the logged `user_id` and `stored_relpath`,
+including trashed rows. If any database still references it or cannot be
+checked, keep the directory. Once all references are ruled out, remove only
+the logged document directory. Other copies can share its parent hash directory.
+
+Trash expiration still uses the state in the connected database. To use the
+same projects and trash history from multiple working directories, set
+`database.sqlite_dir` to the absolute directory containing the original
+`deerflow.db`.
 
 Permanently deleting read-only documents also works on Windows. A file that is
 already missing does not block deletion; other filesystem errors keep the entry

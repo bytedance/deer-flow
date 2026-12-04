@@ -24,7 +24,7 @@ from app.gateway.deps import (
     is_scheduler_running,
 )
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
-from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
 from app.scheduler.service import TASK_CHANGED_ERROR
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, load_agent_config
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict, ScheduledTaskQuotaExceeded
@@ -153,6 +153,7 @@ class ScheduledTaskCreateRequest(BaseModel):
     thread_id: ThreadId | None = None
     context_mode: str = "fresh_thread_per_run"
     assistant_id: str | None = Field(default=None, min_length=1)
+    subagent_enabled: bool = False
     title: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     schedule_type: str
@@ -172,6 +173,7 @@ class ScheduledTaskUpdateRequest(BaseModel):
     context_mode: str | None = None
     thread_id: ThreadId | None = None
     assistant_id: str | None = Field(default=None, min_length=1)
+    subagent_enabled: bool | None = None
     title: str | None = Field(default=None, min_length=1)
     prompt: str | None = Field(default=None, min_length=1)
     # Allowed; when it changes, schedule_spec is required.
@@ -284,6 +286,7 @@ async def create_scheduled_task(request: Request, body: ScheduledTaskCreateReque
         created = await repo.create(
             task_id=f"task-{uuid.uuid4().hex}",
             user_id=str(user.id),
+            subagent_enabled=body.subagent_enabled,
             **definition,
         )
     except ValueError as exc:
@@ -347,6 +350,7 @@ async def update_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=expected_schedule_for_update(existing, updates),
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
@@ -417,6 +421,7 @@ async def resume_scheduled_task(task_id: str, request: Request, body: ScheduledT
             user_id=str(user.id),
             updates=updates,
             require_mutable=True,
+            expected_schedule=existing,
         )
     except (ActiveScheduledTaskMutationConflict, ValueError) as exc:
         raise repository_error(exc) from exc
