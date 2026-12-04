@@ -42,6 +42,7 @@ _INTEGRATION_HEADERS = {"x-apify-integration-platform": "deerflow"}
 _API_TIMEOUT_SECS = 30.0
 # apify_actor_await keeps this much of its timeout for the last status check, and
 # bounds every check by the time left, so a slow check cannot outlast the wait.
+# A short wait keeps a quarter of its timeout instead, so it still polls.
 _LAST_STATUS_CHECK_SECS = 5.0
 _DISCOVER_DEFAULT_RESULTS = 10
 _STORE_DESCRIPTION_CHARS = 200
@@ -483,6 +484,7 @@ async def apify_actor_await_tool(run_id: str, dataset_id: str, description: str 
     loop = asyncio.get_running_loop()
     start_time = loop.time()
     deadline = start_time + timeout_secs
+    last_check_reserve = min(_LAST_STATUS_CHECK_SECS, timeout_secs / 4)
 
     def elapsed() -> int:
         return int(loop.time() - start_time)
@@ -528,10 +530,10 @@ async def apify_actor_await_tool(run_id: str, dataset_id: str, description: str 
                     return result({"runId": run_id, "status": "SUCCEEDED", "resultCount": len(items), "results": items})
 
                 remaining = deadline - loop.time()
-                if remaining <= _LAST_STATUS_CHECK_SECS:
+                if remaining <= last_check_reserve:
                     break
                 writer({"type": "apify_run_polling", "runId": run_id, "status": status, "elapsed_secs": elapsed()})
-                await asyncio.sleep(min(poll_interval_secs, remaining - _LAST_STATUS_CHECK_SECS))
+                await asyncio.sleep(min(poll_interval_secs, remaining - last_check_reserve))
             progress = await _run_progress(client, api_key, run, dataset_id, deadline - loop.time())
     except asyncio.CancelledError:
         writer({"type": "apify_run_cancelled", "runId": run_id})

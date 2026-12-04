@@ -345,8 +345,9 @@ class TestAwait:
                 return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
         waits = 6
-        config(timeout_secs="1")
-        apify.on("GET", "/v2/actor-runs/run-1", *[_data({"status": "RUNNING", "statusMessage": f"Crawled {step if progressing else 0} pages"}) for step in range(waits)])
+        config(timeout_secs="0.4")
+        apify.on("GET", "/v2/actor-runs/run-1", _data({"status": "RUNNING", "statusMessage": "Crawling"}))
+        # Each wait reads the item count once, however many status checks fit in it.
         apify.on("GET", "/v2/datasets/d", *[_data({"itemCount": step if progressing else 0}) for step in range(waits)])
         call = {"name": "apify_actor_await", "args": {"run_id": "run-1", "dataset_id": "d"}, "id": "call_0"}
         model = ScriptedModel(responses=[AIMessage(content="", tool_calls=[call]) for _ in range(waits)] + [AIMessage(content="Done.")])
@@ -357,27 +358,36 @@ class TestAwait:
         result = await graph.ainvoke({"messages": [("user", "Wait for the run.")]}, context=context, config={"recursion_limit": 100})
 
         warnings = [m for m in model.seen if isinstance(m, HumanMessage) and m.name == "loop_warning"]
-        checks = len(apify.only("GET", "/v2/actor-runs/run-1"))
+        waited = len(apify.only("GET", "/v2/datasets/d"))
         if progressing:
-            assert checks == waits
+            assert waited == waits
             assert result["messages"][-1].content == "Done."
             assert not warnings and loop.consume_stop_reason("apify") is None
         else:
-            assert checks == 4
+            assert waited == 4
             assert warnings
             assert context["stop_reason"] == "loop_capped"
 
-    async def test_status_checks_stay_inside_the_wait(self, config, apify, events, monkeypatch):
-        monkeypatch.setattr(apify_tools, "_LAST_STATUS_CHECK_SECS", 0.1)
-        config(poll_interval_secs=0.02, timeout_secs="0.3")
+    async def test_a_short_wait_keeps_polling(self, config, apify, events):
+        # A wait of a few seconds keeps checking while a poll fits, so a run that ends
+        # during the wait is returned rather than reported as still going.
+        config(poll_interval_secs="0.05", timeout_secs="0.7")
+        apify.on("GET", "/v2/actor-runs/run-1", _data({"status": "RUNNING"}), _data({"status": "SUCCEEDED", "defaultDatasetId": "d"}))
+        apify.on("GET", "/v2/datasets/d/items", httpx.Response(200, json=[{"username": "nasa"}]))
+        payload = json.loads(await apify_tools.apify_actor_await_tool.ainvoke({"run_id": "run-1", "dataset_id": "d"}))
+        assert payload["status"] == "SUCCEEDED" and payload["resultCount"] == 1
+        assert len(apify.only("GET", "/v2/actor-runs/run-1")) == 2
+
+    async def test_status_checks_stay_inside_the_wait(self, config, apify, events):
+        config(poll_interval_secs=0.02, timeout_secs="0.4")
         apify.on("GET", "/v2/actor-runs/run-1", _data({"status": "RUNNING"}))
         payload = json.loads(await apify_tools.apify_actor_await_tool.ainvoke({"run_id": "run-1", "dataset_id": "d"}))
         assert payload["status"] == "TIMED_OUT"
         checks = apify.only("GET", "/v2/actor-runs/run-1")
         assert len(checks) > 1
-        # Every check is bounded by the time left, and the last one keeps its reserve
-        # (less timer jitter).
-        assert all(0 < check.extensions["timeout"]["read"] <= 0.3 for check in checks)
+        # Every check is bounded by the time left, and the last one keeps its reserve,
+        # a quarter of this short wait (less timer jitter).
+        assert all(0 < check.extensions["timeout"]["read"] <= 0.4 for check in checks)
         assert checks[-1].extensions["timeout"]["read"] >= 0.05
 
     @pytest.mark.parametrize(("timeout_secs", "status"), [("1", "TIMED_OUT"), ("300", "ERROR")])
