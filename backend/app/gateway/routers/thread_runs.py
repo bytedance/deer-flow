@@ -732,6 +732,16 @@ def _run_last_ai_matches_message(record: RunRecord, message: Any) -> bool:
     return any(last_ai_message == text[: len(last_ai_message)] for text in (target_text.strip(), strip_leading_think_blocks(target_text)))
 
 
+_TERMINAL_REPLAY_SOURCE_RUN_STATUSES = frozenset(
+    {
+        RunStatus.success.value,
+        RunStatus.error.value,
+        RunStatus.timeout.value,
+        RunStatus.interrupted.value,
+    }
+)
+
+
 async def _find_target_run_id(
     thread_id: str,
     message_id: str,
@@ -757,7 +767,7 @@ async def _find_target_run_id(
     run_mgr = get_run_manager(request)
     records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=10)
     fallback_record = next(
-        (record for record in records if record.status == RunStatus.success and _run_last_ai_matches_message(record, target_message)),
+        (record for record in records if _run_status_value(record) in _TERMINAL_REPLAY_SOURCE_RUN_STATUSES and _run_last_ai_matches_message(record, target_message)),
         None,
     )
     if fallback_record is not None:
@@ -848,7 +858,7 @@ def _run_status_value(record: Any) -> str | None:
     return str(status) if status is not None else None
 
 
-async def _require_successful_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
+async def _require_terminal_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
     run_mgr = get_run_manager(request)
     user_id = await _run_scope_user_id(request, thread_id)
     record = await run_mgr.get(run_id, user_id=user_id)
@@ -862,8 +872,8 @@ async def _require_successful_source_run(thread_id: str, run_id: str, request: R
     record_thread_id = getattr(record, "thread_id", None)
     if isinstance(record_thread_id, str) and record_thread_id and record_thread_id != thread_id:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
-    if _run_status_value(record) != RunStatus.success.value:
-        raise HTTPException(status_code=409, detail="Only successful assistant runs can be edited and rerun")
+    if _run_status_value(record) not in _TERMINAL_REPLAY_SOURCE_RUN_STATUSES:
+        raise HTTPException(status_code=409, detail="Only finished assistant runs can be edited and rerun")
     await _reject_multi_input_replay(run_id, request, user_id=user_id)
     return record
 
@@ -1022,9 +1032,6 @@ async def _prepare_edit_regenerate_payload(
         raise HTTPException(status_code=409, detail="Cannot edit while a goal is active")
 
     _, source_human, _, source_ai, source_message_ids = _latest_editable_turn(messages, human_message_id)
-    source_text = get_original_user_content_text(_message_content(source_human), _message_additional_kwargs(source_human)).strip()
-    if normalized_text == source_text:
-        raise HTTPException(status_code=409, detail="Edited message is unchanged")
 
     source_human_id = _message_id(source_human)
     source_ai_id = _message_id(source_ai)
@@ -1040,7 +1047,7 @@ async def _prepare_edit_regenerate_payload(
         head_checkpoint=latest_checkpoint,
     )
     target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
-    source_record = await _require_successful_source_run(thread_id, target_run_id, request)
+    source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
     replacement_human_message_id = str(uuid.uuid4())
     source_metadata = getattr(source_record, "metadata", None) or {}

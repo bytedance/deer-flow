@@ -653,12 +653,9 @@ def test_helper_fallback_paths_resolve_internal_caller_runs() -> None:
     assert interrupted == RUN_OWNER
     assert store.get_user_ids[-1] == OWNER_RAW
 
-    # An interrupted run is not an editable source run, but the lookup itself
-    # must have reached it (409 for status, not for a missing record).
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_OWNER, request))
-    assert exc.value.status_code == 409
-    assert "successful" in exc.value.detail
+    # Terminal runs (including interrupted ones) resolve through the raw owner stamp.
+    record = asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_OWNER, request))
+    assert record.run_id == RUN_OWNER
     assert store.get_user_ids[-1] == OWNER_RAW
 
     # Fallback scan without any event-store or kwargs anchors still scans the
@@ -694,11 +691,11 @@ def test_helper_fallback_paths_keep_per_user_filter_for_browser_sessions() -> No
     assert asyncio.run(thread_runs._find_interrupted_target_run_id(THREAD_ID, {"additional_kwargs": {"run_id": RUN_OWNER}}, request)) is None
     assert store.get_user_ids[-1] == str(BROWSER_USER_ID)
 
-    # Their own successful run still resolves, and a cross-user one 409s.
-    record = asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_BROWSER, request))
+    # Their own terminal run still resolves, and a cross-user one 409s.
+    record = asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_BROWSER, request))
     assert record.run_id == RUN_BROWSER
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(thread_runs._require_successful_source_run(THREAD_ID, RUN_OWNER, request))
+        asyncio.run(thread_runs._require_terminal_source_run(THREAD_ID, RUN_OWNER, request))
     assert exc.value.status_code == 409
     assert store.get_user_ids[-1] == str(BROWSER_USER_ID)
 

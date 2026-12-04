@@ -1198,14 +1198,7 @@ def test_prepare_edit_regenerate_payload_prefers_checkpoint_lineage():
     assert response.checkpoint["checkpoint_id"] == "ckpt-empty"
 
 
-@pytest.mark.parametrize(
-    ("replacement_text", "detail"),
-    [
-        ("  \n\t", "Edited message cannot be empty"),
-        ("  original question  ", "Edited message is unchanged"),
-    ],
-)
-def test_prepare_edit_regenerate_payload_rejects_empty_or_unchanged_text(replacement_text: str, detail: str):
+def test_prepare_edit_regenerate_payload_rejects_empty_text():
     from app.gateway.routers.thread_runs import _prepare_edit_regenerate_payload
 
     human = HumanMessage(id="human-1", content="original question")
@@ -1235,13 +1228,56 @@ def test_prepare_edit_regenerate_payload_rejects_empty_or_unchanged_text(replace
             _prepare_edit_regenerate_payload(
                 "thread-1",
                 "human-1",
-                replacement_text,
+                "  \n\t",
                 _request(checkpointer, event_store, run_manager=run_manager),
             )
         )
 
     assert exc.value.status_code == 409
-    assert exc.value.detail == detail
+    assert exc.value.detail == "Edited message cannot be empty"
+
+
+def test_prepare_edit_regenerate_payload_allows_unchanged_text():
+    from app.gateway.routers.thread_runs import _prepare_edit_regenerate_payload
+
+    human = HumanMessage(id="human-1", content="original question")
+    ai = AIMessage(id="ai-1", content="answer")
+    checkpointer = FakeCheckpointer(
+        [
+            _checkpoint("ckpt-ai", [human, ai]),
+            _checkpoint("ckpt-human", [human]),
+            _checkpoint("ckpt-base", []),
+        ]
+    )
+    event_store = FakeEventStore(
+        [
+            {
+                "run_id": "run-old",
+                "event_type": "llm.ai.response",
+                "category": "message",
+                "content": {"id": "ai-1", "type": "ai", "content": "answer"},
+                "metadata": {"caller": "lead_agent"},
+            }
+        ]
+    )
+    run_manager = FakeRunManager([SimpleNamespace(run_id="run-old", status=RunStatus.success, metadata={}, last_ai_message="answer")])
+
+    response = asyncio.run(
+        _prepare_edit_regenerate_payload(
+            "thread-1",
+            "human-1",
+            "  original question  ",
+            _request(checkpointer, event_store, run_manager=run_manager),
+        )
+    )
+
+    assert response.replacement_human_message_id != "human-1"
+    assert response.input["messages"][0]["content"] == [{"type": "text", "text": "original question"}]
+    assert response.checkpoint["checkpoint_id"] == "ckpt-base"
+    assert response.target_run_id == "run-old"
+    assert response.source_message_ids == ["human-1", "ai-1"]
+    assert response.metadata["replay_kind"] == "edit"
+    assert response.metadata["regenerate_from_run_id"] == "run-old"
 
 
 def test_prepare_edit_regenerate_payload_requires_latest_human_turn():
@@ -1439,7 +1475,62 @@ def test_prepare_edit_regenerate_payload_allows_editing_without_an_active_goal(l
     assert response.checkpoint["checkpoint_id"] == "ckpt-base"
 
 
-def test_prepare_edit_regenerate_payload_requires_successful_source_run():
+@pytest.mark.parametrize(
+    ("source_status", "use_event_store"),
+    [
+        (RunStatus.success, True),
+        (RunStatus.error, True),
+        (RunStatus.timeout, True),
+        (RunStatus.interrupted, True),
+        (RunStatus.error, False),
+        (RunStatus.timeout, False),
+        (RunStatus.interrupted, False),
+    ],
+)
+def test_prepare_edit_regenerate_payload_allows_terminal_source_runs(source_status: RunStatus, use_event_store: bool):
+    from app.gateway.routers.thread_runs import _prepare_edit_regenerate_payload
+
+    human = HumanMessage(id="human-1", content="question")
+    ai = AIMessage(id="ai-1", content="answer")
+    checkpointer = FakeCheckpointer(
+        [
+            _checkpoint("ckpt-ai", [human, ai]),
+            _checkpoint("ckpt-human", [human]),
+            _checkpoint("ckpt-base", []),
+        ]
+    )
+    event_store = FakeEventStore(
+        [
+            {
+                "run_id": "run-old",
+                "event_type": "llm.ai.response",
+                "category": "message",
+                "content": {"id": "ai-1", "type": "ai", "content": "answer"},
+                "metadata": {"caller": "lead_agent"},
+            }
+        ]
+        if use_event_store
+        else []
+    )
+    run_manager = FakeRunManager([SimpleNamespace(run_id="run-old", status=source_status, metadata={}, last_ai_message="answer")])
+
+    response = asyncio.run(
+        _prepare_edit_regenerate_payload(
+            "thread-1",
+            "human-1",
+            "updated question",
+            _request(checkpointer, event_store, run_manager=run_manager),
+        )
+    )
+
+    assert response.target_run_id == "run-old"
+    assert response.checkpoint["checkpoint_id"] == "ckpt-base"
+    assert response.metadata["regenerate_from_run_id"] == "run-old"
+    assert response.input["messages"][0]["content"] == [{"type": "text", "text": "updated question"}]
+
+
+@pytest.mark.parametrize("source_status", [RunStatus.pending, RunStatus.running, RunStatus.waiting_for_input])
+def test_prepare_edit_regenerate_payload_rejects_non_terminal_source_runs(source_status: RunStatus):
     from app.gateway.routers.thread_runs import _prepare_edit_regenerate_payload
 
     human = HumanMessage(id="human-1", content="question")
@@ -1462,7 +1553,7 @@ def test_prepare_edit_regenerate_payload_requires_successful_source_run():
             }
         ]
     )
-    run_manager = FakeRunManager([SimpleNamespace(run_id="run-old", status=RunStatus.error, metadata={}, last_ai_message="answer")])
+    run_manager = FakeRunManager([SimpleNamespace(run_id="run-old", status=source_status, metadata={}, last_ai_message="answer")])
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
@@ -1475,7 +1566,7 @@ def test_prepare_edit_regenerate_payload_requires_successful_source_run():
         )
 
     assert exc.value.status_code == 409
-    assert exc.value.detail == "Only successful assistant runs can be edited and rerun"
+    assert exc.value.detail == "Only finished assistant runs can be edited and rerun"
 
 
 def test_prepare_regenerate_uses_materialized_history_when_raw_messages_are_omitted():
