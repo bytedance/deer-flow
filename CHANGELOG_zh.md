@@ -12,6 +12,199 @@
 本节累积面向 **2.3.0** 里程碑（[2.3.0](https://github.com/bytedance/deer-flow/milestone/4)）的工作。
 
 ### 新增
+- **视频生成：** 内置技能新增商业短片广告与多镜头拼接工作流。仅依赖标准库的
+  `scripts/preflight.py` 在渲染前确定性地校验 6 段式卡点纯文本提示词：时间码连续、`@Image` 与
+  参考列表的映射、按类型强制的字幕与口播预算（英文单词按 NFC 规范化的 Unicode 匹配、中文字符
+  单独计数、行内括号表演提示与 `【caption】`/`<SFX>` 片段对计数透明、每个镜头必须有显式的
+  `(music: ...)` 提示、并拒绝违禁词）。POSIX 的 `scripts/stitch.sh` 拼接两个或更多生成的片段：
+  默认 normalize 模式用 ffprobe 检查每个输入，并经 FFmpeg 的 concat filter 重新编码，统一分辨率、
+  样本宽高比、帧率、像素格式与 48 kHz 立体声音频（为无声片段合成裁剪后的静音），同时保留变形
+  （anamorphic）显示宽高比；`--mode copy` 则保持无损的 concat demuxer 直通；输出替换是原子性的，
+  已有文件能在失败时幸存。新增的 `templates/commercial-short-ad.md` 描述 Track A（单次生成的
+  15 秒 9:16 广告）与 Track B（由并行 `generate.py` 调用加 `stitch.sh` 组装的多镜头 15-30 秒
+  成片），包括经 `BYTEPLUS_AGENTPLAN_VIDEO_DURATION`/`MINIMAX_VIDEO_DURATION` 逐片段透传时长，
+  以及 provider 特定的参考图片限制（MiniMax 只把第一张图转发为 `first_frame_image`，因此至多
+  一个 `@Image`）。`SKILL.md` 指向该模板并列出新的辅助脚本，离线单元测试覆盖这两个脚本。([#8762])
+
+- **前端：** 落地页围绕 DeerFlow 原创的编辑风格设计系统重建：以 Warm Alabaster 为画布、Deep
+  Forest Pine 为唯一强调色，通过 `globals.css` 中的 `--df-*` token 实现（含完整的暗色模式变体，
+  CTA 按钮固定使用 `--df-cta` 以满足 WCAG AA 对比度），自托管的 Newsreader、DM Sans 与
+  JetBrains Mono webfont（附 OFL 声明），以及淡雅的点阵背景。首屏以交互式三层架构蓝图呈现
+  agent harness——入口与触发器、线程隔离的 DeerFlow 运行时、插件执行平面——并提供可选择的流程
+  走查（research、sandbox、IM bot），高亮每个流程用到的模块，中英文皆有。头部、两层编辑风格
+  页脚、移动端导航、语言切换与主题开关构成共享的落地页外壳，docs 与 blog 页面复用该外壳并同步
+  `lang` 属性；内容区块（sandbox、skills、案例研究、社区、最新动态）在同一套 token 上重新设计
+  样式，头部加入公告横幅，GitHub stars 路由会校验并缓存其渲染的计数，落地页 E2E 与单元测试覆盖
+  新的外壳、首屏与各区块。
+  ([#8688])
+
+- **项目：** 项目规则变更建议改为进入由所有者审核的队列，而不是直接生效。在 Projects →
+  Instructions → Project memory 中，**Track as rule** 将一条事实标记为受管理；当抽取把后续变更
+  关联到该受管规则、且 Gateway 能核实原始用户消息时，**Changes to review** 面板会并排展示当前
+  规则与建议措辞，期间旧规则继续生效。所有者可以选择 **Replace rule**（附被引用决策的精确
+  摘录）、在没有后继时选择 **Withdraw only**，或选择 **Ignore suggestion**；不确定的生效日期或
+  替换内容留给所有者填写，隐藏或已删除的来源无法确认建议。记忆 API 在 `retained_rules` 旁边
+  返回经来源核实的 `pending_rule_changes`（以 `next_proposals_offset` 分页），确认时在 lifecycle
+  路由上携带卡片的 `proposal_id` 及其引用的消息与序列，而
+  `DELETE /api/projects/{project_id}/memory/rule-proposals/{proposal_id}` 会持久忽略一条建议——
+  同一来源被重新处理时，后续建议不会撤销该选择。抽取现在会把同一决策的改写说法保留待审，在
+  重复的规则摘录之间把无关事实留在普通记忆中，允许独立的抽取在多轮之间支持同一条事实（包括
+  大小写差异），并在普通记忆列表裁剪之后仍能收到为发起轮次核实的每条活跃规则的 ID 与文本；
+  审核决定在工作集限制之下仍然保留。([#8862])
+
+- **搜索：** DuckDuckGo 的 `web_search` 支持部署级的 `include_domains` 与 `exclude_domains` 工具
+  选项，按 URL 主机与子域对返回结果做后置过滤，而不用 `site:` 操作符改写查询。过滤只会移除
+  行——包含过滤可能返回零结果、排除优先于包含、没有补量请求，且 `max_results` 仍是上游计数
+  而非新的本地切片——整页被滤净时返回成功的空信封，省略或空列表则保持现有行为；面向模型的
+  参数与 DDG 图片搜索不变。每个列表至多接受 10 个域名，经 IDNA2008 与 UTS #46 映射规范化
+  （`deerflow.community.search_filters.normalize_domain`），按精确主机或子域匹配，同时拒绝 IP
+  字面量、凭据与操作符；共享模块现在也支撑 Serper 既有的过滤器，键名保持不变。([#8867])
+
+- **网页抓取：** Tier 1 `web_fetch` 会在已下载的 HTML 上检测动态页面的盲区，而不是静默返回一个
+  JS 壳式的空壳页面。仅依赖标准库的 `deerflow.community.fetch_signals` 解析器在几毫秒内检查原始
+  文档与提取出的 Markdown，无需启动浏览器，识别 `js_required_shell`、`spa_empty_root`、
+  `low_text_heavy_script`、`interactive_chart_or_canvas` 与 `embedded_iframes`，并过滤跟踪/
+  广告/隐藏 iframe 与惰性的 `<template>`/`<noscript>` 子树，因此静态文章不会触发升级。当信号
+  触发时，Jina 的 `web_fetch_tool` 会在 ToolMessage 上附加速记的升级说明与结构化的
+  `deerflow_fetch_signals` artifact 元数据。该工具还新增可配置的 `max_chars` 输出上限（默认
+  4096，无效值回退），与 crawl4ai 共享 `coerce_max_chars` 与 `truncate_markdown`，因此两个
+  provider 以相同方式转换 Unicode 数字并以相同的说明截断。
+  `skills/public/deep-research/SKILL.md` 记录了分级升级协议：宽泛的发现保持在并行
+  `web_search`/`web_fetch` 上进行，只有当信号触发且问题依赖 JS 渲染的内容、或截断隐藏了目标
+  数据时，才升级到交互式浏览器或 computer-use 工具。
+  ([#8788])
+
+- **项目：** 项目所有者可以保留项目记忆规则的已确认版本。新增的
+  `PUT /api/projects/{project_id}/memory/{fact_id}/lifecycle` 接受 `operation: track`，在工作集
+  裁剪掉一条已准入规则之后仍使其可寻址（可选 `effective_on`）；接受 `operation: retire`，以生效
+  日期、来源线程、消息序列与该用户消息的精确引用来撤回或替换规则，完整替换还要提供
+  `successor_fact_id` 或精确的 `successor_text` 摘录（两者都省略即纯撤回）。Gateway 会把已批准
+  版本及其来源与工作集并存存放，允许后续决定为撤回附加后继规则并保留旧规则不可用的区间，并按
+  日期查找回答 as-of 问题——“as of YYYY-MM-DD”、“截至 YYYY-MM-DD”、“YYYY-MM-DD 当时”——
+  当前时态的查询使用当前 UTC 日。`GET /api/projects/{project_id}/memory` 报告 `retained_rules`——
+  活跃、已撤回与已被取代的版本，含日期与记录的后继 ID，活跃版本在前，来源无法核实时文本为
+  null——并以 `rules_limit`（1-100，默认 30）与 `next_rules_offset` 分页。新的 run 至多从一条
+  版本链中选取两个不同的规则，对不可用的规则给出状态及可获取的撤回证据，并在要从其他规则取值
+  之前停下；恢复的 run 会从 checkpoint 与澄清回复中找回所请求的日期，即使压缩已移除更早的问题。
+  普通事实列表及其提升操作会排除已保留版本与大小写不敏感的副本，删除一个已保留 ID 会在同一事务
+  中移除其副本。([#8817])
+
+- **子智能体：** 显式的子智能体 `skills` 列表现在独立于主 agent 的技能列表生效。子智能体配置中的
+  `resolve_subagent_skills()` 对其余情形保留旧语义——未设置则继承主 agent 的 `available_skills`，
+  空列表则禁用技能——而非空列表会选择该子智能体自己可发现、可激活的技能，在子智能体加载与激活
+  它们时仍受宿主技能授权约束。允许的技能文件会物化为一个隔离的沙箱技能视图，供子智能体的工具
+  使用，包括启用时的 shell 命令。当有效技能视图一致时，`task` 子智能体复用主 agent 的沙箱；需要
+  自己视图的受限子智能体会在其第一次沙箱工具调用时初始化一个延迟视图，并在获取失败或被取消时
+  回滚。独立视图要求 provider 既能隔离技能文件，又能共享线程的 workspace、uploads 与 outputs：
+  本地 file-tool 沙箱与带共享线程挂载的 AIO 满足条件，而 OpenSandbox、Boxd、E2B、veFaaS 等基于
+  复制的 provider 会以沙箱工具错误直接失败（fail closed）。在这些基于复制的 provider 上，当两个
+  agent 都使用默认共享技能目录、且主 agent 的显式 `skills` 列表产生相同的有效视图时，活跃的
+  `task` 仍可共享主 agent 的沙箱；注入请求作用域 `skill_storage` 的内嵌宿主，以及带受限视图的
+  持久 `batch_task` worker，则始终需要共享线程存储。无限制的主 agent 完全跳过委托投影。文档见
+  `docs/guide/subagents.md`。
+  ([#8760])
+
+- **OpenSandbox：** `OpenSandboxProvider` 新增可选的 `sandbox.thread_workspace` 设置（`size`、
+  `storage_class`、`claim_prefix`），把线程的 `/mnt/user-data`（workspace、uploads、outputs）
+  放到一个名为 `<claim_prefix><sandbox id>` 的 PersistentVolumeClaim 上（默认前缀
+  `deerflow-ws-`），而不是放在沙箱 pod 内，因此文件能在 pod 替换与 Gateway 重启后幸存。provider
+  会在 claim 缺失时创建它（`ReadWriteOnce`，使用 `storage_class` 或集群默认值）且从不删除，因此
+  请为清空后的 claim 规划清理任务。创建沙箱之前，它会终止任何仍在挂载该 claim 的更早远程实例
+  （以 `deer_flow_workspace` 元数据标记）并等待至多 `ready_timeout`，因此崩溃的 Gateway 无法让
+  这个单持有者的 RWO claim 一直被占用。删除上传会立即移除活跃沙箱中的副本，后续沙箱启动时会
+  丢弃 Gateway 已不再持有的上传；删除线程会先清空该 claim，若做不到则失败（保留线程）。
+  `SandboxProvider` 新增 `delete_thread_upload()` 与 `delete_thread_storage()` 钩子，删除会在
+  宿主上记录，并由下一个远程实例在共享的 `deerflow.uploads.manager.upload_copy_lock` 下应用；
+  无法删除自己副本的活跃远程实例会被退役而不是复用。该功能默认关闭，且仅适用于 Kubernetes 非
+  池化沙箱：池化创建会被拒绝，名为 `user-data` 的 `BatchSandbox` 模板卷会被该 claim 替换。([#8781])
+
+- **模型：** MiniMax 与 MiniMax CN 的 setup 向导预设提供 `MiniMax-M3.1-Flash`，受管的
+  MiniMax-M3.1-Flash 模型档案声明视觉能力加必需思考（`thinking: "required"`、`dialect: "none"`、
+  `history: "preserve"`）。该模型始终思考并拒绝 `thinking.type=disabled`，因此遵循 M2.7 的推理
+  契约而非 M3 的可选契约。`backend/docs/CONFIGURATION.md` 将该模型与其他 MiniMax 示例并列列出。([#8728])
+
+- **协调器：** 飞书私聊可以发起协调器任务。在同时具备协调器与通知 outbox 的部署上，向 p2p 聊天
+  中已绑定的机器人发送 `/task start <objective>` 会创建任务并回复其 Task ID，Coordinator 在后台
+  分派工作，聊天在运行期间保持可用；只有在该能力启用时此命令才保留给协调器，否则回退到某个已
+  启用的技能。任务结束时，DeerFlow 会向原始私聊推送状态卡片，成功时还会推送可见的 worker 结果
+  与已保存的 artifact——共用同一文件名的保存版本会分别投递，每个文件有各自的投递重试，机器人
+  需要飞书的文件上传权限（空文件或超限文件仍可通过协调器 artifact API 获取）。任务会把当下实际
+  的飞书 DM 绑定原样记录为 `channel_origin`（migration 0064，不出现在公开任务视图中），投递前会
+  复查该绑定，因此断开或替换聊天绑定会使该任务停止后续投递，即使其执行被重新授权；飞书附件上传
+  的传输失败则表现为可重试的投递失败。投递经由通知 outbox 的 SQL 数据库与渠道连接，且飞书通知
+  偏好设置适用。
+  ([#8607])
+
+- **用量：** 子智能体批次条目的 token 计入线程与控制台用量。批次条目在任何 run 之外运行，因此
+  基于 run 的视图从未看到它们的 token；线程 token 用量、控制台用量与控制台统计现在会把每个条目
+  存储的用量——每次尝试的 token，按各模型自身的费率计价并采用配置的缓存命中价格——加入总量、
+  按模型细分，对线程还会加入 `by_caller.subagent`。每个批次尝试按模型存储其 token 以及用量写入
+  的时间，窗口以花费这些 token 的尝试来确定日期，因此手动重试或租约续期不再把更早的 token 挪到
+  更晚的一天或窗口。新增计数字段 `total_batch_items`（窗口级）与 `batch_items`（每日）统计所含
+  条目数，`runs` 仍只统计 run 数；当批次条目计数变化时，聊天头部会重新拉取线程用量，对没有
+  continuation 的批次同样如此；用量页面会把只含批次条目用量的窗口视为非空。此变更之前存储的
+  用量仍然计入，按条目当时的模型与旧时间戳。
+  ([#8704])
+
+- **模型：** NVIDIA NIM 以 `nvidia` 预设加入受管模型 provider：一个 OpenAI 兼容的 `ChatOpenAI`
+  条目，指向 `https://integrate.api.nvidia.com/v1`（或自托管 NIM 的 base URL），使用
+  `NVIDIA_API_KEY` 认证，默认模型为具备视觉能力的 `nvidia/nemotron-3.5-super-vl-120b-a12b`，并
+  带有 `request_timeout: 600.0`、`max_retries: 2`、`max_tokens: 8192` 与 `temperature: 0.7` 默认
+  值。setup 向导现在接受该端点提供的任意精确模型 ID，而不仅限于预设条目，并为默认模型推断视觉
+  支持；写入的 provider 配置会在其他 provider 凭据旁记录 `NVIDIA_API_KEY`。
+  ([#8708])
+
+- **BytePlus Agent Plan：** BytePlus Agent Plan 作为覆盖 LLM、图片与视频生成的单一密钥 provider
+  加入。`video-generation` 技能新增 `byteplus_agentplan` provider 以支持 Seedance 2.5（默认
+  `dreamina-seedance-2.5`，另有 `-flash` 变体）：参考图片以 `role: "reference_image"` 数据 URL
+  转发，原生音频默认开启（`BYTEPLUS_AGENTPLAN_GENERATE_AUDIO`），模型/分辨率/时长可通过
+  `BYTEPLUS_AGENTPLAN_VIDEO_MODEL`、`..._RESOLUTION` 与 `..._DURATION` 覆盖，下载强制同源
+  重定向，默认信任 BytePlus TOS 存储域名，额外域名经 `BYTEPLUS_AGENTPLAN_VIDEO_DOWNLOAD_HOSTS`
+  配置；HTTP 403 拒绝会说明哪些套餐档位包含视频以及可在何处升级。`image-generation` 技能以同一
+  provider 支持 Seedream（默认 `dola-seedream-5.0-pro`，另有 `5.5`、`5.0-flash`；可通过
+  `BYTEPLUS_AGENTPLAN_IMAGE_MODEL` 与 `..._IMAGE_SIZE` 覆盖，宽高比映射为套餐尺寸），支持 JSON
+  参考图片与写入前解码校验；同一 `BYTEPLUS_AGENTPLAN_API_KEY` 也驱动 `ppt-generation` 的幻灯片
+  渲染。模型侧，`byteplus-agent-plan` 加入 `managed_model_providers.py`，使用 Ark Agent Plan
+  端点（`https://ark.ap-southeast.bytepluses.com/api/plan/v3`），提供含六个模型的
+  Dola-Seed/DeepSeek/Seed 目录，每个模型带视觉能力与 `extra_body` 思考预设；setup 向导提供
+  BytePlus Agent Plan 选项，只有在显式选择加入时才把 `BYTEPLUS_AGENTPLAN_API_KEY` 转发进
+  `sandbox.environment`，因为该密钥会暴露给每一个启用命令的沙箱 run。
+  ([#8701])
+
+- **沙箱：** run 的 `error` 事件在 `message` 与 `name` 之外还携带结构化的错误详情。当失败的异常
+  暴露出 `details` 字典时，事件会包含其中的字符串 `code`，并在存在时附带 `retryable` 与有限的
+  `retry_after_seconds`——布尔值、NaN 与无穷大会被省略，因为裸的非有限 token 会破坏 LangGraph
+  SDK 的事件帧解析——而没有字符串 code 的错误保持旧的形态。`SandboxCapacityExceededError` 以
+  `SANDBOX_CAPACITY_EXCEEDED` 并附带重试提示的形式到达，网页 UI 会显示中性的 “Sandboxes are
+  temporarily unavailable. Please try again shortly.” toast，而不是 provider 的原始文本——选择
+  这一措辞，是因为 provider 的容量存储在初始化或关闭期间也会触发同一错误。文档见
+  `backend/docs/API.md`。
+  ([#8697])
+
+- **调度器：** 定时任务可以委托给子智能体。定时任务创建与更新 API 上的 `subagent_enabled` 标志
+  （默认 `false`）让任务的自动运行与手动试运行加入委托，并持久化在任务上（migration 0063）；
+  PATCH 省略或传 `null` 会保留该设置。开启委托的 run 会在 Gateway 到 worker 的路径上于 run 上下文
+  中携带 `subagent_enabled`，包括重启后恢复的排队批次，同时 agent 白名单与运行时容量限制仍然
+  适用。无人值守指引也会以普通与持久两种形态随委托传递：原生子智能体通过
+  `RunInteractionPolicy.apply_to_subagent` 继承无人值守策略的澄清禁令与被禁用工具，包括持久批次
+  在重启后恢复的情形；当 run 缺少后续跟进权限时，`batch_task` 工具会对模型隐藏其 `continuation`
+  参数（`restrict_batch_continuation`），而不是事后才拒绝。
+  ([#8598])
+
+- **运行时：** 排队中的 Web 消息可以携带文件附件。`POST
+  /api/threads/{thread_id}/runs/{run_id}/inputs` 接受 multipart 表单数据，JSON 放在 `input` 部分、
+  每个文件各占一个 `files` 部分——`mode` 必须为 `queue`，有文件时文本可以为空，且适用上传限制与
+  线程写权限——同时输入回执与 `GET /api/threads/{thread_id}/inputs` 会显示每个附件的名称和大小。
+  上传内容先暂存在线程隐藏的 `.queued-uploads` 目录下、沙箱视图之外，只有当排队消息的 run 开始
+  时才对 Agent 可读：发布时把每个暂存副本链接进线程的 uploads，文件名空闲则使用请求的文件名，
+  否则选取下一个可用名称，并记住该选择，因此发布重试会沿用同一名称。输入在文件发布完成之前保持
+  dispatching 状态；如果 run 在发布开始前停止，或发布在 Agent 收到消息之前失败，同一输入可以在
+  不重新上传的情况下被移除或重试，而不确定的分发或发布结果会复用已接受的 run，而不是把消息应用
+  两次。启动时 Gateway 会清理超过 24 小时的废弃暂存目录。没有线程数据挂载的远程沙箱需要
+  Python 3 才能发布排队附件并调和部分传输；nginx 配置为 inputs 端点设置了 101M 请求体上限，使
+  multipart 封装能与 100 MiB 附件预算并存。
+  ([#8487])
+
 - **沙箱：** OpenSandbox 接受 `overflow_policy: reject`，把 `replicas` 变为进程本地的硬上限。默认的
   `wait` 保留旧的软上限，由于未实现多进程发现，该软上限可能超出命名空间的 ResourceQuota；使用
   `reject` 时，provider 会统计活跃沙箱、预热池与进行中的创建预留，当池已满且没有可驱逐的预热
@@ -436,6 +629,471 @@
   预先确定的。([#7986])
 
 ### 修复
+
+- **知识：** 检索条目不再能在预算裁剪后失去其所引用的证据而存留。provider 可以用 `RetrievalHit.depends_on`
+  （一组去重的、从 1 开始的更早命中位置）声明某个命中所需的证据，而 tool-output 预算此前独立裁剪各条目，
+  因此被保留的条目可能丢失其 `Evidence: result [n]` 行背后的结果，或内联引用的摘录与来源记录。格式化
+  器保留原始编号，在每命中预算内为证据行预留空间，并在依赖或可用正文放不下时整体省略该命中。后续预算现在
+  以整条为单位投影条目，而不是按字节截断：只有当其引用的全部摘录与来源记录都能放进同一输出时，依赖型条目
+  才保持可见；即使移除每个引用目标也放不下的条目会被先行排除；清理腾出空间时会重新考虑各条目。证据被省略
+  的内联引用退化为纯标签；基于文件的预览为 `read_file` 提示预留空间，使重放时重新投影已存储的布局而不是
+  重新裁剪；截断标记使用剩余空间；超大的依赖感知历史会在异步事件循环之外投影。其他结果保持既有的引用修剪。([#8631])
+
+- **调度器：** 对计划任务的并发编辑不再能套用基于过期状态校验的调度。PATCH 或对话编辑此前
+  读取任务、对照该快照校验新的频率、截止时间或运行上限，然后不经复查直接写入更新，因此
+  调度、状态、下一次发生或限制的并发变更会在其间悄悄混入并被覆盖——并发编辑可能丢掉高频
+  对话任务仍需要的 `max_runs` 上限。现在仓库会获取任务锁，并对照已校验快照重新比较
+  `schedule_type`、`schedule_spec`、`timezone`、`status`、`next_run_at`、`end_at` 与
+  `max_runs`，不一致则以新的 `409 task_changed` 错误拒绝该编辑（resume 也包括在内）；API
+  指引是重新加载任务后重试。对每次运行新建线程的任务，仅改时间的编辑也不再清空其所选
+  线程。([#8870])
+
+- **调度器：** 过期的队列头不再阻塞其后继任务，启动也无法再与将其重新入队的认领恢复竞争。
+  认领工作时，FIFO 复查此前仍会把队列超时已过的排队头视为活跃阻塞者，尽管批次选择已跳过
+  它，因此一轮选出的后继在下一轮被拒绝；而由调度器轮询时间戳计算的启动租约，可能在缓慢
+  轮询或锁等待期间、即在 Gateway 接纳运行之前就已耗尽，使恢复机制把仍在启动中的发生项重新
+  入队。现在过期头会从认领时阻塞者中排除（任何运行中或启动中的发生项仍会阻塞其线程上所有
+  等待的行），租约过期在认领更新内部按数据库墙上时钟计算，恢复机制在锁定发生项之后复查
+  过期，Gateway 则在运行创建事务中校验发生项的租约与尝试代数，因此延迟的尝试会让位于当前
+  认领，而不是在其之上启动。([#8849])
+
+- **技能：** `music-generation` CLI 在请求曲目之前校验 `is_instrumental`。此前任何真值都会变成
+  `True`，因此规格中携带字符串 `"false"` 会悄然订购一首纯器乐曲目并丢弃歌词。现在非布尔值会在
+  提交之前抛出错误；缺少 `MINIMAX_API_KEY` 时会以退出状态 `1` 报告到 stderr，而不是作为成功
+  字符串返回；SKILL.md 也注明带引号的值会被拒绝。([#8634])
+
+- **协调器：** 任务 grant 的过期判定改用数据库时钟，而不是宿主机时钟。此前 dispatch 用 `time()` 铸造 grant
+  的 24 小时 `expires_at`，且每次过期检查都将其与本地时钟比较，但协调任务由一个 Gateway 实例 dispatch，
+  而任意实例都可能准入它的下一次运行或在重启后恢复它，因此时钟漂移会让落后的实例维持已过期的 grant，
+  也会让超前的实例把存活任务对恢复机制隐藏起来。现在 grant 通过共享的
+  `deerflow.persistence.clock.db_now` 辅助函数从数据库语句时钟铸造并与之比较，与 channel-lease 行为一致；
+  grant 生命周期不变。([#8633])
+
+- **MCP：** 持久化 MCP 任务控制租约现在以数据库时钟判定，而不是轮询者的主机时钟。租约过期
+  判定与续租赋值此前都对照调用方提供的 `now` 来比较并写入 `lease_expires_at`，因此主机时钟
+  超前的 worker 可能抢走活跃的认领，时钟落后的 worker 则可能在数据库租约已过期后仍续租或
+  提交结果。PostgreSQL 的判定与过期赋值现在使用 `clock_timestamp()`，SQLite 在条件写入中
+  使用其数据库时钟（取消认领在 `BEGIN IMMEDIATE` 之后读取）；PostgreSQL 的任务行会在判定
+  之前以 `FOR UPDATE` 锁定，因此等待其他写入者不会让已过期的租约看起来仍然活跃。调用方
+  提供的 `now` 仍作为到期时间与活动元数据的调度时间戳。([#8489])
+
+- **setup：** setup 向导不再为 Anthropic 提供已停用的 `claude-sonnet-4-5` 预设，因此全新设置
+  无法再配置提供方已不再服务的模型。剩余选项为 `claude-sonnet-5-5`（默认）与
+  `claude-opus-4-5`。([#8884])
+
+- **工作区：** 被重定向目标的符号链接不再从工作区变更 diff 中消失。符号链接快照从不填充
+  `sha256`，因此比较会退回到大小与 mtime，只要二者碰巧一致，被重定向的链接——或普通文件与
+  符号链接之间的互换——就会被报告为未变更。现在链接状态与目标会在大小/mtime 回退之前先做
+  比较：符号链接的内容就是其目标，因此目标相同仍视为未变更；而当两个快照都没有记录目标时，
+  元数据比较仍能检测出重建的链接。([#8630])
+
+- **线程：** 附件目录现在能把仅大小写不同的线程 ID 彼此分开。用户作用域的线程数据此前位于
+  `users/<owner>/threads/<thread_id>/`，在大小写不敏感的文件系统上，仅大小写不同的两个 ID 会解析到同一个
+  目录，因此这些线程会共享并可能互相覆盖彼此的上传、工作区与输出。小写 ID 保持其目录名不变；包含大写字母
+  的 ID 则映射为 `~` 加上其十六进制编码字节；客户端在请求与链接中继续使用原始 ID。使用持久化数据库时，
+  Gateway 会在启动时把既有目录重命名为新写法，未匹配或有歧义的目录保留在
+  `users/<owner>/threads/.attachment-recovery/` 下供人工恢复；已存储的宿主路径会在文件系统折叠大小写之前
+  完成翻译，工具恢复（tool resume）时同样如此；provisioner 对 hostPath 与 PVC 子路径采用同样的命名。升级前
+  请停止 Gateway worker 与沙箱，升级后重启沙箱以刷新其挂载；`database.backend: memory` 部署跳过此次升级，
+  并使用 `directory_upgrade` 辅助函数离线迁移。([#8829])
+
+- **Slack：** 被限流的 Slack 附件上传现在会重试，而不是直接放弃。`files_upload_v2` 直接用
+  urllib 传输字节，因此 `429` 会以不带 `.response` 属性的裸 `HTTPError` 到达，而
+  `chat.postMessage` 的重试循环检查的正是该属性，上传便在一次尝试后就放弃。现在附件上传
+  最多尝试三次并遵循 `Retry-After`——最长 15 秒，更长的提示会停止投递该文件——且只重试
+  确认的 `429`，因为 `completeUploadExternal` 的响应丢失可能发生在文件已共享之后。附件字节
+  会在重试之前读取一次，因此沙箱在退避期间替换文件也无法改变上传的内容。([#8854])
+
+- **Firecrawl：** Firecrawl 客户端现在在事件循环之外构造。`web_search` 与 `web_fetch` 此前在
+  每次请求之前于调用者的事件循环上构造 `AsyncFirecrawlApp`，加载 TLS 信任库并使所有并发运行
+  停滞；在构造中途取消则会泄漏已构造出的客户端。现在构造在屏蔽了取消的工作线程中运行；被
+  取消的调用仍会关闭已完成的客户端，清理本身也能在反复取消中存活。([#8822])
+
+- **技能：** `SKILL.md` frontmatter 中的重复键现在会被拒绝，而不是悄然解析为最后一个值。PyYAML
+  的默认加载器会在审查时与运行时技能加载两处覆盖较早出现的键，因此携带两个 `description:` 键的
+  技能能顺利通过校验，并以最后加载的那份运行。现在共享的 `load_skill_frontmatter` 加载器会抛出
+  `found duplicate key ...`，在 YAML 合并键（`<<`）展平之前先校验映射，使合并来源也得到检查，
+  并拒绝递归的合并引用；运行时解析器将该失败作为加载诊断呈现。([#8748])
+
+- **MCP：** 成功的 MCP 工具结果会保留空的嵌入式二进制资源，而不是将其丢弃。此前转换只在
+  错误结果中描述零字节负载，因此不带字节的非错误 blob 资源不会产生任何内容块，模型也就
+  永远看不到结果的这一部分；现在它会变成一条 `Empty resource (<MIME type>)` 文本提示。当
+  这类提示是唯一内容时，结构化 JSON 输出仍会与它们一起投影；非空资源保留其文件或图片块，
+  服务端报告的错误也保留其既有的空负载处理。([#8739])
+
+- **调度器：** 以仅含小时的 UTC 偏移（`2026-12-12T09:30:00+08`）存储的一次性任务，此前可能
+  在网页任务摘要与编辑器中显示无效或错误的时间。前端会把携带偏移的时间戳原样传给浏览器的
+  日期解析器，而要求显式偏移分钟的解析器会拒绝它们；逗号小数（`09:30,5`）、省略的秒、小写
+  `t` 分隔符以及小时精度时间（`09+08`）都会落入同一缺口。现在解析器会把仅含小时的偏移展开
+  为 `±HH:00`，用零分零秒补齐小时精度时间，并接受逗号小数，因此每种存储写法渲染出的时刻
+  都与对应的 `±HH:00` 形式一致，且打开编辑器会保留原始存储写法。([#8659])
+
+- **脚本：** `make dev` 与 `make start` 会相对 Gateway 实际运行的 `backend/` 解析显式的
+  `DEER_FLOW_CONFIG_PATH`。启动器此前对照 checkout 根目录检查该选择器，因此
+  `DEER_FLOW_CONFIG_PATH=custom.yaml` 这样的相对值在 Gateway 启动后指向
+  `backend/custom.yaml`，却会在根目录处无法通过启动器的配置检查；现在显式选择器从
+  `backend/` 解析，文件缺失时会直接拒绝并指明所检查的目录。用于 `uv` extras 检测而探测的
+  Python 会在目录切换之前解析为绝对路径，因此 extras 检测在相对 `PATH` 条目下仍能工作，
+  并与 Gateway 解析出相同的配置选择器。([#8813])
+
+- **智能体：** Todo 完成提醒现在按内嵌线程与运行分别限定作用域。抑制键此前取自 `runtime.context` 中的线程
+  与运行 ID，两者都带 `default` 回退，而内嵌图通过 `configurable.thread_id` 提供线程、runtime context 中
+  既无线程也无运行，因此每个 SDK 运行都共享（`default`, `default`）这一个键，一个运行可能吞掉另一个线程
+  的完成提醒。现在线程从 LangGraph 配置解析，运行从 `Runtime.execution_info` 解析；未设置运行 ID 的直接
+  `create_agent` 图会把每次调用锚定到其 RunControl token（在 `after_agent` 中释放），独立的 `default`
+  回退仍然适用。([#8802])
+
+- **搜索：** 在 PostgreSQL 上，并发的工作区索引刷新不再发布重复的消息命中。共享同一个索引的
+  独立 Gateway 进程此前先替换某线程的文档、之后再 upsert 其修订号，因此两次交错的刷新各自发布
+  一份投影，搜索会不止一次地返回同一条消息。现在刷新在替换文档之前先用条件 upsert 认领修订行，
+  因此并发的发布者会等待并可复用已提交的修订，陈旧条目的清理也由观测到的修订号守护。升级后，
+  遗留的 PostgreSQL 修订会在每个用户首次消息搜索时重建；共享一个索引的 Gateway 必须在该变更
+  期间一起停止并一起重启：混合版本可能使刷新死锁，并反复重建同一个索引。([#8790])
+
+- **PPT 生成：** `ppt-generation` 合成脚本以非零退出状态报告失败。缺失的幻灯片图片此前以
+  `Error: ...` 字符串返回，调用者可能将其误认为输出路径；其他所有合成失败都打印到 stdout 且
+  进程以 `0` 退出，因此智能体可能展示一份从未写入的演示文稿。现在缺失的幻灯片会抛出
+  `FileNotFoundError`，CLI 失败输出到 stderr 并以 `1` 退出——与图表及图片 CLI 一致——SKILL.md
+  也记录了该契约。([#8761])
+
+- **Helm：** Ingress 与安装后说明指向在 `nginx.service.port` 配置的端口。两者此前硬编码为
+  `2026`，因此自定义端口会让 Ingress 路由到不存在的 Service 端口，说明也会打印错误的端口
+  转发命令；现在 Ingress 指向 Service 的命名 `http` 端口，说明与 README 则从配置值推导
+  端口。([#8763])
+
+- **Helm：** `skills.configMap` chart 选项现在确实能投递技能。不带 `items` 的 ConfigMap 卷
+  会把每个键平铺挂载到 `/app/skills`，而 ConfigMap 键不能包含 `/`，DeerFlow 又只从
+  `public/<name>/SKILL.md` 这类目录加载技能，因此任何 ConfigMap 都无法提供技能。新的
+  `skills.configMapItems` 列表（默认 `[]`）会作为 `items` 传给该卷，把每个键映射到一个路径；
+  未设置时渲染出的卷保持不变。([#8777])
+
+- **部署：** `make up` 会挂载所选环境文件定义的运行时路径。`docker-compose.yaml` 把
+  `DEER_FLOW_HOME`、`DEER_FLOW_CONFIG_PATH` 与 `DEER_FLOW_EXTENSIONS_CONFIG_PATH` 插值进
+  Gateway 的绑定挂载，且其头部说明这些可在 `.env` 中设置，但 `deploy.sh` 会为 shell 未设置
+  的每个键导出一个 checkout 默认值，而 shell 变量优先级高于 `--env-file`：堆栈挂载的是
+  checkout 的配置、扩展文件与 home，在那里生成密钥，并从示例种子配置检测沙箱模式，而直接
+  `--env-file` 运行则使用操作者的路径。现在每个路径依次取：shell 值；否则为 Compose 从所选
+  环境文件解析出的值（通过一次 JSON 桩渲染读取，因此 Compose 接受的每种 dotenv 形式都
+  可用）；否则为默认值，并以绝对路径导出，相对路径以 checkout 为根。环境文件路径中的字面
+  `$` 字符与转义都能在探测中存活，`make down` 也会解析相同的路径但不做准备工作。([#8807])
+
+- **网关：** 客户端断开时，`/runs/wait` 现在会取消其运行。线程作用域与无状态的等待路由此前在
+  每个桥事件之后轮询 `request.is_disconnected()`，但在 Gateway 的 `BaseHTTPMiddleware` 栈
+  （`AuthMiddleware`、`CSRFMiddleware`）背后，这次窥探永远看不到 `http.disconnect`，因此
+  `on_disconnect=cancel`（默认值）从不触发：被放弃的运行继续执行，线程保持忙碌，而同一线程上
+  的重试在运行结束之前一直得到 `409`。现在 `wait_for_run_completion` 在一个任务中消费桥、在
+  另一个任务中阻塞在请求的接收通道上，先完成者决定结果；只有创建该运行的请求才能取消它，
+  `on_disconnect=continue` 仍让它继续运行，先到达 `END` 的运行绝不会被取消，而复用更早准入的
+  重试绝不会中断原始运行。([#8792])
+
+- **模型：** 原生 Gemini setup 预设已针对当前模型刷新。向导中的 Google Gemini provider 现在
+  默认为 `gemini-3.8-flash`（此前为 `gemini-2.5-pro`，备选为 `gemini-2.0-flash`），并以标准的
+  `api_key: $GEMINI_API_KEY` 字段生成档案，而不是旧式的 `gemini_api_key` 拼写；模型 ID 提示
+  也接受任何其他 Gemini 模型。通过 `langchain_google_genai:ChatGoogleGenerativeAI` 发往
+  Gemini 3.8 Flash 的请求不再携带该模型不支持的采样参数与候选数量，工具结果会回显 Gemini
+  的 function-call ID，使每个结果都能绑定回请求它的那次调用；harness 现在要求
+  `langchain-google-genai>=4.2.4`，即能在 LangChain 消息中保留 provider 调用 ID 的版本。
+  ([#8787])
+
+- **运行时：** 延迟的流清理不再淘汰在同一运行之下重建的流。`cleanup` 此前先睡过宽限延迟，然后
+  淘汰注册表中该运行的任何内容，因此一个流在延迟期间被清理又重建的运行，其替换流会被过期的
+  定时器抹掉——事件被清空、读取者被唤醒。现在清理会在等待之前先解析目标，并且只淘汰捕获的
+  那一代，替换流及其重放保持完好。([#8784])
+
+- **前端：** 在狭窄的 Artifact 面板中，过长的 Artifact 文件名不再挤掉预览控件。过长的文件名会
+  溢出头部的单行——移动端面板为卡片只留约 280px——挤压来源/预览切换与操作按钮。头部现在把
+  控件换行到文件名下方，草稿预览按需要的行数完整显示文件名，已保存文件选择器对过长名称换行
+  以适配屏幕，悬停在收起的选择器上则会显示所选文件的完整名称。([#8793])
+
+- **Docker：** `make docker-start` 现在会把根目录 `.env` 的 `PROVISIONER_API_KEY` 交给
+  Compose。启动器此前在 `docker/` 下不带 `--env-file` 运行 Compose，因此 provisioner 与
+  Gateway 的 `environment:` 条目只从 shell 插值该密钥，并用空字符串覆盖 `env_file` 从 `.env`
+  加载的值；在 provisioner 模式下，除非该密钥碰巧已在 shell 中导出，否则 provisioner 会对每个
+  `/api/*` 请求回答 401。现在启动器会把该密钥与其他透传密钥一起从 `.env` 导出，并按 Compose
+  自身的方式解析每个值——包括引号、注释、`export` 行、美元符号与转义的空白——同时保持 shell
+  中已导出的值优先；文档不再把该密钥描述为可选。([#8785])
+
+- **子智能体：** 持久化的 `batch_task` 提交现在以发出它的模型消息为键。幂等键此前是 `run_id`（或线程 ID）
+  加上 tool-call ID，因此在多个响应之间复用 tool-call ID 的 provider 会让真正的新 dispatch 与已存储的批次
+  冲突并被悄然去重进其中，而同一调用的 checkpoint 重放也无法与不同的工作区分开。现在键是线程 ID、线程
+  代次、来源 AI 消息 ID 与 tool-call ID 的 `batch-v1:` 摘要，且已存储的执行规格携带所请求工作的摘要。以
+  相同请求重放同一调用会返回已存储的批次 ID 与状态，以不同工作重放则返回提交冲突；tool-call ID 与同一线程
+  上更早批次匹配的调用同样报告冲突，因为旧版记录无法识别提交它的模型响应。新批次的回执把其条目计为
+  pending，条目行会在读取计数之前刷入。([#8799])
+
+- **运行时：** 流桥关闭期间，流操作会被栅栏拦住。在 `close()` 进行期间，排空进行到一半时到达的
+  生产者或订阅者仍会被放行：`publish` 会重建刚刚被清理移除的流，因此关停期间写入的事件落入没有
+  消费者会读取的流，而订阅也可能附着到正在被排空的流上。现在只要关闭仍在进行，内存与 Redis 两种
+  桥上的 `publish`、`publish_end`、新建流与 `subscribe` 都会抛出
+  `RuntimeError("Stream bridge is closing")`；重叠的关闭会保持栅栏直到最后一次排空结束，被取消
+  的关闭会释放栅栏以便重试可以运行，而 `close()` 返回之后桥仍可复用。([#8379])
+
+- **运行时：** 系统时钟回拨时，记忆流的事件 ID 仍保持有序。事件 ID 由壁钟时间戳与逐运行序列
+  配对组成，因此同一运行两次发布之间发生的时钟回拨会压低时间戳分量，使重放游标比较的 ID 不再
+  遵循发布顺序。现在每个运行的流会把时间戳钳制到其最近一次发布，因此 ID 在回拨期间持续递增，
+  重放能在正确的事件处恢复。([#8771])
+
+- **网关：** 项目回收站清扫不再删除由另一个 SQLite 数据库记录的存活文档。保留清扫的存储对账
+  此前会遍历数据目录下的每个 `documents/` 树，并删除超过 24 小时未被引用的文件，因此共享该
+  目录的一个全新或更旧的数据库——其行对所连接的数据库不可见——其已发布的原件与转换后的副本
+  会被当作孤儿收走。对账现在只扫描所连接数据库已知的书架（shelf），包括恢复操作从已删除项目
+  留下的书架；绝不在没有对应行时进入某个文档的 UUID 目录；即使项目已被删除也会收走被遗弃的
+  `.staging` 上传；并跳过符号链接的树。恢复后合并清理失败时，会记录被丢弃副本的 `user_id` 与
+  `stored_relpath` 以供手动移除，因为不再有清扫兜底来收走它。([#8801])
+
+- **Artifact：** `view_image` 现在把缺失或不可读的图片报告为工具错误，因此 Artifact 注册表
+  不再列出并不存在的图片。"Image file not found" 回复与图片元数据失败此前作为成功的工具结果
+  发送，因此 Artifact 捕获会读取该诊断，并把该路径注册为一个能在检查点与压缩之后存活的可用
+  Artifact。缺失的图片、在元数据查询与读取之间被移除的图片以及本地 stat 失败，现在都返回保留
+  净化诊断文本的 `status="error"` 结果，并且图在压缩之前与之后都会跳过该图片。([#8796])
+
+- **技能：** 安装带有损坏、加密或不受支持成员的 `.skill` 压缩包时，现在返回
+  `400 File is not a valid ZIP archive` 而不是 `500`。压缩字节无法解码的成员（`zlib.error`、
+  `LZMAError`、`ZstdError`）、加密条目、被截断的流，以及 `zipfile` 以 `NotImplementedError`
+  拒绝的 ZIP 版本，此前都会逃过对话工作区与上传两个安装端点的头部级 `BadZipFile` 防线。现在
+  解压会把它们归并为同一个 `ValueError`，并且 LZMA 与 zstd 改为惰性导入，因此未构建这些
+  编解码器的宿主仍能加载 skills 路由，并使用其已有的编解码器安装压缩包。([#8758])
+
+- **Artifact：** "Open in new window" 现在预览 HTML 与 SVG Artifact，而不是交回原始字节。
+  独立查看器此前只识别代码与表格类语言，因此 HTML 或 SVG Artifact 会落到 Gateway 的直链（它
+  按附件提供服务），新窗口动作变成了下载文件。查看器现在在沙箱化 frame 中渲染 HTML，并把 SVG
+  渲染为由文件原始字节构建的图片，包括通过 BOM 检测的 UTF-16 解码；被截断的文件回退到包裹的
+  文本摘录，面板内的 HTML 预览则改为从带不透明 origin 的 data-URL 文档渲染并遵循 Artifact 的
+  doctype，而不是被强行置入标准模式的 blob URL。([#8798])
+
+- **前端：** 侧聊的运行不再把 "New chat" 行写入缓存的线程列表。运行的 on-created 钩子此前会
+  无条件写入该行，而列表只在拉取时才剔除侧聊，因此一次侧聊运行会在 @ 提及与对话引用选择器中
+  留下一行未标记的条目，直到下一次列表拉取将其替换。侧聊面板现在会告诉 `useThreadStream` 其
+  线程对线程列表隐藏，该流会跳过 run-created 写入。([#8766])
+
+- **沙箱：** 本地 `read_file` 与 `download_file` 现在拒绝非普通文件，而不是挂起。它们此前用
+  普通的 `open()` 打开解析后的路径，因此没有写入者的命名管道会让打开在内核中阻塞，并钉住受
+  屏蔽的沙箱 worker 与该路径的读前写门槛锁。现在打开使用 `O_NONBLOCK`，并拒绝任何 `fstat` 未
+  报告为普通文件的对象；带 `append: true` 的 `write_file` 仍可向命名管道追加。([#8779])
+
+- **沙箱：** 在 E2B 上向包含非 UTF-8 字节的文件追加内容不再破坏该文件。E2B 没有追加写，因此
+  适配器会先读取既有内容、拼接尾部再写回；此前的预读取按文本进行，其有损解码会在一次本应成功的
+  追加中把每个无效字节改写为 U+FFFD。现在前像（pre-image）以字节形式读取和写入；预读取失败时
+  的失败关闭行为与覆盖路径保持不变。([#8765])
+
+- **部署：** `make prod-logs` 会以操作者选择的环境文件跟踪生产堆栈。生产日志命令此前总是
+  追加 `--env-file ../.env`，因此以
+  `DEER_FLOW_COMPOSE_ENV_FILE=/srv/deer-flow/stage.env make up` 启动的堆栈在被跟踪时，
+  Compose 插值的却是 checkout 的 `.env`。现在 `docker.sh logs` 以 `deploy.sh` 相同的方式
+  解析选择器——相对路径以 checkout 为根，仅在文件存在时传入——并拒绝不是可读常规文件的
+  显式选择器；启动横幅的日志提示在选择器被提供时也会重复它。([#8752])
+
+- **项目：** 保存过期的说明草稿不再覆盖另一个会话已晋升的记忆。项目页面此前在写入之前不做任何
+  比较，因此编辑器持有草稿期间另一个标签页落下的记忆晋升或编辑，会在保存时被悄然替换。
+  `PATCH /api/projects/{project_id}` 现在接受 `expected_instructions`；当说明随该字段一起提供
+  时，仓库会锁定项目行（预先取得 SQLite 的写锁），并在与记忆晋升相同的锁下进行比较，不匹配时
+  回答 `409 Project instructions changed. Review the saved instructions before saving your draft.`。
+  编辑器保持分叉的草稿可编辑，并在其下方显示已保存的文本；在已保存版本被审阅之前，Save 保持
+  禁用；如果无法加载它，"Reload saved instructions" 会重新获取，而不丢弃草稿。([#8731])
+
+- **前端：** 所有重连尝试都失败之后才结束的运行现在会让聊天落定。前端为一个活跃运行允许三次
+  重连；当全部失败时，没有流跟随该运行，也不会收到 `onFinish`，而将其标记为活跃的 runs 读取
+  从不重新拉取，因此在服务器端运行结束之后，聊天永远加载不到最终答案，并且在运行输入可用时
+  一直停留在 "Stop current task" 上，直到刷新页面或点击停止。当 runs 读取或缓存的输入读取报告
+  一个没有流跟随的活跃运行时，聊天现在每 2 秒轮询该读取，并在运行离开活跃集合之后把线程刷新
+  为已完成的运行；已确认的结束会被记住，因此滞后的读取无法重新加入该运行或让聊天重新变忙，
+  重连预算保持不变，流式聊天也不会发送额外的 runs 读取。([#8746])
+
+- **线程：** 重试线程创建现在会修复缺失的初始 checkpoint，而不是返回一个损坏的线程。`POST /api/threads`
+  此前先写元数据行、再写空的根 checkpoint，因此 checkpoint 写入失败时返回 `500` 而线程已存在，幂等重试又
+  在不检查 checkpoint 的情况下返回已存储的记录，使该线程的状态端点一直处于损坏状态。现在该路由在确认幂等
+  创建之前会检查根 checkpoint，并在共享写入者预留下用已存储的元数据播种缺失的 checkpoint，在播种任务内部
+  重新校验线程代次与持久租约；如果另一个 worker 已接管——可能在创建者察觉丢失之前就已发布进度——过期的
+  创建者返回 `409`，且对方的 checkpoint 是历史中唯一的一个。种子发布与 checkpoint 删除在 checkpoint 连接上
+  串行化，因此已完成的删除之后不会再出现旧的种子。([#8680])
+
+- **沙箱：** 本地 `read_file` 现在与远程 provider 一样受 100 MB 下载上限约束。默认 provider
+  此前不设大小上限地缓冲整个文件，因此模型创建的多 GB 文件可能在工具截断其输出之前耗尽
+  Gateway。现在完整读取与区间读取都强制执行该上限（包括文件在读取途中增长的情况），并改为
+  抛出 `OSError`（`EFBIG`），读前写门槛将其视为阻断，因此超限文件不会在未读取的情况下被替换；
+  `bash`（`head`、`tail` 或 `sed -n`）可分段读取它。([#8772])
+
+- **智能体：** 工具进度状态现在按内嵌线程隔离。`ToolProgressMiddleware` 此前把每线程的工具阶段与去重守卫
+  状态键控在 `runtime.context.thread_id` 上，并带 `"default"` 回退，因此内嵌图——其线程由 LangGraph 的
+  `configurable.thread_id` 携带、runtime context 中没有线程——全部共享同一个桶，让一个线程的守卫状态可能
+  抑制或清除另一个线程的工具进度。现在中间件会先回退到图配置中的 `configurable.thread_id`，然后才是共享
+  默认值。([#8770])
+
+- **沙箱：** boxd 上的 `read_file` 对超过 100 MB 下载上限的文件会抛出 `OSError`（`EFBIG`），
+  而不是返回错误字符串。该字符串曾让 `str_replace` 在 `old_str` 碰巧出现在错误消息中时替换其中
+  的文本，并把结果写回覆盖原文件。现在错误抛出之后，`str_replace` 会在不触碰文件的情况下失败，
+  读前写门槛也会阻止 `write_file` 覆盖它，并引导模型改用 bash（`head`、`tail` 或 `sed -n`）
+  分段读取或修改该文件。([#8757])
+
+- **前端：** 粘贴包含畸形条目的包裹式 `mcpServers` 定义时，现在会拒绝该定义并点名出问题的
+  server，而不是把包裹误解析成一个 server。包裹式映射检查此前要求每个条目都是对象，因此一个
+  类型写错的条目——或名为 `command`、`url` 或 `type` 的条目——会让解析器把整个包裹当作一个
+  名为 `mcpServers` 的裸 server 读取，并丢弃已配置的其余兄弟条目。名为 `mcpServers` 的裸
+  server 在能识别出传输方式时仍被接受：stdio 需要非空的 `command`，或受支持的远程传输
+  （`http`、`sse`、`streamable_http`）搭配非空 URL。字符串取值的 `env` 与 `headers` 映射、
+  `presentation` 元数据以及可识别的 `oauth` 设置不计为兄弟 server；空的 `type` 会回退到
+  `transport`，再回退到 stdio，与 Gateway 一致。([#8692])
+
+- **沙箱：** 用户上传的数据文件现在在所有远程沙箱 provider 上都可搜索，而不只是本地。用户数据
+  豁免与显式 glob 优先级此前只在本地落地，因此在 AIO、E2B、BoxLite、Tenki、OpenSandbox 与
+  Boxd 上，上传的 `app.log` 对 `ls`、`glob` 与 `grep` 不可见，即使使用显式的 `*.log` glob 也是
+  如此——远程 `ls` 会在服务端修剪与解析器两处把它藏起来。用户数据根目录与数据命名 glob 现在
+  在所有 provider 上都保留内容规则：远程列表只修剪仓库机制与在途上传；对默认镜像缺少 glob
+  端点的 AIO，回退搜索会在沙箱内部运行 `find`，因此位于大型忽略树之后的匹配仍能返回。([#8720])
+
+- **Provisioner：** Kubernetes 沙箱创建失败时不再拆毁另一个副本正在服务的 Pod。当两个 Gateway
+  副本创建同一个沙箱 id 时，在 `409 AlreadyExists` Pod 竞争中落败的创建此前会在自己的
+  Service 创建失败后执行无条件回滚，删掉获胜者的 Pod 及其支撑的沙箱。现在回滚只触及本请求
+  创建的 Pod，且仅在确认 Service 缺失——即 `404`——之后执行；已存在或状态未知的 Service 会
+  保留 Pod。每个接手了非自己所创建 Pod 的创建都会先记录携带该 Pod 不可变 UID 的
+  `deer-flow/adopted` strategic merge patch，删除操作以 UID 与 resourceVersion 设防，而正在
+  终止或在请求中途被替换的 Pod 会返回 `409` 而不是虚假的成功。没有 Service 的沙箱 Pod——
+  Pod 写入已提交而其 Service 写入失败所致——会在启动时以及之后的创建中，经过十分钟宽限期后
+  被清扫；chart RBAC 为 pods 增加了 `patch` 权限用于该接手标记。只有当每个副本都运行此版本
+  时，这套协调才成立。([#8700])
+
+- **Helm：** 卸载启用了 home 持久化的 release 时会保留工作区 PVC。支撑
+  `/app/backend/.deer-flow`（SQLite 数据库、记忆、自定义智能体、每线程用户数据）的 PVC 此前
+  没有保留策略，因此 `helm uninstall` 会将其连同工作区文件一起删除；现在 PVC 携带
+  `helm.sh/resource-policy: keep`，由较旧 chart 安装的 release 需要先升级一次才能获得该策略。
+  PostgreSQL 与 Redis StatefulSet 上由 Kubernetes 规定为不可变的 `volumeClaimTemplates` 标签，
+  现在复用已安装模板的标签，其余则固定使用跨 chart 版本保持稳定的标签，因此升级不会再因被
+  移除的 `helm.sh/chart` 标签而受阻。chart README 记录了卸载前的检查项以及重装时如何恢复
+  工作区。([#8660])
+
+- **前端：** 被拒绝的浏览器通知不再让刚结束的运行失败。在 Android 版 Chrome 上，`Notification`
+  API 存在且权限可以被授予，但其构造函数会抛错，因为那里只有 service worker 才能创建通知；聊天
+  页面在线程的 `onFinish` 监听器中显示通知，而 SDK 在其流的 `try` 内调用该监听器，因此这次抛错
+  会把已完成的运行报告为流错误，把原始 `TypeError` 以错误 toast 的形式呈现，并跳过刷新线程列表
+  的完成簿记。通知钩子现在会容纳构造函数失败，并且只在通知创建之后才开始其限流；
+  `useThreadStream` 会容纳页面监听器的抛错，因此完成簿记总是会执行。([#8714])
+
+- **技能：** 当某个输入无法导入时，data-analysis 技能会在导出之前停止。缺失的文件路径、不支持
+  的扩展名，或 DuckDB 加载失败的 CSV，此前只会被记录并跳过，命令继续导出结果并发布一个悄然
+  遗漏所请求输入的缓存生成。现在每种情况都会在任何导出或缓存发布之前以 `Error: ...` 与退出
+  状态 `1` 中止；缓存命名空间随之改变，基于被跳过导入构建的生成会按需重建，而此前已发布的
+  文件保持原位。([#8751])
+
+- **Helm：** 内置 PostgreSQL 现在能在根目录归 root 所有的 PersistentVolume 上完成初始化。
+  容器以 UID 999 运行，官方镜像的 entrypoint 在该模式下会跳过 chown，因此 `initdb` 会针对
+  卷根目录运行，并在 postgres 用户无法写入的存储托管卷上失败，使数据库 Pod 反复崩溃重启。
+  现在新数据库在卷根目录下的 `pgdata/` 子目录中初始化——`PGDATA` 会符号链接到它，因此通过
+  `kubectl exec` 调用的工具看到的仍是同一个数据库——而卷根目录下已有的数据库按原样复用，
+  不含数据库的非空卷则中止启动，而不是在其上初始化。该布局会针对官方 `postgres:16` 数字
+  标签自动选择，包括 `<registry>/library/postgres` 镜像与按 digest 固定的引用；对其他兼容
+  镜像，`postgresql.image.useChartDataDirectory` 可强制开启或关闭。([#8713])
+
+- **部署：** 生产环境的 `make up` 横幅提示 `make prod-logs`，而不是 `make docker-logs`。此前
+  的启动提示指向开发日志目标，它跟踪的是 dev Compose 项目，对命令刚启动的生产堆栈什么都
+  不会显示。([#8736])
+
+- **智能体：** 替换当前工作现在也会清空被弃置任务的 todos。以 `manage_current_work` 动作 `replace` 应答的
+  steer 此前会停止旧的子智能体并清空被弃置的 Goal，却把旧的 todo 列表留在状态中，因此模型会继续看到它刚被
+  要求弃置的工作的计划。现在 replace 步骤会清空 todos，而同一步骤中的 `write_todos` 调用无论工具先后顺序
+  都会胜出，因此为替换工作保存的新计划得以留存，运行暂停期间保存的计划在恢复时也得到保留；两个工具都执行
+  完毕后，增量客户端收到合并后的列表。([#8742])
+
+- **技能创建器：** frontmatter 持有 PyYAML 无法构建的类日期 YAML 值（`2026-02-30`、
+  `2026-11-26T25:00:00Z`）的 `SKILL.md`，现在报告 `Invalid YAML in frontmatter` 而不是带着
+  堆栈跟踪崩溃。PyYAML 的时间戳构造器抛出的是 `ValueError` 或 `AttributeError` 而非
+  `YAMLError`，而独立的 `quick_validate.py` 校验器与优化器的 `parse_skill_md` 此前都只捕获
+  `YAMLError`；现在两者捕获与后端 frontmatter 辅助函数相同的异常元组，并保持各自既有的
+  干净错误路径。([#8735])
+
+- **沙箱：** AIO 上的 `str_replace` 不再改写文件的行尾。`read_file` 此前走 AIO 的
+  `/v1/file/read` 路由，该路由把所有 CRLF 与裸 CR 都返回为 LF，因此在 CRLF 文件中改一个词会把
+  所有行以 LF 写回，纯 CR 或混合行尾的文件也被同样改写；现在读取会通过下载路由获取存储的原始
+  字节，区间读取则按与其他远程 provider 相同的规则切分行。超过 100 MB 下载上限的文件会抛出
+  `OSError`（`EFBIG`）而不是错误字符串，读前写门槛把该错误视为阻断而不是放行——此前它会让
+  `write_file` 替换一个从未被读取过的超大既有 AIO 文件。`str_replace` 匹配器还能处理跨越混合
+  行尾的片段：匹配按文件顺序选取，`new_str` 中每个换行采用匹配文本中对应换行的行尾，编辑范围
+  之外的行尾保持原样。([#8662])
+
+- **前端：** 登录页面能在被继承的 `?error=` 代码下存活，并显示通用的失败信息。页面此前用普通
+  索引在本地化错误表中查找代码，因此 `__proto__` 解析为 `Object.prototype`（React 拒绝渲染它），
+  而 `constructor`、`valueOf` 或 `hasOwnProperty` 会把一个函数当作初始化器交给 `useState`；这些
+  取值都会把页面替换成 Next 的错误屏，服务端渲染回答 `500`，而 `toString` 则显示
+  "[object Undefined]"。现在只有错误表自身的键才对应一条消息；其他任何代码都像未知代码一贯的
+  做法那样显示通用的 "Authentication failed."。([#8721])
+
+- **线程：** 失败的分支不再留下没有属主记录覆盖的 checkpoint。分支操作此前在创建子线程的 thread_meta 行
+  之前就写入其重放基点与头部 checkpoint，因此 checkpoint 写入失败、请求被取消、或另一个 worker 接管子线程，
+  都可能留下没有属主行、可重放的 checkpoint，而清理无法移除它们。现在分支先预留子线程并持久化其元数据行，
+  再复制重放基点与头部；每次写入（包括每个回滚步骤）之前都确认子线程准入；先移除子 checkpoint 再移除属主
+  行，若移除 checkpoint 本身失败则保留该行。保留丢失时，已在进行中的写入会被排空并返回 `409`；插入确认
+  丢失时，会与分支自身的元数据对账。([#8682])
+
+- **前端：** 当 Gateway 运行在不同源上时，聊天请求现在会携带 Gateway 会话 cookie。LangGraph
+  SDK 客户端的 `onRequest` 钩子此前只设置 CSRF 头，而 SDK 从不设置 fetch 凭据，因此浏览器使用
+  其 `same-origin` 默认值：使用文档中的直连 Gateway URL 时，每个聊天请求都会丢下会话 cookie 并
+  返回 `401`，而经 `fetcher.ts` 的 REST 调用保持正常。共享钩子现在为 `withGatewaySession`，
+  它还会在每个请求上返回 `credentials: "include"`。([#8649])
+
+- **前端：** 参数不是纯字符串的工具调用现在能正常渲染，而不是让聊天崩溃。工具 schema 可以让
+  `description` 成为对象（例如富文本），而主智能体的消息组与子任务卡片头部此前会把这类参数直接
+  传给 JSX；React 对对象子节点抛错，又没有错误边界，聊天页面就变成 Next 的错误屏，一条已存储
+  的调用让线程在每次刷新时都坏掉。展示参数现在经过 `stringArg`（它只返回非空字符串），子任务
+  收集器会先规范化缺失或为 null 的 args 容器，并保留每一步的本地化标签回退。`present_files`
+  调用的 `filepaths` 中的非字符串条目不再抛错并隐藏有效文件；被后端拒绝的调用——例如路径在线程
+  输出目录之外——在文件卡片与 Artifact 面板中不展示任何内容。([#8678])
+
+- **模型：** Claude 模型的重试会遵循网关的小数 `Retry-After` 秒数与 `retry-after-ms` 提示。
+  此前 `ClaudeChatModel._calc_backoff_ms` 用 `int()` 解析该头部，因此小数提示会抛错、落到
+  HTTP 日期解析并被丢弃，而 `retry-after-ms` 拼写从未被读取；重试于是使用本地 2.4 秒退避，
+  可能把整个预算耗尽在同一限流窗口内。头部解析现在位于共享的
+  `utils.retry_after.retry_after_hint_ms` 辅助函数中——涵盖两种拼写、浮点秒数、毫秒单位、
+  HTTP 日期回退以及 24 小时上限——Claude 与 Codex 两个 provider 都调用它，各自为 HTTP 日期
+  提示维护自己的时钟。([#8656])
+
+- **智能体：** 推理选择现在能在模型与对话切换后保留。主 Agent 此前在选定模型之前就解析继承的
+  `thinking_enabled`，因此切换到档案要求思考的模型时，可能因 Agent 继承的关闭设置而拒绝运行；现在继承在
+  模型选定之后应用，且只有显式关闭思考的请求才会送达采用 `on_disable_request: reject` 策略的模型并被其
+  拒绝。在网页 UI 中，某个对话里选定的推理努力会被悄然重置，因为已保存的覆盖值只有在与共享的当前努力一致
+  时才算有效，于是在另一个对话里修改努力会丢弃本对话的选择；现在覆盖值只属于单个对话，composer 会将其与
+  解析出的模型对账，保留受支持的值，并在对话的模型变更或其回退不支持已保存值时释放过时的值。在同一对话
+  中选择模式或模型仍会重置推理努力。([#8698])
+
+- **技能：** data-analysis 技能现在按字面导入名称包含 glob 字符的 CSV。DuckDB 的
+  `read_csv_auto` 会展开模式，因此请求 `orders[1].csv` 时会从 glob 匹配到的相邻文件加载行，
+  而不是预期文件，分析便运行在错误的数据上。现在加载器会转义该路径，在 DuckDB 2 及以上版本
+  传入显式文件列表，在更旧的版本回退到临时别名文件，并为缓存键加盐，使基于展开 glob 构建的
+  生成能按需重建；SKILL.md 提示智能体在 shell 中为这类路径加引号。([#8703])
+
+- **技能：** frontmatter 携带无效 YAML 时间戳的技能现在报告为 `structure.invalid-frontmatter`
+  阻碍项，而不是使审查器崩溃。对于不存在的日期（如 `2026-02-30`），PyYAML 会抛出普通
+  `ValueError`；对于格式错误的显式 `!!timestamp` 值则抛出 `AttributeError`，两者都不在其
+  `YAMLError` 处理范围之内，因此异常会逃出 `split_skill_markdown`；现在加载器会把两者都归并进
+  其 "Invalid YAML in frontmatter" 消息，而 `"2026-02-30"` 这类带引号的值仍解析为普通字符串。
+  ([#8695])
+
+- **子智能体：** 重试的批次条目会保留每次尝试的 token 用量，而不仅是最后一次。`finalize_item` 此前用收尾
+  尝试的计数替换条目已存储的 `token_usage`，因此运行过多次尝试（自动或手动重试）的条目只报告其最后一次，
+  且异常路径以 `token_usage=None` 收尾，抹掉了已存储的内容。现在每次尝试的计数累加到已存储的总量上；收尾
+  抛出异常（例如提交被回滚）的尝试会把其收集到的用量与模型名带入重试；若第一次收尾已提交，释放的租约会使
+  第二次调用不写入任何内容，因此不会重复计数。([#8647])
+
+- **调度器：** 一次性任务时间戳现在在 Gateway 边界处规范化。`run_at` 此前按发送原样存储，
+  同一时刻可能以不同写法存在，而时间未变的检查比较的是原始字符串——重新保存一个等价写法
+  会被计为一次编辑，可能移动执行时间或触发 `scheduler.min_once_delay_seconds` 最小值。现在
+  写入与历史读取会把带显式偏移的时刻以 UTC 存储并返回，把不带偏移的时间存储为任务时区中
+  的本地墙上时间，因此只改时区会保持相同的墙上时间，无实质变更的编辑也保留原始执行时间。
+  格式错误的旧数据行保持可读，而不是使读取失败。([#8675])
+
+- **扩展：** `report-sections` 扩展保留首个包含字面 `#` 的标题。此前重复标题剔除会在比较之前
+  从标题文本中移除所有 `#`，因此 `# The C# guide` 这样的首个标题会与标题 `The C guide` 归一化
+  为相同形式，即使它并不是标题也会被删除。匹配现在会一次性解析每个标题的 ATX 标记——开头的
+  `#{1,6}` 加上可选的结尾闭合井号——并只比较提取出的文本，因此标题内部的井号保持字面原样。
+  ([#8576])
+
+- **沙箱：** 受限模式网络 sidecar 的拒绝历史保持有界，并且在策略数据库失效时仍能响应。sidecar
+  此前把每个被拒绝的目标都记录在其唯一可写空间（一个 16 MiB tmpfs）上的 SQLite 数据库中，而
+  事件表从不删除行，因此请求大量不同主机的沙箱会在几分钟内填满 tmpfs；此后被拒绝的连接只会收到
+  裸 TCP 重置而非 403，审批 CLI 也会因同一个已满的数据库而失败。记录现在会在其事务内修剪——先
+  删除被取代的行，再按决策时间删除最新的 4000 条已决策行，然后删除最旧的从未展示过的未决行；
+  用户正在查看的已展示卡片绝不会被丢弃，持久化的请求方法会截断到 16 个字符，使行数上限同时
+  约束字节数。代理处理器中的数据库错误现在仍会带着策略消息返回 403，而不是重置连接；而瞬时的
+  策略查询失败则在不记录的情况下失败关闭（fail closed），因此不会创建一张会用限期授权替换既有
+  沙箱生命周期授权的审批卡片。([#8670])
 
 - **智能体：** 在主 Agent 运行中，自定义 Agent 的思考与推理努力设置现在胜过网页聊天的模式预设。
   选择 Ultra 之类的模式会把 `thinking_enabled` 与 `reasoning_effort` 作为上下文默认值发送，其
@@ -2336,6 +2994,31 @@
 
 ### 安全
 
+- **网关：** `/api/input-polish` 现在会强制执行模型授权。此前任何已认证的调用方都能调用该端点，基于
+  `input_polish.model_name`（未设置时为部署的默认模型）获得一次 LLM 改写，即使模型授权拒绝了该用户使用该
+  模型，因此润色路由绕过了其他模型相关端点都执行的按模型 `model:use` 策略。现在该路由会在处理请求之前解析
+  调用方并运行共享的 `authorize_model_use` 检查——尊重内部调用方豁免，并通过 `asyncio.to_thread` 在事件
+  循环之外执行；被拒绝时返回 HTTP 403。`docs/guide/knowledge-retrieval.md` 指导运维者配置一个目标角色有权
+  使用的润色模型。([#8864])
+
+- **沙箱：** `write_file` 与 `str_replace` 不再能修改远程沙箱 provider 上的 `/mnt/skills`，挂载的技能
+  文件本身也失去写权限位。技能路径的只读闸门此前只在本地沙箱的 `validate_local_tool_path` 内生效，因此在
+  boxd、OpenSandbox 与 veFaaS provider 上，两个工具都接受 `/mnt/skills/...` 下的写入，投影出的文件也保留
+  写权限位——智能体（例如通过注入的指令）可以改写 `bash` 或同一沙箱中后续运行会执行的技能内容。现在一个与
+  provider 无关的检查会在规范化反斜杠、`..` 段与开头的 `//` 之后，在两个工具及其异步包装中拒绝技能根目录
+  与 ACP 工作区根目录，返回被截断的 `Permission denied` 工具错误而不是写入。每个 provider 还会在投影技能后
+  去除写权限位（`chmod -R a-w`；boxd 额外把该目录树 chown 为 root，并只对正被替换的路径解锁），因此 shell
+  写入也会失败；lead-agent 与技能索引提示词声明技能是只读的运行时资产，并指引直接修改走
+  `skill_manage`。([#8589])
+
+- **沙箱：** Provisioner API 密钥现在在共享密钥两侧都会被去除空白并抹除。从文件型 Kubernetes Secret 挂载的
+  `PROVISIONER_API_KEY` 会保留其末尾换行符；Gateway 此前把原始值作为 `X-API-Key` 请求头发送，`requests` 在
+  发送前以引用了完整密钥的 `InvalidHeader` 消息拒绝该请求，而该消息又被记入日志并重新抛入模型可见的工具错误
+  字符串，把机密泄漏进日志与工具结果。Provisioner 侧则比较原始环境变量值，因此被尾随空格污染的密钥会对每个
+  `/api/*` 请求返回 401。现在两侧在比较前都会去除首尾空白；Gateway 会从全部六个 provisioner 错误路径中抹除
+  所配置的密钥——原文与 repr 转义两种写法——并以 `from None` 重新抛出，使未抹除的传输异常无法残留在异常原因
+  链中；健康检查只报告操作与状态码，不再附加可能回显请求头的上游响应体。([#8651])
+
 - **沙箱：** 出口代理现在会检查 IPv6 写法中所携带的 IPv4 目标地址，而不是轻信外层地址。NAT64（`64:ff9b::/96`）、
   IPv4 映射、IPv4 转译与 IPv4 兼容等形式都会报告 `is_global`，因此受限沙箱可以把 `169.254.169.254` 写成
   `64:ff9b::a9fe:a9fe` 或 `::ffff:169.254.169.254`，从而触达地址检查本会拒绝的环回、私有与云元数据地址。
@@ -2399,6 +3082,15 @@
 
 ### 文档
 
+- **veFaaS 沙箱：** 配置参考新增完整的 BytePlus veFaaS 沙箱示例，部署指南的 provider 表格列出
+  `VeFaaSSandboxProvider`，且文档中所有 BytePlus veFaaS 链接现在都带有 DeerFlow UTM 参数。
+  `backend/docs/CONFIGURATION.md` 展示完整的 `sandbox.vefaas` 配置块——provider 类、region 与 endpoint、
+  凭证环境变量、`cpu_milli`/`memory_mb`/`timeout_minutes`、可选的暂停、快照保留与镜像预缓存设置、
+  `tos_mount` 与多 Gateway `ownership`——并附指向 provider README 的指引；中英文部署指南的 provider
+  对比表新增 veFaaS 行，中文配置文档也补上了此前缺失的 veFaaS 段落。`.env.example`、两份 README、沙箱与
+  配置指南、provider README 以及落地页沙箱板块中的产品与文档链接，都追加了 `utm_campaign=deer_flow`
+  参数集。([#8719])
+
 - **测试：** 贡献者测试规则现在与模块套件整洁策略保持一致：把回归用例并入所属模块的既有套件，而不是新建一次性的修复
   测试文件；在同一变更中更新或删除被取代的测试；避免使用 `inspect.getsource` 断言——这些内容写入 `AGENTS.md`、
   `backend/AGENTS.md`、`backend/tests/AGENTS.md`，以及 PR 模板中新增的“Test footprint”板块。`CONTRIBUTING.md`、
@@ -2421,6 +3113,13 @@
   变更的 squash 合并提交永久链接；该 PR 及其对应的 issue 已被删除，两个 URL 之前都返回 404。([#7849])
 
 ### 内部
+
+- **CI：** 定时运行的 `actions/stale` workflow 会标记不活跃的 issue 与 pull request，并在 90 天无活动后将其
+  关闭，避免 tracker 积压被弃置的工作。每日清扫会把安静 30 天的 issue 与 PR 标记为 `stale`，再安静 60 天后
+  关闭，任何活动都会解除 `stale`，豁免 `keep-open`、`P0` 与 `P1`——对 pull request 还豁免 `reviewing` 与
+  草稿——并提供 dry-run dispatch；该任务持有 `actions: write` 权限，因此触及操作上限的清扫可以替换其续传
+  缓存并继续执行。triage workflow 会在 pull request 收到新提交时清除 `stale`，测试固定了权限并重放清除标签
+  的脚本，策略记录在 `docs/guide/issue-pr-lifecycle.md`。([#8863])
 
 - **持久化：** 移除 `ScheduledTaskRepository.delete`，它仅在所有者检查通过后删除任务，且没有生产调用方；Gateway 通过
   `delete_with_queue_cancellation` 执行删除，该方法在某次执行正在启动或运行时拒绝删除，并取消排队中的执行。其余的
@@ -15506,6 +16205,7 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8374]: https://github.com/bytedance/deer-flow/pull/8374
 [#8375]: https://github.com/bytedance/deer-flow/pull/8375
 [#8378]: https://github.com/bytedance/deer-flow/pull/8378
+[#8379]: https://github.com/bytedance/deer-flow/pull/8379
 [#8384]: https://github.com/bytedance/deer-flow/pull/8384
 [#8387]: https://github.com/bytedance/deer-flow/pull/8387
 [#8390]: https://github.com/bytedance/deer-flow/pull/8390
@@ -15558,6 +16258,8 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8483]: https://github.com/bytedance/deer-flow/pull/8483
 [#8485]: https://github.com/bytedance/deer-flow/pull/8485
 [#8486]: https://github.com/bytedance/deer-flow/pull/8486
+[#8487]: https://github.com/bytedance/deer-flow/pull/8487
+[#8489]: https://github.com/bytedance/deer-flow/pull/8489
 [#8493]: https://github.com/bytedance/deer-flow/pull/8493
 [#8494]: https://github.com/bytedance/deer-flow/pull/8494
 [#8505]: https://github.com/bytedance/deer-flow/pull/8505
@@ -15594,14 +16296,18 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8568]: https://github.com/bytedance/deer-flow/pull/8568
 [#8574]: https://github.com/bytedance/deer-flow/pull/8574
 [#8575]: https://github.com/bytedance/deer-flow/pull/8575
+[#8576]: https://github.com/bytedance/deer-flow/pull/8576
 [#8580]: https://github.com/bytedance/deer-flow/pull/8580
 [#8588]: https://github.com/bytedance/deer-flow/pull/8588
+[#8589]: https://github.com/bytedance/deer-flow/pull/8589
 [#8590]: https://github.com/bytedance/deer-flow/pull/8590
 [#8591]: https://github.com/bytedance/deer-flow/pull/8591
 [#8593]: https://github.com/bytedance/deer-flow/pull/8593
 [#8595]: https://github.com/bytedance/deer-flow/pull/8595
 [#8597]: https://github.com/bytedance/deer-flow/pull/8597
+[#8598]: https://github.com/bytedance/deer-flow/pull/8598
 [#8600]: https://github.com/bytedance/deer-flow/pull/8600
+[#8607]: https://github.com/bytedance/deer-flow/pull/8607
 [#8608]: https://github.com/bytedance/deer-flow/pull/8608
 [#8614]: https://github.com/bytedance/deer-flow/pull/8614
 [#8617]: https://github.com/bytedance/deer-flow/pull/8617
@@ -15610,10 +16316,90 @@ DeerFlow 2.0 是围绕"超级智能体"框架的彻底重写，核心包含子�
 [#8626]: https://github.com/bytedance/deer-flow/pull/8626
 [#8627]: https://github.com/bytedance/deer-flow/pull/8627
 [#8629]: https://github.com/bytedance/deer-flow/pull/8629
+[#8630]: https://github.com/bytedance/deer-flow/pull/8630
+[#8631]: https://github.com/bytedance/deer-flow/pull/8631
+[#8633]: https://github.com/bytedance/deer-flow/pull/8633
+[#8634]: https://github.com/bytedance/deer-flow/pull/8634
 [#8638]: https://github.com/bytedance/deer-flow/pull/8638
 [#8639]: https://github.com/bytedance/deer-flow/pull/8639
 [#8644]: https://github.com/bytedance/deer-flow/pull/8644
+[#8647]: https://github.com/bytedance/deer-flow/pull/8647
 [#8648]: https://github.com/bytedance/deer-flow/pull/8648
+[#8649]: https://github.com/bytedance/deer-flow/pull/8649
+[#8651]: https://github.com/bytedance/deer-flow/pull/8651
+[#8656]: https://github.com/bytedance/deer-flow/pull/8656
+[#8659]: https://github.com/bytedance/deer-flow/pull/8659
+[#8660]: https://github.com/bytedance/deer-flow/pull/8660
+[#8662]: https://github.com/bytedance/deer-flow/pull/8662
 [#8668]: https://github.com/bytedance/deer-flow/pull/8668
+[#8670]: https://github.com/bytedance/deer-flow/pull/8670
+[#8675]: https://github.com/bytedance/deer-flow/pull/8675
+[#8678]: https://github.com/bytedance/deer-flow/pull/8678
+[#8680]: https://github.com/bytedance/deer-flow/pull/8680
+[#8682]: https://github.com/bytedance/deer-flow/pull/8682
 [#8685]: https://github.com/bytedance/deer-flow/pull/8685
+[#8688]: https://github.com/bytedance/deer-flow/pull/8688
 [#8690]: https://github.com/bytedance/deer-flow/pull/8690
+[#8692]: https://github.com/bytedance/deer-flow/pull/8692
+[#8695]: https://github.com/bytedance/deer-flow/pull/8695
+[#8697]: https://github.com/bytedance/deer-flow/pull/8697
+[#8698]: https://github.com/bytedance/deer-flow/pull/8698
+[#8700]: https://github.com/bytedance/deer-flow/pull/8700
+[#8701]: https://github.com/bytedance/deer-flow/pull/8701
+[#8703]: https://github.com/bytedance/deer-flow/pull/8703
+[#8704]: https://github.com/bytedance/deer-flow/pull/8704
+[#8708]: https://github.com/bytedance/deer-flow/pull/8708
+[#8713]: https://github.com/bytedance/deer-flow/pull/8713
+[#8714]: https://github.com/bytedance/deer-flow/pull/8714
+[#8719]: https://github.com/bytedance/deer-flow/pull/8719
+[#8720]: https://github.com/bytedance/deer-flow/pull/8720
+[#8721]: https://github.com/bytedance/deer-flow/pull/8721
+[#8728]: https://github.com/bytedance/deer-flow/pull/8728
+[#8731]: https://github.com/bytedance/deer-flow/pull/8731
+[#8735]: https://github.com/bytedance/deer-flow/pull/8735
+[#8736]: https://github.com/bytedance/deer-flow/pull/8736
+[#8739]: https://github.com/bytedance/deer-flow/pull/8739
+[#8742]: https://github.com/bytedance/deer-flow/pull/8742
+[#8746]: https://github.com/bytedance/deer-flow/pull/8746
+[#8748]: https://github.com/bytedance/deer-flow/pull/8748
+[#8751]: https://github.com/bytedance/deer-flow/pull/8751
+[#8752]: https://github.com/bytedance/deer-flow/pull/8752
+[#8757]: https://github.com/bytedance/deer-flow/pull/8757
+[#8758]: https://github.com/bytedance/deer-flow/pull/8758
+[#8760]: https://github.com/bytedance/deer-flow/pull/8760
+[#8761]: https://github.com/bytedance/deer-flow/pull/8761
+[#8762]: https://github.com/bytedance/deer-flow/pull/8762
+[#8763]: https://github.com/bytedance/deer-flow/pull/8763
+[#8765]: https://github.com/bytedance/deer-flow/pull/8765
+[#8766]: https://github.com/bytedance/deer-flow/pull/8766
+[#8770]: https://github.com/bytedance/deer-flow/pull/8770
+[#8771]: https://github.com/bytedance/deer-flow/pull/8771
+[#8772]: https://github.com/bytedance/deer-flow/pull/8772
+[#8777]: https://github.com/bytedance/deer-flow/pull/8777
+[#8779]: https://github.com/bytedance/deer-flow/pull/8779
+[#8781]: https://github.com/bytedance/deer-flow/pull/8781
+[#8784]: https://github.com/bytedance/deer-flow/pull/8784
+[#8785]: https://github.com/bytedance/deer-flow/pull/8785
+[#8787]: https://github.com/bytedance/deer-flow/pull/8787
+[#8788]: https://github.com/bytedance/deer-flow/pull/8788
+[#8790]: https://github.com/bytedance/deer-flow/pull/8790
+[#8792]: https://github.com/bytedance/deer-flow/pull/8792
+[#8793]: https://github.com/bytedance/deer-flow/pull/8793
+[#8796]: https://github.com/bytedance/deer-flow/pull/8796
+[#8798]: https://github.com/bytedance/deer-flow/pull/8798
+[#8799]: https://github.com/bytedance/deer-flow/pull/8799
+[#8801]: https://github.com/bytedance/deer-flow/pull/8801
+[#8802]: https://github.com/bytedance/deer-flow/pull/8802
+[#8807]: https://github.com/bytedance/deer-flow/pull/8807
+[#8813]: https://github.com/bytedance/deer-flow/pull/8813
+[#8817]: https://github.com/bytedance/deer-flow/pull/8817
+[#8822]: https://github.com/bytedance/deer-flow/pull/8822
+[#8829]: https://github.com/bytedance/deer-flow/pull/8829
+[#8849]: https://github.com/bytedance/deer-flow/pull/8849
+[#8854]: https://github.com/bytedance/deer-flow/pull/8854
+[#8862]: https://github.com/bytedance/deer-flow/pull/8862
+[#8863]: https://github.com/bytedance/deer-flow/pull/8863
+[#8864]: https://github.com/bytedance/deer-flow/pull/8864
+[#8867]: https://github.com/bytedance/deer-flow/pull/8867
+[#8870]: https://github.com/bytedance/deer-flow/pull/8870
+[#8884]: https://github.com/bytedance/deer-flow/pull/8884

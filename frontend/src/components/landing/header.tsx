@@ -43,6 +43,7 @@ import {
   type MobileNavGroup,
   type MobileNavLink,
 } from "./mobile-nav";
+import { LANDING_CONTAINER } from "./section";
 import { StarCounter } from "./star-counter";
 import { ThemeToggle } from "./theme-toggle";
 
@@ -312,7 +313,12 @@ export function Header({
     >
       {showBanner && <AnnouncementBanner locale={activeLocale} />}
 
-      <div className="mx-auto flex h-16 max-w-[1280px] items-center justify-between gap-2 px-4 sm:gap-3 sm:px-6 lg:px-8">
+      <div
+        className={cn(
+          LANDING_CONTAINER,
+          "flex h-16 items-center justify-between gap-2 sm:gap-3",
+        )}
+      >
         <div className="flex min-w-0 items-center gap-6">
           {isExternalHome ? (
             <a
