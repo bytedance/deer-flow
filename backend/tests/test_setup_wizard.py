@@ -46,6 +46,7 @@ class TestProviders:
             "minimax",
             "minimax_cn",
             "openrouter",
+            "morse",
             "nvidia",
             "vllm",
             "mindie",
@@ -84,6 +85,16 @@ class TestProviders:
         assert model["api_base"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
         assert model["api_key"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
         assert data["sandbox"]["environment"]["BYTEPLUS_AGENTPLAN_API_KEY"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
+
+    def test_morse_defaults_and_vision_overrides(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "morse")
+
+        assert provider.use == "langchain_openai:ChatOpenAI"
+        assert provider.env_var == "MORSE_API_KEY"
+        assert provider.default_model == "deepseek/deepseek-v4.1-flash"
+        assert provider.extra_config["base_url"] == "https://inference.trymorse.ai/v1"
+        assert provider.extra_config_for(provider.default_model)["supports_vision"] is True
+        assert provider.extra_config_for("z-ai/glm-5.3")["supports_vision"] is False
 
     def test_nvidia_nim_defaults_and_self_hosted_base_url(self):
         provider = next(p for p in LLM_PROVIDERS if p.name == "nvidia")
