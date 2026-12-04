@@ -1031,6 +1031,7 @@ class _ToolLease:
     cleanup: ExitStack | AsyncExitStack | None
     owner: str = field(default_factory=lambda: f"tool:{uuid.uuid4()}")
     managers: set[SandboxLeaseManager] = field(default_factory=set)
+    shell_clients: set[SandboxInstanceRef] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
     caller_thread: int = field(default_factory=threading.get_ident)
     worker_admitted: bool = False
@@ -1050,12 +1051,24 @@ class _ToolLease:
                 self.worker_admitted = True
         return self.owner
 
-    def _close_before_worker(self) -> bool:
+    def track_shell(self, sandbox: Sandbox) -> None:
         with self.lock:
-            if self.worker_admitted:
-                return False
+            if self.cleanup is None:
+                raise SandboxRuntimeError("Sandbox tool call has already finished")
+            self.shell_clients.add(SandboxInstanceRef(sandbox.id, sandbox))
+
+    def _cancel_worker(self) -> bool:
+        with self.lock:
+            # Fence a shell whose worker is still acquiring the client. A shell
+            # admitted before this point observes the signal even if it has
+            # not yet submitted its command.
             self.cleanup = None
-            return True
+        for ref in self.shell_clients:
+            try:
+                ref.sandbox.request_command_cancel(self.owner)
+            except Exception:
+                logger.warning("Could not signal cancelled sandbox command", exc_info=True)
+        return self.worker_admitted
 
     async def run_executor_tool[T](self, operation: Awaitable[T]) -> T:
         task = asyncio.ensure_future(operation)
@@ -1064,7 +1077,7 @@ class _ToolLease:
         except asyncio.CancelledError:
             # Async middleware can have a lease while it waits for approval.
             # Drain only after a worker has actually entered the sandbox.
-            if self._close_before_worker():
+            if not self._cancel_worker():
                 task.cancel()
             try:
                 await _drain_task_after_cancellation(task)
@@ -1133,10 +1146,12 @@ def sandbox_for_tool_result(runtime: Any, provider: SandboxProvider, sandbox_id:
     return provider.get(sandbox_id)
 
 
-def sandbox_tool_owner(runtime: Any) -> str | None:
+def sandbox_tool_owner(runtime: Any, *, shell_client: Sandbox | None = None) -> str | None:
     """Read the admitted tool's owner for shell command execution and cancellation."""
     lease = _tool_lease.get()
     if lease is not None and lease.runtime is runtime and lease.managers:
+        if shell_client is not None and getattr(shell_client, "supports_command_cancellation", False):
+            lease.track_shell(shell_client)
         return lease.owner
     return sandbox_lease_owner(runtime.context)
 

@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import json
 import re
+import shlex
 import threading
 from collections import UserDict
 from pathlib import Path
@@ -35,7 +36,7 @@ from deerflow.sandbox.lease import get_sandbox_lease_manager, sandbox_lease_owne
 from deerflow.sandbox.middleware import SandboxMiddleware
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
-from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async
+from deerflow.sandbox.tools import bash_tool, ensure_sandbox_initialized, ensure_sandbox_initialized_async
 
 
 class _RecordingContainerBackend(LocalContainerBackend):
@@ -539,6 +540,80 @@ async def test_ownerless_tool_cancellation_respects_aio_acquisition(lazy_aio_env
         finish_async.set()
         run.cancel()
         await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_cancelled_sync_tool_stops_only_its_own_aio_shell_command(lazy_aio_env, monkeypatch):
+    polling = threading.Event()
+    finish = threading.Event()
+    background_started = threading.Event()
+    finish_background_tool = threading.Event()
+    commands = {}
+    owners = []
+    stopped = []
+
+    def transport(request):
+        path = request.url.path
+        payload = json.loads(request.content) if request.content else {}
+        session = payload.get("id", "default")
+        if path == "/v1/shell/exec":
+            command = commands[session] = payload["command"]
+            if command.startswith("python3 -c "):
+                stopped.append(shlex.split(command)[-1])
+            else:
+                owners.append(command.split("DEERFLOW_COMMAND_OWNER=", 1)[1].split(";", 1)[0])
+            data = {"session_id": session, "command": command, "status": "running"}
+        elif path == "/v1/shell/wait":
+            running = commands[session].endswith("sleep 600")
+            if running:
+                polling.set()
+                running = not finish.wait(0.05)
+            data = {"status": "running" if running else "completed"}
+        elif path == "/v1/shell/view":
+            data = {"session_id": session, "status": "completed", "exit_code": 0, "output": '{"remaining":0}', "console": [{"ps1": "$ ", "command": commands[session], "output": "started"}]}
+        elif path == "/v1/shell/sessions/create":
+            data = {"session_id": session, "working_dir": "/mnt/user-data/workspace"}
+        else:
+            assert request.method == "DELETE" and path.startswith("/v1/shell/sessions/")
+            data = None
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    _mock_aio_transport(monkeypatch, transport)
+
+    def sync_bash(command: str, runtime: ToolRuntime) -> str:
+        result = bash_tool.func(runtime, command)
+        if command.endswith("&"):
+            assert result == "started"
+            background_started.set()
+            assert finish_background_tool.wait(20)
+        return result
+
+    tool = StructuredTool.from_function(sync_bash, description="Run a shell command.")
+    state = {"messages": [HumanMessage(content="Run the command.")]}
+    config = {"configurable": {"thread_id": "shared-shell"}}
+    previous = asyncio.create_task(_agent_calling_tool(tool, command="sleep 600 &").ainvoke(state, config=config))
+    run = None
+    try:
+        assert await asyncio.to_thread(background_started.wait, 5)
+        run = asyncio.create_task(_agent_calling_tool(tool, command="sleep 600").ainvoke(state, config=config))
+        assert await asyncio.to_thread(polling.wait, 5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(run), timeout=5)
+        previous_owner, cancelled_owner = owners
+        assert previous_owner != cancelled_owner
+        assert stopped == [cancelled_owner]
+        assert not lazy_aio_env.provider._warm_pool
+        finish_background_tool.set()
+        result = await asyncio.wait_for(previous, timeout=5)
+        assert any(isinstance(message, ToolMessage) and message.content == "started" for message in result["messages"])
+        assert lazy_aio_env.provider._warm_pool
+    finally:
+        finish.set()
+        finish_background_tool.set()
+        if run is not None:
+            await asyncio.gather(run, return_exceptions=True)
+        await asyncio.gather(previous, return_exceptions=True)
 
 
 @pytest.mark.anyio

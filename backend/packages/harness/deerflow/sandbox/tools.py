@@ -2598,7 +2598,7 @@ def _execute_bash_command(
     cwd: str | None = None,
 ) -> str:
     """Route subagent bash calls through their isolated shell-session scope."""
-    with command_owner(sandbox, sandbox_tool_owner(runtime)):
+    with command_owner(sandbox, sandbox_tool_owner(runtime, shell_client=sandbox)):
         if cwd is not None and isinstance(sandbox, LocalSandbox):
             return sandbox.execute_command(command, env=env, timeout=timeout, cwd=cwd)
         scope_id = sandbox_command_scope(runtime.context)

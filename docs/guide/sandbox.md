@@ -119,6 +119,8 @@ missing or read-only context, each tool that uses AIO holds a lease through
 output processing. When thread data is not mounted, oversized output is saved
 in the remote sandbox so the next tool can read the advertised path.
 
+Cancelling a synchronous tool signals its own managed shell commands and waits
+for a worker that has acquired the sandbox to exit before releasing the client.
 Overlapping calls keep their leases until they finish. Sequential calls may
 return the client to the warm pool and acquire it again. A run that only
 restores a sandbox ID from a checkpoint leaves the active client alone.
