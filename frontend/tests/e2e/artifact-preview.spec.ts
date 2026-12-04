@@ -229,6 +229,11 @@ test.describe("Artifact preview stability", () => {
     { name: "default", base: "", directory: "" },
     { name: "relative", base: '<base href="assets/">', directory: "assets/" },
     { name: "empty", base: '<base href="">', directory: "" },
+    {
+      name: "empty without scripts",
+      base: '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><base href="">',
+      directory: "",
+    },
     { name: "invalid", base: '<base href="http://[">', directory: "" },
     { name: "target-only", base: '<base target="_blank">', directory: "" },
   ]) {
@@ -242,7 +247,7 @@ test.describe("Artifact preview stability", () => {
       const stylesheet =
         '@import "nested.css"; h1{background-image:url(chart.png)}';
       const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
-      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script><h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a>`;
+      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script><h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href="#details">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
       mockLangGraphAPI(page, {
         threads: [
           {
@@ -327,10 +332,16 @@ test.describe("Artifact preview stability", () => {
         "href",
         `${baseURL}/api/threads/${threadId}/artifacts/mnt/user-data/outputs/${fixture.directory}details.html`,
       );
-      await expect(frame.locator("body")).toHaveAttribute(
-        "data-script-loaded",
-        "true",
-      );
+      if (fixture.name === "empty without scripts") {
+        await expect(frame.locator("body")).not.toHaveAttribute(
+          "data-script-loaded",
+        );
+      } else {
+        await expect(frame.locator("body")).toHaveAttribute(
+          "data-script-loaded",
+          "true",
+        );
+      }
       await expect(frame.locator("h1")).toHaveCSS("color", "rgb(1, 2, 3)");
       await expect
         .poll(() =>
@@ -341,6 +352,29 @@ test.describe("Artifact preview stability", () => {
         .toBe(1);
       expect(resources).toHaveLength(4);
       expect(resources.every((resource) => resource.authenticated)).toBe(true);
+      if (fixture.name.startsWith("empty")) {
+        await frame.getByRole("link", { name: "Jump to section" }).click();
+        await expect
+          .poll(() =>
+            frame.locator("body").evaluate(() => ({
+              protocol: location.protocol,
+              hash: location.hash,
+              reached:
+                Math.abs(
+                  document.getElementById("details")!.getBoundingClientRect()
+                    .top,
+                ) < innerHeight,
+              scrolled: scrollY > 0,
+            })),
+          )
+          .toEqual({
+            protocol: "data:",
+            hash: "#details",
+            reached: true,
+            scrolled: true,
+          });
+        expect(resources).toHaveLength(4);
+      }
       expect(
         await frame.locator("body").evaluate(() => {
           try {

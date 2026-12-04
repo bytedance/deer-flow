@@ -154,6 +154,7 @@ export async function prepareHtmlPreview(
   let totalBytes = 0;
   let failedResources = 0;
   let inlineBytes = 0;
+  let preserveLocalFragments = false;
 
   function inline(value: string) {
     inlineBytes += value.length;
@@ -202,7 +203,9 @@ export async function prepareHtmlPreview(
     if (!target) {
       // An inlined stylesheet has no original URL of its own. Keep resources
       // outside the allowed route browser-loaded at their original location.
-      return resolveRelative ? new URL(value, base).href : value;
+      return resolveRelative || preserveLocalFragments
+        ? new URL(value, base).href
+        : value;
     }
     const fragment = target.hash;
     target.hash = "";
@@ -277,12 +280,26 @@ export async function prepareHtmlPreview(
   try {
     const document = new DOMParser().parseFromString(content, "text/html");
     const baseElement = document.querySelector("base[href]");
+    preserveLocalFragments = baseElement?.getAttribute("href")?.trim() === "";
     let base = source.href;
     if (baseElement) {
       try {
         base = new URL(baseElement.getAttribute("href")!, source.href).href;
       } catch {
         // An invalid base falls back to the document URL in the browser.
+      }
+    }
+    if (preserveLocalFragments) {
+      // Keep native fragment navigation, including reports that disable scripts.
+      // Other hyperlinks need an absolute destination in the opaque preview.
+      for (const link of document.querySelectorAll("a[href], area[href]")) {
+        const href = link.getAttribute("href")!;
+        if (href.startsWith("#")) continue;
+        try {
+          link.setAttribute("href", new URL(href, base).href);
+        } catch {
+          // Leave malformed destinations for the browser to reject.
+        }
       }
     }
     for (const element of document.querySelectorAll(
@@ -348,7 +365,7 @@ export async function prepareHtmlPreview(
     }
     // The opaque preview has no artifact URL of its own. Preserve the report's
     // base after inlining assets to avoid starting duplicate stylesheet loads.
-    baseElement?.setAttribute("href", base);
+    if (!preserveLocalFragments) baseElement?.setAttribute("href", base);
     signal?.throwIfAborted();
     return {
       content: appendHtmlPreviewBaseHref(

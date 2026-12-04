@@ -203,17 +203,23 @@ test.each([
   async (href, expectedBase) => {
     request.mockResolvedValue(new Response("image"));
     const result = await prepareHtmlPreview(
-      `<base href="${href}"><img src="image.png">`,
+      `<base href="${href}"><img src="image.png"><a href="#details">Section</a><a href="details.html">More</a>`,
       url,
     );
     const parsed = new DOMParser().parseFromString(result.content, "text/html");
     expect(parsed.querySelector("base[href]")?.getAttribute("href")).toBe(
-      expectedBase,
+      href === "" ? "" : expectedBase,
     );
     expect(request).toHaveBeenCalledWith(
       new URL("image.png", expectedBase).href,
       expect.anything(),
     );
+    if (href === "") {
+      expect(parsed.querySelector('a[href="#details"]')).not.toBeNull();
+      expect(parsed.querySelectorAll("a")[1]?.getAttribute("href")).toBe(
+        new URL("details.html", url).href,
+      );
+    }
   },
 );
 
