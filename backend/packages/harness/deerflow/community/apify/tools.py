@@ -440,7 +440,9 @@ async def _run_progress(client: httpx.AsyncClient, api_key: str, run: dict[str, 
     if not dataset or time_left <= 0:
         return progress
     try:
-        data = await _api_data(client, api_key, "GET", f"/datasets/{quote(dataset, safe='')}", action="Reading the run's dataset", timeout=min(_API_TIMEOUT_SECS, time_left))
+        # As for the status checks, httpx bounds each step, not the whole request.
+        async with asyncio.timeout(time_left):
+            data = await _api_data(client, api_key, "GET", f"/datasets/{quote(dataset, safe='')}", action="Reading the run's dataset", timeout=min(_API_TIMEOUT_SECS, time_left))
     except Exception as e:
         # The count is optional: the wait has ended and the run is still going either way.
         logger.warning("Apify dataset item count lookup failed: %s", type(e).__name__)

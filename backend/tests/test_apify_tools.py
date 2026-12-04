@@ -403,19 +403,24 @@ class TestAwait:
         assert payload["status"] == status
         assert apify.only("POST", "/v2/actor-runs/run-1/abort") == []
 
-    async def test_a_slow_status_check_cannot_outlast_the_wait(self, config, apify, events):
-        # httpx bounds each read, not the whole response; a server that keeps the
-        # check open must still not hold the wait past its timeout.
+    @pytest.mark.parametrize("slow_path", ["/v2/actor-runs/run-1", "/v2/datasets/d"], ids=["status check", "item count"])
+    async def test_a_slow_request_cannot_outlast_the_wait(self, config, apify, events, slow_path):
+        # httpx bounds each read, not the whole response; a server that keeps a status
+        # check or the optional item count open must still not hold the wait past its
+        # timeout. The wait then reports the status it already has.
         async def stall(request: httpx.Request) -> httpx.Response:
             await asyncio.sleep(30)
-            return httpx.Response(200, json={"data": {"status": "RUNNING"}})
+            return httpx.Response(200, json={"data": {"status": "RUNNING", "itemCount": 1}})
 
         config(timeout_secs="0.3")
-        apify.on("GET", "/v2/actor-runs/run-1", stall)
+        apify.on("GET", "/v2/actor-runs/run-1", _data({"status": "RUNNING"}))
+        apify.on("GET", "/v2/datasets/d", _data({"itemCount": 1}))
+        apify.on("GET", slow_path, stall)
         started = time.monotonic()
         payload = json.loads(await apify_tools.apify_actor_await_tool.ainvoke({"run_id": "run-1", "dataset_id": "d"}))
-        assert payload["status"] == "TIMED_OUT"
+        assert payload["status"] == "TIMED_OUT" and "itemCount" not in payload
         assert time.monotonic() - started < 5
+        assert apify.only("GET", slow_path)
 
     async def test_invalid_config_numbers_fall_back_to_defaults(self, config, apify, events):
         # `$VAR` references resolve to strings; a bad one must not raise outside the error boundary.
