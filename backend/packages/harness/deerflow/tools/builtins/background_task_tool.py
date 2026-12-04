@@ -1,20 +1,25 @@
 """Persistent workers attached to the current conversation."""
 
 import json
-from hashlib import sha256
 
 from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 from langchain.tools import tool
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
-from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH, BackgroundTaskRequest, get_coordination_task_runtime, summarize_pending_input
+from deerflow.coordination_runtime import (
+    MAX_WORKER_TITLE_LENGTH,
+    BackgroundTaskRequest,
+    background_tool_submission_key,
+    get_coordination_task_runtime,
+    is_coordination_worker_context,
+    summarize_pending_input,
+)
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
 from deerflow.mcp_scope import runtime_thread_incarnation
 from deerflow.persistence.coordination.sql import TaskNotFound
-from deerflow.persistence.coordination.workers import THREAD_PREFIX
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.tools.builtins.background_tasks_tool import cancel_background_task as cancel_external_task
 from deerflow.tools.types import Runtime
@@ -25,9 +30,22 @@ def _bound(runtime: Runtime):
     context = runtime.context or {}
     thread_id = context.get("thread_id") or (runtime.config.get("configurable") or {}).get("thread_id")
     runs = context.get(AGENT_RUNS_CONTEXT_KEY)
-    if service is None or runs is None or not isinstance(thread_id, str) or thread_id.startswith(THREAD_PREFIX) or context.get("is_subagent"):
+    if service is None or runs is None or not isinstance(thread_id, str) or is_coordination_worker_context(context) or context.get("is_subagent"):
         raise ValueError("Background workers are unavailable in this conversation")
     return service, runs.for_plugin("native-coordination"), resolve_runtime_user_id(runtime), thread_id
+
+
+def _assistant_message_id(runtime: Runtime, tool_name: str) -> str:
+    state = getattr(runtime, "state", None)
+    messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+    dispatch = next((message for message in reversed(messages or ()) if isinstance(message, AIMessage)), None)
+    if dispatch is None or not isinstance(dispatch.id, str) or not dispatch.id.strip():
+        raise ValueError("Background task submission requires an originating model message with an ID")
+    tool_call_id = runtime.tool_call_id
+    calls = [call for call in dispatch.tool_calls if isinstance(call, dict) and call.get("id") == tool_call_id]
+    if not tool_call_id or len(calls) != 1 or calls[0].get("name") != tool_name:
+        raise ValueError("Background task submission requires a unique tool call in the originating model message")
+    return dispatch.id
 
 
 def _json(value) -> str:
@@ -53,7 +71,7 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
         raise ValueError("Provide a title, a task prompt and a valid assistant ID")
     context = runtime.context or {}
     run_id = context.get("run_id")
-    if not run_id or not runtime.tool_call_id:
+    if not run_id:
         raise ValueError("Background dispatch requires an active run")
     metadata = runtime.config.get("metadata") or {}
     captured = {**(runtime.config.get("configurable") or {}), **context}
@@ -65,6 +83,7 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
             thread_id=thread,
             run_id=run_id,
             tool_call_id=runtime.tool_call_id,
+            assistant_message_id=_assistant_message_id(runtime, "start_background_task"),
             title=title,
             prompt=prompt,
             assistant_id=assistant_id,
@@ -102,8 +121,9 @@ async def send_task_followup(task_id: str, message: str, runtime: Runtime) -> st
     message = message.strip()
     if not 1 <= len(message) <= 16384:
         raise ValueError("Provide a follow-up of 1 to 16384 characters")
+    message_id = _assistant_message_id(runtime, "send_task_followup")
+    key = background_tool_submission_key(thread, runtime_thread_incarnation(runtime), message_id, runtime.tool_call_id)
     await service.background_view(owner, thread, task_id)
-    key = sha256(f"{runtime.context.get('run_id')}:{runtime.tool_call_id}".encode()).hexdigest()
     receipt = await service.submit_input(owner, task_id, request_id=f"input:{key}", content=message, runs=runs)
     return _json({**_summary(await service.background_view(owner, thread, task_id)), "sequence": receipt["sequence"]})
 

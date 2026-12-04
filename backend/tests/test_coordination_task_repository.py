@@ -740,6 +740,89 @@ async def test_worker_admission_rechecks_grant_generation_and_session_version(da
 
 
 @pytest.mark.asyncio
+async def test_create_and_prepare_idempotently_commits_first_turn(repo):
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    workers, runs = CoordinationWorkerRepository(repo._sessions), RunRepository(repo._sessions)
+    grant = {"id": "first-grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    fields = {"request_id": "atomic-dispatch", "objective": "Review", "parent_run_id": "first-parent"}
+    async with asyncio.TaskGroup() as group:
+        submissions = [group.create_task(workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields)) for _ in range(4)]
+    task, initial = submissions[0].result()
+    assert all(submission.result() == (task, initial) for submission in submissions)
+    worker, execution, project = initial
+    task_id = task["id"]
+    assert task["status"] == TaskStatus.RUNNING and task["parent_run_id"] == "first-parent"
+    assert (execution["turn"], execution["epoch"], execution["covered_seq"], execution["status"], project) == (1, 0, 0, "admitting", None)
+    assert execution["frozen_input"] == {"messages": [{"role": "user", "content": "Review"}]}
+    assert [row.id for row in await workers.recovery_page("")] == [task_id]
+
+    replay = {**fields, "parent_run_id": "replayed-parent"}
+    assert await workers.create_and_prepare("alice", "lead_agent", initial_grant={**grant, "id": "unused"}, **replay) == (task, initial)
+    assert (await workers.grant("alice", task_id))["id"] == grant["id"]
+    with pytest.raises(TaskConflict, match="different worker"):
+        await workers.create_and_prepare("alice", "different", initial_grant=grant, **replay)
+    with pytest.raises(TaskConflict, match="different task data"):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **{**replay, "objective": "Different"})
+
+    await runs.create_thread_operation_atomic(
+        "admitted",
+        thread_id=worker["thread_id"],
+        user_id="alice",
+        owner_worker_id="gateway",
+        lease_expires_at=None,
+        idempotency_key=RUN_KEY_PREFIX + execution["id"],
+        metadata={RUN_GRANT_METADATA: grant["id"]},
+    )
+    assert await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **replay) == (task, None)
+    assert await workers.create("alice", **replay) == task
+
+
+@pytest.mark.asyncio
+async def test_create_and_prepare_refreshes_task_after_concurrent_cancellation(repo, database, monkeypatch):
+    if database[1] == "sqlite":
+        pytest.skip("SQLite serializes these writers at BEGIN IMMEDIATE")
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    fields = {"request_id": "existing-task", "objective": "Review"}
+    task = await workers.create("alice", **fields)
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    fetched, cancelled = asyncio.Event(), asyncio.Event()
+    create_locked = workers._create_locked
+
+    async def fetch_before_cancellation(*args, **kwargs):
+        row = await create_locked(*args, **kwargs)
+        fetched.set()
+        await cancelled.wait()
+        return row
+
+    monkeypatch.setattr(workers, "_create_locked", fetch_before_cancellation)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        retry = group.create_task(workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, **fields))
+        await fetched.wait()
+        cancelling = await workers.request_cancel("alice", task["id"], expected_revision=task["revision"])
+        cancelled.set()
+    assert cancelling["status"] == TaskStatus.CANCELLING
+    assert retry.result() == (cancelling, None)
+    assert (await workers.view("alice", task["id"]))["assignment"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_and_prepare_rolls_back_if_first_turn_cannot_start(repo):
+    from deerflow.persistence.coordination.model import CoordinationTaskRow
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    root = await workers.create("alice", request_id="root", objective="Review")
+    grant = {"id": "grant", "authority": {"source": "auth_disabled"}, "channel": None, "expires_at": await workers.now() + 3600}
+    with pytest.raises(TaskConflict, match="Parent task has not started"):
+        await workers.create_and_prepare("alice", "lead_agent", initial_grant=grant, request_id="child", objective="Test", parent_id=root["id"])
+    async with repo._sessions() as session:
+        assert list(await session.scalars(select(CoordinationTaskRow.id))) == [root["id"]]
+    assert await workers.get("alice", root["id"]) == root
+
+
+@pytest.mark.asyncio
 async def test_worker_grant_expiry_follows_the_database_clock(database, monkeypatch):
     """One Gateway mints a grant and any instance may revalidate it later.
 

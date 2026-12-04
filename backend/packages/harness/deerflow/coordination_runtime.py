@@ -1,10 +1,23 @@
 """Process-local bridge from background worker tools to the host."""
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from threading import Lock
 from typing import Any, Protocol
 
 MAX_WORKER_TITLE_LENGTH = 120
+COORDINATION_WORKER_CONTEXT_KEY = "_coordination_worker"
+
+
+def is_coordination_worker_context(context) -> bool:
+    return isinstance(context, Mapping) and context.get(COORDINATION_WORKER_CONTEXT_KEY) is True
+
+
+def background_tool_submission_key(thread_id: str, thread_incarnation: str | None, assistant_message_id: str, tool_call_id: str) -> str:
+    identity = json.dumps((thread_id, thread_incarnation, assistant_message_id, tool_call_id), separators=(",", ":"))
+    return sha256(identity.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -13,6 +26,7 @@ class BackgroundTaskRequest:
     thread_id: str
     run_id: str
     tool_call_id: str
+    assistant_message_id: str
     title: str
     prompt: str
     assistant_id: str

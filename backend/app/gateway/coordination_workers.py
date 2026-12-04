@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from app.channels.connection_identity import feishu_private_binding
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_SESSION
 from app.gateway.deps import get_agent_runs
-from deerflow.coordination_runtime import summarize_pending_input
+from deerflow.coordination_runtime import background_tool_submission_key, summarize_pending_input
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
@@ -70,6 +70,14 @@ class CoordinationWorkers:
     async def dispatch(self, runs, owner, task_id, assistant_id, *, channel=None, background=False):
         grant = await self._new_grant(runs.capture_authority(), channel=channel)
         turn = await self.repo.prepare(owner, task_id, assistant_id, initial_grant=grant)
+        return await self._dispatch_prepared(owner, task_id, turn, background=background)
+
+    async def create_and_dispatch(self, runs, owner, assistant_id, *, channel=None, background=False, **fields):
+        grant = await self._new_grant(runs.capture_authority(), channel=channel)
+        task, turn = await self.repo.create_and_prepare(owner, assistant_id, initial_grant=grant, **fields)
+        return await self._dispatch_prepared(owner, task["id"], turn, background=background)
+
+    async def _dispatch_prepared(self, owner, task_id, turn, *, background):
         if turn is not None and background:
             self._recovery_wakeup.set()
         elif turn is not None:
@@ -87,8 +95,10 @@ class CoordinationWorkers:
         authority = self._host.capture_coordination_authority(runs, user_id=request.user_id)
         if not WORKER_RUN_PERMISSIONS.issubset(authority["permissions"]):
             raise AgentRunError(403, "Permission denied to run a background task")
-        if request.thread_id.startswith(THREAD_PREFIX):
+        if request.thread_id.startswith(THREAD_PREFIX) and await self.repo.task_for_thread(request.thread_id) is not None:
             raise AgentRunError(403, "Workers cannot start background tasks")
+        if not isinstance(request.assistant_message_id, str) or not request.assistant_message_id.strip():
+            raise AgentRunError(422, "Background dispatch requires an originating model message with an ID")
         source = await self._host.app.state.run_manager.get(request.run_id, user_id=request.user_id)
         if source is None or source.thread_id != request.thread_id or source.user_id != request.user_id or source.status not in ("pending", "running"):
             raise AgentRunError(403, "Background tasks require an active parent run")
@@ -114,9 +124,12 @@ class CoordinationWorkers:
         recursion_limit = (request.config or {}).get("recursion_limit")
         if type(recursion_limit) is int and recursion_limit >= 1:
             run_settings["recursion_limit"] = recursion_limit
-        key = sha256(f"{request.run_id}:{request.tool_call_id}".encode()).hexdigest()
-        task = await self.repo.create(
+        key = background_tool_submission_key(request.thread_id, request.thread_incarnation, request.assistant_message_id, request.tool_call_id)
+        return await self.create_and_dispatch(
+            runs,
             request.user_id,
+            request.assistant_id,
+            background=True,
             request_id=f"background:{key}",
             objective=request.prompt,
             project_id=metadata.get(THREAD_PROJECT_METADATA_KEY),
@@ -126,7 +139,6 @@ class CoordinationWorkers:
             title=request.title,
             wakeup_state=wakeup_state,
         )
-        return await self.dispatch(runs, request.user_id, task["id"], request.assistant_id, background=True)
 
     async def background_view(self, owner, thread_id, task_id):
         task = await self.repo.get(owner, task_id)
@@ -162,8 +174,17 @@ class CoordinationWorkers:
         snapshot = {"token_version": user.token_version, "source": AUTH_SOURCE_SESSION, "permissions": sorted(permissions)}
         runs = await self._host.restore_delegated_authority(user_id=owner, grant=snapshot)
         request_key = sha256(f"{connection['id']}:{request_id}".encode()).hexdigest()
-        task = await self.repo.create(owner, request_id=f"im:{request_key}", objective=objective, coordinator=notify_completion, channel_origin=origin)
-        return await self.dispatch(runs, owner, task["id"], assistant_id, channel={"id": connection["id"], "updated_at": connection["updated_at"]}, background=notify_completion)
+        return await self.create_and_dispatch(
+            runs,
+            owner,
+            assistant_id,
+            request_id=f"im:{request_key}",
+            objective=objective,
+            coordinator=notify_completion,
+            channel_origin=origin,
+            channel={"id": connection["id"], "updated_at": connection["updated_at"]},
+            background=notify_completion,
+        )
 
     async def authority(self, owner, task_id, *, cancelling=False):
         grant = await self.repo.grant(owner, task_id)
@@ -235,8 +256,11 @@ class CoordinationWorkers:
         self._recovery_wakeup.set()
         return await self.view(owner, task_id)
 
-    async def submit_input(self, owner, task_id, *, request_id, content, clarification_execution_id=None, runs=None, allow_reopen=True):
-        receipt = await self.repo.replay_input(owner, task_id, request_id=request_id, content=content)
+    async def submit_input(self, owner, task_id, *, request_id, content, clarification_execution_id=None, clarification_interrupt_id=None, runs=None, allow_reopen=True):
+        if clarification_execution_id is None:
+            receipt = await self.repo.replay_input(owner, task_id, request_id=request_id, content=content)
+        else:
+            receipt = await self.repo.replay_clarification(owner, task_id, request_id=request_id, content=content, execution_id=clarification_execution_id, interrupt_id=clarification_interrupt_id)
         if receipt is not None:
             return receipt
         current = await self.repo.view(owner, task_id)
@@ -252,7 +276,7 @@ class CoordinationWorkers:
             await self._host.restore_delegated_authority(user_id=owner, grant=reopen_grant["authority"], required_permissions=WORKER_RUN_PERMISSIONS)
 
         if clarification_execution_id is not None:
-            receipt = await self.repo.append_clarification(owner, task_id, request_id=request_id, content=content, execution_id=clarification_execution_id)
+            receipt = await self.repo.append_clarification(owner, task_id, request_id=request_id, content=content, execution_id=clarification_execution_id, interrupt_id=clarification_interrupt_id)
         else:
             receipt = await self.repo.append_input(owner, task_id, request_id=request_id, content=content, allow_reopen=reopen, reopen_grant=reopen_grant)
         if reopen_grant is not None:
@@ -322,14 +346,15 @@ class CoordinationWorkers:
         await asyncio.gather(*(pending(item) for item in (view, *view.get("children", []))))
         return {**view, "authorization_required": required}
 
-    async def resume_task(self, request, runs, owner, task_id, *, request_id, value):
+    async def resume_task(self, owner, task_id, *, request_id, value, expected_execution_id, expected_interrupt_id=None):
         key = "resume:" + sha256(request_id.encode()).hexdigest()
         content = value.strip() if isinstance(value, str) else None
-        if await self.repo.replay_input(owner, task_id, request_id=key, content=content) is not None:
-            return await self.view(owner, task_id)
+        checkpoint_reply = {"key": key, "value": value, "expected_execution_id": expected_execution_id, "expected_interrupt_id": expected_interrupt_id}
 
         async def replay():
-            turn = await self.repo.replay_resume(owner, task_id, key=key, value=value)
+            if await self.repo.replay_clarification(owner, task_id, request_id=key, content=content, execution_id=expected_execution_id, interrupt_id=expected_interrupt_id) is not None:
+                return await self.view(owner, task_id)
+            turn = await self.repo.replay_resume(owner, task_id, **checkpoint_reply)
             if turn is None:
                 return None
             if turn[1]["status"] == "admitting":
@@ -340,27 +365,37 @@ class CoordinationWorkers:
 
         if (view := await replay()) is not None:
             return view
-        authorized, grant_id = await self.authority(owner, task_id)
         current = await self.repo.view(owner, task_id)
         execution = current["execution"]
-        if execution is None or execution["status"] != "waiting_for_input":
+        if execution is None or execution["id"] != expected_execution_id or execution["status"] != "waiting_for_input":
             if (view := await replay()) is not None:
                 return view
-            if await self.repo.replay_input(owner, task_id, request_id=key, content=content) is not None:
-                return await self.view(owner, task_id)
-            raise TaskConflict("Worker has no pending input")
+            raise TaskConflict("Worker pause changed")
+        authorized, grant_id = await self.authority(owner, task_id)
+        thread_id = current["assignment"]["thread_id"]
+        if expected_interrupt_id is not None:
+            pending = await authorized.coordination_pending_input(thread_id=thread_id) or {}
+            pending_request = pending.get("request") or {}
+            pending_ids = [pending.get("interrupt_id"), pending_request.get("request_id")]
+            actions = pending_request.get("actions")
+            if pending.get("kind") == "hitl_approval" and isinstance(actions, list):
+                pending_ids.extend(action.get("request_id") for action in actions if isinstance(action, dict))
+            if expected_interrupt_id not in pending_ids:
+                if (view := await replay()) is not None:
+                    return view
+                raise TaskConflict("Worker pause changed")
         if execution["pause_kind"] == "clarification":
             if content is None or not 1 <= len(content) <= 16384:
                 raise AgentRunError(422, "Clarification requires a text response")
-            await self.submit_input(owner, task_id, request_id=key, content=content, clarification_execution_id=execution["id"], runs=runs)
+            await self.submit_input(owner, task_id, request_id=key, content=content, clarification_execution_id=expected_execution_id, clarification_interrupt_id=expected_interrupt_id)
         else:
             try:
-                await authorized.validate_coordination_resume(thread_id=current["assignment"]["thread_id"], value=value)
+                await authorized.validate_coordination_resume(thread_id=thread_id, value=value)
             except AgentRunError as exc:
                 if exc.status_code not in (409, 422) or (view := await replay()) is None:
                     raise
                 return view
-            turn = await self.repo.resume(owner, task_id, key=key, value=value, expected_execution_id=execution["id"])
+            turn = await self.repo.resume(owner, task_id, **checkpoint_reply)
             if turn[1]["status"] == "admitting":
                 await self._admit(authorized, owner, task_id, turn, grant_id)
                 self.watch(authorized, owner, task_id, grant_id)
@@ -705,9 +740,11 @@ async def direct_worker_run(request, task_id, body, key):
             resume_key = key or uuid4().hex
             turn = await service.repo.replay_resume(owner, task_id, key=resume_key, value=value)
             if turn is None:
-                await runs.validate_coordination_resume(thread_id=view["assignment"]["thread_id"], value=value)
                 current = (await service.repo.view(owner, task_id))["execution"]
-                turn = await service.repo.resume(owner, task_id, key=resume_key, value=value, expected_execution_id=current["id"] if current else None)
+                if current is None or current["status"] != "waiting_for_input":
+                    raise TaskConflict("Worker has no pending interrupt")
+                await runs.validate_coordination_resume(thread_id=view["assignment"]["thread_id"], value=value)
+                turn = await service.repo.resume(owner, task_id, key=resume_key, value=value, expected_execution_id=current["id"])
             run_id = await service._admit(runs, owner, task_id, turn, grant_id)
             service.watch(runs, owner, task_id, grant_id)
         else:

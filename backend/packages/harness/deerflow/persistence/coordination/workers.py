@@ -542,111 +542,148 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskNotFound(artifact_id)
             return artifact.path, artifact.content
 
+    async def create_and_prepare(self, owner, assistant_id, *, initial_grant, **fields):
+        """Commit the task and its recoverable first turn together."""
+        async with self._write() as session:
+            task = await self._create_locked(session, owner, **fields)
+            task = await self._lock_tree(session, owner, task.id)
+            turn = await self._prepare_locked(session, task, assistant_id, initial_grant=initial_grant, initial_only=True)
+            return _snapshot(task), turn
+
     async def prepare(self, owner, task_id, assistant_id=None, *, initial_grant=None):
         """Freeze a turn for dispatch or observation. Only dispatch supplies an assistant ID."""
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            worker = await session.get(Assignment, (task_id, task.execution_epoch))
-            if assistant_id is not None:
-                assigned = worker
-                if assigned is None and task.execution_epoch:
-                    assigned = await session.scalar(self._latest_assignment(task_id))
-                if assigned is not None and assigned.assistant_id != assistant_id:
-                    raise TaskConflict("Task already has a different worker")
-            if task.status == TaskStatus.QUEUED:
-                if worker is not None and task.parent_id is not None and assistant_id is None:
-                    prereqs = await session.scalars(select(CoordinationTaskRow.status).where(CoordinationTaskRow.id.in_(task.depends_on)))
-                    states = list(prereqs)
-                    if any(state in (TaskStatus.FAILED, TaskStatus.CANCELLED) for state in states):
-                        await self._finish_locked(session, task, TaskStatus.FAILED, f"/api/coordination/tasks/{task.id}")
-                        return None
-                    if any(state != TaskStatus.SUCCEEDED for state in states):
-                        return None
-                await self._start_locked(session, task)
-            if task.status != TaskStatus.RUNNING:
-                return None
-            if worker is None:
-                if assistant_id is None:
-                    raise TaskConflict("Task has no assigned worker")
-                worker = Assignment(task_id=task_id, epoch=task.execution_epoch, assistant_id=assistant_id, thread_id=THREAD_PREFIX + uuid4().hex)
-                session.add(worker)
-                if initial_grant is not None and await session.get(Grant, task_id) is None:
-                    session.add(Grant(task_id=task_id, **initial_grant))
-                await session.flush()
-            elif assistant_id is not None:
-                # A create retry returns the saved task even if a later turn is awaiting admission.
-                admitted = select(Execution.run_id).where(Execution.task_id == task_id, Execution.run_id.is_not(None)).limit(1)
-                if await session.scalar(admitted) is not None:
-                    return None
-            execution = await session.scalar(self._latest(task_id))
-            if execution is None or (execution.covered_seq < task.latest_input_seq and (execution.status in TERMINAL_EXECUTIONS or (_waiting(execution) and _pause_kind(execution) == "clarification"))):
-                previous = execution.covered_seq if execution else 0
-                if execution is None:
-                    messages = [{"role": "user", "content": task.objective}]
-                elif execution.status == "superseded" and execution.run_id is None:
-                    messages = list(execution.frozen_input.get("messages", []))
-                else:
-                    messages = []
-                if execution is None and task.depends_on:
-                    query = select(CoordinationTaskRow).where(CoordinationTaskRow.id.in_(task.depends_on))
-                    objectives = {dependency.id: dependency.objective for dependency in await session.scalars(query)}
-                    results = await self._latest_rows(session, Execution, task.depends_on, Execution.turn, options=(load_only(Execution.task_id, Execution.turn, Execution.status, Execution.result_text),))
-                    for dependency in task.depends_on:
-                        result = results.get(dependency)
-                        if result is not None and result.status == "success" and result.result_text:
-                            messages.append({"role": "user", "content": f"Result from prerequisite task {dependency} ({objectives[dependency][:160]}):\n{result.result_text[:4000]}"})
-                inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > previous).order_by(CoordinationInputRow.sequence).limit(8))
-                for item in inputs:
-                    messages.append({"role": "user", "content": item.content})
-                    previous = item.sequence
-                frozen_input = {"messages": messages}
-                if task.coordinator:
-                    frozen_input["expected_revision"] = task.revision
-                elif task.parent_id is not None and await _grant_task_id(session, task) != task_id:
-                    frozen_input["collect_result"] = True
-                execution = Execution(
-                    id=uuid4().hex,
-                    task_id=task_id,
-                    turn=execution.turn + 1 if execution else 1,
-                    epoch=task.execution_epoch,
-                    covered_seq=previous,
-                    frozen_input=frozen_input,
-                    status="admitting",
-                )
-                session.add(execution)
-            return worker.to_dict(), execution.to_dict(), task.project_id
+            return await self._prepare_locked(session, task, assistant_id, initial_grant=initial_grant)
 
-    async def append_clarification(self, owner, task_id, *, request_id, content, execution_id):
+    async def _prepare_locked(self, session, task, assistant_id, *, initial_grant, initial_only=False):
+        task_id = task.id
+        worker = await session.get(Assignment, (task_id, task.execution_epoch))
+        if assistant_id is not None:
+            assigned = worker
+            if assigned is None and task.execution_epoch:
+                assigned = await session.scalar(self._latest_assignment(task_id))
+            if assigned is not None and assigned.assistant_id != assistant_id:
+                raise TaskConflict("Task already has a different worker")
+        if task.status == TaskStatus.QUEUED:
+            if worker is not None and task.parent_id is not None and assistant_id is None:
+                prereqs = await session.scalars(select(CoordinationTaskRow.status).where(CoordinationTaskRow.id.in_(task.depends_on)))
+                states = list(prereqs)
+                if any(state in (TaskStatus.FAILED, TaskStatus.CANCELLED) for state in states):
+                    await self._finish_locked(session, task, TaskStatus.FAILED, f"/api/coordination/tasks/{task.id}")
+                    return None
+                if any(state != TaskStatus.SUCCEEDED for state in states):
+                    return None
+            await self._start_locked(session, task)
+        if task.status != TaskStatus.RUNNING:
+            return None
+        if worker is None:
+            if assistant_id is None:
+                raise TaskConflict("Task has no assigned worker")
+            worker = Assignment(task_id=task_id, epoch=task.execution_epoch, assistant_id=assistant_id, thread_id=THREAD_PREFIX + uuid4().hex)
+            session.add(worker)
+            if initial_grant is not None and await session.get(Grant, task_id) is None:
+                session.add(Grant(task_id=task_id, **initial_grant))
+            await session.flush()
+        elif assistant_id is not None:
+            # A create retry returns the saved task even if a later turn is awaiting admission.
+            admitted = select(Execution.run_id).where(Execution.task_id == task_id, Execution.run_id.is_not(None)).limit(1)
+            if await session.scalar(admitted) is not None:
+                return None
+        execution = await session.scalar(self._latest(task_id))
+        if initial_only and execution is not None and (execution.turn != 1 or execution.status != "admitting"):
+            return None
+        if execution is None or (execution.covered_seq < task.latest_input_seq and (execution.status in TERMINAL_EXECUTIONS or (_waiting(execution) and _pause_kind(execution) == "clarification"))):
+            previous = execution.covered_seq if execution else 0
+            if execution is None:
+                messages = [{"role": "user", "content": task.objective}]
+            elif execution.status == "superseded" and execution.run_id is None:
+                messages = list(execution.frozen_input.get("messages", []))
+            else:
+                messages = []
+            if execution is None and task.depends_on:
+                query = select(CoordinationTaskRow).where(CoordinationTaskRow.id.in_(task.depends_on))
+                objectives = {dependency.id: dependency.objective for dependency in await session.scalars(query)}
+                results = await self._latest_rows(session, Execution, task.depends_on, Execution.turn, options=(load_only(Execution.task_id, Execution.turn, Execution.status, Execution.result_text),))
+                for dependency in task.depends_on:
+                    result = results.get(dependency)
+                    if result is not None and result.status == "success" and result.result_text:
+                        messages.append({"role": "user", "content": f"Result from prerequisite task {dependency} ({objectives[dependency][:160]}):\n{result.result_text[:4000]}"})
+            inputs = await session.scalars(select(CoordinationInputRow).filter_by(task_id=task_id).where(CoordinationInputRow.sequence > previous).order_by(CoordinationInputRow.sequence).limit(8))
+            for item in inputs:
+                messages.append({"role": "user", "content": item.content})
+                previous = item.sequence
+            frozen_input = {"messages": messages}
+            if task.coordinator:
+                frozen_input["expected_revision"] = task.revision
+            elif task.parent_id is not None and await _grant_task_id(session, task) != task_id:
+                frozen_input["collect_result"] = True
+            execution = Execution(
+                id=uuid4().hex,
+                task_id=task_id,
+                turn=execution.turn + 1 if execution else 1,
+                epoch=task.execution_epoch,
+                covered_seq=previous,
+                frozen_input=frozen_input,
+                status="admitting",
+            )
+            session.add(execution)
+        return worker.to_dict(), execution.to_dict(), task.project_id
+
+    async def _matching_clarification(self, session, task_id, request_id, content, execution_id, interrupt_id):
+        receipt = await self._matching_input(session, task_id, request_id, content)
+        if receipt is None:
+            return None
+        paused = await session.scalar(select(Execution).where(Execution.task_id == task_id, Execution.covered_seq < receipt["sequence"]).order_by(Execution.turn.desc()).limit(1))
+        if paused is None or paused.id != execution_id or (interrupt_id is not None and (paused.decision or {}).get("resumed_interrupt_id") != interrupt_id):
+            raise TaskConflict("Request ID was already used for a different pause")
+        return receipt
+
+    async def replay_clarification(self, owner, task_id, *, request_id, content, execution_id, interrupt_id=None):
+        async with self._sessions() as session:
+            await self._lookup(session, owner, task_id)
+            return await self._matching_clarification(session, task_id, request_id, content, execution_id, interrupt_id)
+
+    async def append_clarification(self, owner, task_id, *, request_id, content, execution_id, interrupt_id=None):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            if (receipt := await self._matching_input(session, task_id, request_id, content)) is not None:
+            if (receipt := await self._matching_clarification(session, task_id, request_id, content, execution_id, interrupt_id)) is not None:
                 return receipt
+            if await session.scalar(select(Execution.id).filter_by(task_id=task_id, resume_key=request_id)) is not None:
+                raise TaskConflict("Request ID was already used for a different pause")
             execution = await session.scalar(self._latest(task_id))
-            if not _waiting(execution) or _pause_kind(execution) != "clarification" or execution.id != execution_id or execution.covered_seq < task.latest_input_seq:
+            if not _waiting(execution) or _pause_kind(execution) != "clarification" or execution.covered_seq < task.latest_input_seq:
                 raise TaskConflict("Worker has no pending clarification")
+            if execution.id != execution_id:
+                raise TaskConflict("Worker pause changed")
+            if interrupt_id is not None:
+                execution.decision = {**execution.decision, "resumed_interrupt_id": interrupt_id}
             return self._append_input_locked(session, task, request_id, content)
 
-    async def replay_resume(self, owner, task_id, *, key, value):
+    async def replay_resume(self, owner, task_id, *, key, value, expected_execution_id=None, expected_interrupt_id=None):
         async with self._sessions() as session:
             task = await self._lookup(session, owner, task_id)
-            execution = await self._matching_resume(session, task_id, key, value)
+            execution = await self._matching_resume(session, task_id, key, value, expected_execution_id, expected_interrupt_id)
             if execution is None:
                 return None
             worker = await session.get(Assignment, (task_id, execution.epoch))
             return worker.to_dict(), execution.to_dict(), task.project_id
 
     @staticmethod
-    async def _matching_resume(session, task_id, key, value):
+    async def _matching_resume(session, task_id, key, value, expected_execution_id, expected_interrupt_id):
         execution = await session.scalar(select(Execution).filter_by(task_id=task_id, resume_key=key))
-        if execution is not None and json.dumps(execution.frozen_input.get("command"), sort_keys=True) != json.dumps({"resume": value}, sort_keys=True):
-            raise TaskConflict("Request ID was already used with a different response")
+        if execution is not None:
+            payload = execution.frozen_input
+            if json.dumps(payload.get("command"), sort_keys=True) != json.dumps({"resume": value}, sort_keys=True):
+                raise TaskConflict("Request ID was already used with a different response")
+            if (expected_execution_id is not None and payload.get("resumed_execution_id") != expected_execution_id) or (expected_interrupt_id is not None and payload.get("resumed_interrupt_id") != expected_interrupt_id):
+                raise TaskConflict("Request ID was already used for a different pause")
         return execution
 
-    async def resume(self, owner, task_id, *, key, value, expected_execution_id=None):
+    async def resume(self, owner, task_id, *, key, value, expected_execution_id=None, expected_interrupt_id=None):
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            payload = {"command": {"resume": value}}
-            execution = await self._matching_resume(session, task_id, key, value)
+            execution = await self._matching_resume(session, task_id, key, value, expected_execution_id, expected_interrupt_id)
             if execution is None:
                 if task.status != TaskStatus.RUNNING:
                     raise TaskConflict("Task is closed")
@@ -657,13 +694,18 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     raise TaskConflict("Worker has no pending interrupt")
                 if expected_execution_id is not None and previous.id != expected_execution_id:
                     raise TaskConflict("Worker pause changed")
+                frozen_input = {"command": {"resume": value}, "resumed_execution_id": previous.id}
+                if expected_interrupt_id is not None:
+                    frozen_input["resumed_interrupt_id"] = expected_interrupt_id
+                if previous.frozen_input.get("collect_result"):
+                    frozen_input["collect_result"] = True
                 execution = Execution(
                     id=uuid4().hex,
                     task_id=task_id,
                     turn=previous.turn + 1,
                     epoch=task.execution_epoch,
                     covered_seq=previous.covered_seq,
-                    frozen_input={**payload, **({"collect_result": True} if previous.frozen_input.get("collect_result") else {})},
+                    frozen_input=frozen_input,
                     status="admitting",
                     resume_key=key,
                 )

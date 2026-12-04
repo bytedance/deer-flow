@@ -87,7 +87,12 @@ after task closure or grant expiry.
 This applies to the task input and managed Run input endpoints. New inputs need
 a valid Worker grant. A text message sent to the worker thread uses the same
 queue. Streaming and wait callers observe the run that consumes their message.
-An interrupted graph requires an explicit resume command.
+To answer a pause from a task card, send `POST /api/coordination/tasks/{task_id}/resume`
+with `request_id`, `value`, and `expected_execution_id` from the displayed
+`execution.id`. The optional `expected_interrupt_id` accepts the pending
+interrupt ID, clarification request ID, or tool approval request ID. A stale
+pause returns HTTP 409. Retrying an accepted reply with the same request ID,
+pause and value returns the current task view, even after the worker advances.
 
 The task owner can poll `GET /api/coordination/tasks/{task_id}/inputs`
 to read the inbox in sequence order. Pass the last seen `sequence` as
@@ -102,9 +107,10 @@ creates the native run locks the task tree, verifies the execution epoch,
 and records the run ID. A follow-up that arrives during a turn advances
 the input sequence. When that run stops, the worker continues on its own
 thread with the outstanding inputs. Each task has one assignee per epoch.
-Workers can use the agent's allowed subagents for local delegation. Background
-batches can run local work. A batch cannot schedule an independent follow-up
-run on a managed thread; the task owns the next turn.
+Workers can use the agent's allowed subagents for local delegation.
+The Gateway verifies the assignment before identifying the run as a managed
+worker. Managed workers cannot start background batches or other persistent
+workers.
 
 `POST /api/coordination/tasks/{task_id}/cancel` accepts `expected_revision`.
 It fences the owned subtree before requesting run and native batch
@@ -132,8 +138,9 @@ deliveries produced by that execution.
 
 ## Authorization and restart recovery
 
-Dispatch saves a task-scoped grant alongside the first Worker assignment. The
-grant expires after 24 hours. Both the minted deadline and every expiry check
+Dispatch commits the task, grant, first Worker assignment and frozen turn in
+one transaction. Recovery can admit the turn if the Gateway stops after that
+commit. The grant expires after 24 hours. Both the minted deadline and every expiry check
 use the database clock, because one Gateway dispatches the task while any
 instance may admit its next Run or recover it after a restart; comparing host
 clocks would let a lagging instance extend a grant and a fast one hide a live

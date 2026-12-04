@@ -519,12 +519,19 @@ class _BoundAgentRuns:
             state = await self.get_state(thread_id=thread_id)
         except AgentRunError:
             return None
-        values = [interrupt.get("value") for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
-        approvals = [value for value in values if is_hitl_approval_payload(value)]
+        interrupts = [interrupt for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
+        approvals = [interrupt for interrupt in interrupts if is_hitl_approval_payload(interrupt.get("value"))]
         if approvals:
-            return {"kind": "hitl_approval", "resumable_inline": False, "request": combine_approval_payloads(approvals)}
-        if values:
-            value = values[0]
+            interrupt_id = approvals[0].get("id")
+            return {
+                "kind": "hitl_approval",
+                "resumable_inline": False,
+                "request": combine_approval_payloads([approval["value"] for approval in approvals]),
+                **({"interrupt_id": interrupt_id} if interrupt_id else {}),
+            }
+        if interrupts:
+            value = interrupts[0].get("value")
+            interrupt_id = interrupts[0].get("id")
             prompt = value if isinstance(value, str) else next((value[key] for key in ("prompt", "question", "message") if isinstance(value.get(key), str)), None) if isinstance(value, dict) else None
             serialized = json.dumps(value, ensure_ascii=False)
             return {
@@ -532,6 +539,7 @@ class _BoundAgentRuns:
                 "resumable_inline": True,
                 "prompt": prompt[:2000] if prompt else None,
                 "raw_value": serialized[:2000] if len(serialized) > 2000 else value,
+                **({"interrupt_id": interrupt_id} if interrupt_id else {}),
             }
         pending = extract_unanswered_human_input_request(state.get("values", {}).get("messages"), include_details=True)
         if pending is not None:

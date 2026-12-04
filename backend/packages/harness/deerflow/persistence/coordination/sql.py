@@ -63,8 +63,9 @@ class CoordinationTaskRepository:
                 await session.execute(text("BEGIN IMMEDIATE"))
             yield session
 
-    async def _lookup(self, session: AsyncSession, owner_id: str, task_id: str) -> CoordinationTaskRow:
-        row = await session.scalar(select(CoordinationTaskRow).filter_by(id=task_id, owner_id=owner_id))
+    async def _lookup(self, session: AsyncSession, owner_id: str, task_id: str, *, refresh: bool = False) -> CoordinationTaskRow:
+        query = select(CoordinationTaskRow).filter_by(id=task_id, owner_id=owner_id).execution_options(populate_existing=refresh)
+        row = await session.scalar(query)
         if row is None:
             raise TaskNotFound(task_id)
         return row
@@ -77,7 +78,7 @@ class CoordinationTaskRepository:
         if root_id is None:
             raise TaskNotFound(task_id)
         await session.execute(select(CoordinationTaskRow.id).filter_by(id=root_id, owner_id=owner_id).with_for_update())
-        return await self._lookup(session, owner_id, task_id)
+        return await self._lookup(session, owner_id, task_id, refresh=True)
 
     async def get(self, owner_id: str, task_id: str) -> dict:
         async with self._sessions() as session:
@@ -103,8 +104,14 @@ class CoordinationTaskRepository:
         async with self._sessions() as session:
             return [_snapshot(row) for row in await session.scalars(query)]
 
-    async def create(
+    async def create(self, owner_id: str, *, request_id: str, objective: str, **fields) -> dict:
+        """Create a task once. Dependencies refer to previously created siblings."""
+        async with self._write() as session:
+            return _snapshot(await self._create_locked(session, owner_id, request_id=request_id, objective=objective, **fields))
+
+    async def _create_locked(
         self,
+        session: AsyncSession,
         owner_id: str,
         *,
         request_id: str,
@@ -120,8 +127,7 @@ class CoordinationTaskRepository:
         title: str | None = None,
         wakeup_state: dict | None = None,
         require_active_project: bool = False,
-    ) -> dict:
-        """Create a task once. Dependencies refer to previously created siblings."""
+    ) -> CoordinationTaskRow:
         _request_id(request_id)
         if not objective.strip():
             raise ValueError("Task objective is required")
@@ -131,67 +137,66 @@ class CoordinationTaskRepository:
             raise TaskConflict("Only a Coordinator task can have a messaging origin")
         dependencies = sorted(set(depends_on))
         saved_run_settings = dict(run_settings) if run_settings else None
-        async with self._write() as session:
-            if require_active_project and project_id is not None:
-                from deerflow.persistence.projects.model import ProjectRow
-                from deerflow.persistence.projects.sql import ProjectNotAssignableError
+        if require_active_project and project_id is not None:
+            from deerflow.persistence.projects.model import ProjectRow
+            from deerflow.persistence.projects.sql import ProjectNotAssignableError
 
-                project = select(ProjectRow.id).filter_by(id=project_id, user_id=owner_id, status="active").with_for_update()
-                if await session.scalar(project) is None:
-                    raise ProjectNotAssignableError("Project not found")
-            parent = await self._lock_tree(session, owner_id, parent_id) if parent_id is not None else None
-            if parent is not None:
-                if project_id is not None and project_id != parent.project_id:
-                    raise TaskConflict("A child task must use its parent's project")
-                project_id = parent.project_id
-            create_fields = dict(
-                objective=objective,
-                project_id=project_id,
-                parent_id=parent_id,
-                depends_on=dependencies,
-                coordinator=True if coordinator else None,
-                run_settings=saved_run_settings,
-                channel_origin=channel_origin,
-                parent_thread_id=parent_thread_id,
-                parent_run_id=parent_run_id,
-                title=title,
-            )
-            existing = await session.scalar(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))
-            if existing is None:
-                if parent is not None and parent.status not in _OPEN:
-                    raise TaskConflict("Parent task is closed")
-                if dependencies:
-                    query = select(CoordinationTaskRow.id).filter_by(owner_id=owner_id, project_id=project_id, parent_id=parent_id)
-                    found = set((await session.scalars(query.where(CoordinationTaskRow.id.in_(dependencies)))).all())
-                    if found != set(dependencies):
-                        raise TaskConflict("Dependencies must be existing tasks with the same owner, project and parent")
-                task_id = uuid4().hex
-                now = datetime.now(UTC)
-                insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
-                await session.execute(
-                    insert(CoordinationTaskRow)
-                    .values(
-                        **create_fields,
-                        wakeup_state=wakeup_state,
-                        id=task_id,
-                        owner_id=owner_id,
-                        request_id=request_id,
-                        root_id=parent.root_id if parent is not None else task_id,
-                        status=TaskStatus.QUEUED,
-                        revision=0,
-                        execution_epoch=0,
-                        latest_input_seq=0,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_nothing(index_elements=["owner_id", "request_id"])
+            project = select(ProjectRow.id).filter_by(id=project_id, user_id=owner_id, status="active").with_for_update()
+            if await session.scalar(project) is None:
+                raise ProjectNotAssignableError("Project not found")
+        parent = await self._lock_tree(session, owner_id, parent_id) if parent_id is not None else None
+        if parent is not None:
+            if project_id is not None and project_id != parent.project_id:
+                raise TaskConflict("A child task must use its parent's project")
+            project_id = parent.project_id
+        create_fields = dict(
+            objective=objective,
+            project_id=project_id,
+            parent_id=parent_id,
+            depends_on=dependencies,
+            coordinator=True if coordinator else None,
+            run_settings=saved_run_settings,
+            channel_origin=channel_origin,
+            parent_thread_id=parent_thread_id,
+            title=title,
+        )
+        existing = await session.scalar(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))
+        if existing is None:
+            if parent is not None and parent.status not in _OPEN:
+                raise TaskConflict("Parent task is closed")
+            if dependencies:
+                query = select(CoordinationTaskRow.id).filter_by(owner_id=owner_id, project_id=project_id, parent_id=parent_id)
+                found = set((await session.scalars(query.where(CoordinationTaskRow.id.in_(dependencies)))).all())
+                if found != set(dependencies):
+                    raise TaskConflict("Dependencies must be existing tasks with the same owner, project and parent")
+            task_id = uuid4().hex
+            now = datetime.now(UTC)
+            insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+            await session.execute(
+                insert(CoordinationTaskRow)
+                .values(
+                    **create_fields,
+                    parent_run_id=parent_run_id,
+                    wakeup_state=wakeup_state,
+                    id=task_id,
+                    owner_id=owner_id,
+                    request_id=request_id,
+                    root_id=parent.root_id if parent is not None else task_id,
+                    status=TaskStatus.QUEUED,
+                    revision=0,
+                    execution_epoch=0,
+                    latest_input_seq=0,
+                    created_at=now,
+                    updated_at=now,
                 )
-                existing = (await session.scalars(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))).one()
-                if existing.id == task_id and parent is not None:
-                    _touch(parent)
-            if any(getattr(existing, key) != value for key, value in create_fields.items()):
-                raise TaskConflict("Request ID was already used with different task data")
-            return _snapshot(existing)
+                .on_conflict_do_nothing(index_elements=["owner_id", "request_id"])
+            )
+            existing = (await session.scalars(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))).one()
+            if existing.id == task_id and parent is not None:
+                _touch(parent)
+        if any(getattr(existing, key) != value for key, value in create_fields.items()):
+            raise TaskConflict("Request ID was already used with different task data")
+        return existing
 
     @staticmethod
     async def _matching_input(session: AsyncSession, task_id: str, request_id: str, content: str | None) -> dict | None:

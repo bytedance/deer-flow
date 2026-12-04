@@ -880,25 +880,28 @@ def test_coordination_turns_limit_nested_dispatch_tools(monkeypatch, section):
     monkeypatch.setattr(coordination_runtime, "_runtime", object())
     monkeypatch.setattr(batch_runtime, "_submitter", object())
 
-    def assemble(thread_id, origin=None):
+    def assemble(thread_id, origin=None, *, worker=False):
         config = {
-            "configurable": {"thread_id": thread_id, "subagent_enabled": True},
+            "configurable": {"thread_id": thread_id, "subagent_enabled": True, coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY: True},
             "context": {AGENT_RUNS_CONTEXT_KEY: object()},
         }
+        if worker:
+            config["context"][coordination_runtime.COORDINATION_WORKER_CONTEXT_KEY] = True
         if origin is not None:
             config.setdefault(section, {})["deerflow_origin"] = {"kind": origin}
         graph = assemble_lead_agent(config, app_config=app_config).graph
         return {tool.name for tool in graph["tools"]}, graph["system_prompt"]
 
-    ordinary, _ = assemble("parent")
+    ordinary, _ = assemble("coord-worker-meeting")
     batch_tools = {"batch_task", "batch_status", "cancel_batch", "read_batch_result"}
-    assert {"start_background_task", "task", *batch_tools} <= ordinary
+    worker_tools = {"start_background_task", "send_task_followup", "get_background_task", "cancel_background_task"}
+    assert {"task", *batch_tools, *worker_tools} <= ordinary
 
-    worker, prompt = assemble("coord-worker-example")
+    worker, prompt = assemble("coord-worker-example", worker=True)
     assert "task" in worker
-    assert not worker & {"start_background_task", *batch_tools}
+    assert not worker & (worker_tools | batch_tools)
     assert "batch_task" not in prompt
 
     wakeup, prompt = assemble("parent", "coordination_wakeup")
-    assert not wakeup & {"start_background_task", "task", *batch_tools}
+    assert not wakeup & {"task", *batch_tools, *worker_tools}
     assert "batch_task" not in prompt
