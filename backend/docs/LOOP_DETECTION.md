@@ -43,3 +43,55 @@ detector reconciles results against the admitted batch. A successful
 `write_file` or `str_replace` invalidates the predicted result for older
 reads of the same path. The next read observes the current version and
 completed results remain in the repetition window.
+
+## Detection layers
+
+Three layers report through `_LoopDecision.detection_layer`, and each one keeps
+its own thresholds:
+
+| Layer | Catches | Warn | Hard stop |
+| --- | --- | --- | --- |
+| `identical_call_set` | the same tool call and the same result, again | 3 occurrences | configured `hard_limit` |
+| `pingpong_cycle` | a period-2/3 pattern that returns to an earlier state | 2 cycles | 3 cycles |
+| `jitter_stagnation` | one tool called with near-identical arguments and no new information | 3 calls | 5 calls |
+
+Layers are evaluated in that order and the first triggered decision wins.
+
+## Ping-pong cycles
+
+An `A → B → A → B` alternation has no two identical consecutive calls, so the
+hash layer never accumulates a count. A cycle step is keyed by a semantic
+signature rather than the call hash: the tool names, the normalized target
+(file path, command, or URL), and — for a result that failed — the error
+signature. Two consecutive occurrences of the same signature mean the run
+re-entered a state it already left, which is what the cycle check counts.
+
+## Jitter stagnation
+
+The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
+
+1. **Argument-jitter similarity**: extracts a normalized token set per call and
+   compares consecutive calls with Jaccard similarity; at or above
+   `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
+   outcome adds nothing (same error signature or unchanged result).
+2. **Consecutive identical-error stagnation**: even when a model varies shell
+   commands or queries widely (Jaccard below threshold), repeatedly hitting the
+   exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
+   on the same tool with no intervening file write or successful execution still
+   triggers the same warn/hard-stop thresholds and resets immediately after any
+   file edit or success.
+
+`read_file` is deliberately outside `_JITTER_TRACKED_TOOLS`. Sequential pages of
+one file are near-identical arguments by construction, and `_normalized_read_range`
+already folds a ranged read into one comparable window for the hash layer.
+Batch work over many files never reaches the threshold because each call names a
+different target.
+
+## Error signatures
+
+A failed result is not one opaque `"error"` class. `_extract_error_signature`
+keeps the most specific exception name the tool reported, so a run that moves
+from `ImportError` to `AssertionError` is progress, not a loop. This is what
+keeps the jitter layer from firing on a legitimate fix-test-fix cycle: the
+arguments are similar, but the failure class changed, so the stagnation count
+resets.
