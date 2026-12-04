@@ -266,7 +266,7 @@ export function SandboxSection({
       title={copy.title}
       subtitle={copy.subtitle}
     >
-      <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12 lg:gap-10">
+      <div className="grid grid-cols-1 items-stretch gap-8 lg:grid-cols-12 lg:gap-10">
         {/* Left: Visual Mount-Path Topology & Runtime Backends */}
         <div className="min-w-0 space-y-5 lg:col-span-5">
           <div className="rounded-xl border border-[var(--df-border)] bg-[var(--df-panel)] p-5 sm:p-6">
@@ -320,7 +320,7 @@ export function SandboxSection({
               {copy.backendsHeading}
             </p>
 
-            <div className="mt-3 flex flex-wrap gap-2">
+            <div className="mt-3 grid grid-cols-2 gap-2">
               {copy.backends.map((backend) => (
                 <span
                   key={backend.id}
@@ -373,7 +373,7 @@ export function SandboxSection({
         </div>
 
         {/* Right: Editorial Interactive Console */}
-        <div className="min-w-0 overflow-hidden rounded-2xl border border-[var(--df-border)] bg-[var(--df-panel)] shadow-[0_10px_28px_var(--df-shadow)] lg:col-span-7">
+        <div className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-[var(--df-border)] bg-[var(--df-panel)] shadow-[0_10px_28px_var(--df-shadow)] lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--df-border)] bg-[var(--df-bg-soft)] px-4 py-3 sm:px-5">
             <div className="flex min-w-0 items-center gap-2 font-mono text-xs text-[var(--df-text-soft)]">
               <TerminalIcon
@@ -423,9 +423,9 @@ export function SandboxSection({
             role="tabpanel"
             aria-labelledby={`${idPrefix}-tab-${activeScene.id}`}
             tabIndex={0}
-            className="focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset"
+            className="focus-visible:ring-ring/50 flex flex-1 flex-col focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset"
           >
-            <pre className="overflow-x-auto p-5 font-mono text-xs leading-6 sm:p-6 sm:text-[13px]">
+            <pre className="flex-1 overflow-x-auto p-5 font-mono text-xs leading-6 sm:p-6 sm:text-[13px]">
               <code className="block space-y-1.5">
                 {activeScene.lines.map((line, index) => (
                   <div

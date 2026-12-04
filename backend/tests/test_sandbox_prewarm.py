@@ -19,6 +19,7 @@ from deerflow.sandbox.lease import (
     release_sandbox_execution_lease_async,
     sandbox_prewarm_cleanup_registered,
 )
+from deerflow.sandbox.recovery import SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized_async
 
@@ -139,6 +140,59 @@ async def test_unused_ready_prewarm_is_owned_and_outer_cleanup_releases(setup):
     await release_sandbox_execution_lease_async(rt.context)
     assert provider.released == ["alice/thread"]
     assert get_sandbox_lease_manager(provider).binding_for(owner) is None
+
+
+@pytest.mark.anyio
+async def test_unused_prewarm_cleanup_retries_failed_release(setup, monkeypatch):
+    provider, _ = setup
+    rt = runtime()
+    handle = start(rt)
+    await handle.task
+    manager = get_sandbox_lease_manager(provider)
+    release = manager.release_async
+    attempts = []
+
+    async def fail_once(owner):
+        attempts.append(owner)
+        if len(attempts) == 1:
+            raise OSError("ownership store unavailable")
+        await release(owner)
+
+    monkeypatch.setattr(manager, "release_async", fail_once)
+    with pytest.raises(OSError, match="ownership store"):
+        await handle.close()
+    await release_sandbox_execution_lease_async(rt.context)
+    await release_sandbox_execution_lease_async(rt.context)
+    assert attempts == [handle.owner_id, handle.owner_id]
+    assert provider.released == ["alice/thread"]
+
+
+@pytest.mark.anyio
+async def test_instance_lost_between_prewarm_and_tool_is_reacquired(setup, monkeypatch):
+    provider, _ = setup
+    monkeypatch.setattr(provider, "supports_instance_recovery", True)
+
+    async def acquire_instance(thread_id=None, *, user_id=None):
+        sid = await provider.acquire_async(thread_id, user_id=user_id)
+        return SandboxInstanceRef(sid, provider.clients[sid])
+
+    def release_instance(ref):
+        if provider.get(ref.sandbox_id) is ref.sandbox:
+            provider.release(ref.sandbox_id)
+
+    monkeypatch.setattr(provider, "acquire_instance_async", acquire_instance)
+    monkeypatch.setattr(provider, "release_instance", release_instance)
+    rt = runtime()
+    try:
+        assert await start(rt).task == "alice/thread"
+        lost = provider.clients.pop("alice/thread")
+        current = await ensure_sandbox_initialized_async(rt)
+        assert current is not lost
+        assert current is provider.clients["alice/thread"]
+        assert provider.calls == [("alice", "thread"), ("alice", "thread")]
+    finally:
+        await release_sandbox_execution_lease_async(rt.context)
+    assert provider.released == ["alice/thread"]
 
 
 @pytest.mark.anyio

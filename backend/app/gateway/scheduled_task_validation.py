@@ -318,6 +318,11 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
         updates["status"] = "enabled"
 
 
+def expected_schedule_for_update(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Timing edits validate the next occurrence and limits against the stored schedule."""
+    return existing if {"next_run_at", "end_at", "max_runs"} & updates.keys() else None
+
+
 async def validate_scheduled_task_update(
     existing: dict[str, Any],
     fields: dict[str, Any],
@@ -350,7 +355,7 @@ async def validate_scheduled_task_update(
             raise scheduler_error(422, "reuse_thread_requires_thread", "reuse_thread requires thread_id")
         if not await thread_store.check_access(str(effective_thread_id), user_id, require_existing=True):
             raise scheduler_error(404, "thread_not_found", "Thread not found")
-    elif effective_context_mode == "fresh_thread_per_run":
+    elif effective_context_mode == "fresh_thread_per_run" and ("context_mode" in updates or "thread_id" in updates):
         updates["thread_id"] = None
     if "timezone" in updates:
         try:

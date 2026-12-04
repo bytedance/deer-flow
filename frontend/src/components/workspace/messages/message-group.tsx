@@ -49,7 +49,7 @@ import type { ArtifactEntry } from "@/core/threads/types";
 import { stringArg } from "@/core/tools/utils";
 import { extractTitleFromMarkdown } from "@/core/utils/markdown";
 import { env } from "@/env";
-import { cn } from "@/lib/utils";
+import { cn, externalLinkClass } from "@/lib/utils";
 
 import { useArtifacts } from "../artifacts";
 import { useMaybeBrowserView } from "../browser-view";
@@ -64,6 +64,34 @@ import {
 } from "./markdown-link";
 import { MessageReasoning } from "./message-reasoning";
 import { ToolCallDetails } from "./tool-call-details";
+
+const MAX_SEARCH_RESULT_SUMMARY_LENGTH = 1_000;
+function normalizeSearchResultSummary(value: unknown) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const summary = value.trim();
+  return summary === "" ? null : summary;
+}
+
+function truncateSearchResultSummary(summary: string) {
+  if (summary.length <= MAX_SEARCH_RESULT_SUMMARY_LENGTH) {
+    return summary;
+  }
+
+  let end = MAX_SEARCH_RESULT_SUMMARY_LENGTH - 1;
+  const lastCodeUnit = summary.charCodeAt(end - 1);
+  const nextCodeUnit = summary.charCodeAt(end);
+  if (
+    lastCodeUnit >= 0xd800 &&
+    lastCodeUnit <= 0xdbff &&
+    nextCodeUnit >= 0xdc00 &&
+    nextCodeUnit <= 0xdfff
+  ) {
+    end -= 1;
+  }
+  return `${summary.slice(0, end)}…`;
+}
 
 interface MessageGroupProps {
   className?: string;
@@ -902,7 +930,14 @@ function ToolCall({
         : undefined;
     const sources = Array.isArray(results)
       ? results.filter(
-          (item: unknown): item is { title: string; url: string } =>
+          (
+            item: unknown,
+          ): item is {
+            title: string;
+            url: string;
+            snippet?: unknown;
+            content?: unknown;
+          } =>
             typeof item === "object" &&
             item !== null &&
             "title" in item &&
@@ -918,22 +953,64 @@ function ToolCall({
         icon={SearchIcon}
       >
         {sources.length > 0 && (
-          <ChainOfThoughtSearchResults>
+          <ul
+            role="list"
+            className="flex w-full min-w-0 list-none flex-col items-stretch gap-2"
+          >
             {/* Tool args and results are model- or provider-controlled, so
                 every tool link passes the same scheme allowlist as markdown
                 links and degrades to the same UnsafeLink marker. */}
-            {sources.map((item) => (
-              <ChainOfThoughtSearchResult key={item.url}>
-                {isSafeHref(item.url) ? (
-                  <a href={item.url} target="_blank" rel="noopener noreferrer">
-                    {item.title}
-                  </a>
-                ) : (
-                  <UnsafeLink href={item.url}>{item.title}</UnsafeLink>
-                )}
-              </ChainOfThoughtSearchResult>
-            ))}
-          </ChainOfThoughtSearchResults>
+            {sources.map((item, index) => {
+              const displayUrl = item.url.replace(
+                /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
+                (character) => encodeURIComponent(character),
+              );
+              const displayTitle = item.title.trim() ? item.title : displayUrl;
+              const summary =
+                normalizeSearchResultSummary(item.snippet) ??
+                normalizeSearchResultSummary(item.content);
+              const displaySnippet =
+                summary === null ? null : truncateSearchResultSummary(summary);
+              return (
+                <li
+                  key={`${index}:${item.url}`}
+                  className="block min-w-0 space-y-1 text-xs"
+                >
+                  {isSafeHref(item.url) ? (
+                    <a
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={cn(
+                        externalLinkClass,
+                        "block min-w-0 [overflow-wrap:anywhere]",
+                      )}
+                    >
+                      {displayTitle}
+                    </a>
+                  ) : (
+                    <UnsafeLink
+                      href={item.url}
+                      className="block min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      {displayTitle}
+                    </UnsafeLink>
+                  )}
+                  <bdi
+                    dir="ltr"
+                    className="text-muted-foreground block min-w-0 [overflow-wrap:anywhere]"
+                  >
+                    {displayUrl}
+                  </bdi>
+                  {displaySnippet !== null && (
+                    <div className="text-muted-foreground line-clamp-3 min-w-0 leading-5 [overflow-wrap:anywhere]">
+                      {displaySnippet}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         )}
       </ChainOfThoughtStep>
     );

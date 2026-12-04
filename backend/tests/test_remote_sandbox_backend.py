@@ -957,6 +957,45 @@ def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, absent
     sleep.assert_called_once_with(0.5)
 
 
+@pytest.mark.parametrize(
+    ("phase", "generation", "crash_loop", "expected"),
+    [
+        ("Running", "uid", False, "ready"),
+        ("Running", "uid", True, "stopped"),
+        ("Running", "successor", True, "replaced"),
+        ("Failed", "uid", False, "stopped"),
+        ("Succeeded", "uid", False, "stopped"),
+        ("Unknown", "uid", True, "unknown"),
+        ("Terminating", "uid", False, "unknown"),
+        ("Running", None, False, "unknown"),
+        ("Failed", "successor", False, "replaced"),
+    ],
+)
+def test_probe_compares_pod_generation_and_phase_before_contacting_endpoint(monkeypatch, phase, generation, crash_loop, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+    payload = {"status": phase, "container_id": generation, "sandbox_url": info.sandbox_url, "sandbox_id": "box", "sandbox_crash_looping": crash_loop}
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload=payload))
+    endpoint = Mock(return_value="ready")
+    monkeypatch.setattr(remote_backend_mod, "probe_endpoint", endpoint)
+    assert backend.probe_instance(info) == expected
+    assert endpoint.call_count == (1 if expected == "ready" else 0)
+
+
+@pytest.mark.parametrize(("pod", "expected"), [(None, "gone"), ("uid", "unknown"), ("successor", "replaced")])
+def test_service_404_recovery_inspects_pod_presence(monkeypatch, pod, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+
+    def get(url, **kwargs):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "box", "exists": pod is not None, "container_id": pod})
+        return _StubResponse(status_code=404)
+
+    monkeypatch.setattr(requests, "get", get)
+    assert backend.probe_instance(info) == expected
+
+
 def test_provisioner_is_alive_raises_on_request_exception(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 

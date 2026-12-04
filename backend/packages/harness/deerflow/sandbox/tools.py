@@ -27,7 +27,7 @@ from deerflow.authz.sandbox_authz import (
 )
 from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
-from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.command_scope import command_owner
@@ -45,6 +45,7 @@ from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     can_reuse_cached_sandbox,
     can_reuse_cached_sandbox_async,
+    ensure_sandbox_lease_owner,
     get_sandbox_lease_manager,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
@@ -64,8 +65,9 @@ from deerflow.sandbox.read_file_contract import (
     READ_FILE_START_LINE_EXCEEDS,
     READ_FILE_TRUNCATION_PREFIX,
 )
+from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import CommandOutput, Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
+from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
 from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
@@ -79,6 +81,9 @@ logger = logging.getLogger(__name__)
 # tool body. Scope this marker to the complete composed invocation so all of
 # those entries share one live provider decision. Context variables are copied
 # into ``asyncio.to_thread`` workers, keeping the handoff task-local.
+# The async wrapper admits the operation before dispatching its sync body.
+# Pin that exact client so execution and its cancellation signal share a generation.
+_ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
 _SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
     "deerflow_sandbox_authorization_checked",
     default=False,
@@ -2252,6 +2257,63 @@ def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
     return view
 
 
+def _publish_runtime_instance(runtime: Runtime, ref: SandboxInstanceRef, *, borrowed: bool) -> Sandbox:
+    if not borrowed:
+        runtime.state["sandbox"] = {"sandbox_id": ref.sandbox_id}
+    if runtime.context is not None:
+        runtime.context["sandbox_id"] = ref.sandbox_id
+    return ref.sandbox
+
+
+def _runtime_instance_request(runtime: Runtime, thread_id: str) -> tuple[str | None, str | None, bool]:
+    state, borrowed = unwrap_sandbox(runtime.state.get("sandbox"))
+    borrowed = borrowed and not isinstance(thread_id, SkillSandboxScope)
+    return ensure_sandbox_lease_owner(runtime.context), state.get("sandbox_id") if state else None, borrowed
+
+
+def _unowned_instance_lookup(provider: SandboxProvider, sandbox_id: str | None, *, thread_id: str, user_id: str, borrowed: bool) -> SandboxInstanceRef | None:
+    """Direct callers without a mutable execution context have no cleanup owner."""
+    if sandbox_id is None:
+        return None
+    sandbox = provider.get(sandbox_id) if borrowed else provider.get_scoped(sandbox_id, thread_id=thread_id, user_id=user_id)
+    return SandboxInstanceRef(sandbox_id, sandbox) if sandbox is not None else None
+
+
+def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None or not can_reuse_cached_sandbox(provider, ref):
+            ref = provider.acquire_instance(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        if sandbox_id is None:
+            ref = manager.acquire_ref(owner, thread_id, user_id=user_id)
+        else:
+            ref = manager.reuse_or_acquire_ref(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
+
+
+async def _initialize_runtime_instance_async(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None or not await can_reuse_cached_sandbox_async(provider, ref):
+            ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        if sandbox_id is None:
+            # A prewarm may have finished just before its generation was marked
+            # suspect. Re-enter the lease fast path to verify its captured client.
+            await claim_sandbox_prewarm(runtime, provider=provider)
+            ref = await manager.acquire_ref_async(owner, thread_id, user_id=user_id)
+        else:
+            ref = await manager.reuse_or_acquire_ref_async(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
+
+
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     """Ensure sandbox is initialized, acquiring lazily if needed.
 
@@ -2285,9 +2347,20 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             app_config=safe_app_config(),
         )
 
+    admitted = _ADMITTED_SANDBOX.get()
+    if admitted is not None and admitted[0] is runtime:
+        return admitted[1]
+
     view = _deferred_skill_view(runtime)
     if view is not None:
         return view.initialize(runtime)
+
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return _initialize_runtime_instance(runtime, provider, thread_id)
 
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
@@ -2297,57 +2370,38 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
             fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None or not can_reuse_cached_sandbox(provider, sandbox_id):
-                            sandbox_id = provider.acquire(thread_id, user_id=user_id)
-                elif fork_restored:
-                    # Only the server-created fork wrapper may borrow a sandbox
-                    # from a different thread identity. Ordinary checkpoint ids
-                    # are resolved again from the authenticated user/thread.
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = None
-                if owner_id is not None or not fork_restored or can_reuse_cached_sandbox(provider, sandbox_id):
-                    sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = provider.acquire(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
+                return sandbox
             # Missing thread scope or released sandbox: use the lazy path below.
 
     # Lazy acquisition: get thread_id and acquire sandbox
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     if owner_id is None:
@@ -2398,58 +2452,49 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     if view is not None:
         return await view.initialize_async(runtime)
 
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return await _initialize_runtime_instance_async(runtime, provider, thread_id)
+
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.
     sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
             fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None or not await can_reuse_cached_sandbox_async(provider, sandbox_id):
-                            sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
-                elif fork_restored:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = None
-                if owner_id is not None or not fork_restored or await can_reuse_cached_sandbox_async(provider, sandbox_id):
-                    sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id
+                return sandbox
 
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     sandbox_id = await claim_sandbox_prewarm(runtime, provider=provider)
@@ -2524,6 +2569,12 @@ async def _run_sync_tool_after_async_sandbox_init(
             signal_cancel = None
             if func is bash_tool.func and owner and getattr(sandbox, "supports_command_cancellation", False):
                 signal_cancel = partial(sandbox.request_command_cancel, owner)
+            if supports_instance_recovery(get_initialized_sandbox_provider()):
+                pin = _ADMITTED_SANDBOX.set((runtime, sandbox))
+                try:
+                    return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
+                finally:
+                    _ADMITTED_SANDBOX.reset(pin)
             return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
     except SandboxCapacityExceededError as e:
         # Built-in tool callbacks are named <tool name>_tool.
@@ -3523,19 +3574,47 @@ async def _read_file_tool_async(
 read_file_tool.coroutine = _read_file_tool_async
 
 
-def _reject_elision_placeholder_content(content: str) -> str | None:
-    """Reject a complete framework placeholder, allowing surrounding whitespace."""
-    pattern = re.escape(WRITE_ELISION_PLACEHOLDER_TEMPLATE).replace(re.escape("{chars}"), r"[0-9]+")
-    if re.fullmatch(pattern, content.strip()) is None:
-        return None
-    return (
-        "Error: write_file content is the tool-output elision placeholder, which is "
-        "framework-generated history text rather than file content. Nothing was written. "
-        "The placeholder stands in for a write_file payload that the harness removed from "
-        "the model-bound request because a later read or write superseded it; the real "
-        "content is the file on disk. Call read_file on the target path and write the "
-        "actual content."
-    )
+#: Placeholders that stand in for a write payload in the model-bound request,
+#: paired with why the harness produced that one and how the model recovers.
+#: Both are framework text the model can copy back out of its own history.
+_ELISION_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
+    (
+        WRITE_ELISION_PLACEHOLDER_TEMPLATE,
+        "It stands in for a write_file payload that the harness removed from the "
+        "model-bound request because a later read or write superseded it; the real "
+        "content is the file on disk. Call read_file on the target path and write "
+        "the actual content.",
+    ),
+    (
+        READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE,
+        "It stands in for the payload of a call the read-before-write gate blocked, so nothing was written and the file is unchanged. Call read_file on the target path, then re-issue the call with the actual content.",
+    ),
+)
+
+
+def _placeholder_pattern(template: str) -> str:
+    """Return a regex matching any rendering of ``template``."""
+    pattern = re.escape(template)
+    pattern = pattern.replace(re.escape("{chars}"), r"[0-9]+")
+    return pattern.replace(re.escape("{tool_name}"), r"(?:write_file|str_replace)")
+
+
+def elision_placeholder_error(value: str, *, argument: str = "write_file content") -> str | None:
+    """Reject a complete framework placeholder, allowing surrounding whitespace.
+
+    Two placeholders replace a blocked or superseded write payload in the
+    model-bound request: the tool-output budget's ``content elided`` text
+    (issues #5328, #7319) and the read-before-write gate's ``payload elided``
+    text (issue #8832). The model has copied back both, and either copy turns a
+    deliverable into one line of framework text, so both are refused here. A
+    placeholder quoted inside a larger document is real work and stays allowed.
+    """
+    stripped = value.strip()
+    for template, explanation in _ELISION_PLACEHOLDERS:
+        if re.fullmatch(_placeholder_pattern(template), stripped) is None:
+            continue
+        return f"Error: {argument} is the tool-call elision placeholder, which is framework-generated history text rather than file content. Nothing was written. {explanation}"
+    return None
 
 
 def _effective_write_file_max_bytes() -> int:
@@ -3591,11 +3670,12 @@ def write_file_tool(
     Operators can override the cap via env var `DEERFLOW_WRITE_FILE_MAX_BYTES`
     (0 disables the guard entirely). Raising it risks streaming timeouts.
 
-    PLACEHOLDER GUARD (issue #7319):
-    A call whose content is the tool-output budget middleware's elision
-    placeholder is rejected. That text is framework-owned history compression,
-    never file content: the model occasionally copies it out of its own elided
-    history and submits it as a write, which silently replaces a real
+    PLACEHOLDER GUARD (issues #7319, #8832):
+    A call whose content is a framework elision placeholder is rejected. Both
+    the tool-output budget middleware's ``content elided`` text and the
+    read-before-write gate's ``payload elided`` text are framework-owned history
+    compression, never file content: the model occasionally copies one out of
+    its own history and submits it as a write, which silently replaces a real
     deliverable with a ~200-byte placeholder. Re-read the source and write the
     actual content instead.
 
@@ -3605,7 +3685,7 @@ def write_file_tool(
         description: Optional short explanation of this write shown in the UI.
         append: Whether to append content to the end of the file instead of overwriting it. Defaults to False.
     """
-    placeholder_error = _reject_elision_placeholder_content(content)
+    placeholder_error = elision_placeholder_error(content)
     if placeholder_error is not None:
         return placeholder_error
     if not append:
@@ -3662,7 +3742,7 @@ async def _write_file_tool_async(
     description: str = "",
     append: bool = False,
 ) -> str | ToolMessage:
-    placeholder_error = _reject_elision_placeholder_content(content)
+    placeholder_error = elision_placeholder_error(content)
     if placeholder_error is not None:
         return placeholder_error
     try:
@@ -3861,6 +3941,11 @@ def str_replace_tool(
     READ-BEFORE-WRITE (issue #3857): you must have read the file's CURRENT
     version with read_file first; any write invalidates earlier reads.
 
+    PLACEHOLDER GUARD (issue #8832): A framework elision placeholder is rejected
+    as ``new_str``. It can be used as ``old_str`` to replace a copy already in the
+    file. If it does not match, call read_file before retrying with the actual
+    text.
+
     Args:
         path: The **absolute** path to the file to replace the substring in.
         old_str: The substring to replace.
@@ -3868,6 +3953,9 @@ def str_replace_tool(
         description: Optional short explanation of this replacement shown in the UI.
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
+    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
     try:
         requested_path = path
         _reject_readonly_virtual_write_path(path)
@@ -3887,6 +3975,9 @@ def str_replace_tool(
                 return "OK"
             replaced = _replace_keeping_line_endings(content, old_str, new_str, replace_all)
             if replaced is None:
+                placeholder_error = elision_placeholder_error(old_str, argument="str_replace old_str")
+                if placeholder_error is not None:
+                    return placeholder_error
                 return f"Error: String to replace not found in file: {requested_path}"
             sandbox.write_file(path, replaced)
         return "OK"
@@ -3910,6 +4001,9 @@ async def _str_replace_tool_async(
     description: str = "",
     replace_all: bool = False,
 ) -> str | ToolMessage:
+    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
     try:
         await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
     except PermissionError:

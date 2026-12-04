@@ -15,6 +15,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
 
 from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+from deerflow.community.aio_sandbox.backend import InstanceProbe
 from deerflow.community.aio_sandbox.local_backend import LocalContainerBackend
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -23,6 +24,7 @@ from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
 from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, get_sandbox_lease_manager
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async
 
@@ -33,6 +35,7 @@ class _RecordingContainerBackend(LocalContainerBackend):
     def __init__(self) -> None:
         self._network_mode = "open"
         self.crashed: set[str] = set()
+        self._runtime = "recording"
         self.created: list[tuple[str | None, str, dict]] = []
         self.discovered: list[str] = []
         self.running: dict[str, SandboxInfo] = {}
@@ -43,7 +46,7 @@ class _RecordingContainerBackend(LocalContainerBackend):
 
     def create(self, thread_id: str | None, sandbox_id: str, **kwargs) -> SandboxInfo:
         self.created.append((thread_id, sandbox_id, kwargs))
-        info = SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox.invalid")
+        info = SandboxInfo(sandbox_id=sandbox_id, sandbox_url="http://sandbox.invalid", container_id=f"generation-{len(self.created)}")
         self.running[sandbox_id] = info
         return info
 
@@ -53,6 +56,17 @@ class _RecordingContainerBackend(LocalContainerBackend):
     def destroy(self, info: SandboxInfo) -> None:
         self.running.pop(info.sandbox_id, None)
         self.crashed.discard(info.sandbox_id)
+
+    def inspect_runtime(self, sandbox_id: str) -> SandboxInfo | None:
+        return self.running.get(sandbox_id)
+
+    def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
+        current = self.inspect_runtime(info.sandbox_id)
+        if current is None:
+            return "gone"
+        if current.generation != info.generation:
+            return "replaced"
+        return "stopped" if info.sandbox_id in self.crashed else "ready"
 
     def is_absent(self, sandbox_id: str) -> bool:
         return sandbox_id not in self.running
@@ -116,7 +130,7 @@ def lazy_aio_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             reset_sandbox_provider()
 
 
-def _tool_runtime(state: dict, context: dict) -> ToolRuntime:
+def _tool_runtime(state: dict, context: dict | None) -> ToolRuntime:
     return ToolRuntime(
         state=state,
         context=context,
@@ -201,15 +215,17 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("bound", [False, True], ids=["scoped-cache", "lease-binding"])
-async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, monkeypatch, async_init, bound):
+@pytest.mark.parametrize("reuse", ["scoped-cache", "lease-binding", "restored-owner"])
+async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, monkeypatch, async_init, reuse):
     env = lazy_aio_env
-    context = {"thread_id": "thread-crashed", "user_id": "alice"}
-    if bound:
-        context[SANDBOX_LEASE_OWNER_CONTEXT_KEY] = "test-owner"
+    thread_id = "thread-crashed"
+    context = None if reuse == "scoped-cache" else {"thread_id": thread_id, "user_id": "alice", SANDBOX_LEASE_OWNER_CONTEXT_KEY: "test-owner"}
     runtime = _tool_runtime({}, context)
+    runtime.config["configurable"]["thread_id"] = thread_id
     first = await ensure_sandbox_initialized_async(runtime) if async_init else ensure_sandbox_initialized(runtime)
 
+    if reuse == "restored-owner":
+        runtime = _tool_runtime(runtime.state, {**context, SANDBOX_LEASE_OWNER_CONTEXT_KEY: "restored-owner"})
     env.backend.crashed.add(first.id)
     loop_thread = threading.get_ident()
     check_alive = env.backend.is_alive
@@ -225,8 +241,11 @@ async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, mon
     assert replacement is not first
     assert replacement.id == first.id
     assert len(env.backend.created) == 2
-    if bound:
-        get_sandbox_lease_manager(env.provider).release("test-owner")
+    manager = get_sandbox_lease_manager(env.provider)
+    if reuse == "restored-owner":
+        manager.release("restored-owner")
+    if context is not None:
+        manager.release("test-owner")
 
 
 @pytest.mark.anyio
@@ -272,3 +291,31 @@ async def test_aio_acquire_waits_for_concurrent_cached_crash_teardown(lazy_aio_e
     assert replacement.result() is not first
     assert contender.result() == replacement.result().id == first.id
     assert len(env.backend.created) == 2
+
+
+@pytest.mark.anyio
+async def test_lost_aio_instance_recreates_only_the_authorized_skill_view(lazy_aio_env, monkeypatch):
+    env = lazy_aio_env
+    monkeypatch.setattr(env.backend, "probe_instance", lambda info: "gone" if env.backend.is_absent(info.sandbox_id) else "ready")
+    middleware = SandboxMiddleware(lazy_init=True, available_skills={"public-allowed"})
+    state = {"messages": [HumanMessage(content="Read the projected skill")]}
+    context = {"thread_id": "thread-policy", "user_id": "alice"}
+    runtime = Runtime(context=context)
+    await middleware.abefore_agent(state, runtime)
+    tool_runtime = _tool_runtime(state, context)
+    try:
+        first = await ensure_sandbox_initialized_async(tool_runtime)
+        env.backend.running.pop(first.id)
+        env.provider.report_failure(SandboxInstanceRef(first.id, first), SandboxFailureEvidence.SUSPECT)
+        current = await ensure_sandbox_initialized_async(tool_runtime)
+        assert current is not first and current.id == first.id
+        assert [sid for _, sid, _ in env.backend.created] == [first.id, first.id]
+        original, replacement = [options for _, _, options in env.backend.created]
+        assert replacement["extra_mounts"] == original["extra_mounts"]
+        assert replacement["config_mount_exclusion_root"] == "/mnt/skills"
+        projection = env.paths.thread_skills_view_dir("thread-policy", user_id="alice")
+        assert (projection / "public/public-allowed/SKILL.md").is_file()
+        assert not any(projection.rglob("*-denied"))
+        assert state["sandbox"] == {"sandbox_id": current.id}
+    finally:
+        await middleware.aafter_agent(state, runtime)
