@@ -18,6 +18,7 @@ export const COORDINATION_TASKS_QUERY_KEY = ["coordination-tasks"] as const;
 
 export function needsAttention(item: TaskSummary) {
   return (
+    item.authorization_required ||
     item.waiting_for_input ||
     ["queued", "running", "cancelling"].includes(item.task.status)
   );

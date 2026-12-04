@@ -43,20 +43,26 @@ import {
   type TaskSummary,
 } from "@/core/coordination";
 import { I18nProvider } from "@/core/i18n/context";
-import type { HitlApprovalRequest } from "@/core/messages/human-input";
+import type {
+  HitlApprovalRequest,
+  HumanInputRequest,
+  HumanInputResponse,
+} from "@/core/messages/human-input";
 
 const mocks = rs.hoisted(() => ({
-  input: rs.fn(),
+  fetchWrite: rs.fn<(url: string, init: RequestInit) => Promise<Response>>(),
   cancel: rs.fn(),
   approvalRequests: [] as HitlApprovalRequest[],
   submitHitlApproval: rs.fn(),
-  getTask: rs.fn(() => new Promise<TaskSummary>(() => undefined)),
+  getTask: rs.fn<(id: string) => Promise<TaskSummary>>(
+    () => new Promise(() => undefined),
+  ),
   liveMessages: [] as Message[],
   streamApproval: false,
-  resume: rs.fn(),
-  messages: rs.fn(),
+  messages: rs.fn<(props: ComponentProps<typeof RealMessageList>) => void>(),
   stream: rs.fn(),
   sidecar: null as { open: boolean; close: () => void } | null,
+  permissions: ["runs:create", "runs:cancel"],
 }));
 
 rs.mock("next/navigation", () => ({
@@ -99,7 +105,7 @@ rs.mock("@/components/workspace/messages/context", () => ({
   },
 }));
 rs.mock("@/core/auth/AuthProvider", () => ({
-  useAuth: () => ({ user: { permissions: ["runs:create", "runs:cancel"] } }),
+  useAuth: () => ({ user: { permissions: mocks.permissions } }),
 }));
 rs.mock("@/core/threads/hooks", () => ({
   threadHistoryQueryKey: (id: string) => ["thread-messages", id],
@@ -130,13 +136,22 @@ rs.mock("@/components/workspace/messages", () => ({
     );
   },
 }));
-rs.mock("@/core/coordination/api", () => ({
-  cancelCoordinationTask: mocks.cancel,
-  submitCoordinationInput: mocks.input,
-  resumeCoordinationTask: mocks.resume,
-  getCoordinationTask: mocks.getTask,
-  coordinationArtifactUrl: (task: string, artifact: string) =>
-    `/api/coordination/tasks/${task}/artifacts/${artifact}`,
+rs.mock("@/core/api/fetcher", () => ({
+  fetch: async (url: string, init: RequestInit) => {
+    if (url.endsWith("/cancel") && typeof init.body === "string") {
+      const revision = (JSON.parse(init.body) as { expected_revision: number })
+        .expected_revision;
+      return Response.json(
+        await mocks.cancel(
+          decodeURIComponent(url.split("/").at(-2)!),
+          revision,
+        ),
+      );
+    }
+    if (init.method) return mocks.fetchWrite(url, init);
+    const id = decodeURIComponent(url.slice(url.lastIndexOf("/") + 1));
+    return Response.json(await mocks.getTask(id));
+  },
 }));
 
 function worker(
@@ -203,13 +218,47 @@ afterEach(() => {
   setViewportWidth(1024);
   window.sessionStorage.clear();
   rs.clearAllMocks();
+  rs.unstubAllGlobals();
   mocks.sidecar = null;
   mocks.liveMessages = [];
   mocks.streamApproval = false;
   mocks.approvalRequests = [];
+  mocks.permissions = ["runs:create", "runs:cancel"];
+  mocks.fetchWrite.mockReset();
   mocks.getTask.mockReset();
   mocks.getTask.mockImplementation(() => new Promise(() => undefined));
 });
+
+function openWorker(task: TaskSummary) {
+  render(
+    <Providers>
+      <WorkerPanelProvider tasks={[task]} onOpen={() => undefined}>
+        <ThreadWorkersTrigger />
+        <WorkerThreadPanel />
+      </WorkerPanelProvider>
+    </Providers>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+}
+
+function workerInput() {
+  return screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Message this worker",
+  });
+}
+
+function sendButton() {
+  return screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+}
+
+function requestBody(index: number): Record<string, unknown> {
+  const body = mocks.fetchWrite.mock.calls[index]?.[1].body;
+  if (typeof body !== "string") throw new Error("Expected a JSON request body");
+  return JSON.parse(body) as Record<string, unknown>;
+}
+
+const uuidV4 =
+  /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 
 it("hides the relation controls on empty conversations and separates waiting from previous workers", () => {
   const setup = (tasks: TaskSummary[]) => (
@@ -229,8 +278,12 @@ it("hides the relation controls on empty conversations and separates waiting fro
     setup([
       worker("Earlier", "succeeded"),
       worker("Needs answer", "running", true),
+      { ...worker("Expired", "running", true), authorization_required: true },
     ]),
   );
+  expect(
+    screen.getByRole("button", { name: "Expired · Authorization expired" }),
+  ).toBeDefined();
   fireEvent.click(
     screen.getByRole("button", { name: "Needs answer · Waiting for input" }),
   );
@@ -261,18 +314,13 @@ it("opens a worker from its inline receipt and shows the current status", () => 
   expect(screen.getByRole("status").textContent).toBe("Review");
 });
 
-it("uses the original worker thread and lets the composer send a follow-up after completion", async () => {
-  mocks.input.mockResolvedValue({ sequence: 2 });
+it("sends a follow-up on the original worker thread without crypto.randomUUID", async () => {
+  rs.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  mocks.fetchWrite.mockResolvedValue(Response.json({ sequence: 2 }));
   const done = worker("Review", "succeeded");
-  render(
-    <Providers>
-      <WorkerPanelProvider tasks={[done]} onOpen={() => undefined}>
-        <ThreadWorkersTrigger />
-        <WorkerThreadPanel />
-      </WorkerPanelProvider>
-    </Providers>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+  openWorker(done);
   expect(screen.getByText("Worker messages")).toBeDefined();
   expect(mocks.stream).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -286,44 +334,225 @@ it("uses the original worker thread and lets the composer send a follow-up after
       .getAttribute("href"),
   ).toBe("/workspace/chats/coord-worker-Review");
   expect(screen.queryByText("Artifacts")).toBeNull();
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Message this worker" }),
-    { target: { value: "Revise this" } },
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.change(workerInput(), { target: { value: "Revise this" } });
+  fireEvent.click(sendButton());
   await waitFor(() =>
-    expect(mocks.input).toHaveBeenCalledWith("Review", {
-      requestId: expect.any(String),
-      content: "Revise this",
-    }),
+    expect(mocks.fetchWrite).toHaveBeenCalledWith(
+      "/api/coordination/tasks/Review/inputs",
+      expect.objectContaining({ method: "POST" }),
+    ),
   );
+  expect(requestBody(0)).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    content: "Revise this",
+  });
 });
 
-it("uses the resume route when the worker asks for clarification", async () => {
-  mocks.resume.mockResolvedValue({});
-  render(
-    <Providers>
-      <WorkerPanelProvider
-        tasks={[worker("Review", "running", true)]}
-        onOpen={() => undefined}
-      >
-        <ThreadWorkersTrigger />
-        <WorkerThreadPanel />
-      </WorkerPanelProvider>
-    </Providers>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Message this worker" }),
-    { target: { value: "West" } },
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+it("binds an inline clarification reply to the pause without crypto.randomUUID", async () => {
+  rs.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  const task = worker("Review", "running", true);
+  Object.assign(task.execution!, {
+    pending_input: {
+      kind: "clarification",
+      request: { request_id: "question:1" },
+    },
+  });
+  mocks.fetchWrite.mockResolvedValue(Response.json(task));
+  openWorker(task);
+  fireEvent.change(workerInput(), { target: { value: "West" } });
+  fireEvent.click(sendButton());
   await waitFor(() =>
-    expect(mocks.resume).toHaveBeenCalledWith("Review", {
-      requestId: expect.any(String),
-      value: "West",
-    }),
+    expect(mocks.fetchWrite).toHaveBeenCalledWith(
+      "/api/coordination/tasks/Review/resume",
+      expect.objectContaining({ method: "POST" }),
+    ),
   );
+  expect(requestBody(0)).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    value: "West",
+    expected_execution_id: "run",
+    expected_interrupt_id: "question:1",
+  });
+});
+
+it("keeps the same request ID for a retry and changes it when either pause ID changes", async () => {
+  const paused = (id: string, interruptId: string) => {
+    const task = worker("Review", "running", true);
+    Object.assign(task.execution!, {
+      id,
+      pending_input: { kind: "interrupt", interrupt_id: interruptId },
+    });
+    return task;
+  };
+  const initial = paused("run-1", "pause-1");
+  mocks.getTask.mockResolvedValue(initial);
+  mocks.fetchWrite
+    .mockRejectedValueOnce(new Error("Connection lost"))
+    .mockImplementationOnce(async () => {
+      mocks.getTask.mockResolvedValue(paused("run-1", "pause-2"));
+      throw new Error("Connection lost");
+    })
+    .mockImplementationOnce(async () => {
+      mocks.getTask.mockResolvedValue(paused("run-2", "pause-2"));
+      throw new Error("Connection lost");
+    })
+    .mockResolvedValueOnce(Response.json(initial));
+  openWorker(initial);
+  fireEvent.change(workerInput(), { target: { value: "West" } });
+
+  for (let count = 1; count <= 4; count += 1) {
+    await act(async () => fireEvent.click(sendButton()));
+    await waitFor(() => {
+      expect(mocks.fetchWrite).toHaveBeenCalledTimes(count);
+      expect(mocks.getTask.mock.calls.length).toBeGreaterThanOrEqual(count + 1);
+      expect(sendButton().disabled).toBe(false);
+    });
+  }
+  const first = requestBody(0);
+  expect(first).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    expected_execution_id: "run-1",
+    expected_interrupt_id: "pause-1",
+    value: "West",
+  });
+  expect(requestBody(1)).toEqual(first);
+  const nextInterrupt = requestBody(2);
+  expect(nextInterrupt).toEqual({
+    ...first,
+    expected_interrupt_id: "pause-2",
+    request_id: expect.stringMatching(uuidV4),
+  });
+  expect(nextInterrupt.request_id).not.toBe(first.request_id);
+  expect(requestBody(3)).toEqual({
+    ...nextInterrupt,
+    expected_execution_id: "run-2",
+    request_id: expect.stringMatching(uuidV4),
+  });
+  expect(requestBody(3).request_id).not.toBe(nextInterrupt.request_id);
+});
+
+it("keeps worker input locked until an authorized renewal refreshes the task", async () => {
+  const task = worker("Review / west", "running");
+  task.authorization_required = true;
+  const renewed = { ...task, authorization_required: false };
+  let finishRefresh!: (summary: TaskSummary) => void;
+  mocks.getTask.mockResolvedValueOnce(task).mockImplementationOnce(
+    () =>
+      new Promise<TaskSummary>((resolve) => {
+        finishRefresh = resolve;
+      }),
+  );
+  let finishRenewal!: () => void;
+  mocks.fetchWrite.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finishRenewal = () => resolve(Response.json(renewed));
+      }),
+  );
+  openWorker(task);
+  expect(screen.queryByText("Running")).toBeNull();
+  expect(screen.getByText("Authorization expired")).toBeDefined();
+  expect(screen.getByRole("alert").textContent).toContain(
+    "This worker’s authorization has expired.",
+  );
+  expect(workerInput().disabled).toBe(true);
+  expect(workerInput().placeholder).toBe("Authorization expired");
+  expect(sendButton().disabled).toBe(true);
+  expect(mocks.messages.mock.lastCall?.[0].onSubmitHumanInput).toBeUndefined();
+  expect(mocks.messages.mock.lastCall?.[0].onSubmitApproval).toBeUndefined();
+  const renew = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Renew authorization",
+  });
+  fireEvent.click(renew);
+  expect(renew.disabled).toBe(true);
+  expect(mocks.fetchWrite).toHaveBeenCalledExactlyOnceWith(
+    "/api/coordination/tasks/Review%20%2F%20west/authorization",
+    expect.objectContaining({ method: "PUT" }),
+  );
+  await act(async () => finishRenewal());
+  await waitFor(() => expect(mocks.getTask).toHaveBeenCalledTimes(2));
+  expect(renew.disabled).toBe(true);
+  expect(sendButton().disabled).toBe(true);
+  await act(async () => finishRefresh(renewed));
+  await screen.findByText("Running");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(workerInput().disabled).toBe(false);
+  expect(sendButton().disabled).toBe(false);
+});
+
+it.each([true, false])(
+  "submits a clarification card reply only when its execution is available (%s)",
+  async (hasExecution) => {
+    const task = worker("Review", "running", true);
+    if (!hasExecution) task.execution = null;
+    mocks.fetchWrite.mockResolvedValue(Response.json(task));
+    openWorker(task);
+    const request: HumanInputRequest = {
+      version: 1,
+      kind: "human_input_request",
+      source: "ask_clarification",
+      request_id: "card:question-1",
+      question: "Which region?",
+      input_mode: "free_text",
+    };
+    const response: HumanInputResponse = {
+      version: 1,
+      kind: "human_input_response",
+      source: request.source,
+      request_id: request.request_id,
+      response_kind: "text",
+      value: "West",
+    };
+    const submit = mocks.messages.mock.lastCall?.[0].onSubmitHumanInput;
+    expect(submit).toBeDefined();
+    await act(async () => {
+      expect(await submit?.(request, response)).toBe(hasExecution);
+    });
+    if (hasExecution) {
+      expect(requestBody(0)).toEqual({
+        request_id: expect.stringMatching(uuidV4),
+        value: expect.stringContaining("West"),
+        expected_execution_id: "run",
+        expected_interrupt_id: "card:question-1",
+      });
+    } else {
+      expect(mocks.fetchWrite).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("shows the expired grant without offering renewal to a read-only viewer", () => {
+  const task = worker("Review", "running", true);
+  task.authorization_required = true;
+  mocks.permissions = ["runs:read"];
+  openWorker(task);
+  expect(screen.getByText("Authorization expired")).toBeDefined();
+  expect(
+    screen.queryByRole("button", { name: "Renew authorization" }),
+  ).toBeNull();
+  expect(workerInput().disabled).toBe(true);
+});
+
+it("keeps input locked and offers a manual retry after renewal fails", async () => {
+  const task = { ...worker("Review", "running"), authorization_required: true };
+  mocks.getTask.mockResolvedValue(task);
+  mocks.fetchWrite.mockResolvedValueOnce(
+    Response.json({ detail: "Missing worker permissions" }, { status: 403 }),
+  );
+  openWorker(task);
+  const renew = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Renew authorization",
+  });
+  await act(async () => fireEvent.click(renew));
+  await waitFor(() => {
+    expect(mocks.getTask).toHaveBeenCalledTimes(2);
+    expect(renew.disabled).toBe(false);
+  });
+  expect(mocks.fetchWrite).toHaveBeenCalledTimes(1);
+  expect(workerInput().disabled).toBe(true);
+  expect(sendButton().disabled).toBe(true);
 });
 
 it("cancels the selected worker using its current revision and refreshes the status", async () => {
@@ -452,7 +681,7 @@ it.each(["durable", "live"] as const)(
     };
     mocks.approvalRequests = [request];
     mocks.streamApproval = true;
-    mocks.resume.mockResolvedValue({});
+    mocks.fetchWrite.mockResolvedValue(Response.json(task));
     mocks.submitHitlApproval.mockResolvedValue(true);
 
     render(
@@ -478,14 +707,20 @@ it.each(["durable", "live"] as const)(
           responses,
         ),
       );
-      expect(mocks.resume).not.toHaveBeenCalled();
+      expect(mocks.fetchWrite).not.toHaveBeenCalled();
     } else {
       await waitFor(() =>
-        expect(mocks.resume).toHaveBeenCalledExactlyOnceWith("Review", {
-          requestId: expect.any(String),
-          value: { responses },
-        }),
+        expect(mocks.fetchWrite).toHaveBeenCalledExactlyOnceWith(
+          "/api/coordination/tasks/Review/resume",
+          expect.objectContaining({ method: "POST" }),
+        ),
       );
+      expect(requestBody(0)).toEqual({
+        request_id: expect.stringMatching(uuidV4),
+        value: { responses },
+        expected_execution_id: "run",
+        expected_interrupt_id: "hitl_approval:worker:call-1",
+      });
       expect(mocks.submitHitlApproval).not.toHaveBeenCalled();
     }
   },

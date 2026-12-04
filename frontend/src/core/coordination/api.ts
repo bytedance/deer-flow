@@ -53,6 +53,12 @@ export function getCoordinationTask(taskId: string, signal?: AbortSignal) {
   return request<TaskSummary>(taskUrl(taskId), { signal });
 }
 
+export function authorizeCoordinationTask(taskId: string) {
+  return request<TaskSummary>(taskUrl(taskId, "/authorization"), {
+    method: "PUT",
+  });
+}
+
 export function getCoordinationTaskByThread(
   workerThreadId: string,
   signal?: AbortSignal,
@@ -78,11 +84,25 @@ export function resumeCoordinationTask(
   {
     requestId,
     value,
-  }: { requestId: string; value: string | Record<string, unknown> },
+    expectedExecutionId,
+    expectedInterruptId,
+  }: {
+    requestId: string;
+    value: string | Record<string, unknown>;
+    expectedExecutionId: string;
+    expectedInterruptId?: string;
+  },
 ) {
   return request<TaskSummary>(
     taskUrl(taskId, "/resume"),
-    post({ request_id: requestId, value }),
+    post({
+      request_id: requestId,
+      value,
+      expected_execution_id: expectedExecutionId,
+      ...(expectedInterruptId
+        ? { expected_interrupt_id: expectedInterruptId }
+        : {}),
+    }),
   );
 }
 

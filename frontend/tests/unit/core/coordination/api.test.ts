@@ -1,11 +1,18 @@
-import { expect, it, rs } from "@rstest/core";
+import { afterEach, expect, it, rs } from "@rstest/core";
 
-import { listCoordinationTasks } from "@/core/coordination/api";
+import {
+  listCoordinationTasks,
+  resumeCoordinationTask,
+} from "@/core/coordination/api";
 import type { TaskSummary } from "@/core/coordination/types";
 
 const fetch = rs.hoisted(() => rs.fn());
 rs.mock("@/core/api/fetcher", () => ({ fetch }));
 rs.mock("@/core/config", () => ({ getBackendBaseURL: () => "" }));
+
+afterEach(() => {
+  fetch.mockReset();
+});
 
 it("reads paginated coordination tasks from the encoded parent thread route", async () => {
   function task(id: string): TaskSummary {
@@ -50,4 +57,26 @@ it("reads paginated coordination tasks from the encoded parent thread route", as
       { signal, cache: "no-store" },
     ],
   ]);
+});
+
+it("omits the interrupt binding when the pause provides only an execution ID", async () => {
+  fetch.mockResolvedValueOnce(Response.json({}));
+
+  await resumeCoordinationTask("worker / west", {
+    requestId: "request-1",
+    value: "West",
+    expectedExecutionId: "execution-1",
+  });
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    "/api/coordination/tasks/worker%20%2F%20west/resume",
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({
+        request_id: "request-1",
+        value: "West",
+        expected_execution_id: "execution-1",
+      }),
+    }),
+  );
 });

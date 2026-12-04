@@ -15,10 +15,14 @@ import { cn } from "@/lib/utils";
 
 import { useWorkerPanel } from "./context";
 
-const dotColors: Record<TaskStatus | "waiting", string> = {
+const dotColors: Record<
+  TaskStatus | "waiting" | "authorization_required",
+  string
+> = {
   queued: "bg-blue-400",
   running: "bg-blue-500 motion-safe:animate-pulse",
   waiting: "bg-amber-500",
+  authorization_required: "bg-amber-500",
   succeeded: "bg-emerald-500",
   failed: "bg-destructive",
   cancelling: "bg-amber-500",
@@ -26,9 +30,14 @@ const dotColors: Record<TaskStatus | "waiting", string> = {
 };
 
 export function workerStatus(item: TaskSummary) {
-  return item.task.status === "running" && item.waiting_for_input
-    ? "waiting"
-    : item.task.status;
+  const { status } = item.task;
+  if (
+    item.authorization_required &&
+    (status === "queued" || status === "running" || status === "cancelling")
+  ) {
+    return "authorization_required";
+  }
+  return status === "running" && item.waiting_for_input ? "waiting" : status;
 }
 
 export function WorkerStatusDot({
@@ -46,6 +55,8 @@ export function WorkerStatusDot({
 
 export function useWorkerStatusLabel(status: keyof typeof dotColors) {
   const { t } = useI18n();
+  if (status === "authorization_required")
+    return t.coordinationTasks.authorizationRequired;
   return status === "waiting"
     ? t.coordinationTasks.waiting
     : t.coordinationTasks.status[status];
@@ -73,7 +84,12 @@ function WorkerRow({ item }: { item: TaskSummary }) {
           <WorkerStatusDot status={status} />
         </span>
       </span>
-      <span className="min-w-0 flex-1 truncate">{title}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{title}</span>
+        {status === "authorization_required" && (
+          <span className="text-muted-foreground block">{label}</span>
+        )}
+      </span>
       <time
         className="text-muted-foreground shrink-0 text-[10px]"
         dateTime={item.task.updated_at}

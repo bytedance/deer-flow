@@ -1,6 +1,6 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Folder } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -12,6 +12,7 @@ import { ArtifactTrigger } from "@/components/workspace/artifacts";
 import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { ContextUsageBadge } from "@/components/workspace/context-usage-badge";
 import { ThreadWorkersTrigger } from "@/components/workspace/coordination/session-relations-card";
+import { WorkerAuthorizationAlert } from "@/components/workspace/coordination/worker-authorization-alert";
 import { ExportTrigger } from "@/components/workspace/export-trigger";
 import { GoalStatus } from "@/components/workspace/goal-status";
 import {
@@ -43,6 +44,8 @@ import { GatewayApiError } from "@/core/api/errors";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import {
+  authorizeCoordinationTask,
+  COORDINATION_TASKS_QUERY_KEY,
   useCoordinationTaskByThread,
   useThreadCoordinationTasks,
 } from "@/core/coordination";
@@ -114,18 +117,27 @@ export default function ChatPage() {
     useCoordinationTaskByThread(
       workerDataEnabled && hasWorkerThreadId ? threadId : undefined,
     );
+  const isManagedWorkerThread =
+    workerTask !== undefined ||
+    (hasWorkerThreadId &&
+      !(
+        workerTaskError instanceof GatewayApiError &&
+        workerTaskError.status === 404
+      ));
   const { data: workerTasks } = useThreadCoordinationTasks(
-    workerDataEnabled &&
-      (!hasWorkerThreadId ||
-        (workerTaskError instanceof GatewayApiError &&
-          workerTaskError.status === 404))
-      ? threadId
-      : undefined,
+    workerDataEnabled && !isManagedWorkerThread ? threadId : undefined,
   );
   const parentThreadId = workerTask?.task.parent_thread_id;
   const workerStatus = workerTask?.task.status;
+  const workerAuthorizationRequired =
+    workerTask?.authorization_required === true;
+  const canRenewWorkerAuthorization = hasPermission(
+    user,
+    PERMISSIONS.RUNS_CREATE,
+  );
   const canCreateRuns =
-    hasPermission(user, PERMISSIONS.RUNS_CREATE) &&
+    canRenewWorkerAuthorization &&
+    !workerAuthorizationRequired &&
     workerStatus !== "cancelled" &&
     workerStatus !== "cancelling";
   // Project-scoped new chat: `/workspace/chats/new?project={id}` assigns the
@@ -144,6 +156,13 @@ export default function ChatPage() {
   // `isNewThread` stays true until the backend actually creates the thread.
   const [isWelcomeMode, setIsWelcomeMode] = useState(isNewThread);
   const queryClient = useQueryClient();
+  const renewWorkerAuthorization = useMutation({
+    mutationFn: authorizeCoordinationTask,
+    retry: false,
+    onError: () => toast.error(t.coordinationTasks.actionFailed),
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: COORDINATION_TASKS_QUERY_KEY }),
+  });
   const [settings, setSettings] = useThreadSettings(threadId);
   const modelControl = useModelControl(
     `${user?.id ?? "anonymous"}:${threadId}`,
@@ -632,6 +651,7 @@ export default function ChatPage() {
       : null;
   // A goal blocks edit-and-rerun server-side; show the pencil locked.
   const editBase =
+    !isManagedWorkerThread &&
     !isNewThread &&
     !isMock &&
     env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true" &&
@@ -762,8 +782,13 @@ export default function ChatPage() {
                   }
                   onReloadApprovalMetadata={() => threadMetadata.refetch()}
                   waitingForInputRunIds={waitingForInputRunIds}
-                  onSubmitApproval={handleSubmitApproval}
+                  onSubmitApproval={
+                    workerAuthorizationRequired
+                      ? undefined
+                      : handleSubmitApproval
+                  }
                   canRegenerate={
+                    !isManagedWorkerThread &&
                     !isNewThread &&
                     !isMock &&
                     env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true" &&
@@ -771,12 +796,18 @@ export default function ChatPage() {
                     !thread.isLoading &&
                     !hasPendingApproval
                   }
-                  onRegenerateMessage={handleRegenerate}
+                  onRegenerateMessage={
+                    isManagedWorkerThread ? undefined : handleRegenerate
+                  }
                   canEdit={editBase && !hasGoal}
                   editLockedByGoal={editBase && hasGoal}
-                  onEditAndRegenerateMessage={handleEditAndRegenerate}
+                  onEditAndRegenerateMessage={
+                    isManagedWorkerThread ? undefined : handleEditAndRegenerate
+                  }
                   onSubmitHumanInput={
-                    isMock || env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true"
+                    workerAuthorizationRequired ||
+                    isMock ||
+                    env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true"
                       ? undefined
                       : handleSubmitHumanInput
                   }
@@ -859,6 +890,17 @@ export default function ChatPage() {
                       {modelChoiceSummary}
                     </p>
                   )}
+                  {workerTask?.authorization_required && (
+                    <div className="mb-2">
+                      <WorkerAuthorizationAlert
+                        canRenew={canRenewWorkerAuthorization}
+                        busy={renewWorkerAuthorization.isPending}
+                        onRenew={() =>
+                          renewWorkerAuthorization.mutate(workerTask.task.id)
+                        }
+                      />
+                    </div>
+                  )}
                   {mountedRef.current ? (
                     <div className="w-full">
                       <ThreadRunInputs
@@ -913,7 +955,9 @@ export default function ChatPage() {
                           (!isNewThread && isHistoryLoading) ||
                           hasPendingApproval
                         }
-                        inputLocked={hasPendingApproval}
+                        inputLocked={
+                          hasPendingApproval || workerAuthorizationRequired
+                        }
                         onContextChange={(context, options) => {
                           if (options?.automatic)
                             resolveThreadContext(threadId, context);

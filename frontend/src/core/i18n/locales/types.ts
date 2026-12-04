@@ -727,6 +727,9 @@ export interface Translations {
     switchWorker: string;
     artifacts: string;
     needsApproval: string;
+    authorizationRequired: string;
+    authorizationExpired: string;
+    renewAuthorization: string;
     followUp: string;
     loadFailed: string;
     actionFailed: string;
