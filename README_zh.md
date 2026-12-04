@@ -223,7 +223,7 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
 
    Setup Wizard 也支持 [API Route](https://www.api-route.com)，会将密钥保存为 `API_ROUTE_API_KEY`，并使用上面的 Chat Completions 端点。可用模型取决于密钥所属组别和权限；修改 `config.yaml` 中的模型前，请先查询需要认证的 `GET https://global.api-route.com/v1/models` 模型目录，并原样使用返回的模型 ID，不要添加上游 provider 前缀。
 
-   Setup Wizard 也支持 [WorldRouter](https://www.worldrouter.ai)，会将密钥保存为 `WORLDROUTER_API_KEY`，并使用 OpenAI 兼容端点 `https://inference-api.worldrouter.ai/v1`。模型 ID 直接使用 `claude-sonnet-5-5`、`deepseek-v4-flash` 等名称，完整列表见 [模型页面](https://www.worldrouter.ai/models)。
+   Setup Wizard 也支持 [WorldRouter](https://www.worldrouter.ai)，会将密钥保存为 `WORLDROUTER_API_KEY`，并使用 OpenAI 兼容端点 `https://inference-api.worldrouter.ai/v1`。模型 ID 直接使用 `deepseek-v4-flash` 等名称，`:value-lite` 这类后缀用来选择同一模型的计价线路（默认 `claude-opus-5-5:value-lite`），完整列表见 [模型页面](https://www.worldrouter.ai/models)。
 
    如果要让 OpenAI 模型走 `/v1/responses`，继续使用 `langchain_openai:ChatOpenAI`，并设置 `use_responses_api: true` 和 `output_version: responses/v1`。
 

@@ -17,8 +17,8 @@ def test_worldrouter_uses_versioned_chat_endpoint_and_bare_model_id():
     assert provider.use == "langchain_openai:ChatOpenAI"
     assert provider.package == "langchain-openai"
     assert provider.env_var == "WORLDROUTER_API_KEY"
-    assert provider.models == ["claude-sonnet-5-5", "claude-opus-5-5", "deepseek-v4-pro", "deepseek-v4-flash"]
-    assert provider.default_model == "claude-sonnet-5-5"
+    assert provider.models == ["claude-opus-5-5:value-lite", "claude-sonnet-4-6:value-lite", "deepseek-v4-pro", "deepseek-v4-flash"]
+    assert provider.default_model == "claude-opus-5-5:value-lite"
     assert provider.extra_config["base_url"] == "https://inference-api.worldrouter.ai/v1"
 
 
@@ -35,7 +35,7 @@ def test_worldrouter_generated_config_preserves_key_reference_and_model():
         )
     )
     model = config["models"][0]
-    assert model["model"] == "claude-sonnet-5-5"
+    assert model["model"] == "claude-opus-5-5:value-lite"
     assert model["api_key"] == "$WORLDROUTER_API_KEY"
     assert model["base_url"] == "https://inference-api.worldrouter.ai/v1"
     assert model["use"] == "langchain_openai:ChatOpenAI"
@@ -51,7 +51,7 @@ def test_worldrouter_wizard_selects_preset_and_collects_key(monkeypatch):
     monkeypatch.setattr(llm_step, "ask_choice", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(llm_step, "ask_secret", lambda prompt: "test-worldrouter-key" if prompt == "WORLDROUTER_API_KEY" else None)
     result = llm_step.run_llm_step()
-    assert result.model_name == "claude-sonnet-5-5"
+    assert result.model_name == "claude-opus-5-5:value-lite"
     assert result.provider.extra_config["base_url"] == "https://inference-api.worldrouter.ai/v1"
     assert result.provider.env_var == "WORLDROUTER_API_KEY"
     assert result.api_key == "test-worldrouter-key"

@@ -836,12 +836,13 @@ models:
   # Example: WorldRouter (OpenAI-compatible)
   # WorldRouter is a model gateway: one key for Claude, GPT, Gemini, DeepSeek, GLM
   # and other models behind an OpenAI-compatible API. Model ids are bare names such
-  # as claude-sonnet-5-5 or deepseek-v4-flash; browse them at
+  # as deepseek-v4-flash, and a suffix such as :value-lite selects one of WorldRouter's
+  # pricing routes for the same model; browse them at
   # https://www.worldrouter.ai/models. See https://www.worldrouter.ai/docs
-  # - name: worldrouter-claude-sonnet-5-5
-  #   display_name: Claude Sonnet 5.5 (WorldRouter)
+  # - name: worldrouter-claude-opus-5-5
+  #   display_name: Claude Opus 5.5 (WorldRouter)
   #   use: langchain_openai:ChatOpenAI
-  #   model: claude-sonnet-5-5
+  #   model: claude-opus-5-5:value-lite
   #   api_key: $WORLDROUTER_API_KEY
   #   base_url: https://inference-api.worldrouter.ai/v1
   #   request_timeout: 600.0
