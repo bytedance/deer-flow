@@ -747,6 +747,29 @@ it("references from the relation row without opening the panel and inserts only 
   expect(onOpen).not.toHaveBeenCalled();
 });
 
+it("disables the relation reference shortcut when the chat is a managed worker", () => {
+  const task = worker("Review", "succeeded");
+  const tree = (allowWorkerReferences: boolean) => (
+    <Providers>
+      <ChatBox
+        threadId="coord-worker-meeting"
+        workerTasks={[task]}
+        allowWorkerReferences={allowWorkerReferences}
+      >
+        <MainComposer />
+      </ChatBox>
+    </Providers>
+  );
+  const view = render(tree(true));
+  expect(
+    screen.getByRole("button", { name: "Reference Review in main chat" }),
+  ).toBeTruthy();
+  view.rerender(tree(false));
+  expect(
+    screen.queryByRole("button", { name: "Reference Review in main chat" }),
+  ).toBeNull();
+});
+
 it("references at the last caret while keeping the worker follow-up draft separate", () => {
   const task = worker("Review", "succeeded");
   render(

@@ -340,6 +340,118 @@ describe("MessageListItem edit lock while a goal is set", () => {
   });
 });
 
+describe("MessageListItem worker references during edit replay", () => {
+  function editWorkers(secondTitle: string) {
+    const text = `Compare @Build with @${secondTitle}`;
+    const onEditAndRegenerate = rs.fn(async () => true);
+    render(
+      withI18n(
+        <MessageListItem
+          message={{
+            ...makeMessage("human"),
+            content: text,
+            additional_kwargs: {
+              worker_references: [
+                {
+                  task_id: "task-1",
+                  title: "Build",
+                  mention_spans: [{ start: 8, end: 14 }],
+                },
+                {
+                  task_id: "task-2",
+                  title: secondTitle,
+                  mention_spans: [{ start: 20, end: text.length }],
+                },
+              ],
+            },
+          }}
+          threadId="parent"
+          canEdit
+          onEditAndRegenerate={onEditAndRegenerate}
+        />,
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: enUS.common.editAndRerun }),
+    );
+    return {
+      editor: screen.getByRole("textbox"),
+      submit: screen.getByRole<HTMLButtonElement>("button", {
+        name: enUS.common.updateAndRerun,
+      }),
+      onEditAndRegenerate,
+    };
+  }
+
+  it.each([
+    ["Build report", "Only summarize @Build report", 15],
+    ["Build report", "Compare @Build report", 8],
+    ["Build", "Compare with @Build", 13],
+  ] as const)(
+    "keeps the second worker when editing %s to %s",
+    async (title, text, start) => {
+      const { editor, submit, onEditAndRegenerate } = editWorkers(title);
+      fireEvent.change(editor, { target: { value: `  ${text}  ` } });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(submit.disabled).toBe(false);
+      await act(async () => fireEvent.click(submit));
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, [
+        {
+          task_id: "task-2",
+          title,
+          mention_spans: [{ start, end: text.length }],
+        },
+      ]);
+    },
+  );
+
+  it("requires reselection when a rewrite leaves one mention for two workers of the same name", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers("Build");
+    const text = "Only summarize @Build";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(screen.getByRole("alert").textContent).toBe(
+      enUS.inputBox.reselectEditedWorkers,
+    );
+    expect(submit.disabled).toBe(true);
+    await act(async () =>
+      fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true }),
+    );
+    expect(onEditAndRegenerate).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reference Build (task-2)" }),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, [
+      {
+        task_id: "task-2",
+        title: "Build",
+        mention_spans: [{ start: 15, end: 21 }],
+      },
+    ]);
+  });
+
+  it("can remove both chips and submit an explicit empty list without changing the text", async () => {
+    const { submit, onEditAndRegenerate } = editWorkers("Build");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove reference to Build (task-1)",
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove reference to Build (task-2)",
+      }),
+    );
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Compare @Build with @Build",
+      [],
+    );
+  });
+});
+
 describe("MessageListItem worker reference chips", () => {
   const message: Message = {
     ...makeMessage("human"),

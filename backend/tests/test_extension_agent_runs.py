@@ -2550,6 +2550,69 @@ async def test_worker_tool_submission_identity_follows_assistant_message(worker_
         state.release_worker.set()
 
 
+@pytest.mark.parametrize("second_title", ["Build report", "Build"])
+@pytest.mark.asyncio
+async def test_edit_prepare_resolves_only_selected_worker_results(worker_gateway, monkeypatch, second_title):
+    import json
+
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import HumanMessage
+    from langgraph.runtime import Runtime
+
+    from deerflow import coordination_runtime
+    from deerflow.coordination_references import assemble_worker_references_request
+
+    client, runs, state, _, owner = worker_gateway
+    service = state.coordination_workers
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    parent = await runs.create_thread(thread_id="edit-worker-mentions")
+    refs = []
+    for index, title in enumerate(("Build", second_title)):
+        task = await service.repo.create(owner, request_id=f"edit-{index}", objective=title, title=title, parent_thread_id=parent)
+        _, execution, _ = await service.repo.prepare(owner, task["id"], "lead_agent")
+        await service.repo.settle(owner, task["id"], execution["id"], None, "success", [], result_text=f"Worker result {index}")
+        refs.append({"task_id": task["id"], "title": title})
+    source = {"role": "user", "id": "source-question", "content": f"Compare @Build with @{second_title}", "additional_kwargs": {"worker_references": refs}}
+    finished = (await client.post(f"/api/threads/{parent}/runs/wait", json={"assistant_id": "lead_agent", "input": {"messages": [source]}})).raise_for_status()
+    answer = finished.json()["messages"][-1]
+    (run,) = await state.run_manager.list_by_thread(parent, user_id=owner)
+    # The fixture's graph emits an answer directly without a model event.
+    await state.run_event_store.put(thread_id=parent, run_id=run.run_id, event_type="ai_message", category="message", content=answer)
+
+    url = f"/api/threads/{parent}/runs/edit-regenerate/prepare"
+    request = {"human_message_id": source["id"], "replacement_text": f"Only summarize @{second_title}"}
+    prepared = await client.post(url, json=request)
+    if second_title == "Build":
+        assert prepared.status_code == 409
+        assert prepared.json()["detail"] == "Edited worker mentions are ambiguous; reselect the referenced workers before rerunning."
+        prepared = await client.post(url, json={**request, "worker_references": [refs[1]]})
+    assert prepared.status_code == 200, prepared.text
+    human = HumanMessage.model_validate(prepared.json()["input"]["messages"][0])
+    assert [ref["task_id"] for ref in human.additional_kwargs["worker_references"]] == [refs[1]["task_id"]]
+    model_request = ModelRequest(model=GenericFakeChatModel(messages=iter([])), messages=[human], runtime=Runtime(context={"thread_id": parent, "user_id": owner}))
+    assembled = await assemble_worker_references_request(model_request)
+    assert len(assembled.messages) == 2
+    result = json.loads(assembled.messages[0].content.split("\n", 1)[1])
+    assert [(entry["task_id"], entry["result_summary"]) for entry in result] == [(refs[1]["task_id"], "Worker result 1")]
+
+    for body in (
+        {**request, "replacement_text": source["content"], "worker_references": []},
+        {**request, "replacement_text": "Summarize"},
+    ):
+        cleared = await client.post(url, json=body)
+        assert cleared.status_code == 200, cleared.text
+        assert "worker_references" not in cleared.json()["input"]["messages"][0]["additional_kwargs"]
+
+    for invalid in (
+        [{"task_id": refs[1]["task_id"], "result_summary": "untrusted"}],
+        [{"task_id": refs[1]["task_id"], "mention_spans": [{"start": 6, "end": 2}]}],
+        [{"task_id": f"task-{index}"} for index in range(9)],
+    ):
+        rejected = await client.post(url, json={**request, "worker_references": invalid})
+        assert rejected.status_code == 422
+
+
 @pytest.mark.asyncio
 async def test_gateway_stamps_worker_context_after_stripping_client_values(worker_gateway, monkeypatch):
     import asyncio

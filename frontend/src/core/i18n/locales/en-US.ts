@@ -623,6 +623,13 @@ export const enUS: Translations = {
     mentionWorkers: "Background workers",
     mentionWorkersLimit: "Select up to 8 worker references.",
     referencedWorkers: "Referenced workers",
+    reselectEditedWorkers:
+      "Choose which workers the remaining mentions refer to.",
+    removeEditedWorker: (name) => `Remove reference to ${name}`,
+    addEditedWorker: (name) => `Reference ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `Reference ${name} at mention ${occurrence}`,
+    keepWorkerMentionsAsText: "Keep unassigned mentions as text",
     mentionExtensions: "Plugins",
     mentionExtensionsLimit: "Select up to 16 plugin references.",
     mentionConversations: "Conversations",

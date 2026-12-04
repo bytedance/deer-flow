@@ -946,7 +946,10 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
         "content": [{"type": "text", "text": "updated question\nwith details @Kept"}],
         "additional_kwargs": {
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
-            "worker_references": [{"task_id": "worker-task", "title": "Review"}, {"task_id": "kept-task", "title": "Kept"}],
+            "worker_references": [
+                {"task_id": "worker-task", "title": "Review"},
+                {"task_id": "kept-task", "title": "Kept", "mention_spans": [{"start": 30, "end": 35}]},
+            ],
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
         },
     }
@@ -997,6 +1000,70 @@ def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_t
     else:
         assert "title" not in response.input
         assert response.input["messages"][0]["additional_kwargs"] == always_preserved
+
+
+def _worker_mention_source():
+    return HumanMessage(
+        content="middleware wrapper",
+        additional_kwargs={
+            ORIGINAL_USER_CONTENT_KEY: "🦌 Compare @Build with @Build",
+            "worker_references": [
+                {"task_id": "task-1", "title": "Build", "mention_spans": [{"start": 11, "end": 17}]},
+                {"task_id": "task-2", "title": "Build", "mention_spans": [{"start": 23, "end": 29}]},
+            ],
+        },
+    )
+
+
+def test_edit_prepare_preserves_surviving_authored_worker_span_in_utf16():
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    edited = _clean_human_message_for_edit(_worker_mention_source(), replacement_id="edit", replacement_text="🦌 Compare with @Build")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "task-2", "title": "Build", "mention_spans": [{"start": 16, "end": 22}]},
+    ]
+
+
+@pytest.mark.parametrize("text", ["Only summarize @Build", "🦌 Compare @Build", "Only summarize @Build."])
+def test_edit_prepare_refuses_indistinguishable_same_title_edits(text):
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    human = _worker_mention_source()
+    if text.endswith("."):
+        human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] += "."
+    with pytest.raises(HTTPException, match="Edited worker mentions are ambiguous") as error:
+        _clean_human_message_for_edit(human, replacement_id="edit", replacement_text=text)
+    assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize("text", ["Review @Builder", "Review @Build-123", "Review @Build_2"])
+def test_edit_prepare_drops_worker_labels_inside_longer_words(text):
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    edited = _clean_human_message_for_edit(_worker_mention_source(), replacement_id="edit", replacement_text=text)
+    assert "worker_references" not in edited["additional_kwargs"]
+
+
+def test_edit_prepare_validates_explicit_spans_and_deduplicates_task_ids():
+    from app.gateway.routers.thread_runs import EditRegeneratePrepareRequest, _clean_human_message_for_edit
+
+    body = EditRegeneratePrepareRequest.model_validate(
+        {
+            "human_message_id": "human",
+            "replacement_text": "  🦌 @Build ",
+            "worker_references": [
+                {
+                    "task_id": "task-2",
+                    "title": "Build",
+                    "worker_thread_id": "coord-worker-build",
+                    "mention_spans": [{"start": 2, "end": 3}, {"start": 5, "end": 11}, {"start": 50, "end": 56}],
+                },
+                {"task_id": "task-2", "title": "Duplicate"},
+            ],
+        }
+    )
+    edited = _clean_human_message_for_edit(_worker_mention_source(), replacement_id="edit", replacement_text=body.replacement_text, worker_references=body.worker_references)
+    assert edited["additional_kwargs"]["worker_references"] == [{"task_id": "task-2", "title": "Build", "worker_thread_id": "coord-worker-build", "mention_spans": [{"start": 3, "end": 9}]}]
 
 
 def _first_turn_checkpointer() -> FakeCheckpointer:

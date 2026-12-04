@@ -37,6 +37,7 @@ import {
   createKnowledgeSourceReader,
   type RetrievalSource,
 } from "@/core/citations/sources";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -380,6 +381,7 @@ export function MessageList({
   onEditAndRegenerateMessage?: (
     messageId: string,
     replacementText: string,
+    workerReferences?: WorkerReferencePayload[],
   ) => boolean | Promise<boolean>;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
@@ -1478,7 +1480,7 @@ export function MessageList({
                             !group.scheduledOrigin &&
                             msg.id &&
                             onEditAndRegenerateMessage
-                              ? async (replacementText) => {
+                              ? async (replacementText, workerReferences) => {
                                   const targetId = msg.id;
                                   if (!targetId) {
                                     return false;
@@ -1488,6 +1490,7 @@ export function MessageList({
                                     return await onEditAndRegenerateMessage(
                                       targetId,
                                       replacementText,
+                                      workerReferences,
                                     );
                                   } finally {
                                     setEditingMessageId(null);

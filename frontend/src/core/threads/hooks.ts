@@ -27,6 +27,13 @@ import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
 import { getBackendBaseURL } from "../config";
+import {
+  buildWorkerReferenceMetadata,
+  readWorkerReferences,
+  shiftWorkerReferenceSpans,
+  WORKER_REFERENCES_KWARG,
+  type WorkerReferencePayload,
+} from "../coordination/references";
 import { useRunInputsEnabled } from "../features";
 import { useI18n } from "../i18n/hooks";
 import type { Locale } from "../i18n/locale";
@@ -3247,6 +3254,20 @@ export function useThreadStream({
       sendInFlightRef.current = true;
 
       const text = message.text.trim();
+      const leading = message.text.length - message.text.trimStart().length;
+      let additionalKwargs = options?.additionalKwargs;
+      if (leading && additionalKwargs?.[WORKER_REFERENCES_KWARG]) {
+        additionalKwargs = {
+          ...additionalKwargs,
+          [WORKER_REFERENCES_KWARG]: buildWorkerReferenceMetadata(
+            shiftWorkerReferenceSpans(
+              readWorkerReferences(additionalKwargs, message.text),
+              text,
+              -leading,
+            ),
+          ),
+        };
+      }
 
       // Capture the current human message count before showing optimistic
       // messages so we can wait for the server's copy of the user input.
@@ -3300,7 +3321,7 @@ export function useThreadStream({
           id: humanMessageId,
           content: text ? [{ type: "text", text }] : "",
           additional_kwargs: buildHumanMessageAdditionalKwargs(
-            options?.additionalKwargs,
+            additionalKwargs,
             optimisticFiles,
           ),
         });
@@ -3371,7 +3392,7 @@ export function useThreadStream({
                     {
                       ...humanMessage,
                       additional_kwargs: buildHumanMessageAdditionalKwargs(
-                        options?.additionalKwargs,
+                        additionalKwargs,
                         uploadedFiles,
                       ),
                     },
@@ -3414,7 +3435,7 @@ export function useThreadStream({
           {
             messages: buildThreadSubmitMessages({
               text,
-              additionalKwargs: options?.additionalKwargs,
+              additionalKwargs,
               additionalInputMessages: options?.additionalInputMessages,
               filesForSubmit: uploadedFiles,
               humanMessageId,
@@ -3822,6 +3843,7 @@ export function useThreadStream({
       humanMessageId: string,
       replacementText: string,
       additionalKwargs?: Record<string, unknown>,
+      workerReferences?: WorkerReferencePayload[],
     ) => {
       if (!humanMessageId) {
         return false;
@@ -3842,6 +3864,7 @@ export function useThreadStream({
               body: JSON.stringify({
                 human_message_id: humanMessageId,
                 replacement_text: replacementText,
+                worker_references: workerReferences,
               }),
             },
           );

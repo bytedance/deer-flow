@@ -113,6 +113,7 @@ interface ChatBoxProps {
   threadId: string;
   browserEnabled?: boolean;
   workerTasks?: readonly TaskSummary[];
+  allowWorkerReferences?: boolean;
 }
 
 function ChatBox(props: ChatBoxProps) {
@@ -145,6 +146,7 @@ function ChatBoxWithWorkers({
   return (
     <WorkerPanelProvider
       tasks={props.workerTasks ?? NO_WORKERS}
+      allowWorkerReferences={props.allowWorkerReferences}
       onOpen={openWorker}
       closeOnReference={isMobile}
     >

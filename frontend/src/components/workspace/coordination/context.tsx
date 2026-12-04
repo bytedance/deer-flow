@@ -29,6 +29,7 @@ type WorkerPanel = {
   openTask: (taskId: string) => void;
   close: () => void;
   canReference: boolean;
+  allowWorkerReferences: boolean;
   claimMissingReceipt: (taskId: string) => boolean;
   referenceClosing: boolean;
   onCloseAutoFocus: (event: Event) => void;
@@ -44,11 +45,13 @@ const WorkerPanelContext = createContext<WorkerPanel | null>(null);
 export function WorkerPanelProvider({
   tasks,
   onOpen,
+  allowWorkerReferences = true,
   closeOnReference = false,
   children,
 }: {
   tasks: readonly TaskSummary[];
   onOpen: () => void;
+  allowWorkerReferences?: boolean;
   closeOnReference?: boolean;
   children: ReactNode;
 }) {
@@ -93,7 +96,7 @@ export function WorkerPanelProvider({
   const referenceTask = useCallback<WorkerPanel["referenceTask"]>(
     (taskId, options) => {
       const handler = referenceTarget.current;
-      if (!handler) return;
+      if (!allowWorkerReferences || !handler) return;
       const item = tasks.find(({ task }) => task.id === taskId);
       handler(
         {
@@ -115,7 +118,14 @@ export function WorkerPanelProvider({
           : undefined,
       );
     },
-    [close, closeOnReference, open, t.pages.untitled, tasks],
+    [
+      allowWorkerReferences,
+      close,
+      closeOnReference,
+      open,
+      t.pages.untitled,
+      tasks,
+    ],
   );
   const value = useMemo(
     () => ({
@@ -124,7 +134,8 @@ export function WorkerPanelProvider({
       tasks,
       openTask,
       close,
-      canReference,
+      canReference: allowWorkerReferences && canReference,
+      allowWorkerReferences,
       claimMissingReceipt,
       referenceClosing,
       onCloseAutoFocus,
@@ -138,6 +149,7 @@ export function WorkerPanelProvider({
       openTask,
       close,
       canReference,
+      allowWorkerReferences,
       claimMissingReceipt,
       referenceClosing,
       onCloseAutoFocus,

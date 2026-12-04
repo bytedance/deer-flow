@@ -2,6 +2,7 @@ import type { ConversationReference } from "@/core/conversation-references";
 import {
   buildWorkerReferenceMetadata,
   WORKER_REFERENCES_KWARG,
+  type WorkerReference,
   workerDisplayTitle,
 } from "@/core/coordination/references";
 import { type TaskSummary } from "@/core/coordination/types";
@@ -54,15 +55,25 @@ export function inlineReferences(text: string): InlineReference[] {
   return result;
 }
 
-export function readableReferences(text: string) {
-  let value = text;
-  for (const reference of inlineReferences(text).reverse()) {
-    value =
-      value.slice(0, reference.start) +
-      `@${reference.label}` +
-      value.slice(reference.end);
+function* readableReferenceSpans(text: string) {
+  let offset = 0;
+  for (const reference of inlineReferences(text)) {
+    const readable = `@${reference.label}`;
+    const start = reference.start + offset;
+    const end = start + readable.length;
+    yield { reference, readable, span: { start, end } };
+    offset += readable.length - (reference.end - reference.start);
   }
-  return value;
+}
+
+export function readableReferences(text: string) {
+  let value = "";
+  let cursor = 0;
+  for (const { reference, readable } of readableReferenceSpans(text)) {
+    value += text.slice(cursor, reference.start) + readable;
+    cursor = reference.end;
+  }
+  return value + text.slice(cursor);
 }
 
 /** Restore display labels in one pass so replacement tokens cannot match again. */
@@ -288,21 +299,31 @@ export function workerReferenceMetadata(
   tasks?: readonly TaskSummary[],
   untitledFallback = "",
 ) {
-  const references = buildWorkerReferenceMetadata(
-    inlineReferences(text)
-      .filter((ref) => ref.kind === "worker")
-      .map((ref) => {
-        const item = tasks?.find(({ task }) => task.id === ref.id);
-        return {
-          taskId: ref.id,
-          title:
-            ref.label.trim() ||
-            (item
-              ? workerDisplayTitle(item, untitledFallback)
-              : untitledFallback),
-          workerThreadId: item?.assignment?.thread_id,
-        };
-      }),
-  );
+  const workers = new Map<string, WorkerReference>();
+  for (const { reference, span } of readableReferenceSpans(text)) {
+    if (reference.kind !== "worker") continue;
+    const existing = workers.get(reference.id);
+    if (existing) {
+      if (existing.title === reference.label && reference.label) {
+        (existing.mentionSpans ??= []).push(span);
+      }
+      continue;
+    }
+    const item = tasks?.find(({ task }) => task.id === reference.id);
+    const title = reference.label.trim()
+      ? reference.label
+      : item
+        ? workerDisplayTitle(item, untitledFallback)
+        : untitledFallback;
+    workers.set(reference.id, {
+      taskId: reference.id,
+      title,
+      workerThreadId: item?.assignment?.thread_id,
+      ...(reference.label && title === reference.label
+        ? { mentionSpans: [span] }
+        : {}),
+    });
+  }
+  const references = buildWorkerReferenceMetadata([...workers.values()]);
   return references.length ? { [WORKER_REFERENCES_KWARG]: references } : {};
 }
