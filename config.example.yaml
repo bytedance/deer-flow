@@ -574,7 +574,8 @@ models:
   #   temperature: 0.7
 
   # Example: TrustedRouter (OpenAI-compatible)
-  # Model ids are namespaced (anthropic/claude-opus-4.7); a bare id is rejected.
+  # Use namespaced model ids (anthropic/claude-opus-4.7). OpenAI ids also work
+  # bare: gpt-5.4-mini maps to openai/gpt-5.4-mini.
   # Ids under trustedrouter/ are routing aliases rather than single models: each
   # picks an upstream per request and fails over. trustedrouter/zdr prefers
   # zero-data-retention routes; set extra_body.provider.min_privacy: zdr to
