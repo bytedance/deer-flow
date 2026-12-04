@@ -123,65 +123,46 @@ def test_projection_copies_instead_of_hardlinking_source_files(projection_env) -
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows path-length regression")
-def test_category_reconcile_handles_long_thread_parent(tmp_path: Path, monkeypatch) -> None:
-    from deerflow.skills.projection import _replace_category
-    from deerflow.skills.types import Skill, SkillCategory
+def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> None:
     from deerflow.utils.host_paths import extended_length_path
 
-    source = tmp_path / "source" / "lesson"
-    lesson = source / "scripts" / "projected-lesson-output.txt"
-    lesson.parent.mkdir(parents=True)
-    lesson.write_text("projected through a long thread path\n", encoding="utf-8")
+    env = projection_env
+    source_root = env.skills_root / "public" / "lesson"
+    _write_skill(env.skills_root / "public", "lesson")
+    support = Path("scripts", "nested-" + "a" * 40, "outputs-" + "b" * 40, "projected-lesson-output.txt")
+    source_support = source_root / support
+    source_support.parent.mkdir(parents=True)
+    source_support.write_text("projected through a long thread path\n", encoding="utf-8")
 
-    parent = tmp_path
-    index = 0
-    # Keep every ordinary parent and directory below the legacy Win32 limits.
-    # The strict staging wrapper supplies the red/green discrimination, while
-    # the long filename verifies that reconciliation itself uses extended paths.
-    while len(str(parent / "public")) < 224:
-        parent = parent / f"thread-{index:02d}"
-        extended_length_path(parent).mkdir()
-        index += 1
+    thread_id = "thread-" + "c" * 57
+    expected_root = env.paths.thread_skills_view_dir(thread_id, user_id="alice")
+    target = expected_root / "public" / "lesson" / support
+    assert len(str(target)) >= 300
 
-    root = parent / "public"
-    extended_length_path(root).mkdir()
-    real_temporary_directory = projection.tempfile.TemporaryDirectory
+    real_open = projection.os.open
 
-    def strict_temporary_directory(*args, **kwargs):
-        staging_parent = Path(kwargs["dir"])
-        if not str(staging_parent).startswith("\\\\?\\"):
+    def reject_legacy_length(path):
+        value = os.fspath(path)
+        if str(value).startswith("\\\\?\\"):
+            return
+        ordinary = Path(value)
+        if len(str(ordinary.absolute())) >= 260 and ordinary.is_relative_to(expected_root):
             error = OSError(206, "The filename or extension is too long")
             error.winerror = 206
             raise error
-        return real_temporary_directory(*args, **kwargs)
 
-    real_tree_entries = projection._tree_entries
+    def strict_open(path, *args, **kwargs):
+        reject_legacy_length(path)
+        return real_open(path, *args, **kwargs)
 
-    def strict_tree_entries(tree_root: Path):
-        if not str(tree_root).startswith("\\\\?\\"):
-            error = OSError(206, "The filename or extension is too long")
-            error.winerror = 206
-            raise error
-        return real_tree_entries(tree_root)
+    monkeypatch.setattr(projection.os, "open", strict_open)
 
-    monkeypatch.setattr(projection.tempfile, "TemporaryDirectory", strict_temporary_directory)
-    monkeypatch.setattr(projection, "_tree_entries", strict_tree_entries)
+    projected = ensure_thread_skill_projection(env.storage, thread_id, {"lesson"})
 
-    skill = Skill(
-        name="lesson",
-        description="Long-path regression",
-        license=None,
-        skill_dir=source,
-        skill_file=source / "SKILL.md",
-        relative_path=Path("lesson"),
-        category=SkillCategory.PUBLIC,
-        enabled=True,
-    )
-
-    _replace_category(root, {Path("lesson"): skill}, set())
-
-    projected = extended_length_path(root / "lesson" / "scripts" / "projected-lesson-output.txt")
-    assert projected.read_text(encoding="utf-8") == "projected through a long thread path\n"
+    assert projected is not None
+    assert projected.public == expected_root / "public"
+    assert not str(projected.public).startswith("\\\\?\\")
+    assert extended_length_path(target).read_text(encoding="utf-8") == "projected through a long thread path\n"
 
 
 def test_view_tampering_triggers_automatic_repair_on_ensure(projection_env) -> None:

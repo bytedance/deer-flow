@@ -491,7 +491,7 @@ def _thread_view_signature(paths: SkillProjectionPaths) -> str:
     digest = hashlib.sha256()
     for category in ("public", "custom", "legacy", "integrations"):
         digest.update(f"root:{category}\0".encode())
-        stack = [(getattr(paths, category), Path("."))]
+        stack = [(extended_length_path(getattr(paths, category)), Path("."))]
         while stack:
             current, relative_root = stack.pop()
             with os.scandir(current) as entries:
