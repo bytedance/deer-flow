@@ -1100,6 +1100,11 @@ write, the Gateway resolves environment variables in a copy and validates the
 same expanded document the runtime will load while persisting the original raw
 placeholders.
 
+If the configured file moves during a mutation, the Gateway returns HTTP 409.
+The previous target may already contain the update. In that case, the Gateway
+retires its cached MCP tools and pooled sessions before returning the conflict.
+Retry against the current configuration.
+
 #### Runtime MCP Agent Grants
 
 Owners and approved definition digests of `mcp_agent_auth` bindings declared

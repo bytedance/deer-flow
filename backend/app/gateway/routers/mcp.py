@@ -1219,7 +1219,7 @@ def _validate_extensions_config_candidate(raw_data: dict, *, check_installation_
 
 
 class _McpCommittedReconciliationError(RuntimeError):
-    """A committed config could not install its local binding fence."""
+    """A committed write failed and its detached pool still needs teardown."""
 
     def __init__(self, pending: McpReconciliationPending) -> None:
         super().__init__("MCP configuration was saved, but local cache reconciliation failed")
@@ -1259,9 +1259,9 @@ def _commit_mcp_config_write(
         if exc.errno != errno.ESTALE:
             raise
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.") from exc
-    if os.fspath(configured_path.resolve()) != os.fspath(target):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
     try:
+        if os.fspath(configured_path.resolve()) != os.fspath(target):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
         _, signature = read_config_with_signature(target)
         reload_extensions_config()
         if os.fspath(configured_path.resolve()) != os.fspath(target):
@@ -1269,8 +1269,6 @@ def _commit_mcp_config_write(
         # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
         forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
         return prepare_mcp_reconciliation(candidate, config_path=configured_path, config_signature=signature)
-    except HTTPException:
-        raise
     except Exception as exc:
         # The file is already committed. Detach local state under the cache
         # condition here; the worker's outer drained wrapper closes the pool
@@ -1296,7 +1294,12 @@ async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, 
             # The write landed, but local state was only detached. Finish the
             # conservative teardown outside the config locks, then report the
             # uncertain outcome instead of returning success.
-            await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            try:
+                await asyncio.to_thread(finish_mcp_reconciliation, exc.pending)
+            except Exception as teardown_error:
+                logger.warning("Failed to close retired MCP sessions after a config update error (%s)", type(teardown_error).__name__)
+            if isinstance(exc.__cause__, HTTPException):
+                raise exc.__cause__ from None
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server."),
