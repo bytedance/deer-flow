@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import io
 import json
 import logging
@@ -3562,11 +3563,11 @@ def read_file_tool(
             sandbox = ensure_sandbox_initialized(runtime)
             try:
                 source = _read_file_from_sandbox(runtime, path, sandbox=sandbox)
-            except UnicodeDecodeError:
-                if not use_line_range:
+            except (UnicodeDecodeError, OSError) as exc:
+                if not use_line_range or (isinstance(exc, OSError) and exc.errno != errno.EFBIG):
                     raise
-                # A later undecodable line need not prevent reading the requested
-                # range. Fall through without recording a full-file snapshot.
+                # The provider may still serve the requested range. Fall
+                # through without recording a full-file snapshot.
             else:
                 if is_read_error_text(source):
                     return _read_file_failure(runtime, _truncate_read_file_output(source, _read_file_output_max_chars()))

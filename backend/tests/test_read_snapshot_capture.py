@@ -1,6 +1,7 @@
 """Snapshot scope, provider-error and custom-read compatibility regressions."""
 
 import asyncio
+import errno
 import hashlib
 import threading
 from types import SimpleNamespace
@@ -452,3 +453,48 @@ async def test_mixed_encoding_read_preserves_readable_range_without_mark(tmp_pat
     else:
         assert result.status == "error"
         assert "only supports UTF-8 text" in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation", ["sync", "async"])
+@pytest.mark.parametrize(
+    "error_number,bounds,expected_status",
+    [
+        (errno.EFBIG, {"start_line": 2, "end_line": 2}, "success"),
+        (errno.EFBIG, {}, "error"),
+        (errno.EACCES, {"start_line": 2, "end_line": 2}, "error"),
+    ],
+    ids=["bounded-size-limit", "full-size-limit", "permission-denied"],
+)
+async def test_provider_full_read_size_limit_preserves_bounded_read_without_mark(monkeypatch, invocation, error_number, bounds, expected_status):
+    reads = []
+
+    def read_file(path, **kwargs):
+        reads.append(kwargs)
+        if kwargs:
+            return "recovered=true"
+        raise OSError(error_number, "provider rejected full read", path)
+
+    sandbox = SimpleNamespace(read_file=read_file)
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized", lambda runtime: sandbox)
+
+    async def initialize_async(runtime):
+        return sandbox
+
+    monkeypatch.setattr(tools, "ensure_sandbox_initialized_async", initialize_async)
+    request = _request("/remote/report.log", bounds)
+    request.runtime.tool_call_id = "read"
+    gate = ReadBeforeWriteMiddleware()
+
+    if invocation == "sync":
+        result = gate.wrap_tool_call(request, lambda req: tools.read_file_tool.func(runtime=req.runtime, **req.tool_call["args"]))
+    else:
+        result = await gate.awrap_tool_call(request, lambda req: tools.read_file_tool.coroutine(runtime=req.runtime, **req.tool_call["args"]))
+
+    assert result.status == expected_status
+    assert READ_MARK_KEY not in result.additional_kwargs
+    if expected_status == "success":
+        assert result.content == "recovered=true"
+        assert reads == [{}, bounds]
+    else:
+        assert reads == [{}]
