@@ -56,6 +56,20 @@ RUNTIME_CHANNEL_DISABLED_FLAG = "_runtime_disabled"
 _LOCK_WAIT_WARNING_ATTEMPTS = 50
 
 
+def _resolve_runtime_config_target(path: Path) -> Path:
+    # Distinguish a loop (an error) from a missing file (a valid new store).
+    # Non-strict resolution alone suppresses symlink loops on Python 3.13+.
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        target = path.resolve()
+        # The link could have changed since the strict lookup. Reject an
+        # unresolved loop rather than using its spelling as a write target.
+        with suppress(FileNotFoundError):
+            target.stat()
+        return target
+
+
 def _cleanup_runtime_config_staging(configured: Path, target: Path) -> None:
     cleanup_stale_credential_staging(target)
     if os.fspath(configured.absolute()) != os.fspath(target):
@@ -153,12 +167,18 @@ class ChannelRuntimeConfigStore:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self._path = (Path(path) if path is not None else default_runtime_config_path()).absolute()
-        target = self._path.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _cleanup_runtime_config_staging(self._path, target)
-        self._data = self._load(target, fallback={}, allow_malformed_providers=True)
-        self._data_path = target
+        self._data: dict[str, dict[str, Any]] = {}
+        self._data_path: Path | None = None
         self._lock = threading.Lock()
+        try:
+            target = _resolve_runtime_config_target(self._path)
+        except (OSError, RuntimeError):
+            logger.warning("Cannot resolve channel runtime config %s; starting with no runtime overrides (entry kept)", self._path, exc_info=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _cleanup_runtime_config_staging(self._path, target)
+            self._data = self._load(target, fallback={}, allow_malformed_providers=True)
+            self._data_path = target
 
     @staticmethod
     def _load(
@@ -186,16 +206,20 @@ class ChannelRuntimeConfigStore:
             raise ValueError("Channel runtime config provider entries must be JSON objects")
         return configs
 
+    def check_write_target(self) -> None:
+        """Check path resolution before a caller changes live provider state."""
+        _resolve_runtime_config_target(self._path)
+
     def _update_provider(self, provider: str, config: dict[str, Any] | None) -> bool:
         """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
             while True:
-                target = self._path.resolve()
+                target = _resolve_runtime_config_target(self._path)
                 with _runtime_config_file_lock(target):
                     # Legacy writers can replace the symlink while we wait.
-                    if os.fspath(self._path.resolve()) != os.fspath(target):
+                    if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
                         continue
-                    fallback = self._data if os.fspath(target) == os.fspath(self._data_path) else None
+                    fallback = self._data if self._data_path is not None and os.fspath(target) == os.fspath(self._data_path) else None
                     data = self._load(target, fallback=fallback)
                     if config is None:
                         changed = data.pop(provider, None) is not None
@@ -206,7 +230,7 @@ class ChannelRuntimeConfigStore:
                         self._save(target, data)
                     # If an operator switched the link during publication, apply
                     # only this provider change to the newly selected snapshot.
-                    if os.fspath(self._path.resolve()) != os.fspath(target):
+                    if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
                         continue
                     self._data = data
                     self._data_path = target
@@ -345,7 +369,7 @@ class SqlChannelRuntimeConfigStore:
         # Import and remove the same file the JSON store wrote. Keep the
         # configured symlink so it can be used again after a rollback.
         try:
-            path = self._legacy_path.resolve()
+            path = _resolve_runtime_config_target(self._legacy_path)
         except (OSError, RuntimeError):
             # Python 3.12 reports a symlink loop from resolve() as RuntimeError.
             logger.warning("Cannot resolve channel runtime config %s; skipping the import (entry kept)", self._legacy_path, exc_info=True)

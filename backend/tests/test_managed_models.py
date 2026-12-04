@@ -274,6 +274,31 @@ async def test_admin_gate_and_response_redaction(store, monkeypatch):
     assert exc.value.status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_create_model_replaces_catalog_link_when_target_directory_is_missing(store, tmp_path, monkeypatch):
+    from app.gateway.routers import managed_models as router
+
+    config = AppConfig.model_validate({"sandbox": {"use": "test"}})
+    monkeypatch.setattr(router, "get_app_config", lambda: config)
+    admin = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(system_role="admin")))
+    store.path.parent.mkdir()
+    target = tmp_path / "missing-directory" / store.path.name
+    symlink_or_skip(store.path, target)
+    body = router.SaveModelRequest(config=profile(enabled=False))
+
+    saved = await router.save_model(admin, body)
+
+    assert saved["name"] == body.config.name
+    assert saved["enabled"] is False
+    assert saved["has_api_key"] is True
+    assert "api_key" not in saved
+    assert not store.path.is_symlink()
+    assert not target.parent.exists()
+    assert b"test-secret" not in store.path.read_bytes()
+    (persisted,) = ManagedModelStore().list()
+    assert persisted.public() == saved
+
+
 def test_config_loader_sees_changes_without_yaml_write(store, tmp_path, monkeypatch):
     from deerflow.config.app_config import get_app_config, reset_app_config
 

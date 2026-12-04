@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.runtime_config_store import (
+    ChannelRuntimeConfigStore,
     RuntimeConfigStore,
     apply_runtime_connection_config,
     merge_runtime_channel_configs,
@@ -194,6 +195,17 @@ async def _get_runtime_config_store(request: Request) -> RuntimeConfigStore:
     app_config = await asyncio.to_thread(_get_app_config)
     store = await asyncio.to_thread(resolve_runtime_config_store, app_config, cipher=getattr(request.app.state, "credentials_cipher", None))
     request.app.state.channel_runtime_config_store = store
+    return store
+
+
+async def _get_runtime_config_write_store(request: Request) -> RuntimeConfigStore:
+    store = await _get_runtime_config_store(request)
+    if isinstance(store, ChannelRuntimeConfigStore):
+        try:
+            await asyncio.to_thread(store.check_write_target)
+        except (OSError, RuntimeError):
+            logger.warning("Cannot resolve the channel runtime config for writing", exc_info=True)
+            raise HTTPException(status_code=503, detail="Channel runtime configuration is unavailable. Check the Gateway logs.") from None
     return store
 
 
@@ -636,6 +648,7 @@ async def _disconnect_channel_provider_runtime(provider: str, request: Request) 
             raise
         repo = None
 
+    await _get_runtime_config_write_store(request)
     current_channels_config = await _get_channels_config(request)
     candidate_channels_config = dict(current_channels_config)
     candidate_channels_config.pop(provider, None)
@@ -764,7 +777,7 @@ async def _commit_runtime_channel_config(
 async def _apply_runtime_channel_config(request: Request, config: ChannelConnectionsConfig, provider: str, runtime_config: dict[str, Any]) -> ChannelProviderResponse:
     # Refuse before starting anything: a transport started on credentials the
     # store then cannot persist would run on settings nobody can see.
-    if not (await _get_runtime_config_store(request)).can_store_credentials:
+    if not (await _get_runtime_config_write_store(request)).can_store_credentials:
         raise HTTPException(
             status_code=503,
             detail="Channel credentials cannot be stored: the credentials encryption key (DEER_FLOW_CREDENTIALS_KEY) is unavailable. Check the Gateway logs, or configure the channel in config.yaml.",

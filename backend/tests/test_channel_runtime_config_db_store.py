@@ -399,6 +399,44 @@ def _app_config(tmp_path, backend: str) -> AppConfig:
     return AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "database": database})
 
 
+@pytest.mark.parametrize("loop_length", [1, 2])
+def test_json_channel_preparation_keeps_an_unresolved_entry_for_repair(tmp_path, monkeypatch, caplog, loop_length):
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path))
+    config = _app_config(tmp_path, "memory")
+    config.channel_connections.enabled = True
+    config.channel_connections.slack.enabled = True
+    configured = tmp_path / "channels" / "runtime-config.json"
+    configured.parent.mkdir()
+    target = configured if loop_length == 1 else configured.with_name("target.json")
+    symlink_or_skip(configured, target)
+    if loop_length == 2:
+        symlink_or_skip(target, configured)
+
+    service = ChannelService.from_app_config(config)
+    store = service._runtime_config_store
+    assert isinstance(store, ChannelRuntimeConfigStore)
+    assert store.load_all() == {}
+    assert any(record.levelno == logging.WARNING and str(configured) in record.getMessage() for record in caplog.records)
+    for update in (
+        lambda: store.set_provider_config("slack", SLACK),
+        lambda: store.set_provider_disconnected("slack"),
+        lambda: store.remove_provider_config("slack"),
+    ):
+        with pytest.raises((OSError, RuntimeError)):
+            update()
+        assert configured.readlink() == target and target.readlink() == configured
+        assert store.load_all() == {}
+        assert set(configured.parent.iterdir()) == {configured, target}
+
+    target.unlink()
+    _write_legacy(target, {"telegram": {"enabled": True}})
+    store.set_provider_config("slack", SLACK)
+    expected = {"telegram": {"enabled": True}, "slack": SLACK}
+    if loop_length == 2:
+        assert configured.readlink() == target
+    assert store.load_all() == json.loads(target.read_text(encoding="utf-8")) == expected
+
+
 def test_a_memory_database_keeps_the_json_file(tmp_path):
     store = resolve_runtime_config_store(_app_config(tmp_path, "memory"), cipher=_cipher(), path=tmp_path / "runtime-config.json")
 

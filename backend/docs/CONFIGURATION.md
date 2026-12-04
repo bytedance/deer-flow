@@ -583,7 +583,9 @@ filesystem permissions. Lock sidecars are runtime files and should be left
 out of the restore.
 Share the same directory across workers/replicas that need the same catalog.
 When a restored catalog starts as a symlink, the first save replaces that
-directory entry. If old and new Gateways share a catalog restored this way,
+directory entry. If the symlink points into a missing directory, creating a
+model writes a new local catalog and leaves the target directory absent.
+If old and new Gateways share a catalog restored this way,
 pause catalog writes during the rolling upgrade. Let in-flight writes finish
 and retire the old writers before resuming catalog writes. An old writer
 already waiting on the former target can otherwise overwrite an update made

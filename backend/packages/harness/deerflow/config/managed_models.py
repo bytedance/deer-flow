@@ -202,15 +202,21 @@ class ManagedModelStore:
             if self.path.is_symlink():
                 # Older writers lock beside the symlink target before replacing
                 # the directory entry. Keep their lock until our save completes.
-                legacy_lock = legacy_advisory_lock_path(self.path.resolve(), advisory_lock_path(self.path))
-                if legacy_lock is not None:
-                    try:
-                        locks.enter_context(exclusive_file_lock(legacy_lock, mode=0o666, initialize_windows_byte=True))
-                    except OSError as exc:
-                        # A read-only target directory can prevent either writer
-                        # from creating a missing legacy sidecar.
-                        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS) or legacy_lock.exists():
-                            raise
+                target = self.path.resolve()
+                try:
+                    legacy_lock = legacy_advisory_lock_path(target, advisory_lock_path(self.path))
+                    if legacy_lock is not None:
+                        try:
+                            locks.enter_context(exclusive_file_lock(legacy_lock, mode=0o666, initialize_windows_byte=True))
+                        except OSError as exc:
+                            # A read-only target directory can prevent either writer
+                            # from creating a missing legacy sidecar.
+                            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS) or legacy_lock.exists():
+                                raise
+                except FileNotFoundError:
+                    if target.parent.exists():
+                        raise
+                    # No legacy writer can lock a sidecar in an absent directory.
             yield
 
     def save(self, config: ManagedModel, *, expected_revision: str | None, reserved_names: set[str] | None = None, deduplicate: bool = False, expected_source: tuple[str, str] | None = None) -> ManagedModel:

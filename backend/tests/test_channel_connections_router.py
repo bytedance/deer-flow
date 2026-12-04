@@ -12,6 +12,7 @@ from uuid import UUID
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
 from app.gateway.auth.models import User
@@ -759,6 +760,43 @@ def test_runtime_config_endpoints_require_admin(tmp_path):
     assert providers_response.status_code == 200
 
     anyio.run(close_engine)
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_runtime_config_rejects_unresolved_path_before_changing_channel(tmp_path, monkeypatch, method):
+    import anyio
+
+    path = tmp_path / "channels" / "runtime-config.json"
+    store = ChannelRuntimeConfigStore(path)
+    peer = path.with_name("peer.json")
+    symlink_or_skip(path, peer)
+    symlink_or_skip(peer, path)
+
+    repo = anyio.run(_make_repo, tmp_path)
+    try:
+
+        async def seed_connection():
+            await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="U123", status="connected")
+
+        anyio.run(seed_connection)
+        service = SimpleNamespace(configure_channel=AsyncMock(return_value=True), remove_channel=AsyncMock(return_value=True))
+        monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+        app = _make_app(_enabled_connections_config(), repo, _channels_config(), runtime_config_store=store)
+        body = {"values": {"bot_token": "xoxb-fixture", "app_token": "xapp-fixture"}} if method == "POST" else None
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.request(method, "/api/channels/slack/runtime-config", json=body)
+
+        service.configure_channel.assert_not_awaited()
+        service.remove_channel.assert_not_awaited()
+        assert anyio.run(repo.list_connections, str(_user().id))[0]["status"] == "connected"
+        assert response.status_code == 503
+        assert str(path) not in response.text
+        assert "xoxb-fixture" not in response.text
+        assert path.readlink() == peer and peer.readlink() == path
+        assert store.load_all() == {}
+    finally:
+        anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tmp_path, monkeypatch):
