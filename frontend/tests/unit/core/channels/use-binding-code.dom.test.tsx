@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, rs } from "@rstest/core";
+import { afterEach, beforeAll, beforeEach, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { StrictMode, type ReactNode } from "react";
@@ -30,6 +30,15 @@ function minted(code: string, expiresIn = 600): ChannelConnectResponse {
     expires_in: expiresIn,
   };
 }
+
+beforeAll(() => {
+  // Exercise both binding flows on browsers without AbortSignal.any().
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Reflect.deleteProperty(AbortSignal, "any");
+  return () => {
+    if (descriptor) Object.defineProperty(AbortSignal, "any", descriptor);
+  };
+});
 
 beforeEach(() => {
   rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

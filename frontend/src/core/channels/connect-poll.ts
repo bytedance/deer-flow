@@ -32,7 +32,9 @@ export function startConnectionPoll({
 }) {
   if (signal.aborted) return;
   const controller = new AbortController();
-  const pollSignal = AbortSignal.any([signal, controller.signal]);
+  const pollSignal = controller.signal;
+  const abortFromCaller = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", abortFromCaller, { once: true });
   let timer: ReturnType<typeof setTimeout>;
   const expiry = setTimeout(
     () => {
@@ -44,6 +46,7 @@ export function startConnectionPoll({
   pollSignal.addEventListener(
     "abort",
     () => {
+      signal.removeEventListener("abort", abortFromCaller);
       clearTimeout(timer);
       clearTimeout(expiry);
       onFinish?.();
