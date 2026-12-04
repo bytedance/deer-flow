@@ -768,7 +768,10 @@ def main():
         parser.error("--sql is required for 'query' action")
     if args.action == "summary" and not args.table:
         parser.error("--table is required for 'summary' action")
-    if args.action == "query" and args.output_file and os.path.exists(args.output_file):
+
+    def validate_export_target():
+        if not args.output_file or not os.path.exists(args.output_file):
+            return
         for file_path in args.files:
             if os.path.exists(file_path) and os.path.samefile(
                 args.output_file, file_path
@@ -777,11 +780,17 @@ def main():
                     f"--output-file {args.output_file} refers to input file {file_path}"
                 )
 
+    if args.action == "query":
+        validate_export_target()
+
     try:
         with open_analysis_cache(args.files) as (con, table_map):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
+                if args.output_file:
+                    os.makedirs(os.path.dirname(args.output_file) or ".", exist_ok=True)
+                    validate_export_target()
                 action_query(con, args.sql, table_map, args.output_file)
             elif args.action == "summary":
                 action_summary(con, args.table, table_map)

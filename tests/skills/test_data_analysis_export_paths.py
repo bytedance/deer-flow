@@ -6,7 +6,7 @@ import os
 import runpy
 import subprocess
 import sys
-from contextlib import chdir
+from contextlib import chdir, nullcontext
 from pathlib import Path
 
 import pytest
@@ -161,6 +161,66 @@ def test_cli_rejects_export_over_an_input(input_sources, tmp_path, path_kind):
     )
     assert "Traceback" not in completed.stderr
     assert "Results exported" not in completed.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows resolves missing/.. eagerly")
+def test_cli_rejects_input_after_creating_output_parent(input_sources, tmp_path):
+    sources = input_sources
+    original = [source.read_bytes() for source in sources]
+    output = tmp_path / "missing" / ".." / sources[0].name
+    assert not output.exists()
+
+    completed = run_cached_export(
+        tmp_path, sources, "SELECT amount * 2 AS doubled FROM first", output
+    )
+
+    assert [source.read_bytes() for source in sources] == original
+    assert completed.returncode == 2
+    assert (
+        f"--output-file {output} refers to input file {sources[0]}" in completed.stderr
+    )
+    assert "Results exported" not in completed.stdout
+
+
+def test_cli_rechecks_export_target_after_directory_preparation(
+    input_sources, tmp_path, monkeypatch
+):
+    source = input_sources[0]
+    output = source
+    original = source.read_bytes()
+    analysis = runpy.run_path(str(SCRIPT))
+    scope = analysis["main"].__globals__
+    exists = os.path.exists
+    checks = []
+
+    def delayed_exists(path):
+        if str(path) == str(output):
+            checks.append(path)
+            return len(checks) > 1
+        return exists(path)
+
+    monkeypatch.setattr(os.path, "exists", delayed_exists)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--files",
+            str(source),
+            "--action",
+            "query",
+            "--sql",
+            "SELECT 1",
+            "--output-file",
+            str(output),
+        ],
+    )
+    scope["open_analysis_cache"] = lambda files: nullcontext((None, {}))
+    with pytest.raises(SystemExit) as exc:
+        analysis["main"]()
+    assert exc.value.code == 2
+    assert len(checks) >= 2
+    assert source.read_bytes() == original
 
 
 def test_cli_still_overwrites_a_separate_result(input_sources, tmp_path):
