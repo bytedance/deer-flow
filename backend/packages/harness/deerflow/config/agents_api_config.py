@@ -10,6 +10,14 @@ class AgentsApiConfig(BaseModel):
         default=False,
         description=("Whether to expose the custom-agent management API over HTTP. When disabled, the gateway rejects read/write access to custom agent SOUL.md, config, and USER.md prompt-management routes."),
     )
+    self_update_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether a custom agent may update its own SOUL.md/config through the "
+            "update_agent tool. When false, the tool is not bound and the "
+            "<self_update> prompt guidance is omitted."
+        ),
+    )
 
 
 _agents_api_config: AgentsApiConfig = AgentsApiConfig()

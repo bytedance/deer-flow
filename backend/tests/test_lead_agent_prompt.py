@@ -28,6 +28,10 @@ def test_build_self_update_section_empty_for_default_agent():
     assert prompt_module._build_self_update_section(None) == ""
 
 
+def test_build_self_update_section_disabled():
+    assert prompt_module._build_self_update_section("my-agent", enabled=False) == ""
+
+
 def test_build_self_update_section_present_for_custom_agent():
     section = prompt_module._build_self_update_section("my-agent")
 

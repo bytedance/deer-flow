@@ -1397,7 +1397,12 @@ def _assemble_lead_agent(
     # leave it unset, so ``update_agent`` remains available there.
     channel_name = cfg.get("channel_name")
     is_webhook_channel = channel_name in _WEBHOOK_CHANNELS
-    extra_tools = [update_agent] if agent_name and not is_webhook_channel else []
+    self_update_enabled = resolved_app_config.agents_api.self_update_enabled
+    extra_tools = (
+        [update_agent]
+        if agent_name and not is_webhook_channel and self_update_enabled
+        else []
+    )
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
