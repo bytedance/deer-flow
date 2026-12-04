@@ -47,6 +47,7 @@ import os
 import posixpath
 import re
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING, override
@@ -61,6 +62,7 @@ from langgraph.runtime import Runtime
 from deerflow.agents.language import UI_LANGUAGES, ui_locale
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
+from deerflow.coordination_references import MAX_WORKER_REFERENCES, assemble_worker_references_request
 from deerflow.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
 from deerflow.runtime.client_context import client_context_limits, render_client_context_for_prompt
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
@@ -400,6 +402,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         self._agent_name = agent_name
         self._app_config = app_config
         self._memory_enabled = memory_enabled
+        self._worker_reference_cache: OrderedDict[tuple[str, str, tuple[str, ...]], HumanMessage | None] = OrderedDict()
         # Message ID of the ``__memory`` block this instance injected during
         # the current run's ``before_agent`` (assembly is per run). The
         # request-time journal selection trusts a non-checkpointed ``__memory``
@@ -409,13 +412,13 @@ class DynamicContextMiddleware(AgentMiddleware):
         self._injected_memory_message_id: str | None = None
 
     def release_policy_parameters(self) -> dict[str, object]:
-        """Declare memory/date behavior, the shelf index's rendering caps and client delivery.
+        """Declare memory/date behavior and request-only context delivery.
 
         ``memory_enabled`` gates the memory half of the injected context;
         ``shelf_index_max_entries`` / ``shelf_index_max_bytes`` change the
-        model-visible ``<documents>`` block this middleware renders, and the
-        ``client_context_*`` entries describe the request-only ``<client_context>``
-        block. All are model-visible policy, so the effective (post-config-resolution)
+        model-visible ``<documents>`` block this middleware renders.
+        The client context and worker reference entries describe request-only data.
+        All are model-visible policy, so the effective (post-config-resolution)
         values are part of the assembly identity — runs under different
         policies must not share a fingerprint.
         """
@@ -429,6 +432,8 @@ class DynamicContextMiddleware(AgentMiddleware):
             "client_context_delivery": "framed_request_message_after_system_prompt",
             "client_context_limits": client_context_limits(),
             "client_context_pii_redaction": bool(pii_redaction_config and pii_redaction_config.enabled),
+            "worker_reference_delivery": "untrusted_human_message_before_current_turn",
+            "worker_reference_limit": MAX_WORKER_REFERENCES,
         }
 
     def _pii_redaction_config(self) -> PiiRedactionConfig | None:
@@ -844,6 +849,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        # Worker references require the async Gateway runtime to read task snapshots.
         response = handler(request)
         # Record only after the call succeeded: a failed assembly must not
         # claim the context was delivered.
@@ -852,10 +858,10 @@ class DynamicContextMiddleware(AgentMiddleware):
 
     @override
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
-        # Pure in-memory rendering: no I/O, so it stays on the event loop.
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        request = await assemble_worker_references_request(request, pii_redaction_config=self._pii_redaction_config(), cache=self._worker_reference_cache)
         response = await handler(request)
         self._record_context_event(request.messages, getattr(request, "runtime", None), project_block, documents_block)
         return response

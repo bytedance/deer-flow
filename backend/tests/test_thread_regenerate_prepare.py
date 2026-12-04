@@ -435,6 +435,7 @@ def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
         additional_kwargs={
             ORIGINAL_USER_CONTENT_KEY: "/data-analysis analyze data.csv",
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [{"task_id": "worker-task", "title": "Review"}],
         },
     )
     ai = AIMessage(id="ai-1", content="answer v1")
@@ -476,7 +477,10 @@ def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
     regenerated_human = response.input["messages"][0]
     assert regenerated_human["id"] == "human-1"
     assert regenerated_human["content"] == [{"type": "text", "text": "/data-analysis analyze data.csv"}]
-    assert regenerated_human["additional_kwargs"] == {"files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}]}
+    assert regenerated_human["additional_kwargs"] == {
+        "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+        "worker_references": [{"task_id": "worker-task", "title": "Review"}],
+    }
 
 
 @pytest.mark.parametrize("materialized_delta", [False, True], ids=["full", "delta"])
@@ -864,11 +868,16 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
 
     human = HumanMessage(
         id="human-1",
-        content="<current_uploads>injected</current_uploads>\n\noriginal question",
+        content="<current_uploads>injected</current_uploads>\n\noriginal question @Removed @Kept",
         name="researcher",
         additional_kwargs={
-            ORIGINAL_USER_CONTENT_KEY: "original question",
+            ORIGINAL_USER_CONTENT_KEY: "original question @Removed @Kept",
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [
+                {"task_id": "worker-task", "title": "Review"},
+                {"task_id": "removed-task", "title": "Removed"},
+                {"task_id": "kept-task", "title": "Kept"},
+            ],
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
             "hide_from_ui": False,
             "run_id": "old-run",
@@ -907,7 +916,7 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
         thread_runs._prepare_edit_regenerate_payload(
             "thread-1",
             "human-1",
-            "  updated question\nwith details  ",
+            "  updated question\nwith details @Kept  ",
             _request(checkpointer, event_store, run_manager=run_manager),
         )
     )
@@ -934,9 +943,10 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
         "type": "human",
         "id": response.replacement_human_message_id,
         "name": "researcher",
-        "content": [{"type": "text", "text": "updated question\nwith details"}],
+        "content": [{"type": "text", "text": "updated question\nwith details @Kept"}],
         "additional_kwargs": {
             "files": [{"filename": "data.csv", "path": "/mnt/user-data/uploads/data.csv"}],
+            "worker_references": [{"task_id": "worker-task", "title": "Review"}, {"task_id": "kept-task", "title": "Kept"}],
             "referenced_message_contexts": [{"message_id": "ai-prev", "quote": "quoted"}],
         },
     }

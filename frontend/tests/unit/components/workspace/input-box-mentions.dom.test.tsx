@@ -7,10 +7,16 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { ComponentProps, ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
+import {
+  useWorkerPanel,
+  WorkerPanelProvider,
+} from "@/components/workspace/coordination/context";
 import { InputBox } from "@/components/workspace/input-box";
 import {
   focusReferenceAt,
@@ -20,6 +26,7 @@ import {
 } from "@/components/workspace/mentions/inline-references";
 import { ThreadContext } from "@/components/workspace/messages/context";
 import { AuthProvider } from "@/core/auth/AuthProvider";
+import { type TaskSummary } from "@/core/coordination/types";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
 import {
@@ -102,10 +109,24 @@ function renderComposer(
   onPrepareThread = rs.fn(),
   props: Partial<ComponentProps<typeof InputBox>> = {},
   isMock = true,
+  workers?: readonly TaskSummary[],
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  const composer = (currentThreadId: string) => (
+    <PromptInputProvider>
+      <InputBox
+        threadId={currentThreadId}
+        projectId="project-1"
+        onSubmit={onSubmit}
+        onPrepareThread={onPrepareThread}
+        status="ready"
+        context={{ mode: "flash" } as never}
+        {...props}
+      />
+    </PromptInputProvider>
+  );
   const tree = (currentThreadId: string): ReactNode => (
     <I18nProvider initialLocale={DEFAULT_LOCALE}>
       <QueryClientProvider client={queryClient}>
@@ -121,17 +142,14 @@ function renderComposer(
           <ThreadContext.Provider
             value={{ thread: { messages: [] } as never, isMock }}
           >
-            <PromptInputProvider>
-              <InputBox
-                threadId={currentThreadId}
-                projectId="project-1"
-                onSubmit={onSubmit}
-                onPrepareThread={onPrepareThread}
-                status="ready"
-                context={{ mode: "flash" } as never}
-                {...props}
-              />
-            </PromptInputProvider>
+            {workers ? (
+              <WorkerPanelProvider tasks={workers} onOpen={() => undefined}>
+                <WorkerTargetStatus />
+                {composer(currentThreadId)}
+              </WorkerPanelProvider>
+            ) : (
+              composer(currentThreadId)
+            )}
           </ThreadContext.Provider>
         </AuthProvider>
       </QueryClientProvider>
@@ -1083,4 +1101,244 @@ it("keeps cancellation available while approvals lock new input", async () => {
   expect(submit.disabled).toBe(false);
   fireEvent.click(submit);
   expect(stop).toHaveBeenCalledOnce();
+});
+
+function WorkerTargetStatus() {
+  const panel = useWorkerPanel();
+  return (
+    <button
+      type="button"
+      disabled={!panel.canReference}
+      onClick={() => panel.referenceTask("worker-0")}
+    >
+      Reference first worker
+    </button>
+  );
+}
+
+function worker(
+  id: string,
+  title: string,
+  status: TaskSummary["task"]["status"] = "running",
+  waiting = false,
+): TaskSummary {
+  return {
+    task: {
+      id,
+      title,
+      objective: title,
+      status,
+      parent_thread_id: "parent",
+      parent_run_id: "run",
+      updated_at: "2026-11-01T12:00:00Z",
+      revision: 1,
+    },
+    assignment: { thread_id: `coord-worker-${id}`, assistant_id: "lead_agent" },
+    execution: null,
+    waiting_for_input: waiting,
+    authorization_required: false,
+  };
+}
+
+describe("background worker mentions", () => {
+  it("omits the worker group with no workers and unregisters on a worker thread", () => {
+    const empty = renderComposer("no-workers", rs.fn(), rs.fn(), {}, true, []);
+    fireEvent.click(screen.getByTestId("mention-button"));
+    expect(
+      screen.queryByRole("group", { name: "Background workers" }),
+    ).toBeNull();
+    empty.unmount();
+
+    const view = renderComposer("worker-parent", rs.fn(), rs.fn(), {}, true, [
+      worker("worker-0", "Review"),
+    ]);
+    const target = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Reference first worker",
+    });
+    expect(target.disabled).toBe(false);
+    view.rerenderThread("coord-worker-review");
+    expect(target.disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("mention-button"));
+    expect(
+      screen.queryByRole("group", { name: "Background workers" }),
+    ).toBeNull();
+  });
+
+  it("puts workers first and filters by title or localized status", () => {
+    renderComposer("worker-options", rs.fn(), rs.fn(), {}, true, [
+      worker("finished", "Summarize", "succeeded"),
+      worker("waiting", "Review", "running", true),
+      worker("queued", "Extract", "queued"),
+    ]);
+    fireEvent.click(screen.getByTestId("mention-button"));
+    const groups = within(screen.getByRole("listbox")).getAllByRole("group");
+    expect(groups[0]?.getAttribute("aria-label")).toBe("Background workers");
+    expect(
+      within(groups[0]!)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      "ReviewWaiting for input",
+      "ExtractQueued",
+      "SummarizeCompleted",
+    ]);
+    const search = screen.getByRole("combobox");
+    fireEvent.change(search, { target: { value: "waiting for input" } });
+    expect(
+      screen.getByRole("option", { name: "Review Waiting for input" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Extract Queued" })).toBeNull();
+    fireEvent.change(search, { target: { value: "SUMMARIZE" } });
+    expect(
+      screen.getByRole("option", { name: "Summarize Completed" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("option", { name: "Review Waiting for input" }),
+    ).toBeNull();
+    expect(screen.queryByText("Select up to 8 worker references.")).toBeNull();
+  });
+
+  it("allows a selected worker to toggle off when eight references are selected", () => {
+    const workers = Array.from({ length: 9 }, (_, index) =>
+      worker(`worker-${index}`, `Reader ${index}`),
+    );
+    saveDraft(
+      "worker-cap",
+      workers
+        .slice(0, 8)
+        .map(({ task }) => referenceToken("worker", task.id, task.title!))
+        .join(" "),
+    );
+    renderComposer("worker-cap", rs.fn(), rs.fn(), {}, true, workers);
+    fireEvent.click(screen.getByTestId("mention-button"));
+    expect(screen.getByText("Select up to 8 worker references.")).toBeTruthy();
+    expect(
+      screen.getByRole<HTMLButtonElement>("option", {
+        name: "Reader 8 Running",
+      }).disabled,
+    ).toBe(true);
+    const selected = screen.getByRole<HTMLButtonElement>("option", {
+      name: "Reader 0 Running",
+    });
+    expect(selected.disabled).toBe(false);
+    expect(selected.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(selected);
+    expect(screen.getAllByTestId("worker-reference-chip")).toHaveLength(7);
+    fireEvent.click(screen.getByTestId("mention-button"));
+    expect(
+      screen.getByRole<HTMLButtonElement>("option", {
+        name: "Reader 8 Running",
+      }).disabled,
+    ).toBe(false);
+  });
+
+  it("submits readable labels and structured, enriched worker metadata", async () => {
+    const submit = rs.fn();
+    const { container } = renderComposer(
+      "submit-worker",
+      submit,
+      rs.fn(),
+      {},
+      true,
+      [worker("review", "Review稿 🦌", "cancelled")],
+    );
+    enterMention(container, "Continue @rev");
+    fireEvent.click(
+      screen.getByRole("option", { name: "Review稿 🦌 Cancelled" }),
+    );
+    const chip = screen.getByTestId("worker-reference-chip");
+    expect(chip.getAttribute("contenteditable")).toBe("false");
+    expect(chip.dataset.referenceKind).toBe("worker");
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit.mock.calls[0]![0].text).toBe("Continue @Review稿 🦌 ");
+    expect(submit.mock.calls[0]![1].additionalKwargs.worker_references).toEqual(
+      [
+        {
+          task_id: "review",
+          title: "Review稿 🦌",
+          worker_thread_id: "coord-worker-review",
+        },
+      ],
+    );
+  });
+
+  it("retains worker identity if Input Polish drops the readable label", async () => {
+    const token = referenceToken("worker", "review", "Review稿 🦌");
+    saveDraft("polish-worker", `Continue ${token} now`);
+    polish.mockResolvedValue({
+      rewritten_text: "Continue the review.",
+      changed: true,
+    });
+    renderComposer("polish-worker", rs.fn(), rs.fn(), {}, false, [
+      worker("review", "Review稿 🦌"),
+    ]);
+    fireEvent.click(screen.getByTestId("polish-input-button"));
+    await waitFor(() => {
+      expect(screen.getByRole("textbox").textContent).toBe(
+        "⬡Review稿 🦌 Continue the review.",
+      );
+    });
+    expect(screen.getByTestId("worker-reference-chip").dataset.reference).toBe(
+      token,
+    );
+    expect(polish).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Continue @Review稿 🦌 now" }),
+      expect.anything(),
+    );
+  });
+});
+
+it("sends existing worker labels as plain busy input and disables new worker selection", async () => {
+  const busy = rs.fn().mockResolvedValue(undefined);
+  const token = referenceToken("worker", "worker-0", "Review");
+  saveDraft("busy-worker", `Send ${token} an update`);
+  const { container } = renderComposer(
+    "busy-worker",
+    rs.fn(),
+    rs.fn(),
+    { status: "streaming", onBusySubmit: busy, canCreateRuns: true },
+    true,
+    [worker("worker-0", "Review")],
+  );
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: "Reference first worker",
+    }).disabled,
+  ).toBe(true);
+  fireEvent.click(screen.getByTestId("mention-button"));
+  expect(
+    screen.queryByRole("group", { name: "Background workers" }),
+  ).toBeNull();
+  fireEvent.submit(container.querySelector("form")!);
+  await waitFor(() =>
+    expect(busy).toHaveBeenCalledWith("Send @Review an update", "queue", []),
+  );
+});
+
+it("rejects a pasted draft with more than eight unique workers", async () => {
+  const submit = rs.fn();
+  const warning = rs.spyOn(toast, "warning");
+  try {
+    const tokens = Array.from({ length: 9 }, (_, index) =>
+      referenceToken("worker", `worker-${index}`, `Worker ${index}`),
+    );
+    saveDraft("too-many-workers", tokens.join(" "));
+    const { container } = renderComposer(
+      "too-many-workers",
+      submit,
+      rs.fn(),
+      {},
+      true,
+      [],
+    );
+    fireEvent.submit(container.querySelector("form")!);
+    await waitFor(() =>
+      expect(warning).toHaveBeenCalledWith("Select up to 8 worker references."),
+    );
+    expect(submit).not.toHaveBeenCalled();
+    expect(screen.getAllByTestId("worker-reference-chip")).toHaveLength(9);
+  } finally {
+    warning.mockRestore();
+  }
 });

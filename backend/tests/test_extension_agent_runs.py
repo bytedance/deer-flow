@@ -2874,14 +2874,18 @@ async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(
     ("stop_reason", "run_status", "execution_status"),
     [("recursion_capped", "error", "error"), ("model_length_capped", "success", "stopped")],
 )
-async def test_background_worker_failure_reaches_parent_wakeup_tool(worker_gateway, monkeypatch, stop_reason, run_status, execution_status):
+async def test_background_worker_failure_reaches_parent_wakeup_tool_and_reference(worker_gateway, monkeypatch, stop_reason, run_status, execution_status):
     import asyncio
     import json
 
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import HumanMessage
     from langgraph.errors import GraphRecursionError
 
     from deerflow import coordination_runtime
+    from deerflow.coordination_references import assemble_worker_references_request
     from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.tools.builtins.background_task_tool import get_background_task, start_background_task
@@ -2940,6 +2944,15 @@ async def test_background_worker_failure_reaches_parent_wakeup_tool(worker_gatew
         tool = json.loads(await get_background_task.coroutine(task_id, runtime))
         assert tool["error"] == diagnostics[:1200]
         assert tool["result_summary"] is None
+        request = ModelRequest(
+            model=GenericFakeChatModel(messages=iter([])),
+            messages=[HumanMessage(content="@Check", additional_kwargs={"worker_references": [{"task_id": task_id}]})],
+            runtime=runtime,
+        )
+        enriched = await assemble_worker_references_request(request)
+        (entry,) = json.loads(enriched.messages[0].content.split("\n", 1)[1])
+        assert entry["error"] == diagnostics[:400]
+        assert "result_summary" not in entry
 
         # Wait for the durable terminal write before the wakeup tries to admit a run.
         parent_run = await state.run_manager.get(source.run_id, user_id=owner)

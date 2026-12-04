@@ -8,7 +8,12 @@ import {
   screen,
 } from "@testing-library/react";
 
+import {
+  useWorkerPanel,
+  WorkerPanelProvider,
+} from "@/components/workspace/coordination/context";
 import { MessageListItem } from "@/components/workspace/messages/message-list-item";
+import { type TaskSummary } from "@/core/coordination/types";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { zhCN } from "@/core/i18n/locales/zh-CN";
@@ -332,5 +337,107 @@ describe("MessageListItem edit lock while a goal is set", () => {
   it("renders no pencil when neither flag is set", () => {
     renderHumanRow({});
     expect(screen.queryByRole("button", { name: "Edit and rerun" })).toBeNull();
+  });
+});
+
+describe("MessageListItem worker reference chips", () => {
+  const message: Message = {
+    ...makeMessage("human"),
+    additional_kwargs: {
+      worker_references: [
+        {
+          task_id: "task",
+          title: "Saved title",
+          worker_thread_id: "coord-worker-task",
+        },
+        { task_id: "no-thread", title: "" },
+      ],
+    },
+  };
+
+  const row = (
+    <MessageListItem
+      message={message}
+      threadId="parent"
+      showCopyButton={false}
+      isLoading={false}
+    />
+  );
+
+  it.each([
+    ["en-US", enUS, "Referenced workers", "Untitled"],
+    ["zh-CN", zhCN, "引用的后台智能体", "未命名"],
+  ] as const)(
+    "renders localized chips with a fallback link and title (%s)",
+    (locale, t, group, untitled) => {
+      render(
+        <I18nContext.Provider value={{ locale, setLocale: () => undefined, t }}>
+          {row}
+        </I18nContext.Provider>,
+      );
+      expect(screen.getByRole("group", { name: group })).toBe(
+        screen.getByTestId("message-worker-references"),
+      );
+      expect(
+        screen.getByRole("link", { name: "Saved title" }).getAttribute("href"),
+      ).toBe("/workspace/chats/coord-worker-task");
+      expect(screen.getByText(untitled).closest("a, button")).toBeNull();
+    },
+  );
+
+  it("updates live titles and statuses and opens the same worker in every state", () => {
+    const onOpen = rs.fn();
+    function SelectedWorker() {
+      return <output>{useWorkerPanel().selectedTaskId}</output>;
+    }
+    function tree(
+      status: TaskSummary["task"]["status"],
+      dotTitle: string,
+      waiting = false,
+    ) {
+      const task: TaskSummary = {
+        task: {
+          id: "task",
+          title: dotTitle,
+          objective: "",
+          parent_thread_id: "parent",
+          parent_run_id: "run",
+          updated_at: "2026-11-01T12:00:00Z",
+          revision: 1,
+          status,
+        },
+        assignment: null,
+        execution: null,
+        waiting_for_input: waiting,
+        authorization_required: false,
+      };
+      return withI18n(
+        <WorkerPanelProvider tasks={[task]} onOpen={onOpen}>
+          {row}
+          <SelectedWorker />
+        </WorkerPanelProvider>,
+      );
+    }
+    const view = render(tree("queued", "Queued worker"));
+    const cases = [
+      ["queued", "bg-blue-400"],
+      ["running", "bg-blue-500"],
+      ["running", "bg-amber-500", true],
+      ["succeeded", "bg-emerald-500"],
+      ["failed", "bg-destructive"],
+      ["cancelling", "bg-amber-500"],
+      ["cancelled", "bg-muted-foreground/55"],
+    ] as const;
+    for (const [index, [status, dotClass, waiting]] of cases.entries()) {
+      const title = `Live title ${index}`;
+      view.rerender(tree(status, title, waiting));
+      const chip = screen.getByRole("button", { name: title });
+      expect(
+        chip.querySelector("span[aria-hidden]")?.classList.contains(dotClass),
+      ).toBe(true);
+      fireEvent.click(chip);
+      expect(screen.getByRole("status").textContent).toBe("task");
+      expect(onOpen).toHaveBeenCalledTimes(index + 1);
+    }
   });
 });

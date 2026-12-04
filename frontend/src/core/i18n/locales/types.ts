@@ -531,6 +531,9 @@ export interface Translations {
     mentionSearch: string;
     mentionSkills: string;
     mentionFiles: string;
+    mentionWorkers: string;
+    mentionWorkersLimit: string;
+    referencedWorkers: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
@@ -717,6 +720,8 @@ export interface Translations {
     channels: string;
   };
   coordinationTasks: {
+    referenceInChat: string;
+    referenceWorker: (title: string) => string;
     relations: string;
     previous: string;
     waiting: string;

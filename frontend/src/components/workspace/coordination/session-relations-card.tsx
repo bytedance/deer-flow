@@ -1,11 +1,12 @@
 "use client";
 
-import { Bot, ChevronDown, ChevronRight } from "lucide-react";
+import { AtSign, Bot, ChevronDown, ChevronRight } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
   needsAttention,
+  workerDisplayTitle,
   type TaskStatus,
   type TaskSummary,
 } from "@/core/coordination";
@@ -63,40 +64,53 @@ export function useWorkerStatusLabel(status: keyof typeof dotColors) {
 }
 
 function WorkerRow({ item }: { item: TaskSummary }) {
-  const { openTask } = useWorkerPanel();
+  const { openTask, canReference, referenceTask } = useWorkerPanel();
   const { locale, t } = useI18n();
   const status = workerStatus(item);
   const label = useWorkerStatusLabel(status);
-  const title =
-    (item.task.title ?? item.task.objective).replace(/\s+/g, " ").trim() ||
-    t.pages.untitled;
+  const title = workerDisplayTitle(item, t.pages.untitled);
   return (
-    <button
-      type="button"
-      className="hover:bg-muted focus-visible:ring-ring flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus-visible:ring-2"
-      onClick={() => openTask(item.task.id)}
-      title={title}
-      aria-label={`${title} · ${label}`}
-    >
-      <span className="relative shrink-0">
-        <Bot className="text-muted-foreground size-3.5" />
-        <span className="bg-background absolute -right-1 -bottom-0.5 flex rounded-full p-px">
-          <WorkerStatusDot status={status} />
-        </span>
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate">{title}</span>
-        {status === "authorization_required" && (
-          <span className="text-muted-foreground block">{label}</span>
-        )}
-      </span>
-      <time
-        className="text-muted-foreground shrink-0 text-[10px]"
-        dateTime={item.task.updated_at}
+    <div className="group flex items-center">
+      <button
+        type="button"
+        className="hover:bg-muted focus-visible:ring-ring flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus-visible:ring-2"
+        onClick={() => openTask(item.task.id)}
+        title={title}
+        aria-label={`${title} · ${label}`}
       >
-        {formatTimeAgo(item.task.updated_at, locale)}
-      </time>
-    </button>
+        <span className="relative shrink-0">
+          <Bot className="text-muted-foreground size-3.5" />
+          <span className="bg-background absolute -right-1 -bottom-0.5 flex rounded-full p-px">
+            <WorkerStatusDot status={status} />
+          </span>
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{title}</span>
+          {status === "authorization_required" && (
+            <span className="text-muted-foreground block">{label}</span>
+          )}
+        </span>
+        <time
+          className="text-muted-foreground shrink-0 text-[10px]"
+          dateTime={item.task.updated_at}
+        >
+          {formatTimeAgo(item.task.updated_at, locale)}
+        </time>
+      </button>
+      {canReference && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          title={t.coordinationTasks.referenceWorker(title)}
+          aria-label={t.coordinationTasks.referenceWorker(title)}
+          onClick={() => referenceTask(item.task.id)}
+        >
+          <AtSign className="size-3.5" />
+        </Button>
+      )}
+    </div>
   );
 }
 
