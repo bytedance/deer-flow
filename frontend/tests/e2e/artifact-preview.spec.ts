@@ -247,7 +247,24 @@ test.describe("Artifact preview stability", () => {
       const stylesheet =
         '@import "nested.css"; h1{background-image:url(chart.png)}';
       const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
-      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script><h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href="#details">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
+      const wrongIntegrity = `sha256-${Buffer.alloc(32).toString("base64")}`;
+      const browserResources =
+        fixture.name === "empty"
+          ? `<script src="/public/review-integrity.js" crossorigin="anonymous" integrity="${wrongIntegrity}"></script><link rel="stylesheet" href="/public/review-integrity.css" crossorigin="anonymous" integrity="${wrongIntegrity}">`
+          : "";
+      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script>${browserResources}<h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href=" &#x09;#details&#x0A; ">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
+      const publicRequests: string[] = [];
+      await page.route("**/public/review-integrity.*", async (route) => {
+        const script = route.request().url().endsWith(".js");
+        publicRequests.push(script ? "script" : "style");
+        await route.fulfill({
+          contentType: script ? "application/javascript" : "text/css",
+          headers: { "Access-Control-Allow-Origin": "*" },
+          body: script
+            ? "window.addEventListener('DOMContentLoaded',()=>{document.body.dataset.unverifiedScript='ran'})"
+            : "h1{color:rgb(99,99,99)!important}",
+        });
+      });
       mockLangGraphAPI(page, {
         threads: [
           {
@@ -343,6 +360,20 @@ test.describe("Artifact preview stability", () => {
         );
       }
       await expect(frame.locator("h1")).toHaveCSS("color", "rgb(1, 2, 3)");
+      if (fixture.name === "empty") {
+        await expect
+          .poll(() => [...new Set(publicRequests)].sort())
+          .toEqual(["script", "style"]);
+        await expect(
+          frame.locator('script[src$="review-integrity.js"]'),
+        ).toHaveAttribute("integrity", wrongIntegrity);
+        await expect(
+          frame.locator('link[href$="review-integrity.css"]'),
+        ).toHaveAttribute("integrity", wrongIntegrity);
+        await expect(frame.locator("body")).not.toHaveAttribute(
+          "data-unverified-script",
+        );
+      }
       await expect
         .poll(() =>
           frame

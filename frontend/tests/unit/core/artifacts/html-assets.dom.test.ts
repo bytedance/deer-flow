@@ -362,20 +362,25 @@ test("aborts late responses before exposing prepared HTML", async () => {
   ).rejects.toThrow();
 });
 
-test("validates original integrity before rewriting resources", async () => {
-  request.mockImplementation(async () => new Response("body"));
-  const result = await prepareHtmlPreview(
-    '<link rel="stylesheet" href="style.css" integrity="sha256-original"><script src="app.js" integrity="sha256-script"></script><link rel="stylesheet" href="https://cdn.example/style.css" integrity="sha256-external">',
-    url,
-  );
-  expect(request.mock.calls.map(([, init]) => init?.integrity)).toEqual([
-    "sha256-original",
-    "sha256-script",
-  ]);
-  expect(result.content).not.toContain("sha256-original");
-  expect(result.content).not.toContain("sha256-script");
-  expect(result.content).toContain("sha256-external");
-});
+test.each(["", '<base href="">'])(
+  "validates original integrity before rewriting resources with base %j",
+  async (base) => {
+    request.mockImplementation(async () => new Response("body"));
+    const result = await prepareHtmlPreview(
+      `${base}<link rel="stylesheet" href="style.css" integrity="sha256-original"><script src="app.js" integrity="sha256-script"></script><link rel="stylesheet" href="https://cdn.example/style.css" integrity="sha256-external"><script src="/public/app.js" integrity="sha256-public-script"></script><link rel="stylesheet" href="/public/style.css" integrity="sha256-public-style">`,
+      url,
+    );
+    expect(request.mock.calls.map(([, init]) => init?.integrity)).toEqual([
+      "sha256-original",
+      "sha256-script",
+    ]);
+    expect(result.content).not.toContain("sha256-original");
+    expect(result.content).not.toContain("sha256-script");
+    expect(result.content).toContain("sha256-external");
+    expect(result.content).toContain('integrity="sha256-public-script"');
+    expect(result.content).toContain('integrity="sha256-public-style"');
+  },
+);
 
 test("never reuses an unverified resource for a distinct integrity constraint", async () => {
   request.mockImplementation(async (_input, init) => {

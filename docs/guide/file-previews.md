@@ -22,6 +22,8 @@ the saved artifact URL. An invalid base address falls back to that URL, and a
 base that only sets a link target still receives an artifact resource address.
 Reports with an empty base keep page-local table-of-contents links inside the
 preview while ordinary relative links resolve against the saved artifact.
+Page-local links accept surrounding URL whitespace. Browser-loaded scripts and
+stylesheets retain their integrity checks when their URLs are normalized.
 These adjustments apply to the preview; downloads preserve the original HTML.
 
 Deployments can add binary readers through the optional `artifactPreviews` browser
