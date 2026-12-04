@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased, defer
+from sqlalchemy.sql.expression import ColumnElement
 
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
@@ -526,25 +527,36 @@ class SubagentBatchRepository:
 
     async def suppress_thread_continuations(self, thread_id: str, *, goal_created_at: str | None = None) -> None:
         """Called while the host owns the thread's Goal/deletion operation."""
+        scope = SubagentBatchRow.thread_id == thread_id
+        if goal_created_at is not None:
+            scope = scope & (SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at) & (SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+        await self._suppress_continuations(scope)
+
+    async def suppress_run_continuations(self, run_id: str) -> list[tuple[str, str]]:
+        """Revoke follow-up leases and return the affected batch and owner IDs for reconciliation."""
+        return await self._suppress_continuations(SubagentBatchRow.run_id == run_id)
+
+    async def _suppress_continuations(self, scope: ColumnElement[bool]) -> list[tuple[str, str]]:
         async with self._sf() as session:
-            batches = select(SubagentBatchRow.id).where(SubagentBatchRow.thread_id == thread_id, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
-            if goal_created_at is not None:
-                batches = batches.where(SubagentBatchRow.continuation_json["goal"]["created_at"].as_string() == goal_created_at, SubagentBatchRow.continuation_json["goal"]["status"].as_string() == "active")
+            batches = select(SubagentBatchRow.id).where(scope, SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
             # Match claim/cancel lock order: batch first, then execution fence.
             ids = list((await session.scalars(batches.order_by(SubagentBatchRow.completed_at, SubagentBatchRow.id).with_for_update())).all())
             if not ids:
-                return
-            ids = list(
-                (
-                    await session.scalars(
-                        update(SubagentBatchRow).where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching"))).values(continuation_status="suppressed").returning(SubagentBatchRow.id)
-                    )
-                ).all()
+                return []
+            suppressed = await session.execute(
+                update(SubagentBatchRow)
+                .where(SubagentBatchRow.id.in_(ids), SubagentBatchRow.continuation_status.in_(("pending", "dispatching")))
+                .values(continuation_status="suppressed")
+                .returning(SubagentBatchRow.id, SubagentBatchRow.user_id)
             )
+            affected = [(batch_id, user_id) for batch_id, user_id in suppressed.tuples()]
             await session.execute(
-                update(ExtensionExecutionLeaseRow).where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_(ids)).values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
+                update(ExtensionExecutionLeaseRow)
+                .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id.in_([batch_id for batch_id, _ in affected]))
+                .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
             )
             await session.commit()
+            return affected
 
     async def latest_run_state(self, thread_id: str, *, user_id: str) -> dict | None:
         async with self._sf() as session:
