@@ -11,9 +11,16 @@ from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.base import empty_checkpoint, uuid6
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import MessagesState, StateGraph
 from support.run_start import reporting_reuse
 
+from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
+from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.runs.manager import RunManager
+from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.runtime.runs.worker import RunContext, run_agent
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
 
 
@@ -929,6 +936,53 @@ def test_prepare_edit_regenerate_payload_returns_new_human_and_edit_metadata():
     }
 
 
+@pytest.mark.parametrize(("replacement_text", "unchanged"), [("  original question\n", True), ("updated question", False)])
+def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_text(replacement_text, unchanged):
+    from app.gateway.routers import thread_runs
+
+    always_preserved = {
+        "files": [{"filename": "data.csv"}],
+        "referenced_message_contexts": [{"message_id": "quoted"}],
+    }
+    retry_context = {
+        "skill_references": ["research"],
+        "extension_mentions": [{"extension_id": "notes"}],
+        "conversation_references": [{"thread_id": "referenced-thread"}],
+        KNOWLEDGE_SCOPE_KEY: {"version": 1, "mode": "disabled"},
+    }
+    human = HumanMessage(
+        id="human-1",
+        content="injected context\n\noriginal question",
+        additional_kwargs={
+            **always_preserved,
+            **retry_context,
+            ORIGINAL_USER_CONTENT_KEY: " original question ",
+            KNOWLEDGE_SCOPE_RUNTIME_KEY: {"private": True},
+            "slash_skill_activation": True,
+            "slash_skill_activation_target_id": "human-1",
+            "hide_from_ui": False,
+            "middleware_private": "drop",
+            "run_id": "run-old",
+            "timestamp": "2026-07-22T00:00:00Z",
+        },
+    )
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    head.checkpoint["channel_values"]["title"] = "Manually renamed"
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-human", [human]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+
+    response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", replacement_text, _request(checkpointer, event_store, run_manager=run_manager)))
+
+    assert response.checkpoint["checkpoint_id"] == "ckpt-base"
+    assert response.input["messages"][0]["content"] == [{"type": "text", "text": replacement_text.strip()}]
+    if unchanged:
+        assert response.input["title"] == "Manually renamed"
+        assert response.input["messages"][0]["additional_kwargs"] == always_preserved | retry_context
+    else:
+        assert "title" not in response.input
+        assert response.input["messages"][0]["additional_kwargs"] == always_preserved
+
+
 def _first_turn_checkpointer() -> FakeCheckpointer:
     """First-turn history where the user message's id is swapped mid-run.
 
@@ -966,6 +1020,246 @@ def _answer_run_fixtures() -> tuple[FakeEventStore, FakeRunManager]:
     )
     run_manager = FakeRunManager([SimpleNamespace(run_id="run-old", status=RunStatus.success, metadata={}, last_ai_message="answer v1")])
     return event_store, run_manager
+
+
+@pytest.mark.parametrize("anchor", ["journal", "human_stamp", "summary"])
+@pytest.mark.parametrize("hidden_kind", ["failed_edit", "successful_regenerate", "pending_edit"])
+def test_prepare_edit_regenerate_payload_skips_hidden_run_in_each_source_lookup(anchor, hidden_kind):
+    from app.gateway.routers import thread_runs
+
+    visible = SimpleNamespace(run_id="run-visible", status=RunStatus.success, metadata={}, last_ai_message="answer", created_at="2026-07-22T00:00:00Z")
+    hidden = SimpleNamespace(run_id="run-hidden", status=RunStatus.error, metadata={}, last_ai_message="answer", created_at="2026-07-22T00:00:01Z")
+    if hidden_kind == "failed_edit":
+        hidden.metadata = {"replay_kind": "edit", "regenerate_from_run_id": visible.run_id}
+        records = [hidden, visible]
+        if anchor == "summary":
+            records = [copy.copy(hidden) for _ in range(11)] + [visible]
+            for index, record in enumerate(records[:-1]):
+                record.run_id = f"run-failed-{index}"
+    else:
+        visible.metadata = {"regenerate_from_run_id": hidden.run_id}
+        records = [hidden, visible]
+        if hidden_kind == "pending_edit":
+            pending = SimpleNamespace(
+                run_id="run-pending",
+                status=RunStatus.waiting_for_input,
+                metadata={"replay_kind": "edit", "regenerate_from_run_id": hidden.run_id},
+                last_ai_message=None,
+                created_at="2026-07-22T00:00:02Z",
+            )
+            records.insert(0, pending)
+            visible.metadata = {}
+        else:
+            visible.created_at = "2026-07-22T00:00:02Z"
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": hidden.run_id} if anchor == "human_stamp" else {})
+    ai = AIMessage(id="ai-1", content="answer with details")
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-head", [human, ai]), _checkpoint("ckpt-base", [])])
+    event_store = _event_store_for_ai(ai.content, run_id=hidden.run_id) if anchor == "journal" else FakeEventStore([])
+
+    response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited question", _request(checkpointer, event_store, run_manager=FakeRunManager(records))))
+
+    assert response.target_run_id == visible.run_id
+    assert response.metadata["regenerate_from_run_id"] == visible.run_id
+
+
+def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_edit_rollback(monkeypatch):
+    from app.gateway.conversation_reader import default_history_hidden_run_ids, read_visible_message_page
+    from app.gateway.routers import thread_runs
+
+    async def scenario():
+        thread_id, user_id = "thread-1", "user-1"
+        store = MemoryRunStore()
+        manager = RunManager(store=store)
+        journal = MemoryRunEventStore()
+        checkpointer = InMemorySaver()
+        bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        request = _request(checkpointer, journal, run_manager=RunManager(store=store), user_id=user_id)
+
+        async def execute(graph, record, graph_input, checkpoint_config):
+            await run_agent(
+                bridge,
+                manager,
+                record,
+                ctx=RunContext(checkpointer=checkpointer, checkpoint_channel_mode="full"),
+                agent_factory=lambda *, config: graph,
+                graph_input=graph_input,
+                config=checkpoint_config,
+                stream_modes=["values"],
+            )
+
+        def build_graph(record, answer, *, fail=False):
+            async def respond(state):
+                # Exercise legacy checkpoints without a source run stamp or a
+                # matching original AI journal row. Progress still has the
+                # text summary, including the failed edit's matching prefix.
+                await manager.update_run_progress(record.run_id, last_ai_message=answer.content)
+                await journal.put(
+                    thread_id=thread_id,
+                    run_id=record.run_id,
+                    event_type="llm.ai.response",
+                    category="message",
+                    content=answer.model_copy(update={"id": f"{answer.id}-journal"}).model_dump(),
+                )
+                return {"messages": [answer]}
+
+            async def fail_after_answer(state):
+                raise RuntimeError("model interrupted by a processing error")
+
+            builder = StateGraph(MessagesState)
+            builder.add_node("respond", respond)
+            builder.set_entry_point("respond")
+            if fail:
+                builder.add_node("fail", fail_after_answer)
+                builder.add_edge("respond", "fail")
+                builder.set_finish_point("fail")
+            else:
+                builder.set_finish_point("respond")
+            return builder.compile(checkpointer=checkpointer)
+
+        original = await manager.create(thread_id, user_id=user_id)
+        graph = build_graph(original, AIMessage(id="ai-original", content="answer with details"))
+        base = await graph.aupdate_state(config, {"messages": []}, as_node="respond")
+        accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode="full")
+
+        async def build_accessor(request, *, thread_id):
+            return accessor, config
+
+        monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", build_accessor)
+        await execute(graph, original, {"messages": [HumanMessage(id="human-original", content="question")]}, base)
+        assert original.status == RunStatus.success
+
+        first = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-original", "first edit", request)
+        failed = await manager.create(thread_id, user_id=user_id, metadata=first.metadata)
+        await execute(
+            build_graph(failed, AIMessage(id="ai-failed", content="answer"), fail=True),
+            failed,
+            first.input,
+            {"configurable": {"thread_id": thread_id, "checkpoint_id": first.checkpoint["checkpoint_id"], "checkpoint_ns": ""}},
+        )
+        assert failed.status == RunStatus.error
+        assert [message.id for message in (await accessor.aget(config)).values["messages"]] == ["human-original", "ai-original"]
+        reader = request.app.state.run_manager
+        assert (await reader.get(failed.run_id, user_id=user_id)).last_ai_message == "answer"
+        assert await default_history_hidden_run_ids(reader, thread_id, user_id=user_id) == {failed.run_id}
+
+        second = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-original", "second edit", request)
+        assert second.target_run_id == original.run_id
+        success = await manager.create(thread_id, user_id=user_id, metadata=second.metadata)
+        await execute(
+            build_graph(success, AIMessage(id="ai-success", content="new answer")),
+            success,
+            second.input,
+            {"configurable": {"thread_id": thread_id, "checkpoint_id": second.checkpoint["checkpoint_id"], "checkpoint_ns": ""}},
+        )
+        assert success.status == RunStatus.success
+        assert await default_history_hidden_run_ids(reader, thread_id, user_id=user_id) == {original.run_id, failed.run_id}
+        rows, _ = await read_visible_message_page(event_store=journal, run_manager=reader, thread_id=thread_id, user_id=user_id, limit=10)
+        assert [row["run_id"] for row in rows] == [success.run_id]
+        assert [message.id for message in (await accessor.aget(config)).values["messages"]] == [second.replacement_human_message_id, "ai-success"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("checkpoint_stage", ["human", "tool", "same_ai_id"])
+def test_prepare_edit_regenerate_payload_accepts_stopped_reply_only_in_journal(checkpoint_stage):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-stopped"})
+    checkpoint_tail = []
+    checkpoint_ai_id = "ai-partial" if checkpoint_stage == "same_ai_id" else "call-ai"
+    if checkpoint_stage != "human":
+        checkpoint_tail = [
+            AIMessage(id=checkpoint_ai_id, content="", tool_calls=[{"name": "lookup", "args": {}, "id": "call-1"}]),
+            ToolMessage(id="tool-1", content="result", tool_call_id="call-1"),
+        ]
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-head", [human, *checkpoint_tail]), _checkpoint("ckpt-base", [])])
+    event_store = _event_store_for_ai("partial response", message_id="ai-partial", run_id="run-stopped")
+    if checkpoint_stage == "tool":
+        event_store.rows[0]["event_type"] = "ai_message"
+    event_store.rows.insert(0, _event_store_for_ai("older response", message_id="ai-earlier", run_id="run-stopped").rows[0])
+    event_store.rows.extend(
+        [
+            _event_store_for_ai("another run", message_id="ai-other", run_id="run-other").rows[0],
+            {**event_store.rows[1], "metadata": {"caller": "middleware:title"}, "content": {"type": "ai", "id": "hidden-ai", "content": "title"}},
+        ]
+    )
+    run_manager = FakeRunManager([SimpleNamespace(run_id="run-stopped", thread_id="thread-1", status=RunStatus.interrupted)])
+
+    response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited question", _request(checkpointer, event_store, run_manager=run_manager)))
+
+    assert response.checkpoint["checkpoint_id"] == "ckpt-base"
+    assert response.target_run_id == "run-stopped"
+    assert response.metadata["regenerate_from_message_id"] == "ai-partial"
+    if checkpoint_stage == "same_ai_id":
+        assert response.source_message_ids == ["human-1", "ai-partial", "tool-1"]
+    else:
+        assert response.source_message_ids == ["human-1", *(message.id for message in checkpoint_tail), "ai-partial"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing_row",
+        "middleware",
+        "subagent",
+        "hidden_message",
+        "tool_calls",
+        "blank_text",
+        "missing_id",
+        "missing_stamp",
+        "wrong_run",
+        "wrong_status",
+        "hidden_run",
+        "checkpoint_clarification",
+        "journal_clarification",
+    ],
+)
+def test_prepare_edit_regenerate_payload_rejects_invalid_stopped_reply(invalid):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-stopped"})
+    messages = [human]
+    event_store = _event_store_for_ai("partial response", message_id="ai-partial", run_id="run-stopped")
+    run = SimpleNamespace(run_id="run-stopped", thread_id="thread-1", status=RunStatus.interrupted, metadata={})
+    row = event_store.rows[0]
+    if invalid == "missing_row":
+        event_store.rows.clear()
+    elif invalid in {"middleware", "subagent"}:
+        row["metadata"]["caller"] = f"{invalid}:helper"
+    elif invalid == "hidden_message":
+        row["content"]["additional_kwargs"] = {"hide_from_ui": True}
+    elif invalid == "tool_calls":
+        row["content"]["tool_calls"] = [{"name": "lookup", "id": "call-1", "args": {}}]
+    elif invalid == "blank_text":
+        row["content"]["content"] = "  "
+    elif invalid == "missing_id":
+        row["content"].pop("id")
+    elif invalid == "missing_stamp":
+        human.additional_kwargs.pop("run_id")
+    elif invalid == "wrong_run":
+        row["run_id"] = "run-other"
+    elif invalid == "wrong_status":
+        run.status = RunStatus.success
+    elif invalid == "hidden_run":
+        run.metadata = {"replay_kind": "edit", "regenerate_from_run_id": "run-original"}
+    elif invalid in {"checkpoint_clarification", "journal_clarification"}:
+        clarification = ToolMessage(
+            id="clarification",
+            tool_call_id="call-1",
+            content="need input",
+            artifact={"human_input": {"kind": "human_input_request", "request_id": "clarify-1"}},
+        )
+        if invalid == "checkpoint_clarification":
+            messages.append(clarification)
+        else:
+            event_store.rows.append({**row, "event_type": "llm.tool.result", "content": clarification.model_dump()})
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-head", messages), _checkpoint("ckpt-base", [])])
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited question", _request(checkpointer, event_store, run_manager=FakeRunManager([run]))))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Only completed assistant text turns can be edited"
 
 
 def test_prepare_edit_regenerate_payload_preserves_a_rename_the_replay_base_predates():

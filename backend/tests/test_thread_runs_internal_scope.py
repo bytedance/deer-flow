@@ -20,6 +20,9 @@ import anyio
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import MessagesState, StateGraph
 from langgraph.store.memory import InMemoryStore
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -31,6 +34,7 @@ from app.gateway.routers import thread_runs
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+from deerflow.runtime.checkpoint_state import CheckpointStateAccessor
 from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.manager import RunManager
@@ -104,6 +108,8 @@ class _RecordingRunStore(MemoryRunStore):
         super().__init__()
         self.list_by_thread_user_ids: list[str | None] = []
         self.get_user_ids: list[str | None] = []
+        self.successful_regenerate_user_ids: list[str | None] = []
+        self.edit_visibility_user_ids: list[str | None] = []
 
     async def list_by_thread(self, thread_id, *, user_id=None, **kwargs):
         self.list_by_thread_user_ids.append(user_id)
@@ -112,6 +118,14 @@ class _RecordingRunStore(MemoryRunStore):
     async def get(self, run_id, *, user_id=None, **kwargs):
         self.get_user_ids.append(user_id)
         return await super().get(run_id, user_id=user_id, **kwargs)
+
+    async def list_successful_regenerate_sources(self, thread_id, *, user_id=None):
+        self.successful_regenerate_user_ids.append(user_id)
+        return await super().list_successful_regenerate_sources(thread_id, user_id=user_id)
+
+    async def list_edit_regenerate_runs(self, thread_id, *, user_id=None):
+        self.edit_visibility_user_ids.append(user_id)
+        return await super().list_edit_regenerate_runs(thread_id, user_id=user_id)
 
 
 class _RecordingFeedbackRepo:
@@ -920,6 +934,72 @@ def test_regenerate_target_lookup_reads_raw_owner_stamped_events(db_event_store:
             reset_current_user(token)
 
     assert anyio.run(_lookup) == RUN_OWNER
+
+
+@pytest.mark.parametrize("caller", ["internal", "established_internal", "browser", "internal_steered"])
+def test_stopped_edit_prepare_keeps_run_visibility_and_journal_in_scope(db_event_store, monkeypatch, caller):
+    store = _RecordingRunStore()
+    internal = caller != "browser"
+    user = _internal_user(OWNER_RAW) if internal else _browser_user()
+    run_owner = OWNER_RAW if internal else str(BROWSER_USER_ID)
+    _seed_run(store, RUN_OWNER, user_id=run_owner, status="interrupted")
+    _seed_owner_stamped_message(db_event_store, RUN_OWNER, "ai-partial", owner=OWNER_RAW)
+    if internal:
+        _seed_owner_stamped_message(db_event_store, RUN_OWNER, "ai-browser-only", owner=str(BROWSER_USER_ID))
+    if caller == "internal_steered":
+        anyio.run(lambda: store.mutate_run_inputs(RUN_OWNER, lambda state, _: state["items"].append({"mode": "steer", "status": "delivered"})))
+    request = _helper_request(
+        user=user,
+        auth_source=AUTH_SOURCE_INTERNAL if internal else AUTH_SOURCE_SESSION,
+        run_store=store,
+        event_store=db_event_store,
+        owner_header=OWNER_RAW if internal else None,
+    )
+    if caller == "established_internal":
+        request.app.state.thread_store = _PermissiveThreadStore()
+
+    async def prepare():
+        checkpointer = InMemorySaver()
+        builder = StateGraph(MessagesState)
+        builder.add_node("save", lambda state: {})
+        builder.set_entry_point("save")
+        builder.set_finish_point("save")
+        graph = builder.compile(checkpointer=checkpointer)
+        config = {"configurable": {"thread_id": THREAD_ID}}
+        base = await graph.aupdate_state(config, {"messages": []}, as_node="save")
+        human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": RUN_OWNER})
+        await graph.aupdate_state(base, {"messages": [human]}, as_node="save")
+        accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode="full")
+
+        async def build_accessor(request, *, thread_id):
+            return accessor, config
+
+        monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", build_accessor)
+        response = await thread_runs._prepare_edit_regenerate_payload(THREAD_ID, "human-1", "edited question", request)
+        assert response.checkpoint["checkpoint_id"] == base["configurable"]["checkpoint_id"]
+        return response
+
+    if caller in {"internal", "established_internal"}:
+        response = anyio.run(prepare)
+        expected_message_id = "ai-partial" if caller == "internal" else "ai-browser-only"
+        assert response.target_run_id == RUN_OWNER
+        assert response.metadata["regenerate_from_message_id"] == expected_message_id
+        assert response.source_message_ids == ["human-1", expected_message_id]
+    else:
+        with pytest.raises(HTTPException) as exc:
+            anyio.run(prepare)
+        assert exc.value.status_code == 409
+        if caller == "internal_steered":
+            assert exc.value.detail == "This Run was adjusted while working; send a new message instead of replaying part of it"
+        else:
+            assert exc.value.detail == "Only completed assistant text turns can be edited"
+
+    expected_scope = None if caller == "established_internal" else run_owner
+    # Successful journal resolution reaches both terminal validation and the
+    # run-input check in addition to the interrupted source lookup.
+    assert store.get_user_ids == [expected_scope] * (3 if internal else 1)
+    assert store.successful_regenerate_user_ids == [expected_scope]
+    assert store.edit_visibility_user_ids == [expected_scope]
 
 
 @pytest.mark.parametrize("ownership", ["established", "null_owner"])
