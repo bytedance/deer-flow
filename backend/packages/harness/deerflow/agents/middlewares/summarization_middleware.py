@@ -1412,7 +1412,7 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
 
 
 def _completion_limit(model: Any) -> int | None:
-    for name in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+    for name in ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict"):
         value = getattr(model, name, None)
         if type(value) is int and value > 0:
             return value
@@ -1423,11 +1423,12 @@ def _resolve_agent_input_budget(agent_config: AgentConfig | None, run_model: Any
     window = getattr(agent_config, "context_window_tokens", None)
     if window is None:
         return None
-    model_window = getattr(model_config, "context_window", None)
-    if model_window is not None:
-        window = min(window, model_window)
-    settings = getattr(agent_config, "model_settings", None)
     run_model = _unbound_model(run_model)
+    # Ollama's explicitly configured num_ctx is a total context limit.
+    for model_window in (getattr(model_config, "context_window", None), getattr(run_model if run_model is not None else profile_anchor, "num_ctx", None)):
+        if type(model_window) is int and model_window > 0:
+            window = min(window, model_window)
+    settings = getattr(agent_config, "model_settings", None)
     # Read the constructed provider first: thinking templates can override the
     # YAML / agent sampling limit during construction.
     completion_budget = _completion_limit(run_model) or _completion_limit(settings) or _completion_limit(model_config) or _completion_limit(profile_anchor) or min(1024, max(window // 4, 1))

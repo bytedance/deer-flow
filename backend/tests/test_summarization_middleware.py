@@ -190,6 +190,15 @@ def test_agent_final_request_counts_reasoning_replayed_by_vllm(monkeypatch):
     handler.assert_not_called()
 
 
+def test_agent_window_respects_ollama_context_and_prediction_limits(monkeypatch):
+    config, _ = _agent_window_config(monkeypatch, provider_window=32768)
+    agent = AgentConfig(name="local-model", context_window_tokens=16384)
+    ollama_settings = SimpleNamespace(num_ctx=12000, num_predict=8192)
+    middleware = create_summarization_middleware(app_config=config, run_model_name="shared", run_model=ollama_settings, agent_config=agent)
+
+    assert middleware.release_policy_parameters()["agent_input_budget"] == 3808
+
+
 def _dynamic_context_reminder(msg_id: str = "reminder-1") -> SystemMessage:
     # Current production shape: a date SystemMessage carrying the authoritative
     # date in additional_kwargs (see DynamicContextMiddleware).
