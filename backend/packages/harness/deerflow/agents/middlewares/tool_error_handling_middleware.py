@@ -117,14 +117,25 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     @staticmethod
     def _model_request(request: ModelRequest) -> ModelRequest:
         messages = [tool_result_for_model(message) if isinstance(message, ToolMessage) else message for message in request.messages]
-        if all(projected is original for projected, original in zip(messages, request.messages, strict=True)):
+        messages_changed = any(projected is not original for projected, original in zip(messages, request.messages, strict=True))
+        # Inject the static tool-result contract on Turn 1 whenever tools are bound
+        # rather than lazily on Turn 2 after the first ToolMessage arrives. Mutating
+        # SystemMessage at index 0 on Turn 2 invalidates the entire Turn-1 system
+        # prompt KV prefix cache on every tool-using run.
+        needs_contract = messages_changed or bool(getattr(request, "tools", None))
+        if not needs_contract:
             return request
         system = request.system_message
+        system_changed = False
         if system is None:
             system = SystemMessage(content=_TOOL_RESULT_CONTRACT, additional_kwargs={_TOOL_RESULT_CONTRACT_KEY: True})
+            system_changed = True
         elif not system.additional_kwargs.get(_TOOL_RESULT_CONTRACT_KEY):
             content = system.content + "\n\n" + _TOOL_RESULT_CONTRACT if isinstance(system.content, str) else [*system.content, {"type": "text", "text": _TOOL_RESULT_CONTRACT}]
             system = system.model_copy(update={"content": content, "additional_kwargs": {**system.additional_kwargs, _TOOL_RESULT_CONTRACT_KEY: True}})
+            system_changed = True
+        if not messages_changed and not system_changed:
+            return request
         return request.override(messages=messages, system_message=system)
 
     @override

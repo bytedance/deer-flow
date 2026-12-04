@@ -138,3 +138,50 @@ def test_static_status_contract_preserves_existing_system_and_is_request_local(c
     assert system.content == content
     repeated = middleware.wrap_model_call(prepared, lambda prepared: prepared)
     assert repeated is prepared
+
+
+def test_bound_tools_keep_system_prompt_prefix_identical_across_turn_1_and_turn_2():
+    """Tool-enabled runs must inject the static contract on Turn 1 to avoid a Turn-2 KV cache bust."""
+    from langchain_core.messages import SystemMessage
+    from langchain_core.tools import tool as as_tool
+
+    @as_tool
+    def dummy_tool(query: str) -> str:
+        """Dummy tool."""
+        return query
+
+    model = ChatOpenAI(model="offline", api_key="unused-offline")
+    base_system = SystemMessage(content="Stable system prompt.")
+    middleware = ToolErrorHandlingMiddleware()
+
+    turn1_req = ModelRequest(
+        model=model,
+        system_message=base_system,
+        messages=[HumanMessage(content="Search docs.")],
+        tools=[dummy_tool],
+    )
+    turn1_prepared = middleware.wrap_model_call(turn1_req, lambda prepared: prepared)
+
+    turn2_req = ModelRequest(
+        model=model,
+        system_message=base_system,
+        messages=[
+            HumanMessage(content="Search docs."),
+            AIMessage(content="", tool_calls=[{"name": "dummy_tool", "args": {"query": "x"}, "id": "c1"}]),
+            ToolMessage(
+                content="result",
+                name="dummy_tool",
+                tool_call_id="c1",
+                additional_kwargs={TOOL_META_KEY: {"status": "success", "source": "tool_return"}},
+            ),
+        ],
+        tools=[dummy_tool],
+    )
+    turn2_prepared = middleware.wrap_model_call(turn2_req, lambda prepared: prepared)
+
+    assert turn1_prepared.system_message is not None
+    assert turn2_prepared.system_message is not None
+    assert turn1_prepared.system_message.content == turn2_prepared.system_message.content
+    assert "deerflow_tool_meta" in str(turn1_prepared.system_message.content)
+    # Re-entrant call remains a no-op
+    assert middleware.wrap_model_call(turn1_prepared, lambda prepared: prepared) is turn1_prepared
