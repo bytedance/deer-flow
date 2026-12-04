@@ -1241,7 +1241,18 @@ class RunRepository(RunStore):
                 if current is None:
                     raise ConflictError("Scheduled launch claim is no longer current")
 
-            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_KEY_PREFIX, WAKEUP_PARENT_RUN_METADATA, bind_admitted_wakeup, bind_admitted_worker
+
+            if values["origin_kind"] == "coordination_wakeup":
+                if idempotency_key is None or not idempotency_key.startswith(WAKEUP_KEY_PREFIX) or idempotency_key.count(":") != 3:
+                    raise ConflictError("Missing background task update")
+                latest = await session.execute(select(RunRow.run_id, RunRow.status).filter_by(thread_id=thread_id, operation_kind="run").order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(1))
+                parent = latest.one_or_none()
+                expected = (metadata or {}).get(WAKEUP_PARENT_RUN_METADATA)
+                if (parent.run_id if parent else None) != expected or (parent and parent.status in ("pending", "running")):
+                    raise ConflictError("Parent conversation advanced")
+                values["metadata_json"].pop(WAKEUP_PARENT_RUN_METADATA, None)
+                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key)
 
             if thread_id.startswith(THREAD_PREFIX) and values["operation_kind"] == "run":
                 await bind_admitted_worker(session, thread_id, resolved_user_id, idempotency_key, run_id, grant_id=(metadata or {}).get(RUN_GRANT_METADATA))

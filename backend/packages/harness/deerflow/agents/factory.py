@@ -551,3 +551,19 @@ def _insert_extra(chain: list[AgentMiddleware], extras: list[AgentMiddleware]) -
                 raise ValueError(f"Circular dependency among extra middlewares: {', '.join(t.__name__ for t in circular)}")
             raise ValueError(f"Cannot resolve positions for {', '.join(names)} — anchors {', '.join(a.__name__ for _, _, a in remaining)} not found in chain")
         pending = remaining
+
+
+def coordination_task_tools(*, subagent_enabled: bool, context, thread_id) -> tuple:
+    """The lead graph pins this capability before authorizing its tool set."""
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow.coordination_runtime import is_coordination_task_runtime_available
+    from deerflow.persistence.coordination.workers import THREAD_PREFIX
+
+    if not subagent_enabled or not context or context.get(AGENT_RUNS_CONTEXT_KEY) is None or context.get("is_subagent"):
+        return ()
+    if not isinstance(thread_id, str) or thread_id.startswith(THREAD_PREFIX) or not is_coordination_task_runtime_available():
+        return ()
+    from deerflow.tools.builtins.background_task_tool import COORDINATION_TASK_TOOLS
+
+    return COORDINATION_TASK_TOOLS

@@ -167,6 +167,7 @@ def get_available_tools(
     subagent_enabled: bool = False,
     *,
     mcp_plugins: list[str] | None = None,
+    batch_enabled: bool = True,
     include_upload_tool: bool = True,
     include_conversation_reader: bool = False,
     scheduler_capability: SchedulerRunCapability | None = None,
@@ -262,7 +263,7 @@ def get_available_tools(
     # Add subagent tools only if enabled via runtime parameter
     if subagent_enabled:
         builtin_tools.extend(SUBAGENT_TOOLS)
-        if is_subagent_batch_runtime_available():
+        if batch_enabled and is_subagent_batch_runtime_available():
             from deerflow.subagents.batch_runtime import get_subagent_batch_submitter
             from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 

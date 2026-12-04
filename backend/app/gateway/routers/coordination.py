@@ -1,19 +1,23 @@
 """Session-authorized task execution shared by coordination entry points."""
 
+import json
+import mimetypes
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Any
 
 from deerflow_extension_api.agent_runs import AgentRunError
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator
 
 from app.gateway.authz import require_permission
 from app.gateway.coordination_workers import worker_context, worker_error
 from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
-from deerflow.utils.file_io import await_drained
+from deerflow.persistence.projects import ProjectNotAssignableError
+from deerflow.utils.file_io import await_drained, run_file_io
+from deerflow.utils.thread_id import ThreadId
 
 router = APIRouter(prefix="/api/coordination/tasks", tags=["coordination"])
 RequestId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -42,6 +46,25 @@ class WorkerInput(BaseModel):
     content: TaskText
 
 
+class ResumeWorkerTask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: RequestId
+    value: TaskText | dict[str, Any]
+
+    @field_validator("value")
+    @classmethod
+    def validate_value(cls, value):
+        if isinstance(value, dict):
+            try:
+                size = len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+            except (ValueError, OverflowError, RecursionError) as exc:
+                raise ValueError("Resume value must be a valid JSON object") from exc
+            if size > 64 * 1024:
+                raise ValueError("Resume object may not exceed 64 KiB")
+        return value
+
+
 class CancelTask(BaseModel):
     expected_revision: int = Field(ge=0)
 
@@ -57,6 +80,7 @@ async def create_worker_task(body: CreateWorkerTask, request: Request):
             request_id=body.request_id,
             objective=body.objective,
             project_id=body.project_id,
+            require_active_project=True,
             coordinator=body.coordinator,
             run_settings=body.run.model_dump(exclude_none=True) if body.run is not None else None,
         )
@@ -64,8 +88,23 @@ async def create_worker_task(body: CreateWorkerTask, request: Request):
 
     try:
         return await await_drained(dispatch())
+    except ProjectNotAssignableError as exc:
+        raise HTTPException(404, "Project not found") from exc
     except (TaskConflict, TaskNotFound, AgentRunError) as exc:
         raise worker_error(exc) from exc
+
+
+@router.get("/by-thread/{thread_id}")
+@require_permission("runs", "read")
+async def get_worker_task_by_thread(thread_id: ThreadId, request: Request):
+    service, owner, _runs = worker_context(request)
+    task_id = await service.repo.task_for_thread(thread_id)
+    if task_id is not None:
+        try:
+            return await service.view(owner, task_id)
+        except TaskNotFound:
+            pass
+    raise HTTPException(404, "Task not found")
 
 
 @router.get("/{task_id}")
@@ -81,9 +120,19 @@ async def get_worker_task(task_id: str, request: Request):
 @router.post("/{task_id}/inputs")
 @require_permission("runs", "create")
 async def add_worker_input(task_id: str, body: WorkerInput, request: Request):
-    service, owner, _runs = worker_context(request)
+    service, owner, runs = worker_context(request)
     try:
-        return await service.submit_input(owner, task_id, request_id="input:" + sha256(body.request_id.encode()).hexdigest(), content=body.content)
+        return await service.submit_input(owner, task_id, request_id="input:" + sha256(body.request_id.encode()).hexdigest(), content=body.content, runs=runs)
+    except (TaskNotFound, TaskConflict, AgentRunError) as exc:
+        raise worker_error(exc) from exc
+
+
+@router.post("/{task_id}/resume")
+@require_permission("runs", "create")
+async def resume_worker_task(task_id: str, body: ResumeWorkerTask, request: Request):
+    service, owner, runs = worker_context(request)
+    try:
+        return await await_drained(service.resume_task(request, runs, owner, task_id, request_id=body.request_id, value=body.value))
     except (TaskNotFound, TaskConflict, AgentRunError) as exc:
         raise worker_error(exc) from exc
 
@@ -144,20 +193,25 @@ async def list_worker_artifacts(task_id: str, request: Request, limit: int = Que
 
 @router.get("/{task_id}/artifacts/{artifact_id}")
 @require_permission("threads", "read")
-async def download_worker_artifact(task_id: str, artifact_id: str, request: Request):
+async def download_worker_artifact(task_id: str, artifact_id: str, request: Request, download: bool = Query(default=True)):
     from app.gateway.routers.artifacts import _build_content_disposition
+    from app.gateway.routers.project_documents import _is_inline_viewable_mime_type
 
     service, owner, _runs = worker_context(request)
     try:
         path, content = await service.repo.read_artifact(owner, task_id, artifact_id)
     except TaskNotFound as exc:
         raise HTTPException(404, "Artifact not found") from exc
-    return Response(
-        content,
-        media_type="application/octet-stream",
-        headers={
-            "Content-Disposition": _build_content_disposition("attachment", PurePosixPath(path).name),
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    guessed_type = None
+    if not download:
+        guessed_type, _ = await run_file_io(mimetypes.guess_type, path)
+    media_type = guessed_type or "application/octet-stream"
+    inline = not download and (_is_inline_viewable_mime_type(media_type) or media_type == "application/json")
+    headers = {
+        "Content-Disposition": _build_content_disposition("inline" if inline else "attachment", PurePosixPath(path).name),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if inline:
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'"
+    return Response(content, media_type=media_type if inline else "application/octet-stream", headers=headers)

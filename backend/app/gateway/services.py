@@ -223,6 +223,10 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             "run_input_source",
             "origin_task_id",
             "subagent_pending",
+            "background_task_id",
+            "worker_thread_id",
+            "background_task_title",
+            "background_task_status",
         }
     )
     | PROVENANCE_KEYS
@@ -2721,7 +2725,7 @@ async def start_run_reporting_reuse(
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
     from app.gateway.coordination_workers import direct_worker_run, managed_task
-    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WORKER_CHECKPOINT_RUN
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, WORKER_CHECKPOINT_RUN
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
@@ -2807,6 +2811,7 @@ async def start_run_reporting_reuse(
         run_metadata = _admit_scheduler_metadata(body.metadata, trusted=scheduled_task_runtime is not None)
         run_metadata.pop(RUN_GRANT_METADATA, None)
         run_metadata.pop(WORKER_CHECKPOINT_RUN, None)
+        run_metadata.pop(WAKEUP_PARENT_RUN_METADATA, None)
         run_metadata.pop(DEERFLOW_ORIGIN_KEY, None)
         if origin is not None:
             run_metadata[DEERFLOW_ORIGIN_KEY] = origin
@@ -2821,6 +2826,7 @@ async def start_run_reporting_reuse(
             config["metadata"] = _admit_scheduler_metadata(config["metadata"], trusted=scheduled_task_runtime is not None)
             config["metadata"].pop(RUN_GRANT_METADATA, None)
             config["metadata"].pop(WORKER_CHECKPOINT_RUN, None)
+            config["metadata"].pop(WAKEUP_PARENT_RUN_METADATA, None)
             config["metadata"].pop(DEERFLOW_ORIGIN_KEY, None)
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
@@ -2906,6 +2912,9 @@ async def start_run_reporting_reuse(
                 assistant_id=body.assistant_id,
             )
         run_record_input = _canonical_run_record_input(body.input, graph_input)
+        run_record_config = redact_config_secrets(body.config)
+        if isinstance(run_record_config, dict) and isinstance(run_record_config.get("metadata"), dict):
+            run_record_config["metadata"].pop(WAKEUP_PARENT_RUN_METADATA, None)
 
         internal_owner_user = await resolve_trusted_internal_owner_for_attribution(request, owner_user_id)
         if internal_owner_user is None and owner_user_id == AUTH_DISABLED_USER_ID and is_auth_disabled():
@@ -3313,6 +3322,8 @@ async def start_run_reporting_reuse(
                             await reject_new_run_when_approval_pending(request, thread_id)
                         if (grant_id := getattr(request.state, "coordination_grant_id", None)) is not None:
                             run_metadata[RUN_GRANT_METADATA] = grant_id
+                        if origin and origin["kind"] == "coordination_wakeup":
+                            run_metadata[WAKEUP_PARENT_RUN_METADATA] = request.state.coordination_parent_run_id
                         return await run_mgr.create_or_reject(
                             thread_id,
                             body.assistant_id,
@@ -3326,7 +3337,7 @@ async def start_run_reporting_reuse(
                                 "input": run_record_input,
                                 **({"knowledge_default_request_hash": knowledge_default_request_hash} if accepts_knowledge_default else {}),
                                 **({"queued_input_request_hash": knowledge_default_request_hash, "queued_input_checks_publication": True} if queued_attachments is not None else {}),
-                                "config": redact_config_secrets(body.config),
+                                "config": run_record_config,
                                 **({"conversation_references": conversation_references} if conversation_references else {}),
                             },
                             idempotency_request=idempotency_request,
