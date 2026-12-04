@@ -1259,21 +1259,32 @@ def _commit_mcp_config_write(
         if exc.errno != errno.ESTALE:
             raise
         raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.") from exc
+    reading_saved_config = False
     try:
         if os.fspath(configured_path.resolve()) != os.fspath(target):
             raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
+        reading_saved_config = True
         _, signature = read_config_with_signature(target)
         reload_extensions_config()
+        reading_saved_config = False
         if os.fspath(configured_path.resolve()) != os.fspath(target):
             raise HTTPException(status.HTTP_409_CONFLICT, "Extensions config moved during the update. Retry against the current file.")
         # Disabled servers keep their stored OAuth tokens; removed ones cannot use them again.
         forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
         return prepare_mcp_reconciliation(candidate, config_path=configured_path, config_signature=signature)
     except Exception as exc:
-        # The file is already committed. Detach local state under the cache
-        # condition here; the worker's outer drained wrapper closes the pool
-        # after this critical section has released the config locks.
-        raise _McpCommittedReconciliationError(fail_mcp_reconciliation(exc)) from exc
+        # Detach under the config locks and let the drained wrapper close the pool.
+        pending = fail_mcp_reconciliation(exc)
+        if reading_saved_config:
+            # A failed reread must not preserve a removed connection's tokens.
+            # Confirm the committed snapshot still backs the configured path
+            # before pruning, so a rotated target keeps its valid tokens.
+            try:
+                if read_raw_extensions_config(target) == raw_data and os.fspath(configured_path.resolve()) == os.fspath(target):
+                    forget_unconfigured_mcp_oauth_tokens(None, candidate.mcp_servers.keys())
+            except Exception as cleanup_error:
+                logger.warning("Failed to clean up MCP OAuth tokens after a config update error (%s)", type(cleanup_error).__name__)
+        raise _McpCommittedReconciliationError(pending) from exc
 
 
 async def _run_drained_mcp_apply[**P, T](action: str, apply: Callable[P, T], /, *args: P.args) -> T:

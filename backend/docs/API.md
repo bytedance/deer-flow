@@ -1103,7 +1103,8 @@ placeholders.
 If the configured file moves during a mutation, the Gateway returns HTTP 409.
 The previous target may already contain the update. In that case, the Gateway
 retires its cached MCP tools and pooled sessions before returning the conflict.
-Retry against the current configuration.
+Retry against the current configuration. Removed servers lose their stored
+OAuth tokens when the committed snapshot still backs the configured path.
 
 #### Runtime MCP Agent Grants
 
