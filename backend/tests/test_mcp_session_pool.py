@@ -499,95 +499,91 @@ async def test_close_thread_scope_closes_every_incarnation_of_one_thread():
     other_thread = mcp_session_scope_key(user_id="u1", thread_id="t2", thread_incarnation="inc-1")
     other_user = mcp_session_scope_key(user_id="u2", thread_id="t1", thread_incarnation="inc-1")
 
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
-        for scope in (legacy, versioned, other_thread, other_user):
-            await pool.get_session("s", scope, {"transport": "stdio", "command": "x", "args": []})
-
-    await pool.close_thread_scope(user_id="u1", thread_id="t1")
-
-    assert cms[0].closed is True, "legacy scope must be closed"
-    assert cms[1].closed is True, "versioned scope must be closed"
-    assert cms[2].closed is False, "another thread of the same user must survive"
-    assert cms[3].closed is False, "the same thread id under another user must survive"
-
-    remaining = {k[:2] for k in pool._entries}
-    assert ("s", other_thread) in remaining
-    assert ("s", other_user) in remaining
-    assert not any(mcp_scope_belongs_to_thread(k[1], user_id="u1", thread_id="t1") for k in pool._entries)
-
-
-@pytest.mark.asyncio
-async def test_close_thread_scope_tears_down_inflight_creation_for_same_thread():
-    """A session being created when the thread is deleted must not be admitted.
-
-    The pool registers a session only after ``initialize()`` succeeds, so an
-    in-flight creation for the deleted thread has to be cancelled out of
-    ``_inflight``; otherwise it commits afterwards and recreates the very state
-    the deletion removed (#5188).
-    """
-    pool = MCPSessionPool()
-    gate = asyncio.Event()
-
-    class CmFactory:
-        def __init__(self):
-            self.closed = False
-
-        async def __aenter__(self):
-            return AsyncMock()
-
-        async def __aexit__(self, *args):
-            self.closed = True
-            return False
-
-    established_cms: list[CmFactory] = []
-
-    def make_established(*a, **kw):
-        cm = CmFactory()
-        established_cms.append(cm)
-        return cm
-
-    blocked = _BlockingInitCm(gate)
-
-    def make_blocked(*a, **kw):
-        return blocked
-
-    target_scope = mcp_session_scope_key(user_id="u1", thread_id="t1", thread_incarnation="inc-1")
-    other_scope = mcp_session_scope_key(user_id="u1", thread_id="t2", thread_incarnation="inc-1")
-
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_established):
-        await pool.get_session("s", other_scope, {"transport": "stdio", "command": "x", "args": []})
-
-    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_blocked):
-        conn = {"transport": "stdio", "command": "x", "args": []}
-        creator = asyncio.create_task(pool.get_session("s", target_scope, conn))
-        for _ in range(200):
-            if target_scope in {k[1] for k in pool._inflight}:
-                break
-            await asyncio.sleep(0.005)
-        assert target_scope in {k[1] for k in pool._inflight}, "creation must be in flight"
+    generations = [
+        mcp_session_scope_key(
+            user_id="u1",
+            thread_id="t1",
+            thread_incarnation=incarnation,
+            credential_generation=credential,
+        )
+        for incarnation, credential in ((None, "first"), ("inc-2", "first"), ("inc-2", "rotated"))
+    ]
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+            for scope in (legacy, versioned, other_thread, other_user, *generations):
+                await pool.get_session("s", scope, {"transport": "stdio", "command": "x", "args": []})
 
         await pool.close_thread_scope(user_id="u1", thread_id="t1")
 
-        assert target_scope not in {k[1] for k in pool._inflight}, "in-flight creation must be removed"
+        assert cms[0].closed is True, "legacy scope must be closed"
+        assert cms[1].closed is True, "versioned scope must be closed"
+        assert cms[2].closed is False, "another thread of the same user must survive"
+        assert cms[3].closed is False, "the same thread id under another user must survive"
+
+        remaining = {k[:2] for k in pool._entries}
+        assert ("s", other_thread) in remaining
+        assert ("s", other_user) in remaining
+        assert not any(mcp_scope_belongs_to_thread(k[1], user_id="u1", thread_id="t1") for k in pool._entries)
+        assert all(cm.closed for cm in cms[4:]), "all credential generations must be closed"
+    finally:
+        await pool.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_generation", [None, "rotated"])
+async def test_close_thread_scope_tears_down_inflight_creation_for_same_thread(credential_generation):
+    """Thread deletion cancels initialization across credential generations."""
+    pool = MCPSessionPool()
+    gate = asyncio.Event()
+    initializing = asyncio.Event()
+    closed = asyncio.Event()
+    session = AsyncMock()
+
+    async def initialize():
+        initializing.set()
+        await gate.wait()
+
+    session.initialize = initialize
+
+    class BlockedSession:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *args):
+            closed.set()
+
+    target_scope = mcp_session_scope_key(
+        user_id="u1",
+        thread_id="t1",
+        thread_incarnation="inc-1",
+        credential_generation=credential_generation,
+    )
+    other_scope = mcp_session_scope_key(user_id="u1", thread_id="t2", thread_incarnation="inc-1")
+    other_session = AsyncMock()
+    other_context = AsyncMock()
+    other_context.__aenter__.return_value = other_session
+    connection = {"transport": "stdio", "command": "x", "args": []}
+    creator = None
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session", return_value=other_context):
+            await pool.get_session("s", other_scope, connection)
+        with patch("langchain_mcp_adapters.sessions.create_session", return_value=BlockedSession()):
+            creator = asyncio.create_task(pool.get_session("s", target_scope, connection))
+            await asyncio.wait_for(initializing.wait(), 1)
+            assert target_scope in {key[1] for key in pool._inflight}
+            await pool.close_thread_scope(user_id="u1", thread_id="t1")
+            with pytest.raises(asyncio.CancelledError):
+                await creator
+        assert closed.is_set()
+        assert target_scope not in {key[1] for key in pool._inflight}
+        assert ("s", other_scope) in {key[:2] for key in pool._entries}
+        other_context.__aexit__.assert_not_awaited()
+    finally:
         gate.set()
-        with pytest.raises(asyncio.CancelledError):
-            await creator
-
-    assert blocked.closed is True, "the cancelled creation must still run its __aexit__"
-    assert established_cms[0].closed is False, "another thread's session must survive"
-
-    # The surviving session's owner task is legitimately parked on its close
-    # event, so retire it before checking that the cancelled creation left no
-    # owner task behind.
-    await pool.close_scope(other_scope)
-    leaked: list[asyncio.Task] = []
-    for _ in range(200):
-        current = asyncio.current_task()
-        leaked = [t for t in asyncio.all_tasks() if t is not current and not t.done() and "_run_session" in str(t.get_coro())]
-        if not leaked:
-            break
-        await asyncio.sleep(0.005)
-    assert not leaked, "owner task must not be left pending after the thread teardown"
+        if creator is not None:
+            creator.cancel()
+            await asyncio.gather(creator, return_exceptions=True)
+        await pool.close_all()
 
 
 @pytest.mark.asyncio

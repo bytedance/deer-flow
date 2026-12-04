@@ -3762,6 +3762,65 @@ def _make_start_run_persistence_context():
     return request, run_store, thread_store
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reclaim", [False, True], ids=["current", "reclaimed-by-same-worker"])
+async def test_gateway_admits_only_current_scheduled_claim(_stub_app_config, tmp_path, monkeypatch, reclaim, set_launch_db_time):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from test_scheduled_task_queue import _make_service, _seed_reuse_task
+
+    from app.gateway.services import launch_scheduled_thread_run
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.scheduled_task_runs import ScheduledTaskRunRepository
+    from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
+    from deerflow.runtime import RunManager
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        tasks, occurrences, runs = ScheduledTaskRepository(sf), ScheduledTaskRunRepository(sf), RunRepository(sf)
+        now = datetime.now(UTC)
+        task = await _seed_reuse_task(tasks, task_id="recovered", now=now)
+        manager = RunManager(store=runs)
+        request = _make_start_run_request(manager)
+        worker = AsyncMock()
+        monkeypatch.setattr("app.gateway.services.run_agent", worker)
+        monkeypatch.setattr("app.gateway.services.resolve_agent_factory", lambda *args, **kwargs: object())
+        monkeypatch.setattr("app.gateway.services.resolve_trusted_internal_owner_for_attribution", AsyncMock(return_value=SimpleNamespace(id="user-1", system_role="user")))
+
+        async def delayed_launch(**kwargs):
+            if reclaim:
+                # The same worker reclaims the occurrence before its first Gateway request arrives.
+                set_launch_db_time(now + timedelta(minutes=3))
+                assert await occurrences.recover_expired_launch_claims(error="expired", now=now + timedelta(minutes=3)) == 1
+                occurrence_id = kwargs["metadata"]["scheduled_task_run_id"]
+                reclaimed = await occurrences.claim_queued_run(occurrence_id, lease_owner=service._lease_owner, now=now, lease_seconds=120, global_max_concurrent_runs=2)
+                assert reclaimed["attempt_count"] == 2
+            return await launch_scheduled_thread_run(app=request.app, **kwargs)
+
+        service = _make_service(tasks, occurrences, delayed_launch)
+        # Queue cleanup or earlier launches can take longer than the 120 s lease.
+        poll_started_at = now - timedelta(minutes=3)
+        await occurrences.create(run_record_id="waiting", task_id=task["id"], thread_id="thread-1", scheduled_for=poll_started_at, trigger="manual", status="queued")
+        await service.run_once(now=poll_started_at)
+
+        (row,) = await occurrences.list_by_task(task["id"])
+        if reclaim:
+            assert await runs.list_by_thread("thread-1", user_id="user-1") == []
+            assert (row["status"], row["attempt_count"]) == ("launching", 2)
+            worker.assert_not_awaited()
+        else:
+            assert (row["status"], row["attempt_count"]) == ("running", 1)
+            record = await manager.get(row["run_id"], user_id="user-1")
+            await record.task
+            worker.assert_awaited_once()
+    finally:
+        await close_engine()
+
+
 def test_start_run_rejects_legacy_auth_token_before_persistence():
     import asyncio
     from unittest.mock import AsyncMock, patch

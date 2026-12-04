@@ -1122,6 +1122,7 @@ async def task_tool(
         "groups": parent_tool_groups,
         "subagent_enabled": False,
         "include_upload_tool": upload_state_available,
+        "mcp_user_id": user_id,
     }
     if metadata.get("mcp_plugins") is not None:
         available_tools_kwargs["mcp_plugins"] = metadata["mcp_plugins"]

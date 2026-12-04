@@ -268,11 +268,53 @@ def _postgres_secrets(documents: list[dict]) -> list[str]:
     return sorted(document["metadata"]["name"] for document in documents if document.get("kind") == "Secret" and document["metadata"]["name"].endswith("-postgres"))
 
 
+def test_explicit_postgres_password_survives_offline_rerender() -> None:
+    password = "sample@%40"
+    setting = f"postgresql.auth.password={password}"
+    first = _by_kind(_render_chart(setting), "Secret", "-postgres")["stringData"]
+    second = _by_kind(_render_chart(setting), "Secret", "-postgres")["stringData"]
+
+    assert first == second
+    assert first["postgres-password"] == password
+    assert unquote(urlsplit(first["database-url"]).password or "") == password
+
+
+def test_upgrade_preserves_installed_postgres_password_over_configured_value(helm_claim_api) -> None:
+    objects, connection_args = helm_claim_api
+    installed_password = "installed@%40"
+    metadata = _by_kind(_render_chart(), "Secret", "-postgres")["metadata"]
+    objects[f"/api/v1/namespaces/{metadata['namespace']}/secrets/{metadata['name']}"] = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": metadata,
+        "data": {"postgres-password": base64.b64encode(installed_password.encode()).decode()},
+    }
+
+    documents = _render_chart("postgresql.auth.password=stale-config", helm_args=(*connection_args, "--is-upgrade"))
+    data = _by_kind(documents, "Secret", "-postgres")["stringData"]
+    assert data["postgres-password"] == installed_password
+    assert unquote(urlsplit(data["database-url"]).password or "") == installed_password
+
+
+def test_chart_managed_postgres_rejects_boolean_password() -> None:
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _render_chart("postgresql.auth.password=false")
+    assert "postgresql.auth.password must be a string" in error.value.stderr
+
+
+def test_external_postgres_url_ignores_bundled_password() -> None:
+    dsn = "postgresql://operator:example@external-db:5432/app"
+    documents = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl={dsn}", "postgresql.auth.password=false")
+    secret = _by_kind(documents, "Secret", "-postgres")
+    assert secret["stringData"] == {"database-url": dsn}
+
+
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [
         ((), None),
         (("postgresql.existingSecret=custom-pg",), "custom-pg"),
+        (("postgresql.existingSecret=custom-pg", "postgresql.auth.password=false"), "custom-pg"),
         (("postgresql.external.existingSecret=ext-pg",), "ext-pg"),
         (("postgresql.existingSecret=custom-pg", "postgresql.external.existingSecret=ext-pg"), "ext-pg"),
         # Falsy non-string values are how people spell "not set" in values.yaml.
@@ -286,6 +328,7 @@ def _postgres_secrets(documents: list[dict]) -> list[str]:
     ids=[
         "chart-managed",
         "existing-secret",
+        "existing-secret-ignores-bundled-password",
         "external-secret",
         "external-wins",
         "existing-secret-false",

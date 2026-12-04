@@ -1610,6 +1610,40 @@ class TestAsyncPaths:
         assert isinstance(msg, ToolMessage)
         assert "omitted" in msg.content
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("oversized", [False, True])
+    async def test_dependency_aware_replay_offloads_only_oversized_history(self, monkeypatch, oversized):
+        import threading
+
+        from deerflow.knowledge import KnowledgeSource, RetrievalHit, RetrievalResult, format_result
+
+        source = KnowledgeSource(provider="test", title="Evidence", excerpt="Source excerpt.")
+        content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source), RetrievalHit(content="Relation " + "x" * 500, depends_on=[1])]))
+        original = _tm(content, name="entity_relations_search").model_copy(update={"artifact": artifact})
+        request = ModelRequest(model=None, messages=[original], tools=[], state={})
+        limit = 200 if oversized else len(content)
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit))
+        loop_thread = threading.get_ident()
+        budget_threads = []
+        original_budget = middleware._budget_model_request
+
+        def budget_request(request):
+            budget_threads.append(threading.get_ident())
+            return original_budget(request)
+
+        monkeypatch.setattr(middleware, "_budget_model_request", budget_request)
+
+        async def handler(prepared):
+            assert threading.get_ident() == loop_thread
+            return prepared
+
+        prepared = await middleware.awrap_model_call(request, handler)
+        assert len(budget_threads) == 1
+        assert (budget_threads[0] != loop_thread) is oversized
+        assert (prepared is not request) is oversized
+        assert len(prepared.messages[0].content) <= limit
+        assert original.content == content
+
 
 # ===========================================================================
 # wrap_model_call — historical message patching

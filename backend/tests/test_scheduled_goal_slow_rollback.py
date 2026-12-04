@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -20,10 +20,13 @@ from deerflow.agents.thread_state import get_thread_state_schema
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.persistence.base import Base
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args, dsn_with_search_path
+from deerflow.persistence.run import sql as run_sql
 from deerflow.persistence.run.sql import RunRepository
+from deerflow.runtime.runs import manager as run_manager
 from deerflow.runtime.runs import worker
 from deerflow.runtime.runs.manager import ConflictError, RunManager
 from deerflow.runtime.runs.schemas import RunStatus
+from deerflow.utils import time as runtime_time
 
 
 def _asyncpg_fixture_url(uri: str) -> URL:
@@ -98,7 +101,26 @@ def _graph(checkpointer, mode, answer):
 @pytest.mark.parametrize("origin", ["remote", "local"])
 async def test_slow_late_rollback_renews_slot_and_cannot_erase_peer_turn(database_runtime, monkeypatch, mode, origin):
     store, checkpointer = database_runtime
-    ownership = RunOwnershipConfig.model_construct(heartbeat_enabled=True, lease_seconds=2, grace_seconds=0)
+    clock_time = datetime.now(UTC)
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return clock_time.replace(tzinfo=None) if tz is None else clock_time.astimezone(tz)
+
+    for module in (run_manager, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+
+    # Keep real database time checks inside the default lease throughout the
+    # test. Advance the application clock explicitly to test peer recovery.
+    ownership = RunOwnershipConfig(heartbeat_enabled=True, grace_seconds=0)
     owner = RunManager(store=store, worker_id="owner", run_ownership_config=ownership)
     peer = RunManager(store=store, worker_id="peer", run_ownership_config=ownership)
     metadata = {"scheduled_task_id": "task", "scheduled_task_run_id": "occurrence", "scheduled_goal_objective": "Report"}
@@ -130,7 +152,6 @@ async def test_slow_late_rollback_renews_slot_and_cannot_erase_peer_turn(databas
     monkeypatch.setattr(worker, "evaluate_goal_completion", evaluate)
     monkeypatch.setattr(worker, "create_goal_evaluator_model", lambda **kwargs: object())
     compiled = _graph(checkpointer, mode, "Cancelled scheduled answer")
-    await owner.start_heartbeat()
     record.task = asyncio.create_task(
         worker.run_agent(
             _bridge(),
@@ -147,10 +168,11 @@ async def test_slow_late_rollback_renews_slot_and_cannot_erase_peer_turn(databas
             await entered.wait()
             initial_deadline = datetime.fromisoformat(record.lease_expires_at)
             pending_during_rollback = record.scheduled_goal_cleanup_pending
-            # Events place the operation at the rollback boundary. Time is used
-            # only to pass its original lease deadline; assertions concern the
-            # durable ownership/admission state, never a timing performance SLA.
-            await asyncio.sleep(max(0, (initial_deadline - datetime.now(UTC)).total_seconds()) + 0.3)
+            # Run a heartbeat renewal while rollback is parked, then move
+            # beyond the original lease before the peer checks for recovery.
+            clock_time += timedelta(seconds=ownership.lease_seconds // 2)
+            await owner._renew_leases()
+            clock_time = initial_deadline + timedelta(seconds=1)
             row = await store.get(record.run_id, user_id="alice")
             recovered = await peer.reconcile_orphaned_inflight_runs(error="Peer recovery during a live rollback")
             early = None
@@ -173,7 +195,7 @@ async def test_slow_late_rollback_renews_slot_and_cannot_erase_peer_turn(databas
             await record.task
             assert pending_during_rollback
             assert row["status"] == "running"
-            assert datetime.fromisoformat(row["lease_expires_at"]) > initial_deadline
+            assert datetime.fromisoformat(row["lease_expires_at"]) > clock_time
             assert not recovered
             assert early is None
             assert not record.ownership_lost

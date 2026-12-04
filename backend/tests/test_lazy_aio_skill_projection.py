@@ -19,6 +19,7 @@ from deerflow.config.paths import Paths
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.skills_config import SkillsConfig
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async
 
@@ -27,6 +28,7 @@ class _RecordingContainerBackend(LocalContainerBackend):
     """Replace container I/O, retaining the provider's real mount/identity code."""
 
     def __init__(self) -> None:
+        self._runtime = "recording"
         self.created: list[tuple[str | None, str, dict]] = []
         self.discovered: list[str] = []
         self.running: dict[str, SandboxInfo] = {}
@@ -190,3 +192,31 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
     assert (skill_mounts["/mnt/skills/public"][0] / "public-allowed/SKILL.md").is_file()
     assert not (skill_mounts["/mnt/skills/custom"][0] / "custom-allowed").exists()
     assert not (skill_mounts["/mnt/skills/integrations"][0] / "test-provider/integration-allowed").exists()
+
+
+@pytest.mark.anyio
+async def test_lost_aio_instance_recreates_only_the_authorized_skill_view(lazy_aio_env, monkeypatch):
+    env = lazy_aio_env
+    monkeypatch.setattr(env.backend, "probe_instance", lambda info: "gone" if env.backend.is_absent(info.sandbox_id) else "ready")
+    middleware = SandboxMiddleware(lazy_init=True, available_skills={"public-allowed"})
+    state = {"messages": [HumanMessage(content="Read the projected skill")]}
+    context = {"thread_id": "thread-policy", "user_id": "alice"}
+    runtime = Runtime(context=context)
+    await middleware.abefore_agent(state, runtime)
+    tool_runtime = _tool_runtime(state, context)
+    try:
+        first = await ensure_sandbox_initialized_async(tool_runtime)
+        env.backend.running.pop(first.id)
+        env.provider.report_failure(SandboxInstanceRef(first.id, first), SandboxFailureEvidence.SUSPECT)
+        current = await ensure_sandbox_initialized_async(tool_runtime)
+        assert current is not first and current.id == first.id
+        assert [sid for _, sid, _ in env.backend.created] == [first.id, first.id]
+        original, replacement = [options for _, _, options in env.backend.created]
+        assert replacement["extra_mounts"] == original["extra_mounts"]
+        assert replacement["config_mount_exclusion_root"] == "/mnt/skills"
+        projection = env.paths.thread_skills_view_dir("thread-policy", user_id="alice")
+        assert (projection / "public/public-allowed/SKILL.md").is_file()
+        assert not any(projection.rglob("*-denied"))
+        assert state["sandbox"] == {"sandbox_id": current.id}
+    finally:
+        await middleware.aafter_agent(state, runtime)
