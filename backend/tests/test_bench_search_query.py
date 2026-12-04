@@ -80,6 +80,15 @@ def test_cli_unreachable_gateway_names_url(tmp_path, monkeypatch):
         run.main()
 
 
+def test_cli_remote_gateway_requires_explicit_revision(monkeypatch, capsys):
+    # The runner checkout's SHA must never stand in for a remote deployment's revision.
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--url", "http://benchmark.test/api"])
+    monkeypatch.setattr(run, "git", lambda *args, **kwargs: pytest.fail("A remote run must not fall back to the local checkout"))
+    with pytest.raises(SystemExit):
+        run.main()
+    assert "--gateway-revision is required with --url" in capsys.readouterr().err
+
+
 def test_cli_without_prepared_dataset_says_run_prepare(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "RUNS_DIR", tmp_path)
     config = tmp_path / "config.yaml"

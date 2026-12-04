@@ -69,7 +69,7 @@ Make your change, rerun Step 3 with another `--name`, and compare the two `summa
 | `--limit` | all | First N backstories |
 | `--model` | Gateway default | DeerFlow model name |
 | `--max-decisions` | `8` | Assistant checkpoints inspected per backstory |
-| `--gateway-revision` | `git rev-parse HEAD` | Revision of a remote Gateway |
+| `--gateway-revision` | `git rev-parse HEAD` (in-process only) | Revision of the deployed Gateway; required with `--url` |
 | `--runtime-artifact NAME=PATH` | none | File to fingerprint (hash only); repeatable. With `--url`, pass the remote Gateway's config files here |
 | `--output-dir` | `runs/<dd-mm-yy>/run-<HH-MM-SS>[-<name>]/` | Results directory; must not exist |
 

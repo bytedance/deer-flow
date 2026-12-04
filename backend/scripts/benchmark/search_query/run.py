@@ -316,7 +316,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, help="Evaluate only the first N backstories in CSV order")
     parser.add_argument("--model", help="DeerFlow model name (default: Gateway configuration)")
     parser.add_argument("--max-decisions", type=int, default=8, help="Maximum assistant checkpoints inspected per backstory")
-    parser.add_argument("--gateway-revision", help="Revision of a remote Gateway (default: git rev-parse HEAD of this checkout)")
+    parser.add_argument("--gateway-revision", help="Revision of the deployed Gateway; required with --url (default for the in-process Gateway: git rev-parse HEAD of this checkout)")
     parser.add_argument("--runtime-artifact", action="append", default=[], metavar="NAME=PATH", help="Extra file to fingerprint (hashes only, never contents)")
     parser.add_argument("--output-dir", type=Path, help="New directory for the results (overrides --name)")
     args = parser.parse_args()
@@ -329,6 +329,9 @@ def main() -> int:
     config = None if args.url else args.config
     if config is not None and not config.is_file():
         parser.error(f"Config not found: {config}. Run `make config` at the repository root, or pass --config")
+    if args.url and not args.gateway_revision:
+        # The runner checkout says nothing about what a remote Gateway deployed.
+        parser.error("--gateway-revision is required with --url")
     git_revision = git("rev-parse", "HEAD")
     if args.gateway_revision:
         gateway_revision = {"value": args.gateway_revision, "source": "operator"}
