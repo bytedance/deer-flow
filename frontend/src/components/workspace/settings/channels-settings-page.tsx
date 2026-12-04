@@ -89,7 +89,7 @@ function PersonalConnection({ connection }: { connection: ChannelConnection }) {
 }
 
 function ChannelProviderItem({
-  group: { id, provider, connections },
+  group: { id, provider, connections, bindingStatus },
   hasConnectionList,
   flow,
   isAdmin,
@@ -119,7 +119,13 @@ function ChannelProviderItem({
   ]
     .filter(Boolean)
     .join(" ");
-  const canConnect = !!provider && providerCanConnect(provider, hasConnection);
+  const canConnect = !!provider && providerCanConnect(provider, bindingStatus);
+  const personalConnectLabel =
+    isConnected && canConnect
+      ? t.channels.addConnection
+      : status === "revoked"
+        ? t.channels.reconnect
+        : t.channels.connect;
   const needsSetup =
     !!provider && providerNeedsRuntimeConfig(provider, isAdmin);
   const canDisable =
@@ -164,7 +170,7 @@ function ChannelProviderItem({
             onClick={() =>
               needsSetup
                 ? flow.openRuntimeConfig(provider)
-                : flow.startConnect(provider, hasConnection)
+                : flow.startConnect(provider, bindingStatus)
             }
           >
             {pending ? (
@@ -172,11 +178,9 @@ function ChannelProviderItem({
             ) : (
               <PlugIcon />
             )}
-            {isConnected && canConnect
-              ? t.channels.addConnection
-              : status === "revoked"
-                ? t.channels.reconnect
-                : t.channels.connect}
+            {canConnect && provider.personal_binding_enabled === false
+              ? t.channels.reconnectForNotifications
+              : personalConnectLabel}
           </Button>
         </ItemActions>
       )}

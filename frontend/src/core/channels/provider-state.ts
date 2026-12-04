@@ -37,10 +37,13 @@ export function channelConnectionLabel(connection: ChannelConnection): string {
   return [account, workspace, fallback].filter(Boolean).join(" · ");
 }
 
+export type ChannelBindingStatus = "connected" | "revoked";
+
 export type ChannelConnectionGroup = {
   id: string;
   provider?: ChannelProvider;
   connections: ChannelConnection[];
+  bindingStatus?: ChannelBindingStatus;
 };
 
 export function groupChannelConnections(
@@ -56,15 +59,21 @@ export function groupChannelConnections(
     });
   }
   for (const connection of connections) {
-    if (connection.status !== "connected") continue;
+    let group = groups.get(connection.provider);
+    if (connection.status !== "connected") {
+      if (group && connection.status === "revoked") {
+        group.bindingStatus ??= "revoked";
+      }
+      continue;
+    }
     // The provider catalog omits disabled channels. Their owner can still
     // unlink a saved account through the connection endpoint.
-    let group = groups.get(connection.provider);
     if (!group) {
       group = { id: connection.provider, connections: [] };
       groups.set(group.id, group);
     }
     group.connections.push(connection);
+    group.bindingStatus = "connected";
   }
   return [...groups.values()].filter(
     (group) => group.provider?.enabled === true || group.connections.length > 0,
@@ -73,14 +82,19 @@ export function groupChannelConnections(
 
 export function providerCanConnect(
   provider: ChannelProvider,
-  hasActiveConnection = false,
+  bindingStatus?: ChannelBindingStatus,
 ): boolean {
   // Older Gateways also report a working loginless bot as "connected".
   const supportsBinding =
     provider.personal_binding_enabled ??
-    (!hasActiveConnection && provider.connection_status !== "connected");
+    (bindingStatus !== "connected" &&
+      provider.connection_status !== "connected");
+  const canRestoreNotifications =
+    provider.personal_binding_enabled === false &&
+    provider.proactive_notifications === true &&
+    bindingStatus === "revoked";
   return (
-    supportsBinding &&
+    (supportsBinding || canRestoreNotifications) &&
     provider.enabled &&
     provider.configured &&
     provider.connectable !== false &&

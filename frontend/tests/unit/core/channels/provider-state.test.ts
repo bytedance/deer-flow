@@ -40,7 +40,7 @@ describe("providerCanConnect", () => {
     expect(
       providerCanConnect(makeProvider({ connection_status: "connected" })),
     ).toBe(false);
-    expect(providerCanConnect(makeProvider({}), true)).toBe(false);
+    expect(providerCanConnect(makeProvider({}), "connected")).toBe(false);
   });
 
   it("allows another personal binding when an account is already connected", () => {
@@ -50,7 +50,7 @@ describe("providerCanConnect", () => {
           personal_binding_enabled: true,
           connection_status: "connected",
         }),
-        true,
+        "connected",
       ),
     ).toBe(true);
   });
@@ -67,6 +67,23 @@ describe("providerCanConnect", () => {
           unavailable_reason: "Offline",
         }),
       ),
+    ).toBe(false);
+  });
+
+  it("lets a ready loginless bot restore a revoked notification binding", () => {
+    const bot = makeProvider({
+      personal_binding_enabled: false,
+      proactive_notifications: true,
+      connection_status: "connected",
+    });
+    expect(providerCanConnect(bot, "revoked")).toBe(true);
+    expect(providerCanConnect(bot)).toBe(false);
+    expect(providerCanConnect(bot, "connected")).toBe(false);
+    expect(
+      providerCanConnect({ ...bot, proactive_notifications: false }, "revoked"),
+    ).toBe(false);
+    expect(
+      providerCanConnect({ ...bot, unavailable_reason: "Offline" }, "revoked"),
     ).toBe(false);
   });
 
@@ -171,8 +188,13 @@ describe("personal channel connections", () => {
         ],
       ),
     ).toEqual([
-      { id: "slack", provider: slack, connections: [connection, second] },
-      { id: "wechat", connections: [orphan] },
+      {
+        id: "slack",
+        provider: slack,
+        connections: [connection, second],
+        bindingStatus: "connected",
+      },
+      { id: "wechat", connections: [orphan], bindingStatus: "connected" },
     ]);
   });
 });

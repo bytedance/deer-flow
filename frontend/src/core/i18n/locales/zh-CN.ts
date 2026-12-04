@@ -1783,6 +1783,7 @@ export const zhCN: Translations = {
     modify: "修改",
     reconnect: "重新连接",
     addConnection: "添加连接",
+    reconnectForNotifications: "重新绑定以接收通知",
     unlinkMyAccount: "解绑我的账号",
     accountUnlinked: "账号已解绑",
     channelAdministration: "渠道管理",

@@ -13,6 +13,7 @@ import {
   prepareConnectWindow,
 } from "@/core/channels/open-connect-url";
 import {
+  type ChannelBindingStatus,
   providerCanConnect,
   providerCanEditRuntimeConfig,
 } from "@/core/channels/provider-state";
@@ -55,17 +56,17 @@ export function useChannelConnectFlow(isAdmin: boolean) {
 
   function startConnect(
     provider: ChannelProvider,
-    hasActiveConnection = false,
+    bindingStatus?: ChannelBindingStatus,
     preparedWindow?: Window | null,
   ) {
-    if (!providerCanConnect(provider, hasActiveConnection)) {
+    if (!providerCanConnect(provider, bindingStatus)) {
       closeConnectWindow(preparedWindow ?? null);
       return;
     }
     if (
       provider.provider === "wechat" &&
       isAdmin &&
-      !hasActiveConnection &&
+      bindingStatus !== "connected" &&
       provider.connection_status !== "connected"
     ) {
       // The first admin setup also offers QR recovery. Personal additions
@@ -125,7 +126,7 @@ export function useChannelConnectFlow(isAdmin: boolean) {
       if (updated.provider === "wechat") return updated;
       changeSetup(null);
       if (setup.step === "setup" && providerCanConnect(updated)) {
-        startConnect(updated, false, connectWindow);
+        startConnect(updated, undefined, connectWindow);
       } else {
         closeConnectWindow(connectWindow);
         toast.success(t.channels.runtimeSaved);

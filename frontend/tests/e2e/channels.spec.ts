@@ -276,6 +276,54 @@ test.describe("IM channels", () => {
     });
   }
 
+  test("a loginless WeChat bot can reconnect for notifications after unlink", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page);
+    const wechat = {
+      ...defaultProviders().find((provider) => provider.provider === "wechat")!,
+      proactive_notifications: true,
+    };
+    mockChannelsAPI(page, [wechat]);
+    await page.route("**/api/channels/connections", (route) =>
+      route.fulfill({
+        json: {
+          connections: [
+            { id: "wx-user", provider: "wechat", status: "revoked" },
+          ],
+        },
+      }),
+    );
+    await page.route("**/api/channels/wechat/connect", (route) =>
+      route.fulfill({
+        json: {
+          provider: "wechat",
+          mode: "binding_code",
+          code: "fresh-code",
+          attempt_id: "fresh-attempt",
+          expires_in: 600,
+        },
+      }),
+    );
+    await page.goto("/workspace/chats/new?settings=channels");
+    const settings = page.getByRole("dialog", {
+      name: "Settings",
+      exact: true,
+    });
+    await expect(
+      settings.getByText("Connected", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      settings.getByRole("button", { name: "Unlink my account" }),
+    ).toHaveCount(0);
+    await settings
+      .getByRole("button", { name: "Reconnect for notifications" })
+      .click();
+    await expect(
+      page.getByText("/connect fresh-code", { exact: true }),
+    ).toBeVisible();
+  });
+
   test("sidebar and settings expose channel connections", async ({ page }) => {
     mockLangGraphAPI(page);
     mockChannelsAPI(page);

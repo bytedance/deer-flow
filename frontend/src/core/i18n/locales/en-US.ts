@@ -1898,6 +1898,7 @@ export const enUS: Translations = {
     modify: "Modify",
     reconnect: "Reconnect",
     addConnection: "Add connection",
+    reconnectForNotifications: "Reconnect for notifications",
     unlinkMyAccount: "Unlink my account",
     accountUnlinked: "Account unlinked",
     channelAdministration: "Channel administration",

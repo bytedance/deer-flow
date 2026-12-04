@@ -916,6 +916,10 @@ not continued in any of them; each group starts a new one.
 
 ### WeChat private notifications
 
+In auth-disabled local mode, unlinking your last WeChat account leaves the bot
+online. In **Settings → Channels**, choose **Reconnect for notifications** and
+send the new command in a private chat with the bot to restore delivery.
+
 Use the existing iLink QR/bot setup and bind in a private chat. Send one private
 message so the worker can securely save the current conversation context. New
 contexts live in encrypted connection credentials and survive restart; private

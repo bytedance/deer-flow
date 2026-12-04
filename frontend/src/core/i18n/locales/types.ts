@@ -1606,6 +1606,7 @@ export interface Translations {
     modify: string;
     reconnect: string;
     addConnection: string;
+    reconnectForNotifications: string;
     unlinkMyAccount: string;
     accountUnlinked: string;
     channelAdministration: string;
