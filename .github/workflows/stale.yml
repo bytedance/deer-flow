@@ -1,0 +1,59 @@
+name: Close inactive issues and pull requests
+
+on:
+  schedule:
+    # Daily, away from the top of the hour when scheduled runs are busiest.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview changes without writing labels, comments, or closures
+        type: boolean
+        default: true
+
+concurrency:
+  group: stale-issues-and-prs
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    permissions:
+      # Replace the continuation cache when a sweep hits its operation limit.
+      actions: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          # The stale label updates updated_at. Another 60 quiet days makes
+          # closure happen after roughly 90 days of inactivity in total.
+          days-before-issue-stale: 30
+          days-before-pr-stale: 30
+          days-before-issue-close: 60
+          days-before-pr-close: 60
+          stale-issue-label: stale
+          stale-pr-label: stale
+          stale-issue-message: >-
+            This issue has had no activity for 30 days, so it has been marked
+            stale. Please add an update if it is still relevant. Without further
+            activity, it will be closed in 60 days.
+          stale-pr-message: >-
+            This pull request has had no activity for 30 days, so it has been
+            marked stale. Please update the PR or comment if you plan to continue
+            it. Without further activity, it will be closed in 60 days.
+          close-issue-message: >-
+            Closing this issue after 90 days without activity. Thank you for
+            the report. If it is still relevant, please reopen it with an update.
+          close-pr-message: >-
+            Thank you for contributing to DeerFlow. Closing this pull request
+            after 90 days without activity. If you would like to continue,
+            please resolve any merge conflicts and reopen it. We would be happy
+            to review it again.
+          remove-stale-when-updated: true
+          exempt-issue-labels: keep-open,P0,P1
+          exempt-pr-labels: keep-open,reviewing,P0,P1
+          exempt-draft-pr: true
+          operations-per-run: 100
+          debug-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

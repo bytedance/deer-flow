@@ -352,6 +352,18 @@ def test_bundled_launcher_with_a_working_directory_requires_an_administrator(per
     assert user_mcp_config_path("alice").read_bytes() == before
 
 
+def test_personal_stdio_user_auth_is_rejected_for_administrators(personal_client):
+    response = personal_client.post(
+        "/api/mcp/personal/config/servers",
+        headers={"test-user": "alice", "test-role": "admin"},
+        json={"mcp_servers": {"private-tool": {"type": "stdio", "command": "npx", "args": ["-y", "sample-server"], "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "credential"}}}}},
+    )
+
+    assert response.status_code == 422
+    assert "deployment MCP servers" in response.json()["detail"]
+    assert read_user_mcp_config("alice")["mcpServers"] == {}
+
+
 @pytest.mark.asyncio
 async def test_personal_network_rechecks_destination_before_each_request(monkeypatch):
     from deerflow.mcp import personal_network

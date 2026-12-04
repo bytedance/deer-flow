@@ -359,6 +359,91 @@ def test_authorize_sandbox_calls_provider_with_correct_request(monkeypatch):
 # artifact edit) still succeeds with the sandbox sync skipped.
 
 
+@pytest.mark.anyio
+async def test_gateway_does_not_retry_legacy_acquisition_when_opted_in_provider_fails():
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = True
+    failure = NotImplementedError("failure inside the configured provider")
+    provider.acquire_instance_async = AsyncMock(side_effect=failure)
+    provider.acquire_async = AsyncMock()
+    try:
+        with pytest.raises(NotImplementedError) as caught:
+            await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        assert caught.value is failure
+        provider.acquire_instance_async.assert_awaited_once_with("thread", user_id="user")
+        provider.acquire_async.assert_not_awaited()
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+async def test_gateway_reports_deferred_recovery_as_temporarily_unavailable():
+    from fastapi import HTTPException
+
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = True
+    error = SandboxRecoveryDeferredError("sandbox", "runtime health remains unverified")
+    provider.acquire_instance_async = AsyncMock(side_effect=error)
+    try:
+        with pytest.raises(HTTPException) as caught:
+            await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        assert caught.value.status_code == 503
+        assert caught.value.detail == error.message
+        provider.acquire_instance_async.assert_awaited_once()
+        provider.acquire_async.assert_not_called()
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("instance_api", [False, True])
+async def test_gateway_can_retry_release_after_provider_error(monkeypatch, instance_api):
+    from app.gateway.authz import try_acquire_sandbox_for_request
+    from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager
+    from deerflow.sandbox.recovery import SandboxInstanceRef
+
+    provider = MagicMock()
+    provider.supports_instance_recovery = instance_api
+    ref = SandboxInstanceRef("sandbox", provider.get.return_value)
+    provider.acquire_instance_async = AsyncMock(return_value=ref)
+    provider.acquire_async = AsyncMock(return_value="sandbox")
+    try:
+        lease = await try_acquire_sandbox_for_request(None, provider, "thread", user_id="user", app_config=None)
+        manager = get_sandbox_lease_manager(provider)
+        release = manager.release_async
+        calls = []
+
+        async def fail_once(owner, **kwargs):
+            calls.append((owner, kwargs))
+            if len(calls) == 1:
+                raise OSError("ownership store unavailable")
+            await release(owner, **kwargs)
+
+        monkeypatch.setattr(manager, "release_async", fail_once)
+        owner = lease.owner_id
+        with pytest.raises(OSError, match="ownership store"):
+            await lease.release()
+        assert lease.owner_id == owner
+        await lease.release()
+        await lease.release()
+        expected = {"expected_ref": ref} if instance_api else {}
+        assert calls == [(owner, expected), (owner, expected)]
+        if instance_api:
+            provider.release_instance.assert_called_once_with(ref)
+            provider.release.assert_not_called()
+        else:
+            provider.release.assert_called_once_with("sandbox")
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
 def test_gateway_missing_client_keeps_infrastructure_error_lease():
     from app.gateway.authz import try_acquire_sandbox_for_request
     from deerflow.sandbox.lease import discard_sandbox_lease_manager
@@ -652,6 +737,77 @@ def test_artifact_sandbox_sync_skipped_when_denied(monkeypatch, tmp_path):
     )
     sandbox_provider.acquire_async.assert_not_called()
     assert artifact_path.read_bytes() == b"after"
+
+
+def test_safe_app_config_denies_after_authz_config_becomes_unreadable(monkeypatch):
+    """A config that was authorization-enabled must fail closed after becoming unreadable."""
+    from deerflow.authz import sandbox_authz as mod
+
+    app_config = _make_app_config()
+    _enable_authz(app_config)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    assert mod.safe_app_config() is app_config
+
+    def _unreadable():
+        raise FileNotFoundError("config.yaml was removed after startup")
+
+    monkeypatch.setattr("deerflow.config.get_app_config", _unreadable)
+    with pytest.raises(SandboxAuthorizationError) as exc_info:
+        mod.safe_app_config()
+    assert "temporarily unavailable" in str(exc_info.value)
+
+
+def test_safe_app_config_still_denies_with_fail_closed_false(monkeypatch):
+    """The unavailable-policy error is intentional even if the old policy said fail_open."""
+    from deerflow.authz import sandbox_authz as mod
+
+    app_config = _make_app_config()
+    _enable_authz(app_config, fail_closed=False)
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    assert mod.safe_app_config() is app_config
+
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("config.yaml removed")),
+    )
+    with pytest.raises(SandboxAuthorizationError):
+        mod.safe_app_config()
+
+
+def test_safe_app_config_uses_loaded_config_before_first_helper_call(monkeypatch):
+    """A config loaded by the ordinary loader must arm the guard before the first helper call."""
+    from deerflow.authz import sandbox_authz as mod
+
+    app_config = _make_app_config()
+    _enable_authz(app_config)
+    monkeypatch.setattr("deerflow.authz.sandbox_authz.peek_loaded_app_config", lambda: app_config)
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("config.yaml removed")),
+    )
+
+    with pytest.raises(SandboxAuthorizationError) as exc_info:
+        mod.safe_app_config()
+    assert "temporarily unavailable" in str(exc_info.value)
+
+
+def test_safe_app_config_does_not_log_config_exception_details(monkeypatch, caplog):
+    """The deny warning records the exception type, not configuration values."""
+    from deerflow.authz import sandbox_authz as mod
+
+    mod._authorization_config_loaded = True
+    secret = "token=SUPERSECRET"
+
+    def _unreadable():
+        raise ValueError(secret)
+
+    monkeypatch.setattr("deerflow.config.get_app_config", _unreadable)
+    with caplog.at_level("WARNING", logger=mod.__name__):
+        with pytest.raises(SandboxAuthorizationError):
+            mod.safe_app_config()
+
+    assert secret not in caplog.text
+    assert "ValueError" in caplog.text
 
 
 def test_authorize_sandbox_no_config_file_is_noop(monkeypatch):

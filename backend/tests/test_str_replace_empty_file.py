@@ -16,6 +16,9 @@ boundary and rewrote the file while still returning ``"OK"``. An empty
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.tools import str_replace_tool
 
@@ -85,3 +88,15 @@ def test_non_empty_file_with_empty_old_str_and_replace_all_is_a_no_op(tmp_path, 
     result, after = _str_replace(tmp_path, monkeypatch, old_str="", new_str="X", content=source, replace_all=True)
     assert result == "OK"
     assert after == source
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    [READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512, tool_name="str_replace"), WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=512)],
+    ids=["read-before-write", "tool-output-budget"],
+)
+def test_str_replace_can_remove_a_stored_placeholder(tmp_path, monkeypatch, placeholder: str) -> None:
+    result, after = _str_replace(tmp_path, monkeypatch, old_str=placeholder, new_str="", content=f"before\n{placeholder}\nafter\n")
+
+    assert result == "OK"
+    assert after == "before\n\nafter\n"

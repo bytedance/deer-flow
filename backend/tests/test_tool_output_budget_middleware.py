@@ -45,6 +45,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import (
     _tool_message_over_budget,
 )
 from deerflow.agents.middlewares.tool_output_synopsis import build_tool_output_synopsis
+from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.config.app_config import AppConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.tool_output_config import ToolOutputConfig
@@ -1042,6 +1043,16 @@ class TestWrapToolCallExternalize:
             with open(os.path.join(storage_dir, files[0]), encoding="utf-8") as f:
                 assert f.read() == content
 
+    def test_identical_outputs_record_the_same_source_digest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mw = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=100))
+            content = "x" * 500
+            results = [mw.wrap_tool_call(_make_request(tool_call_id=call_id, outputs_path=tmpdir), lambda _, call_id=call_id: _tm(content, name="remote_executor", tool_call_id=call_id)) for call_id in ("tc-1", "tc-2")]
+
+            # Each call names its own file; the trail records what both replaced.
+            assert results[0].content != results[1].content
+            assert tool_result_source_digest(results[0]) == tool_result_source_digest(results[1]) == tool_content_fingerprint(content)
+
 
 class TestToolOutputBlobPersistence:
     def test_host_externalization_stamps_durable_blob_ref(self, monkeypatch, tmp_path):
@@ -1598,6 +1609,40 @@ class TestAsyncPaths:
         msg = forwarded.messages[0]
         assert isinstance(msg, ToolMessage)
         assert "omitted" in msg.content
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("oversized", [False, True])
+    async def test_dependency_aware_replay_offloads_only_oversized_history(self, monkeypatch, oversized):
+        import threading
+
+        from deerflow.knowledge import KnowledgeSource, RetrievalHit, RetrievalResult, format_result
+
+        source = KnowledgeSource(provider="test", title="Evidence", excerpt="Source excerpt.")
+        content, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=source.excerpt, source=source), RetrievalHit(content="Relation " + "x" * 500, depends_on=[1])]))
+        original = _tm(content, name="entity_relations_search").model_copy(update={"artifact": artifact})
+        request = ModelRequest(model=None, messages=[original], tools=[], state={})
+        limit = 200 if oversized else len(content)
+        middleware = ToolOutputBudgetMiddleware(config=ToolOutputConfig(externalize_min_chars=0, fallback_max_chars=limit))
+        loop_thread = threading.get_ident()
+        budget_threads = []
+        original_budget = middleware._budget_model_request
+
+        def budget_request(request):
+            budget_threads.append(threading.get_ident())
+            return original_budget(request)
+
+        monkeypatch.setattr(middleware, "_budget_model_request", budget_request)
+
+        async def handler(prepared):
+            assert threading.get_ident() == loop_thread
+            return prepared
+
+        prepared = await middleware.awrap_model_call(request, handler)
+        assert len(budget_threads) == 1
+        assert (budget_threads[0] != loop_thread) is oversized
+        assert (prepared is not request) is oversized
+        assert len(prepared.messages[0].content) <= limit
+        assert original.content == content
 
 
 # ===========================================================================
