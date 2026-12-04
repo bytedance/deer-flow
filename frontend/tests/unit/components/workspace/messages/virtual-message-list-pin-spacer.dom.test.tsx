@@ -56,7 +56,8 @@ function setupViewportGeometry(container: HTMLElement) {
     value: 900,
     writable: true,
   });
-  viewport.scrollTo = rs.fn();
+  const scrollTo = rs.fn();
+  viewport.scrollTo = scrollTo;
   viewport.getBoundingClientRect = () =>
     ({
       top: 40,
@@ -90,6 +91,7 @@ function setupViewportGeometry(container: HTMLElement) {
       y: 440,
       toJSON: () => ({}),
     }) as DOMRect;
+  return { scrollTo };
 }
 
 function mockAnimationFrames() {
@@ -206,5 +208,74 @@ describe("VirtualMessageList pin spacer", () => {
     const spacer = container.querySelector<HTMLElement>("[aria-hidden]");
     expect(spacer).not.toBeNull();
     expect(spacer?.style.height).toBe("384px");
+  });
+
+  it("keeps the active pin chain and spacer intact when onPinSpacerHeightChange changes identity", () => {
+    const frames = mockAnimationFrames();
+    const firstCallback = rs.fn();
+    const secondCallback = rs.fn();
+    const thirdCallback = rs.fn();
+
+    const { container, rerender, unmount } = render(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={false}
+        pinGroupKey={null}
+        onPinSpacerHeightChange={firstCallback}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+    const { scrollTo } = setupViewportGeometry(container);
+
+    // Start the pin chain with firstCallback, then replace it with an inline
+    // callback before frame 1 runs: the pending chain must not be cancelled.
+    rerender(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={true}
+        pinGroupKey="local-human-2"
+        onPinSpacerHeightChange={firstCallback}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+    rerender(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={true}
+        pinGroupKey="local-human-2"
+        onPinSpacerHeightChange={secondCallback}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+
+    act(() => {
+      frames.runNext();
+    });
+    expect(firstCallback).not.toHaveBeenCalled();
+    expect(secondCallback).toHaveBeenCalledWith(384);
+
+    // Replacing the callback again while the spacer is active must not reset
+    // the spacer to 0 or cancel the active alignment frame.
+    rerender(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={true}
+        pinGroupKey="local-human-2"
+        onPinSpacerHeightChange={thirdCallback}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+    expect(secondCallback).toHaveBeenCalledTimes(1);
+    expect(thirdCallback).not.toHaveBeenCalled();
+
+    // Frame 2 still runs and aligns the pinned row to the viewport.
+    act(() => {
+      frames.runNext();
+    });
+    expect(scrollTo).toHaveBeenCalled();
+
+    // Unmount resets via the latest callback ref.
+    unmount();
+    expect(thirdCallback).toHaveBeenCalledWith(0);
   });
 });

@@ -102,19 +102,21 @@ export const VirtualMessageList = forwardRef<
   const listRef = useRef<HTMLDivElement | null>(null);
   const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
   const pinSpacerHeightRef = useRef(0);
-  const reportPinSpacerHeight = useCallback(
-    (height: number) => {
-      pinSpacerHeightRef.current = height;
-      if (onPinSpacerHeightChange) {
-        onPinSpacerHeightChange(height);
-      } else {
-        setPinSpacerHeight((previous) =>
-          previous === height ? previous : height,
-        );
-      }
-    },
-    [onPinSpacerHeightChange],
-  );
+  const onPinSpacerHeightChangeRef = useRef(onPinSpacerHeightChange);
+  useLayoutEffect(() => {
+    onPinSpacerHeightChangeRef.current = onPinSpacerHeightChange;
+  }, [onPinSpacerHeightChange]);
+  const reportPinSpacerHeight = useCallback((height: number) => {
+    pinSpacerHeightRef.current = height;
+    const callback = onPinSpacerHeightChangeRef.current;
+    if (callback) {
+      callback(height);
+    } else {
+      setPinSpacerHeight((previous) =>
+        previous === height ? previous : height,
+      );
+    }
+  }, []);
   const activeIndex = isLoading ? groups.length - 1 : -1;
   const getItemKey = useCallback(
     (index: number) => groupKey(groups[index], index),
@@ -376,10 +378,10 @@ export const VirtualMessageList = forwardRef<
       cancelPinChain();
       if (pinSpacerHeightRef.current !== 0) {
         pinSpacerHeightRef.current = 0;
-        onPinSpacerHeightChange?.(0);
+        onPinSpacerHeightChangeRef.current?.(0);
       }
     };
-  }, [cancelPinChain, onPinSpacerHeightChange]);
+  }, [cancelPinChain]);
 
   useImperativeHandle(
     ref,
