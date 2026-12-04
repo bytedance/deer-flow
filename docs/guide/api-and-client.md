@@ -12,13 +12,22 @@ only its path parameters.
 
 Cancel idempotency is scoped to what the request asks for. An
 `action=interrupt` request on any already-cancelled run stays a no-op success
-(`202` on `POST /cancel`, `204` with `wait=true`, or the shutdown SSE stream on
-the `POST` stream join) — including a run whose accepted cancellation was a
-rollback. A rollback retry while that rollback is still finalizing also keeps
-its acceptance. A `action=rollback` request on a run cancelled without an
-accepted rollback is a different request, not a retry: the pre-run rollback
-point no longer exists, so both `POST /cancel` and the `POST` stream join
-return `409` instead of silently accepting a rollback that would never run.
+— including a run whose accepted cancellation was a rollback. A rollback
+retry while that rollback is still finalizing also keeps its acceptance. A
+`action=rollback` request on a run cancelled without an accepted rollback is
+a different request, not a retry: the pre-run rollback point no longer
+exists, so both `POST /cancel` and the `POST` stream join return `409`
+instead of silently accepting a rollback that would never run.
+
+The success response form depends on whether the serving worker can observe
+the run. On the worker that owns the run, `POST /cancel` returns `202`, or
+`204` with `wait=true` once the worker task has stopped, and the `POST`
+stream join streams the shutdown as SSE. When the request lands on another
+worker and its stream bridge cannot observe the owner's stream, both
+endpoints return an empty `202` instead: the cancellation is accepted, but
+that worker can neither stream the shutdown nor confirm completion, so
+`wait=true` does not block. Read the run record or the thread state to
+observe the outcome in that case.
 
 To undo the effects of such a run, write the desired state explicitly:
 `POST /api/threads/{thread_id}/state` applies the `values` you supply as a new

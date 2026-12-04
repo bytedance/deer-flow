@@ -2229,9 +2229,10 @@ class RunManager:
         store_status = row.get("status")
         if store_status == "interrupted":
             # Same cross-action rule as the local path: only a rollback retry
-            # of an accepted rollback keeps the idempotent acceptance. Rows
-            # without a recorded action (graceful shutdown, multitask claims)
-            # were not rollback-cancelled, so a rollback fails closed.
+            # of an accepted rollback keeps the idempotent acceptance. Atomic
+            # claims record their strategy, so a NULL action here means the
+            # row was not rollback-cancelled (graceful shutdown, failed
+            # durable-write fallback) and a rollback fails closed.
             if action == "rollback" and row.get("cancel_action") != "rollback":
                 return CancelOutcome.not_cancellable
             return CancelOutcome.requested

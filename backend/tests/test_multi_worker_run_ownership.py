@@ -2223,7 +2223,7 @@ async def test_peer_rollback_retry_after_owner_rollback_stays_accepted():
 @pytest.mark.anyio
 async def test_peer_rollback_on_interrupted_row_without_cancel_action_is_rejected():
     """Interrupted rows with no recorded cancel action (graceful shutdown,
-    multitask claims) were not rollback-cancelled; fail closed."""
+    failed durable-write fallback) were not rollback-cancelled; fail closed."""
     store = MemoryRunStore()
     valid_lease = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     await store.put(

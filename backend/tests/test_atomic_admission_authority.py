@@ -341,6 +341,49 @@ async def test_atomic_claim_ack_is_a_snapshot_of_the_committed_outcome(store):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
+async def test_atomic_claim_records_the_effective_cancel_action(store, strategy):
+    """The claim is an accepted cancellation: the durable row must carry the
+    strategy so peer retries apply the same cross-action rule as the owner."""
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread", user_id="review")
+    await manager.try_start(old.run_id)
+    await manager.create_or_reject("thread", multitask_strategy=strategy, user_id="review")
+    row = await store.get(old.run_id, user_id="review")
+    assert row["status"] == "interrupted"
+    assert row["cancel_action"] == strategy
+    assert row["cancel_requested_at"] is not None
+
+
+@pytest.mark.anyio
+async def test_atomic_claim_keeps_an_already_accepted_cancel_action(store):
+    """A rollback request accepted before the interrupt-strategy replacement
+    stays the winning action; the claim must not rewrite it."""
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread", user_id="review")
+    await manager.try_start(old.run_id)
+    assert await store.request_cancel(old.run_id, action="rollback") == "rollback"
+    await manager.create_or_reject("thread", multitask_strategy="interrupt", user_id="review")
+    row = await store.get(old.run_id, user_id="review")
+    assert row["cancel_action"] == "rollback"
+
+
+@pytest.mark.anyio
+async def test_peer_rollback_retry_after_atomic_rollback_claim_stays_accepted(store):
+    """While the claimed run is still finalizing its rollback, a peer retry
+    of that rollback keeps the idempotent acceptance instead of 409."""
+    from deerflow.runtime.runs.manager import CancelOutcome
+
+    manager = manager_for(store)
+    old = await manager.create_or_reject("thread")
+    await manager.try_start(old.run_id)
+    await manager.create_or_reject("thread", multitask_strategy="rollback")
+    peer = RunManager(store=store, worker_id="peer", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=5, grace_seconds=0))
+    assert await peer.cancel(old.run_id, action="rollback") == CancelOutcome.requested
+    assert await peer.cancel(old.run_id) == CancelOutcome.requested
+
+
+@pytest.mark.anyio
 async def test_atomic_replacement_rejects_live_peer_without_ack(store):
     from deerflow.runtime.runs.manager import ConflictError
 
