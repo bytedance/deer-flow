@@ -1,0 +1,429 @@
+"use client";
+
+import { useQueryClient } from "@tanstack/react-query";
+import { Bot, ChevronDown, File, Maximize2, Square, X } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+
+import {
+  PromptInput,
+  PromptInputBody,
+  PromptInputFooter,
+  PromptInputProvider,
+  PromptInputSubmit,
+  PromptInputTextarea,
+} from "@/components/ai-elements/prompt-input";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useAuth } from "@/core/auth/AuthProvider";
+import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
+import {
+  cancelCoordinationTask,
+  COORDINATION_TASKS_QUERY_KEY,
+  coordinationArtifactUrl,
+  resumeCoordinationTask,
+  submitCoordinationInput,
+  useCoordinationTask,
+  type TaskSummary,
+} from "@/core/coordination";
+import { useI18n } from "@/core/i18n/hooks";
+import {
+  buildHumanInputResponseText,
+  type HitlApprovalRequest,
+  type HitlApprovalResponse,
+  type HumanInputRequest,
+  type HumanInputResponse,
+} from "@/core/messages/human-input";
+import { useThreadSettings } from "@/core/settings";
+import { useThreadMetadata, useThreadStream } from "@/core/threads/hooks";
+import { pathOfThread } from "@/core/threads/utils";
+
+import { ArtifactsProvider } from "../artifacts/context";
+import { MessageList } from "../messages";
+import { ThreadContext } from "../messages/context";
+
+import { useWorkerPanel } from "./context";
+import {
+  useWorkerStatusLabel,
+  workerStatus,
+  WorkerStatusDot,
+} from "./session-relations-card";
+
+export function WorkerThreadPanel() {
+  const { selectedTaskId, tasks, close } = useWorkerPanel();
+  const { t } = useI18n();
+  const [streamingTaskId, setStreamingTaskId] = useState<string | null>(null);
+  const retrieval = useCoordinationTask(
+    selectedTaskId,
+    selectedTaskId !== null && selectedTaskId === streamingTaskId,
+  );
+  const item =
+    retrieval.data ?? tasks.find(({ task }) => task.id === selectedTaskId);
+  if (!item) {
+    return (
+      <div className="flex h-full flex-col">
+        <header className="flex items-center justify-between border-b px-3 py-2">
+          <span className="text-sm">{t.coordinationTasks.relations}</span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t.common.close}
+            onClick={close}
+          >
+            <X />
+          </Button>
+        </header>
+        <div className="text-muted-foreground grid flex-1 place-content-center gap-2 text-sm">
+          {retrieval.isError ? (
+            <>
+              <p>{t.coordinationTasks.loadFailed}</p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void retrieval.refetch()}
+              >
+                {t.coordinationTasks.retry}
+              </Button>
+            </>
+          ) : (
+            <p role="status">{t.common.loading}</p>
+          )}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <WorkerConversation
+      key={item.task.id}
+      item={item}
+      onStreamingTaskChange={setStreamingTaskId}
+    />
+  );
+}
+
+function WorkerConversation({
+  item,
+  onStreamingTaskChange,
+}: {
+  item: TaskSummary;
+  onStreamingTaskChange: (taskId: string | null) => void;
+}) {
+  const { t } = useI18n();
+  const { tasks, openTask, close } = useWorkerPanel();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const actionInFlight = useRef(false);
+  const retry = useRef<{ payload: string; requestId: string } | null>(null);
+  const { task, assignment, execution } = item;
+  const threadId = assignment?.thread_id;
+  const [settings] = useThreadSettings(threadId ?? task.id);
+  const metadata = useThreadMetadata(threadId);
+  const stream = useThreadStream({
+    threadId,
+    assistantId: assignment?.assistant_id,
+    context: settings.context,
+    hiddenFromThreadLists: true,
+    restInterrupts: metadata.data?.interrupts,
+    restInterruptsLoading: metadata.isLoading,
+    restInterruptsError: metadata.isError,
+  });
+  useEffect(() => {
+    onStreamingTaskChange(stream.isStreamActive ? task.id : null);
+    return () => onStreamingTaskChange(null);
+  }, [onStreamingTaskChange, stream.isStreamActive, task.id]);
+  const needsApproval =
+    stream.hasPendingApproval ||
+    execution?.pending_input?.kind === "hitl_approval";
+  const status = workerStatus(item);
+  const statusLabel = useWorkerStatusLabel(status);
+  const editable =
+    hasPermission(user, PERMISSIONS.RUNS_CREATE) &&
+    !["cancelling", "cancelled"].includes(task.status);
+  const canCancel =
+    hasPermission(user, PERMISSIONS.RUNS_CANCEL) &&
+    ["queued", "running"].includes(task.status);
+  const title = task.title ?? task.objective;
+
+  async function runAction(action: () => Promise<unknown>) {
+    if (actionInFlight.current) throw new Error("A worker action is pending");
+    actionInFlight.current = true;
+    setBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      toast.error(t.coordinationTasks.actionFailed);
+      throw error;
+    } finally {
+      void queryClient.invalidateQueries({
+        queryKey: COORDINATION_TASKS_QUERY_KEY,
+      });
+      actionInFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function send(
+    value: string | { responses: HitlApprovalResponse[] },
+    resume: boolean,
+  ) {
+    await runAction(async () => {
+      const payload = JSON.stringify({ value, resume });
+      const requestId =
+        retry.current?.payload === payload
+          ? retry.current.requestId
+          : crypto.randomUUID();
+      retry.current = { payload, requestId };
+      if (resume || typeof value !== "string") {
+        await resumeCoordinationTask(task.id, { requestId, value });
+      } else {
+        await submitCoordinationInput(task.id, { requestId, content: value });
+      }
+      retry.current = null;
+    });
+  }
+
+  async function submitHumanInput(
+    request: HumanInputRequest,
+    response: HumanInputResponse,
+  ) {
+    try {
+      await send(buildHumanInputResponseText(request, response), true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function submitApproval(
+    request: HitlApprovalRequest,
+    responses: HitlApprovalResponse[],
+  ) {
+    if (request.transport === "live" && threadId)
+      return stream.submitHitlApproval(threadId, request, responses);
+    try {
+      await send({ responses }, true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return (
+    <section
+      className="bg-background flex size-full min-w-0 flex-col"
+      aria-label={title}
+    >
+      <header className="flex min-h-12 shrink-0 items-center gap-1 border-b px-2">
+        <div className="min-w-0 flex-1">
+          {tasks.length > 1 ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="max-w-full rounded-full px-2"
+                  aria-label={t.coordinationTasks.switchWorker}
+                >
+                  <Bot />
+                  <span className="truncate">{title}</span>
+                  <ChevronDown className="size-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="start"
+                className="max-h-72 max-w-72 overflow-auto"
+              >
+                {tasks.map((candidate) => (
+                  <DropdownMenuItem
+                    key={candidate.task.id}
+                    onSelect={() => openTask(candidate.task.id)}
+                  >
+                    <WorkerStatusDot status={workerStatus(candidate)} />
+                    <span className="truncate">
+                      {candidate.task.title ?? candidate.task.objective}
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            <span
+              title={title}
+              className="bg-muted inline-flex max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium"
+            >
+              <Bot className="size-4 shrink-0" />
+              <span className="truncate">{title}</span>
+            </span>
+          )}
+        </div>
+        <span className="text-muted-foreground flex shrink-0 items-center gap-1.5 px-1 text-xs">
+          <WorkerStatusDot status={status} />
+          {statusLabel}
+        </span>
+        {canCancel && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            title={t.coordinationTasks.cancel}
+            aria-label={t.coordinationTasks.cancel}
+            disabled={busy}
+            onClick={() =>
+              void runAction(() =>
+                cancelCoordinationTask(task.id, task.revision),
+              ).catch(() => undefined)
+            }
+          >
+            <Square className="size-3.5" />
+          </Button>
+        )}
+        {threadId && (
+          <Button variant="ghost" size="icon-sm" asChild>
+            <Link
+              href={pathOfThread(threadId)}
+              title={t.coordinationTasks.expand}
+              aria-label={t.coordinationTasks.expand}
+            >
+              <Maximize2 />
+            </Link>
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          title={t.common.close}
+          aria-label={t.common.close}
+          onClick={close}
+        >
+          <X />
+        </Button>
+      </header>
+
+      {execution?.error && (
+        <p
+          role="alert"
+          className="text-destructive border-b px-3 py-2 text-sm break-words"
+        >
+          {execution.error}
+        </p>
+      )}
+      <div className="min-h-0 flex-1">
+        {threadId && (
+          <ArtifactsProvider isolatedPath={pathOfThread(threadId)}>
+            <ThreadContext.Provider
+              value={{ thread: stream.thread, isMock: false }}
+            >
+              <MessageList
+                threadId={threadId}
+                thread={stream.thread}
+                className="size-full"
+                paddingBottom={24}
+                sidecarSurface
+                initialScroll="instant"
+                resizeScroll="instant"
+                activeRunId={stream.activeRunId}
+                activeRunStartedAt={stream.activeRunStartedAt}
+                hasMoreHistory={stream.hasMoreHistory}
+                loadMoreHistory={stream.loadMoreHistory}
+                isHistoryLoading={stream.isHistoryLoading}
+                approvalRequests={stream.approvalRequests}
+                approvalMetadataLoading={
+                  stream.hasPendingApproval &&
+                  stream.approvalRequests.length === 0 &&
+                  metadata.isLoading
+                }
+                approvalMetadataError={
+                  stream.hasPendingApproval &&
+                  stream.approvalRequests.length === 0 &&
+                  metadata.isError
+                }
+                onReloadApprovalMetadata={() => metadata.refetch()}
+                waitingForInputRunIds={stream.waitingForInputRunIds}
+                onSubmitHumanInput={
+                  editable && !busy ? submitHumanInput : undefined
+                }
+                onSubmitApproval={
+                  editable && !busy ? submitApproval : undefined
+                }
+              />
+            </ThreadContext.Provider>
+          </ArtifactsProvider>
+        )}
+      </div>
+
+      {!!execution?.artifacts?.length && (
+        <details className="text-muted-foreground shrink-0 border-t px-3 py-2 text-xs">
+          <summary className="cursor-pointer">
+            {t.coordinationTasks.artifacts}
+          </summary>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {execution.artifacts.map((artifact) => (
+              <a
+                key={artifact.id}
+                href={coordinationArtifactUrl(task.id, artifact.id)}
+                title={artifact.source_path}
+                className="hover:bg-muted flex max-w-full items-center gap-1 rounded-lg border px-2 py-1"
+              >
+                <File className="size-3 shrink-0" />
+                <span className="truncate">
+                  {artifact.source_path.split("/").at(-1)}
+                </span>
+              </a>
+            ))}
+          </div>
+        </details>
+      )}
+
+      <div className="shrink-0 px-3 pt-2 pb-3">
+        <PromptInputProvider>
+          <PromptInput
+            className="bg-background/85 rounded-2xl *:data-[slot='input-group']:rounded-2xl"
+            disabled={!editable || needsApproval}
+            maxFiles={0}
+            onSubmit={async ({ text }) => {
+              const message = text.trim();
+              if (!message || busy || !editable || needsApproval)
+                throw new Error("Worker input is unavailable");
+              await send(
+                message,
+                item.waiting_for_input &&
+                  (execution?.pause_kind === "clarification" ||
+                    execution?.pending_input?.kind === "interrupt"),
+              );
+            }}
+          >
+            <PromptInputBody>
+              <PromptInputTextarea
+                className="min-h-14 text-sm"
+                maxLength={16384}
+                disabled={!editable || needsApproval}
+                placeholder={
+                  needsApproval
+                    ? t.coordinationTasks.needsApproval
+                    : t.coordinationTasks.followUp
+                }
+                aria-label={t.coordinationTasks.followUp}
+              />
+            </PromptInputBody>
+            <PromptInputFooter className="justify-end">
+              <PromptInputSubmit
+                aria-label={t.sidecar.send}
+                className="rounded-full"
+                disabled={!editable || busy || needsApproval}
+                variant="outline"
+              />
+            </PromptInputFooter>
+          </PromptInput>
+        </PromptInputProvider>
+      </div>
+    </section>
+  );
+}

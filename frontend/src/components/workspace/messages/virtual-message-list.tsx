@@ -533,12 +533,17 @@ export const VirtualMessageList = forwardRef<
   if (!shouldVirtualize) {
     return (
       <div ref={listRef} className="flex flex-col gap-8">
-        {groups.map((group, index) => (
-          <div key={getItemKey(index)} data-message-group-index={index}>
-            {renderGroup(group, index)}
-            {renderAfterGroup?.(index)}
-          </div>
-        ))}
+        {groups.map((group, index) => {
+          const content = renderGroup(group, index);
+          const after = renderAfterGroup?.(index);
+          if (content == null && after == null) return null;
+          return (
+            <div key={getItemKey(index)} data-message-group-index={index}>
+              {content}
+              {after}
+            </div>
+          );
+        })}
         {pinSpacerHeight > 0 && (
           <div aria-hidden style={{ height: pinSpacerHeight }} />
         )}
@@ -555,17 +560,24 @@ export const VirtualMessageList = forwardRef<
       {virtualItems.map((virtualRow) => {
         const group = groups[virtualRow.index];
         if (!group) return null;
+        const content = renderGroup(group, virtualRow.index);
+        const after = renderAfterGroup?.(virtualRow.index);
+        const hasContent = content != null || after != null;
         return (
           <div
             key={virtualRow.key}
             ref={virtualizer.measureElement}
             data-index={virtualRow.index}
             data-message-group-index={virtualRow.index}
-            className="absolute top-0 left-0 w-full pb-8"
+            className={
+              hasContent
+                ? "absolute top-0 left-0 w-full pb-8"
+                : "absolute top-0 left-0 w-full"
+            }
             style={{ transform: `translateY(${virtualRow.start}px)` }}
           >
-            {renderGroup(group, virtualRow.index)}
-            {renderAfterGroup?.(virtualRow.index)}
+            {content}
+            {after}
           </div>
         );
       })}

@@ -1,5 +1,6 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
+import type { BackgroundTaskReceipt } from "@/core/coordination/types";
 import {
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
@@ -49,6 +50,10 @@ interface AssistantScheduledTaskGroup extends GenericMessageGroup<"assistant:sch
   scheduleResult: ScheduleToolResult;
 }
 
+interface AssistantBackgroundTaskGroup extends GenericMessageGroup<"assistant:background-task"> {
+  receipts: BackgroundTaskReceipt[];
+}
+
 export type MessageGroup =
   | HumanMessageGroup
   | AssistantProcessingGroup
@@ -56,7 +61,8 @@ export type MessageGroup =
   | AssistantPresentFilesGroup
   | AssistantClarificationGroup
   | AssistantSubagentGroup
-  | AssistantScheduledTaskGroup;
+  | AssistantScheduledTaskGroup
+  | AssistantBackgroundTaskGroup;
 
 /**
  * `additional_kwargs` key of a scheduled launch's human message. Pinned as
@@ -117,6 +123,62 @@ export function scheduleCardResultOf(
   return parseScheduleToolResult(message.content);
 }
 
+export function backgroundTaskReceiptOf(
+  message: Message,
+): BackgroundTaskReceipt | null {
+  if (message.type !== "tool") return null;
+  const metadata = message.additional_kwargs;
+  const taskId = metadata?.background_task_id;
+  const title = metadata?.background_task_title;
+  const status = metadata?.background_task_status;
+  if (typeof taskId !== "string" || !taskId || typeof title !== "string")
+    return null;
+  switch (status) {
+    case "queued":
+    case "running":
+    case "succeeded":
+    case "failed":
+    case "cancelling":
+    case "cancelled":
+      return { taskId, title, status };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether an `assistant:processing` group has visible steps after
+ * background-task receipt calls are promoted to their own card group.
+ */
+export function hasVisibleProcessingSteps(messages: Message[]): boolean {
+  const resultsByOwner = indexToolResults(messages);
+  for (const [messageIndex, message] of messages.entries()) {
+    if (message.type !== "ai") continue;
+    if (extractReasoningContentFromMessage(message)) return true;
+    if (extractContentFromMessage(message)) return true;
+    const ownerResults = resultsByOwner.get(messageIndex);
+    for (const toolCall of message.tool_calls ?? []) {
+      if (toolCall.name === "task") continue;
+      let result: Message | undefined;
+      if (toolCall.id && ownerResults) {
+        for (const item of ownerResults) {
+          if (item.type !== "tool" || item.tool_call_id !== toolCall.id) {
+            continue;
+          }
+          result ??= item;
+          if (extractTextFromMessage(item)) {
+            result = item;
+            break;
+          }
+        }
+      }
+      if (result && backgroundTaskReceiptOf(result)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 const HIDDEN_CONTROL_MESSAGE_NAMES = new Set([
   "summary",
   "loop_warning",
@@ -143,7 +205,10 @@ export function getMessageGroups(
   // of the same AI message may still arrive, so look past it.
   function lastOpenGroup() {
     let index = groups.length - 1;
-    while (groups[index]?.type === "assistant:scheduled-task") {
+    while (
+      groups[index]?.type === "assistant:scheduled-task" ||
+      groups[index]?.type === "assistant:background-task"
+    ) {
       index -= 1;
     }
     const last = groups[index];
@@ -180,7 +245,22 @@ export function getMessageGroups(
 
     if (message.type === "tool") {
       const scheduleResult = scheduleCardResultOf(message);
-      if (isClarificationToolMessage(message)) {
+      const receipt = backgroundTaskReceiptOf(message);
+      if (receipt) {
+        lastOpenGroup()?.messages.push(message);
+        const tail = groups[groups.length - 1];
+        if (tail?.type === "assistant:background-task") {
+          tail.messages.push(message);
+          tail.receipts.push(receipt);
+        } else {
+          groups.push({
+            id: message.id,
+            type: "assistant:background-task",
+            messages: [message],
+            receipts: [receipt],
+          });
+        }
+      } else if (isClarificationToolMessage(message)) {
         // Add to the preceding processing group to preserve tool-call association,
         // then also open a standalone clarification group for prominent display.
         lastOpenGroup()?.messages.push(message);
