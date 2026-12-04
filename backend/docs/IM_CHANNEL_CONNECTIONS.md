@@ -425,6 +425,22 @@ aliases before reopening legacy routing.
 
 ## Connect Flow
 
+In **Settings → Channels**, **Add connection** starts a new binding even if
+another workspace is already connected. Each account or workspace has its own
+row. **Unlink my account** revokes the selected connection for its owner,
+including when the owner is an administrator. **Disable channel** is a separate
+administrator action that stops the deployment's bot and revokes all its
+connections after confirmation. In auth-disabled local mode, a configured bot
+can run without any personal binding.
+
+The connect response includes an opaque `attempt_id`. While the user confirms
+in the IM, the browser polls `GET /api/channels/{provider}/connect/{attempt_id}`
+for the connection produced by that attempt. An existing binding to another
+workspace does not complete the dialog. The one-time code is used only for
+the platform confirmation and stays out of polling URLs. During a rolling
+upgrade, a worker that predates binding receipts can still bind an account.
+The user can close the dialog or return to Settings to see the actual list.
+
 Every worker answers the bind message in the chat: `<Provider> connected to DeerFlow.` on success, otherwise that the code (Telegram: the link) is invalid or expired, or that the bind could not be completed from that message. Replies use the code owner's web UI language once the code is consumed, else `channel_connections.notification_locale` ([reply language](#goal-status-goal)).
 
 Telegram:
