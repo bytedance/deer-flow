@@ -143,6 +143,25 @@ afterEach(() => {
 });
 
 describe("ScheduledTasksPage", () => {
+  it("keeps a paused task with a null schedule and its healthy sibling visible", async () => {
+    mocks.fetchTasks.mockResolvedValue([
+      task({
+        status: "paused",
+        schedule_type: "interval",
+        schedule_spec: null,
+      }),
+      BETA,
+    ]);
+    renderPage();
+    expect(
+      (await screen.findByTestId("scheduled-task-item-task-a")).textContent,
+    ).toContain("Invalid schedule");
+    expect(detail().textContent).toContain("Invalid schedule");
+    expect(
+      screen.getByTestId("scheduled-task-item-task-b").textContent,
+    ).toContain("Beta digest");
+  });
+
   it("keeps showing the task the user paused after it leaves the Active tab", async () => {
     mocks.fetchTasks.mockResolvedValue([ALPHA, BETA]);
     const client = renderPage();

@@ -17,6 +17,8 @@ from pathlib import Path
 
 from deerflow_extension_api.search import SearchCorpus, SearchMessage, SearchPage, SearchThread
 from sqlalchemy import Column, Integer, MetaData, String, Table, Text, and_, delete, insert, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 metadata = MetaData()
@@ -105,6 +107,13 @@ class WorkspaceSearchIndex:
 
     async def _replace(self, owner, thread, revision, messages):
         async with self._sf() as session, session.begin():
+            # Claim the thread before touching its documents, even on its first refresh.
+            # A concurrent publisher waits here and can reuse the committed revision.
+            upsert = pg_insert if self._engine.dialect.name == "postgresql" else sqlite_insert
+            claim = upsert(revisions).values(owner=owner, thread_id=thread.thread_id, revision=revision)
+            claim = claim.on_conflict_do_update(index_elements=["owner", "thread_id"], set_={"revision": revision}, where=revisions.c.revision != revision)
+            if (await session.execute(claim)).rowcount == 0:
+                return
             if self._engine.dialect.name == "sqlite" and not self._fts:
                 await session.execute(text(f"INSERT INTO {fts_state.name} (key, value) VALUES ('projection', 'dirty') ON CONFLICT(key) DO UPDATE SET value='dirty'"))
             where = and_(documents.c.owner == owner, documents.c.thread_id == thread.thread_id)
@@ -118,11 +127,6 @@ class WorkspaceSearchIndex:
                 )
                 if self._fts:
                     await session.execute(text(f"INSERT INTO {_FTS}(docid, normalized) SELECT id, normalized FROM {documents.name} WHERE owner=:owner AND thread_id=:thread_id"), {"owner": owner, "thread_id": thread.thread_id})
-            from sqlalchemy.dialects.postgresql import insert as pg_insert
-            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
-            upsert = pg_insert if self._engine.dialect.name == "postgresql" else sqlite_insert
-            await session.execute(upsert(revisions).values(owner=owner, thread_id=thread.thread_id, revision=revision).on_conflict_do_update(index_elements=["owner", "thread_id"], set_={"revision": revision}))
 
     async def _refresh(self, corpus: SearchCorpus):
         threads = await corpus.threads()
@@ -130,7 +134,13 @@ class WorkspaceSearchIndex:
             known = dict((await session.execute(select(revisions.c.thread_id, revisions.c.revision).where(revisions.c.owner == corpus.user_id))).all())
         for thread in threads:
             revision = await corpus.revision(thread)
-            if revision is None or known.get(thread.thread_id) == revision:
+            if revision is None:
+                continue
+            stored_revision = revision
+            if self._engine.dialect.name == "postgresql":
+                # Old revisions can mark duplicate documents as current. Rebuild on first use.
+                stored_revision = hashlib.sha256(f"workspace-search-v2:{revision}".encode()).hexdigest()
+            if known.get(thread.thread_id) == stored_revision:
                 continue
             messages: dict[str, SearchMessage] = {}
             before = None
@@ -147,16 +157,19 @@ class WorkspaceSearchIndex:
             if await corpus.revision(thread) != revision:
                 # A concurrent run changed this thread; retry on the next request.
                 return False
-            await self._replace(corpus.user_id, thread, revision, messages.values())
+            await self._replace(corpus.user_id, thread, stored_revision, messages.values())
         live = {thread.thread_id for thread in threads}
         for removed in set(known) - live:
             async with self._sf() as session, session.begin():
+                # Use the same lock order as replacement and preserve a newer publication.
+                stale = delete(revisions).where(revisions.c.owner == corpus.user_id, revisions.c.thread_id == removed, revisions.c.revision == known[removed])
+                if (await session.execute(stale)).rowcount == 0:
+                    continue
                 if self._engine.dialect.name == "sqlite" and not self._fts:
                     await session.execute(text(f"INSERT INTO {fts_state.name} (key, value) VALUES ('projection', 'dirty') ON CONFLICT(key) DO UPDATE SET value='dirty'"))
                 if self._fts:
                     await session.execute(text(f"DELETE FROM {_FTS} WHERE docid IN (SELECT id FROM {documents.name} WHERE owner=:owner AND thread_id=:thread_id)"), {"owner": corpus.user_id, "thread_id": removed})
                 await session.execute(delete(documents).where(documents.c.owner == corpus.user_id, documents.c.thread_id == removed))
-                await session.execute(delete(revisions).where(revisions.c.owner == corpus.user_id, revisions.c.thread_id == removed))
         return True
 
     async def search(self, corpus: SearchCorpus, *, query: str, threads: tuple[SearchThread, ...], limit: int, cursor: str | None = None) -> SearchPage:

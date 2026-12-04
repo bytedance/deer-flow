@@ -582,54 +582,116 @@ require_compose_version
 
 
 @pytest.mark.parametrize("args", ["logs --prod", "logs --prod --gateway"])
-def test_logs_prod_targets_production_stack(args):
+@pytest.mark.parametrize(
+    "env_file_kind",
+    ["default", "relative", "absolute", "missing-default", "empty-selector", "missing-explicit", "directory-explicit", "unreadable-explicit"],
+)
+def test_logs_prod_targets_production_stack(args, env_file_kind, tmp_path):
     """`logs --prod` must tail the stack deploy.sh started, not the dev project.
 
     `make up` runs scripts/deploy.sh (project `deer-flow`, docker-compose.yaml)
     while the dev default is project `deer-flow-dev`, so `make docker-logs`
     after `make up` printed nothing (#5529). The production entry point must
-    target the same project and interpolate the same .env.
+    target the same project and interpolate the selected production env file.
 
     Compose detection is NOT stubbed here: it rebuilds COMPOSE_CMD, and the
     appended `--env-file` must survive that rebuild (#5538 review).
     """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_root = Path(tmpdir)
-        (tmp_root / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
-        (tmp_root / ".env").write_text("KEEP=me\n", encoding="utf-8")
-        marker = tmp_root / "prod_invoke.txt"
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    script = scripts_dir / SCRIPT_PATH.name
+    shutil.copyfile(SCRIPT_PATH, script)
+    shutil.copyfile(SCRIPT_PATH.with_name("compose-dotenv.sh"), scripts_dir / "compose-dotenv.sh")
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir()
+    (docker_dir / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8", newline="\n")
+    default_file = tmp_path / ".env"
+    if env_file_kind != "missing-default":
+        default_file.write_text("KEEP=me\n", encoding="utf-8", newline="\n")
 
-        command = f"""
-source '{SCRIPT_PATH}'
-PROJECT_ROOT='{tmp_root}'
-DOCKER_DIR='{tmp_root}'
+    env = _isolated_shell_env(tmp_path)
+    selected_file = default_file
+    invalid_profile = env_file_kind in {"missing-explicit", "directory-explicit", "unreadable-explicit"}
+    if env_file_kind in {"relative", "absolute"} or invalid_profile:
+        selected_file = tmp_path / "profiles with spaces" / "stage.env"
+        selected_file.parent.mkdir()
+        if env_file_kind == "directory-explicit":
+            selected_file.mkdir()
+        elif env_file_kind != "missing-explicit":
+            selected_file.write_text("KEEP=profile\n", encoding="utf-8", newline="\n")
+        if env_file_kind == "unreadable-explicit":
+            if os.name != "posix" or os.geteuid() == 0:
+                pytest.skip("Requires POSIX permissions under a non-root user")
+            selected_file.chmod(0)
+        selector = selected_file if env_file_kind == "absolute" else selected_file.relative_to(tmp_path)
+        env["DEER_FLOW_COMPOSE_ENV_FILE"] = str(selector)
+    elif env_file_kind == "empty-selector":
+        env["DEER_FLOW_COMPOSE_ENV_FILE"] = ""
+    marker = tmp_path / "prod_invoke.txt"
+
+    command = f"""
+source {shlex.quote(str(script))}
 docker() {{
   if [ "$1" = compose ] && [ "$2" = version ]; then
     echo '2.41.0'
     return 0
   fi
   if [ "$1" = compose ]; then
-    printf '%s\\n' "$*" "DEER_FLOW_HOME=${{DEER_FLOW_HOME:-unset}}" > '{marker}'
+    printf '%s\\n' "$@" "DEER_FLOW_HOME=${{DEER_FLOW_HOME:-unset}}" "DEER_FLOW_COMPOSE_ENV_FILE=${{DEER_FLOW_COMPOSE_ENV_FILE:-unset}}" > {shlex.quote(str(marker))}
     return 0
   fi
   command docker "$@"
 }}
-unset DEER_FLOW_ROOT DEER_FLOW_HOME DEER_FLOW_CONFIG_PATH
-unset DEER_FLOW_EXTENSIONS_CONFIG_PATH DEER_FLOW_REPO_ROOT
-unset BETTER_AUTH_SECRET DEER_FLOW_INTERNAL_AUTH_TOKEN
 {args}
 """
-        subprocess.check_call([BASH_EXECUTABLE, "-lc", command])
+    result = subprocess.run([BASH_EXECUTABLE, "-c", command], cwd=docker_dir, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
 
-        recorded = marker.read_text(encoding="utf-8")
-        assert "-p deer-flow " in recorded, recorded
-        assert "-f docker-compose.yaml" in recorded, recorded
-        assert "--env-file ../.env" in recorded, recorded
-        assert "logs" in recorded, recorded
-        # deploy.sh exports interpolation defaults before every compose call;
-        # `logs --prod` must too, or the volume specs fail to parse.
-        assert "DEER_FLOW_HOME=" in recorded, recorded
-        assert "DEER_FLOW_HOME=unset" not in recorded, recorded
+    if invalid_profile:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert not marker.exists()
+        diagnostic = "DEER_FLOW_COMPOSE_ENV_FILE must name a readable file: "
+        assert result.stderr.startswith(diagnostic)
+        reported_path = result.stderr.removeprefix(diagnostic).strip()
+        # Git Bash can report an MSYS path that native Python cannot compare.
+        # Compare the parent directory in Bash because the file may not exist.
+        subprocess.run(
+            [
+                BASH_EXECUTABLE,
+                "-c",
+                'test "$(dirname "$1")" -ef "$(dirname "$2")" && test "$(basename "$1")" = "$(basename "$2")"',
+                "--",
+                reported_path,
+                selected_file.as_posix(),
+            ],
+            cwd=docker_dir,
+            env=env,
+            check=True,
+            timeout=10,
+        )
+        return
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    *compose_args, runtime_home, service_env_file = marker.read_text(encoding="utf-8").splitlines()
+    assert compose_args[:5] == ["compose", "-p", "deer-flow", "-f", "docker-compose.yaml"]
+    logs_args = ["logs", "-f"] + (["gateway"] if args.endswith("--gateway") else [])
+    if env_file_kind == "missing-default":
+        assert compose_args[5:] == logs_args
+    else:
+        assert compose_args[5] == "--env-file"
+        assert compose_args[7:] == logs_args
+        env_file_arg = compose_args[6]
+        assert service_env_file == f"DEER_FLOW_COMPOSE_ENV_FILE={env_file_arg}"
+        subprocess.run(
+            [BASH_EXECUTABLE, "-c", 'test "$1" -ef "$2"', "--", env_file_arg, str(selected_file)],
+            cwd=docker_dir,
+            env=env,
+            check=True,
+            timeout=10,
+        )
+    # Without this interpolation default, Compose cannot parse the home mount.
+    assert runtime_home.startswith("DEER_FLOW_HOME=")
+    assert runtime_home != "DEER_FLOW_HOME=unset"
 
 
 def test_logs_without_dev_containers_hints_at_prod_logs():
@@ -870,6 +932,59 @@ def _setup_deploy_worktree(tmp_path: Path) -> Path:
     (worktree / "extensions_config.json").write_text("{}\n", encoding="utf-8")
     (worktree / ".env").write_text("TEST=1\n", encoding="utf-8")
     return worktree
+
+
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="repo shell-script tests need Git Bash on Windows")
+@pytest.mark.parametrize("profile_kind", ["default", "empty", "relative", "absolute"])
+def test_deploy_log_hint_reuses_production_profile(tmp_path, profile_kind):
+    worktree = _setup_deploy_worktree(tmp_path)
+    (worktree / "config.yaml").write_text(_sandbox_config(None, "deerflow.sandbox.local:LocalSandboxProvider"), encoding="utf-8", newline="\n")
+    profile = worktree / "stage profiles" / "team's $stage.env"
+    profile.parent.mkdir()
+    profile.write_text("PORT=3026\n", encoding="utf-8", newline="\n")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_args = tmp_path / "compose_args.txt"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        """#!/usr/bin/env sh
+if [ "$1" = compose ] && [ "$2" = version ]; then
+    echo '2.41.0'
+    exit 0
+fi
+printf '%s\\n' "$@" > "$CAPTURE_COMPOSE_ARGS"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    docker.chmod(0o755)
+    env = _isolated_shell_env(tmp_path)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        CAPTURE_COMPOSE_ARGS=str(capture_args),
+        BETTER_AUTH_SECRET="test-secret",
+        DEER_FLOW_INTERNAL_AUTH_TOKEN="test-token",
+        DEER_FLOW_CREDENTIALS_KEY="test-key",
+        UV_EXTRAS="redis",
+    )
+    selectors = {"empty": "", "relative": profile.relative_to(worktree).as_posix(), "absolute": profile.as_posix()}
+    if profile_kind in selectors:
+        env["DEER_FLOW_COMPOSE_ENV_FILE"] = selectors[profile_kind]
+
+    started = subprocess.run([BASH_EXECUTABLE, "./scripts/deploy.sh", "start"], cwd=worktree, env=env, capture_output=True, text=True, check=True, timeout=10)
+    startup_args = capture_args.read_text(encoding="utf-8").splitlines()
+    assert "up" in startup_args
+    (command,) = (line.strip() for line in started.stdout.splitlines() if "make prod-logs" in line)
+    env.pop("DEER_FLOW_COMPOSE_ENV_FILE", None)
+
+    # Replay the printed command in a new shell. The Makefile's prod-logs
+    # recipe delegates to this script, so the test does not need GNU Make.
+    make = 'make() { [ "$#" = 1 ] && [ "$1" = prod-logs ] && bash ./scripts/docker.sh logs --prod; }'
+    subprocess.run([BASH_EXECUTABLE, "-c", f"{make}\n{command}"], cwd=worktree, env=env, check=True, timeout=10)
+    log_args = capture_args.read_text(encoding="utf-8").splitlines()
+    assert log_args[-2:] == ["logs", "-f"]
+    assert log_args[log_args.index("--env-file") + 1] == startup_args[startup_args.index("--env-file") + 1]
 
 
 def test_aio_deploy_socket_preflight_allows_windows_when_docker_reachable(tmp_path):

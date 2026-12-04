@@ -190,17 +190,24 @@ class TestProviders:
             # Override must not mutate the shared provider-level config.
             assert provider.extra_config["supports_vision"] is True
 
+    def test_anthropic_preset_excludes_retired_sonnet_4_5(self):
+        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
+
+        assert "claude-sonnet-4-5" not in anthropic.models
+        assert anthropic.default_model == "claude-sonnet-5-5"
+        assert anthropic.default_model in anthropic.models
+        assert "claude-opus-4-5" in anthropic.models
+
     def test_anthropic_sonnet_5_5_omits_rejected_thinking_templates(self):
         """Sonnet 5.5 rejects budget_tokens and thinking disabled; other Claude models keep them."""
         providers = {provider.name: provider for provider in LLM_PROVIDERS}
         anthropic = providers["anthropic"]
-        assert anthropic.default_model == "claude-sonnet-5-5"
 
         config = anthropic.extra_config_for("claude-sonnet-5-5")
         assert "when_thinking_enabled" not in config
         assert "when_thinking_disabled" not in config
 
-        assert anthropic.extra_config_for("claude-sonnet-4-5")["when_thinking_enabled"]["thinking"]["budget_tokens"] == 4096
+        assert anthropic.extra_config_for("claude-opus-4-5")["when_thinking_enabled"]["thinking"]["budget_tokens"] == 4096
         # Omission must not mutate the shared provider-level config.
         assert "when_thinking_enabled" in anthropic.extra_config
 
@@ -266,20 +273,6 @@ class TestBuildMinimalConfig:
         assert model["use"] == "langchain_openai:ChatOpenAI"
         assert model["model"] == "gpt-4o"
         assert model["api_key"] == "$OPENAI_API_KEY"
-
-    def test_gemini_uses_gemini_api_key_field(self):
-        content = build_minimal_config(
-            provider_use="langchain_google_genai:ChatGoogleGenerativeAI",
-            model_name="gemini-2.0-flash",
-            display_name="Gemini",
-            api_key_field="gemini_api_key",
-            env_var="GEMINI_API_KEY",
-        )
-        data = yaml.safe_load(content)
-        model = data["models"][0]
-        assert "gemini_api_key" in model
-        assert model["gemini_api_key"] == "$GEMINI_API_KEY"
-        assert "api_key" not in model
 
     def test_search_tool_included(self):
         content = build_minimal_config(

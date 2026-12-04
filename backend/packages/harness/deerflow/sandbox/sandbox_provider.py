@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 
 if TYPE_CHECKING:
@@ -19,6 +21,7 @@ class SandboxProvider(ABC):
     """Abstract base class for sandbox providers"""
 
     uses_thread_data_mounts: bool = False
+    supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
@@ -29,6 +32,18 @@ class SandboxProvider(ABC):
     supports_lazy_agent_skill_isolation: bool = False
 
     _signal_handlers_deferred = False
+
+    def require_isolated_skill_scope(self) -> None:
+        """Require isolation and a live workspace shared with the thread sandbox."""
+        provider_name = type(self).__name__
+        if not self.supports_agent_skill_isolation:
+            raise SandboxRuntimeError(f"Sandbox provider {provider_name} cannot enforce subagent skill filesystem isolation")
+        if not self.uses_thread_data_mounts:
+            raise SandboxRuntimeError(
+                f"Sandbox provider {provider_name} cannot share the thread workspace with a separate subagent skill view. "
+                "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
+                "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
+            )
 
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
         """Whether this scope needs eager synchronization on a lazy provider.
@@ -88,6 +103,22 @@ class SandboxProvider(ABC):
         """
         return await asyncio.to_thread(self.acquire, thread_id, user_id=user_id)
 
+    def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation, keeping the returned client and its ID together."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation without blocking the event loop."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def report_failure(self, ref: SandboxInstanceRef, evidence: SandboxFailureEvidence) -> None:
+        """Record evidence against this exact client via an in-memory update."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def release_instance(self, ref: SandboxInstanceRef) -> None:
+        """Return this generation only. A late release cannot park a replacement."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
     def sync_agent_skills(
         self,
         sandbox_id: str,
@@ -143,6 +174,22 @@ class SandboxProvider(ABC):
         """
         del sandbox_id, thread_id, user_id
         return None
+
+    def delete_thread_upload(self, thread_id: str, filename: str, *, user_id: str | None) -> None:
+        """Remove the remote copy of an upload the Gateway has just deleted.
+
+        Providers that mount the Gateway's thread directory, or keep no copy
+        outside the Gateway, need nothing here.
+        """
+        del thread_id, filename, user_id
+
+    def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
+        """Remove thread files the provider keeps outside the Gateway.
+
+        Called before a thread is deleted. Raise when the files could not be
+        removed so the deletion can be retried.
+        """
+        del thread_id, user_id
 
     @abstractmethod
     def release(self, sandbox_id: str) -> None:

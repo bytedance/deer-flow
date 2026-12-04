@@ -2127,6 +2127,68 @@ class TestRunScopedReminderCleanup:
         assert mw._completion_reminder_count_for_runtime(stale_runtime) == 0
         assert mw._completion_reminder_count_for_runtime(current_runtime) == 1
 
+    def test_embedded_runs_scope_reminders_by_config_thread_and_execution_run(self, monkeypatch):
+        """An SDK run supplies only configurable.thread_id; reminders must not cross threads or runs."""
+        import deerflow.agents.middlewares.todo_middleware as todo_module
+
+        mw = TodoMiddleware()
+        config = {"configurable": {"thread_id": "thread-a"}}
+        monkeypatch.setattr(todo_module, "get_config", lambda: config)
+        first = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        # Same run id, so only the resolved thread differs from ``first``.
+        same_run_other_thread = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a"))
+        # Same thread, so only the resolved run differs from ``first``.
+        same_thread_next_run = SimpleNamespace(context={}, execution_info=SimpleNamespace(run_id="run-a2"))
+
+        state = {"messages": [_ai_no_tool_calls()], "todos": _incomplete_todos()}
+        assert mw.after_model(state, first) is not None
+
+        # The thread fallback alone must keep another SDK thread from draining it.
+        config["configurable"]["thread_id"] = "thread-b"
+        assert mw._drain_completion_reminders(same_run_other_thread) == []
+
+        # The run fallback alone must keep another run of the thread from draining it.
+        config["configurable"]["thread_id"] = "thread-a"
+        assert mw._drain_completion_reminders(same_thread_next_run) == []
+
+        assert mw._drain_completion_reminders(first)
+
+    @pytest.mark.parametrize(
+        "context",
+        [{}, {"run_id": None}, {"run_id": ""}],
+        ids=["omitted-run-id", "null-run-id", "empty-run-id"],
+    )
+    def test_compiled_graph_scopes_direct_runs_by_config_thread_and_invocation(self, context):
+        """A direct graph supplies configurable.thread_id; each invoke gets its own run anchor."""
+        seen: list[tuple[str, str]] = []
+
+        class _CapturingTodoMiddleware(TodoMiddleware):
+            def wrap_model_call(self, request, handler):
+                seen.append(self._pending_key(request.runtime))
+                return super().wrap_model_call(request, handler)
+
+        middleware = _CapturingTodoMiddleware()
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="first"), AIMessage(content="second")])
+        graph = create_agent(
+            model=model,
+            tools=[],
+            middleware=[middleware],
+            state_schema=ThreadState,
+            checkpointer=InMemorySaver(),
+        )
+        config = {"configurable": {"thread_id": "sdk-thread"}}
+
+        graph.invoke({"messages": [("user", "hi")]}, config=config, context=context)
+        assert not middleware._fallback_run_ids
+        graph.invoke({"messages": [("user", "again")]}, config=config, context=context)
+
+        assert [thread_id for thread_id, _ in seen] == ["sdk-thread", "sdk-thread"]
+        # A direct create_agent graph has no execution_info.run_id, so the
+        # invocation anchor must isolate the two runs of this one thread.
+        assert seen[0][1].startswith("__invocation__:")
+        assert seen[0][1] != seen[1][1]
+        assert middleware._fallback_run_ids == {}
+
 
 class TestAwrapModelCall:
     def test_async_no_pending_reminder_still_injects_todo_system_prompt(self):

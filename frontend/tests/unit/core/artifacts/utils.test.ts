@@ -159,6 +159,7 @@ describe("artifact URL helpers", () => {
 
   test("maps static demo artifact paths to bundled public files", async () => {
     setEnv("NEXT_PUBLIC_STATIC_WEBSITE_ONLY", "true");
+    setEnv("NEXT_PUBLIC_BACKEND_BASE_URL", "https://gateway.example/prefix");
 
     const { resolveArtifactURL, urlOfArtifact } =
       await loadFreshArtifactUtils();
@@ -169,6 +170,14 @@ describe("artifact URL helpers", () => {
         threadId: "thread-1",
       }),
     ).toBe("/demo/threads/thread-1/user-data/outputs/index.html");
+    expect(
+      urlOfArtifact({
+        filepath: "/mnt/user-data/outputs/index.html",
+        threadId: "thread-1",
+        isMock: true,
+        download: true,
+      }),
+    ).toBe("/demo/threads/thread-1/user-data/outputs/index.html?download=true");
     expect(
       resolveArtifactURL("/mnt/user-data/outputs/style.css", "thread-1"),
     ).toBe("/demo/threads/thread-1/user-data/outputs/style.css");

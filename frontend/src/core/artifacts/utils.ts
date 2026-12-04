@@ -385,5 +385,5 @@ function staticDemoArtifactURL({
   download?: boolean;
 }) {
   const demoPath = encodeArtifactPath(filepath.replace(/^\/mnt\//, "/"));
-  return `${getBackendBaseURL()}/demo/threads/${encodeURIComponent(threadId)}${demoPath}${download ? "?download=true" : ""}`;
+  return `/demo/threads/${encodeURIComponent(threadId)}${demoPath}${download ? "?download=true" : ""}`;
 }
