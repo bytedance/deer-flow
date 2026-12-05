@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "knowledge-suite",
+  "category": "knowledge",
+  "icon": "book-open",
+  "locales": {
+    "zh-CN": {
+      "title": "知识中心套件",
+      "description": "在知识中心浏览 WeKnora 资料，并在聊天里控制知识库检索范围；管理员可以按权限管理文档、模型和检索设置。",
+      "usage": [
+        {
+          "title": "浏览知识中心",
+          "description": "从扩展中打开知识中心，查看你可访问的知识库、文档和分块。"
+        },
+        {
+          "title": "控制检索范围",
+          "description": "在聊天里选择全部允许的知识库、指定的库或文件，或关闭本轮检索。"
+        }
+      ],
+      "requirements": [
+        "需要已配置的 PostgreSQL 知识平台与 WeKnora 连接；管理功能需单独启用并授权。"
+      ]
+    },
+    "en-US": {
+      "title": "Knowledge Suite",
+      "description": "Browse WeKnora in Knowledge Center and choose the scope of chat retrieval. Authorized administrators can manage documents, models, and retrieval settings.",
+      "usage": [
+        {
+          "title": "Browse Knowledge Center",
+          "description": "Open Knowledge Center from Extensions to inspect accessible libraries, documents, and chunks."
+        },
+        {
+          "title": "Control search scope",
+          "description": "In chat, search all allowed libraries, select libraries or files, or disable retrieval for the turn."
+        }
+      ],
+      "requirements": [
+        "A configured PostgreSQL knowledge platform and WeKnora connection are required. Management is separately enabled and authorized."
+      ]
+    }
+  }
+}

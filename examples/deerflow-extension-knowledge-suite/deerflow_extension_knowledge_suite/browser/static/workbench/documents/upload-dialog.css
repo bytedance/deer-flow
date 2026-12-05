@@ -1,0 +1,258 @@
+/* Native UploadConfirmDialog file list and setting rows, simplified to one processing pane. */
+.kb-workbench dialog.kb-upload-dialog {
+  --kb-upload-queue-width: clamp(10.75rem, 21%, 13.75rem);
+  --kb-upload-rail-bg: color-mix(in oklab, var(--kb-subtle) 66%, var(--kb-surface));
+  --kb-upload-work-inset: clamp(1rem, 2.5vw, 2rem);
+  position: fixed;
+  inset: 0;
+  inline-size: min(92vw, 53.5rem);
+  block-size: min(83dvh, 39rem);
+  max-block-size: none;
+  overflow: hidden;
+  margin: auto;
+  padding: 0;
+  color: var(--kb-text);
+}
+.kb-workbench dialog.kb-upload-dialog[open] { display: grid; grid-template-rows: minmax(0, 1fr); }
+.kb-workbench dialog.kb-upload-dialog::backdrop { background: #10131980; backdrop-filter: blur(4px); }
+.kb-workbench dialog.kb-upload-dialog > .kb-dialog-header {
+  position: absolute;
+  z-index: 3;
+  inset: 1.25rem 1.25rem auto auto;
+  block-size: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.kb-upload-dialog > .kb-dialog-header h2 {
+  position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.kb-workbench dialog.kb-upload-dialog > .kb-dialog-header button {
+  display: grid;
+  place-items: center;
+  inline-size: 2rem;
+  min-block-size: 2rem;
+  padding: 0;
+  border-color: transparent;
+  background: var(--kb-subtle);
+  color: var(--kb-muted);
+  font-size: 1.35rem;
+  line-height: 1;
+}
+.kb-workbench dialog.kb-upload-dialog > .kb-dialog-header button:hover { color: var(--kb-text); }
+.kb-workbench dialog.kb-upload-dialog > :is([role="status"], [role="alert"]):not(:empty) {
+  position: absolute;
+  z-index: 2;
+  inset: 50% 1rem auto;
+  max-inline-size: 28rem;
+  margin: 0 auto;
+  text-align: center;
+  transform: translateY(-50%);
+}
+.kb-workbench dialog.kb-upload-dialog > .kb-dialog-body {
+  display: block;
+  grid-row: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.kb-workbench dialog.kb-upload-dialog form.kb-upload-form {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  align-content: stretch;
+  gap: 0;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  background: var(--kb-surface);
+}
+.kb-upload-layout {
+  display: grid;
+  grid-template-columns: var(--kb-upload-queue-width) minmax(0, 1fr);
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.kb-upload-queue {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  background: var(--kb-upload-rail-bg);
+  border-inline-end: 1px solid var(--kb-border);
+}
+.kb-upload-queue-head, .kb-workbench .kb-upload-settings-title {
+  min-block-size: 3.5rem;
+  padding: .75rem;
+  margin: 0;
+  border-block-end: 1px solid var(--kb-border);
+}
+.kb-upload-queue-head { display: grid; align-content: start; gap: .53rem; }
+.kb-upload-queue-head :is(h2, h3), .kb-workbench .kb-upload-settings-title {
+  font-size: 1.03rem; font-weight: 625; line-height: 1.35; overflow-wrap: anywhere;
+}
+.kb-workbench .kb-upload-settings-title {
+  display: flex; align-items: center;
+  padding-inline: var(--kb-upload-work-inset) 4rem;
+}
+.kb-upload-queue-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .32rem .5rem;
+  min-inline-size: 0;
+}
+.kb-upload-queue-toolbar :is(h2, h3) { flex: 1 1 auto; min-inline-size: 0; }
+.kb-upload-file-count {
+  display: inline-grid; place-items: center; min-inline-size: 1.4rem; min-block-size: 1.2rem; padding-inline: .33rem;
+  color: var(--kb-muted); background: var(--kb-subtle); border-radius: 1rem; font-size: .77rem;
+  font-variant-numeric: tabular-nums; font-weight: 600;
+}
+.kb-workbench .kb-upload-queue-toolbar button, .kb-workbench .kb-upload-file button {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 1.7rem;
+  min-block-size: 1.7rem;
+  padding: .12rem .26rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--kb-muted);
+}
+.kb-workbench .kb-upload-queue-toolbar button:hover, .kb-workbench .kb-upload-file button:hover {
+  background: var(--kb-subtle); color: var(--kb-text);
+}
+.kb-upload-file-list {
+  flex: 1;
+  min-block-size: 0;
+  margin: 0;
+  padding: .35rem .48rem .75rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+.kb-upload-file {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-inline-size: 0;
+  margin-block-end: .12rem;
+  padding: .33rem .36rem .33rem .45rem;
+  border-radius: .35rem;
+}
+.kb-upload-file:hover { background: var(--kb-subtle); }
+.kb-upload-file :is(.kb-glyph, .kb-document-file-icon) { inline-size: 1.35rem; block-size: 1.35rem; flex: none; }
+.kb-upload-file-meta { flex: 1 1 auto; min-inline-size: 0; }
+.kb-upload-file-name, .kb-upload-file > strong, .kb-upload-file-path, .kb-upload-file small {
+  display: block; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kb-upload-file-name, .kb-upload-file strong { font-size: .82rem; font-weight: 560; line-height: 1.35; }
+.kb-upload-file-path, .kb-upload-file small { color: var(--kb-muted); font-size: .76rem; line-height: 1.42; }
+.kb-upload-file > strong { flex: 1 1 auto; }
+
+.kb-upload-workspace {
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: .6rem;
+  background: var(--kb-surface);
+}
+.kb-upload-config {
+  display: grid; align-content: start; gap: 1.05rem; padding: 1.08rem var(--kb-upload-work-inset) 1.35rem;
+}
+.kb-upload-section {
+  display: grid; align-content: start; gap: .5rem; min-inline-size: 0; padding-block-end: 1.05rem;
+  border-block-end: 1px solid var(--kb-border);
+}
+.kb-upload-section:last-child { border-block-end: 0; padding-block-end: 0; }
+.kb-upload-section-label { display: flex; align-items: center; gap: .48rem; }
+.kb-upload-section-label .kb-glyph { color: var(--kb-symbol); }
+.kb-upload-section-label h4 { margin: 0; font-size: .95rem; font-weight: 650; }
+.kb-upload-description, .kb-upload-section .kb-muted { color: var(--kb-muted); font-size: .825rem; line-height: 1.48; }
+.kb-upload-dialog .kb-upload-layout [hidden] { display: none; }
+.kb-upload-section label :is(input, select) { min-inline-size: 0; }
+.kb-upload-section input[type="checkbox"] {
+  inline-size: 1rem; block-size: 1rem; margin: 0; padding: 0; accent-color: var(--kb-symbol);
+}
+.kb-workbench .kb-upload-summary-row label { min-block-size: 2.4rem; }
+.kb-workbench .kb-upload-summary-row input[role="switch"] {
+  position: relative; appearance: none; flex: none; inline-size: 2.3rem; block-size: 1.36rem; padding: 0;
+  border: 1px solid var(--kb-border-active); border-radius: 2rem; background: var(--kb-subtle); cursor: pointer;
+}
+.kb-workbench .kb-upload-summary-row input[role="switch"]:checked {
+  background: var(--kb-symbol); border-color: var(--kb-symbol);
+}
+.kb-workbench .kb-upload-summary-row input[role="switch"]::after {
+  content: ""; position: absolute; inset-block-start: .14rem; inset-inline-start: .14rem;
+  inline-size: .96rem; block-size: .96rem; border-radius: 50%;
+  background: var(--kb-surface); box-shadow: 0 1px 3px color-mix(in oklab, var(--kb-text) 30%, transparent);
+}
+.kb-workbench .kb-upload-summary-row input[role="switch"]:checked::after { inset-inline-start: .99rem; }
+.kb-workbench .kb-upload-summary-row input[role="switch"]:disabled { opacity: .62; cursor: default; }
+.kb-upload-tag-options { display:grid; gap:.35rem; min-inline-size:0; max-inline-size:100%; padding:0; margin:0; border:0; }
+.kb-upload-destination, .kb-upload-folder-notice, .kb-upload-queue-empty { font-size:.78rem; }
+.kb-upload-folder-notice { padding:.3rem .75rem .65rem; }
+.kb-upload-queue-empty { padding:.43rem .35rem; }
+.kb-workbench dialog.kb-upload-dialog .kb-upload-tag-picker { padding:0; }
+.kb-upload-tag-picker > summary { padding:.55rem .7rem; color:var(--kb-text); cursor:pointer; overflow-wrap:anywhere; }
+.kb-workbench dialog.kb-upload-dialog .kb-upload-tag-panel { margin:0; padding:.6rem .7rem; border-block-start:1px solid var(--kb-border); }
+.kb-workbench .kb-upload-tag-options label.kb-checkbox { justify-content:flex-start;
+  display: flex; flex-direction: row; align-items: center; gap: .48rem;
+  min-block-size: 1.85rem; min-inline-size: 0; padding: .22rem .08rem;
+}
+.kb-upload-tag-options label input { flex: none; order: -1; }
+
+.kb-workbench dialog.kb-upload-dialog form.kb-upload-form > .kb-dialog-footer {
+  position: relative;
+  inset-block-end: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .6rem;
+  margin: 0;
+  padding: .875rem 1.25rem .875rem 1.25rem;
+  border-block-start: 1px solid var(--kb-border);
+  background: var(--kb-surface);
+}
+.kb-upload-feedback {
+  grid-column: 1;
+  display: grid;
+  gap: .3rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.kb-upload-feedback:empty,
+.kb-upload-feedback:has(:is([role="status"], [role="alert"])):not(:has(:is([role="status"], [role="alert"]):not(:empty))) { display: none; }
+.kb-workbench .kb-upload-feedback :is([role="status"], [role="alert"]) { margin: 0; }
+.kb-upload-dialog .kb-dialog-footer-controls { grid-column: 2; flex-wrap: wrap; gap: .6rem; }
+
+@media (max-width: 700px) {
+  .kb-workbench dialog.kb-upload-dialog { --kb-upload-work-inset: 1rem; }
+  .kb-upload-layout { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+  .kb-upload-queue {
+    max-block-size: min(33dvh, 10rem); border-inline-end: 0; border-block-end: 1px solid var(--kb-border);
+  }
+  .kb-upload-queue-head { min-block-size: 0; padding-block: .48rem; padding-inline-end: 4.2rem; }
+  .kb-upload-config { gap: .85rem; padding-block: .85rem; }
+}
+@media (max-width: 600px) {
+  .kb-workbench dialog.kb-upload-dialog { inline-size: 100%; block-size: 100dvh; margin: 0; border-radius: 0; }
+  .kb-workbench dialog.kb-upload-dialog > .kb-dialog-header { inset: max(.35rem, env(safe-area-inset-top, 0px)) .5rem auto auto; }
+  .kb-workbench dialog.kb-upload-dialog > .kb-dialog-header button { inline-size: 44px; min-block-size: 44px; }
+  .kb-workbench .kb-upload-queue-toolbar button, .kb-workbench .kb-upload-file button { min-inline-size: 44px; min-block-size: 44px; }
+  .kb-upload-queue-head { padding-block-start: max(.35rem, env(safe-area-inset-top, 0px)); }
+  .kb-upload-queue { max-block-size:min(34dvh,13rem); }
+  .kb-workbench dialog.kb-upload-dialog form.kb-upload-form > .kb-dialog-footer {
+    grid-template-columns: minmax(0, 1fr); gap: .28rem; padding: .51rem 1rem max(.55rem, env(safe-area-inset-bottom, 0px));
+  }
+  .kb-upload-dialog .kb-dialog-footer-controls { grid-column: 1; }
+  .kb-workbench .kb-upload-tag-options label.kb-checkbox { justify-content:flex-start; min-block-size: 2.4rem; }
+}
+@media (forced-colors: active) {
+  .kb-workbench .kb-upload-summary-row input[role="switch"] { appearance: auto; }
+}

@@ -64,8 +64,18 @@ jobs:
             (
               cd "$package"
               uv venv --python 3.12
-              uv pip install -e ../../backend/packages/extension-api
-              uv pip install -e ".[dev]"
+              if [[ "$package" == "examples/deerflow-extension-knowledge-suite/" ]]; then
+                # Match the checkout harness and its locked MCP API.
+                constraints=$(mktemp)
+                trap 'rm -f "$constraints"' EXIT
+                uv export --project ../../backend --locked --no-dev --no-emit-workspace --no-hashes \
+                  --format requirements-txt | grep '^mcp==' > "$constraints"
+                uv pip install --constraint "$constraints" \
+                  -e ../../backend/packages/extension-api -e ../../backend/packages/harness -e ".[dev]"
+              else
+                uv pip install -e ../../backend/packages/extension-api
+                uv pip install -e ".[dev]"
+              fi
               uv run --no-project pytest -q
               uv run --no-project ruff check .
               uv run --no-project ruff format --check .

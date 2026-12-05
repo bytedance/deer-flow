@@ -1,0 +1,56 @@
+.kb-workbench dialog.kb-tag-picker {
+  position: fixed; inset: auto;
+  inset-inline-start: var(--kb-tag-picker-x, calc((100% - min(21.5rem, 100vw - 24px)) / 2));
+  inset-block-start: var(--kb-tag-picker-y, 12px); margin: 0;
+  inline-size: min(21.5rem, calc(100vw - 24px)); max-inline-size: calc(100vw - 24px);
+  block-size: auto; max-block-size: var(--kb-tag-picker-max, min(452px, calc(100dvh - 24px)));
+  padding: .72rem .8rem 0; border-radius: .65rem; overflow: auto; overscroll-behavior: contain;
+  scroll-padding-block: 3rem; box-shadow: 0 .45rem 1.55rem color-mix(in oklab, var(--kb-text) 19%, transparent);
+}
+.kb-workbench dialog.kb-tag-picker::backdrop { background: color-mix(in oklab, var(--kb-text) 9%, transparent); }
+/* Start with search; retain the separately labelled native dialog. */
+.kb-workbench dialog.kb-tag-picker > .kb-dialog-header {
+  position: absolute; inline-size: 1px; block-size: 1px; margin: 0; padding: 0;
+  overflow: hidden; clip-path: inset(50%); border: 0;
+}
+.kb-workbench dialog.kb-tag-picker .kb-dialog-header button { display: none; }
+.kb-workbench dialog.kb-tag-picker .kb-dialog-body, .kb-workbench dialog.kb-tag-picker form { gap: .48rem; }
+.kb-workbench .kb-tag-picker label:has([name="tag_assignment_search"]) > span {
+  position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.kb-workbench .kb-tag-picker :is(.kb-tag-picker-notice, [role="alert"], [role="status"]):empty { display: none; }
+.kb-workbench .kb-tag-picker :is(.kb-tag-picker-notice, .kb-tag-picker-empty, .kb-tag-picker-count) {
+  color: var(--kb-muted); font-size: .8rem;
+}
+.kb-tag-picker-groups { display: grid; gap: .6rem; min-inline-size: 0; }
+.kb-tag-picker-group:not([hidden]) + .kb-tag-picker-group:not([hidden]) {
+  padding-block-start: .42rem; border-block-start: 1px solid var(--kb-border);
+}
+.kb-workbench .kb-tag-picker-group h3 {
+  margin: 0 .25rem .12rem; color: var(--kb-muted); font-size: .75rem; font-weight: 550;
+}
+.kb-tag-picker-options { display: grid; gap: .12rem; margin: 0; padding: 0; list-style: none; }
+.kb-tag-picker-option {
+  display: flex; align-items: center; gap: .4rem; min-inline-size: 0;
+  position: relative; padding: 0 .25rem; border-radius: .36rem;
+}
+.kb-tag-picker-option:hover, .kb-tag-picker-option:has(:focus-visible) { background: var(--kb-subtle); }
+.kb-workbench .kb-tag-picker-option label.kb-checkbox {
+  flex: 1; min-inline-size: 0; min-block-size: 34px; padding: .14rem 1.1rem .14rem 0;
+  flex-direction: row-reverse; justify-content: flex-end; gap: .48rem; cursor: pointer;
+}
+.kb-tag-picker-option label > span { overflow-wrap: anywhere; font-weight: 400; }
+.kb-tag-picker-option > .kb-tag-color-dot { position: absolute; inset-inline-end: .48rem; pointer-events: none; }
+.kb-tag-picker-option input { flex: none; }
+.kb-workbench dialog.kb-tag-picker .kb-dialog-footer {
+  grid-template-columns: minmax(0, 1fr) auto; align-items: center; justify-content: space-between; gap: .45rem;
+  padding: .48rem .8rem max(.45rem, env(safe-area-inset-bottom, 0px)); margin-inline: -.8rem;
+}
+.kb-tag-picker-count { font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) {
+  .kb-workbench dialog.kb-tag-picker {
+    inset: auto 12px max(12px, env(safe-area-inset-bottom, 0px));
+    inline-size: calc(100% - 24px); max-inline-size: none;
+  }
+  .kb-workbench .kb-tag-picker-option label.kb-checkbox { min-block-size: 44px; }
+}

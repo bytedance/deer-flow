@@ -234,6 +234,10 @@ export const enUS: Translations = {
         "deerflow-extension-knowledge-center",
         "en-US",
       ),
+      knowledgeSuite: bundledCopy(
+        "deerflow-extension-knowledge-suite",
+        "en-US",
+      ),
       skillEvolution: bundledCopy(
         "deerflow-extension-skill-evolution",
         "en-US",

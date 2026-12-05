@@ -1,0 +1,206 @@
+/* W03: the native v0.8.3 layout keeps search and a vertical legend/actions/count rail separate. */
+.kb-wiki-graph-caption {
+  position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.kb-wiki-graph-canvas {
+  --kb-graph-edge: color-mix(in oklab, var(--kb-muted) 51%, var(--kb-surface));
+  position: relative; display: grid; min-inline-size: 0;
+  min-block-size: var(--kb-graph-stage-height); isolation: isolate; overflow: hidden;
+  border-block: 1px solid var(--kb-border); background: var(--kb-surface);
+}
+.kb-wiki-graph-canvas .kb-wiki-graph-stage { grid-template-rows: minmax(0,1fr); min-inline-size: 0; }
+.kb-wiki-graph-canvas .kb-wiki-graph-stage:focus-visible {
+  outline: 2px solid var(--kb-ring); outline-offset: -3px; border-radius: .4rem;
+}
+.kb-wiki-graph-canvas .kb-wiki-svg {
+  grid-row: 1; display: block; inline-size: 100%; block-size: var(--kb-graph-stage-height); max-block-size: none;
+  border: 0; border-radius: 0; touch-action: none; background: var(--kb-surface); cursor: grab;
+}
+.kb-wiki-graph-canvas .kb-wiki-svg:active, .kb-wiki-graph-canvas .kb-wiki-svg[data-node-drag="true"] { cursor: grabbing; }
+.kb-wiki-graph-world .kb-wiki-graph-edge {
+  fill: none; stroke: var(--kb-graph-edge); stroke-width: .8px; stroke-opacity: .58;
+  vector-effect: non-scaling-stroke; pointer-events: none;
+}
+.kb-wiki-graph-arrow { fill: var(--kb-graph-edge); fill-opacity: .63; stroke: none; }
+.kb-wiki-graph-world .kb-wiki-graph-edge[data-adjacent="true"] {
+  stroke: var(--kb-symbol); stroke-width: 1.65px; stroke-opacity: .94;
+}
+.kb-wiki-graph-arrow[data-adjacent="true"] { fill: var(--kb-symbol); fill-opacity: .95; }
+.kb-wiki-svg[data-has-selection="true"] .kb-wiki-graph-edge[data-adjacent="false"] { opacity: .34; }
+.kb-wiki-graph-hull {
+  fill: color-mix(in oklab, var(--kb-symbol) 4%, var(--kb-surface)); stroke: none; pointer-events: none;
+}
+.kb-wiki-graph-world circle[data-node] {
+  fill: var(--kb-graph-dot, var(--kb-symbol)); stroke: var(--kb-surface); stroke-width: .9px; cursor: grab;
+}
+.kb-wiki-graph-world circle:is([data-selected="true"],[data-dragging="true"]) { stroke: var(--kb-ring); stroke-width: 2px; }
+.kb-wiki-graph-world circle[data-dragging="true"] { cursor: grabbing; }
+.kb-wiki-svg[data-has-selection="true"] circle[data-node][data-selected="false"][data-adjacent="false"]:not([data-dragging="true"]) { opacity: .42; }
+.kb-wiki-graph-layout .kb-wiki-graph-labels text {
+  font: 500 var(--kb-graph-label-size, 8px) var(--font-sans, system-ui, sans-serif);
+  fill: var(--kb-muted); stroke: var(--kb-surface); stroke-width: var(--kb-graph-label-halo, 1.3px);
+}
+.kb-wiki-graph-layout .kb-wiki-graph-labels text[data-selected="true"] { fill: var(--kb-text); font-weight: 700; }
+.kb-wiki-graph-layout .kb-wiki-graph-labels text[data-adjacent="true"] { fill: var(--kb-text); }
+.kb-wiki-svg[data-has-selection="true"] .kb-wiki-graph-labels text[data-selected="false"][data-adjacent="false"] { opacity: .52; }
+/* Hue mapping matches WeKnora's nodeColorMap, mixed against the local theme surface. */
+.kb-wiki-graph-layout [data-kind="summary"] { --kb-graph-dot: color-mix(in oklab, var(--kb-surface) 15%, #0052d9); }
+.kb-wiki-graph-layout [data-kind="entity"] { --kb-graph-dot: color-mix(in oklab, var(--kb-surface) 15%, #2ba471); }
+.kb-wiki-graph-layout [data-kind="concept"] { --kb-graph-dot: color-mix(in oklab, var(--kb-surface) 15%, #e37318); }
+.kb-wiki-graph-layout [data-kind="synthesis"] { --kb-graph-dot: color-mix(in oklab, var(--kb-surface) 15%, #0594fa); }
+.kb-wiki-graph-layout [data-kind="comparison"] { --kb-graph-dot: color-mix(in oklab, var(--kb-surface) 15%, #d54941); }
+.kb-wiki-graph-layout [data-kind="index"] { --kb-graph-dot: var(--kb-muted); }
+
+.kb-wiki-graph-hud {
+  position: absolute; z-index: 2; inset-block-start: .9rem; inset-inline-end: .9rem;
+  display: flex; flex-direction: column; min-inline-size: 0; inline-size: max-content; max-inline-size: 10.55rem;
+  gap: .32rem; padding: .58rem .65rem; color: var(--kb-muted); background: var(--kb-surface);
+  border: 1px solid var(--kb-border); border-radius: .43rem;
+  box-shadow: 0 .2rem .62rem color-mix(in oklab,var(--kb-text) 7%,transparent);
+}
+.kb-wiki-graph-hud .kb-wiki-graph-legend {
+  display: flex; flex-direction: column; align-items: flex-start;
+  gap: .28rem; padding: 0; margin: 0; font-size: .74rem;
+}
+.kb-wiki-graph-hud .kb-wiki-graph-legend li::before { inline-size: .53rem; block-size: .53rem; }
+.kb-wiki-graph-action-list { display: grid; gap: .08rem; min-inline-size: 0; padding-block-start: .29rem; border-block-start: 1px solid var(--kb-border); }
+.kb-wiki-graph-hud .kb-wiki-graph-nav {
+  position: static; inset: auto; flex-wrap: nowrap; justify-content: flex-start; margin: .17rem 0 0;
+  gap: .1rem; background: transparent;
+}
+.kb-workbench .kb-wiki-graph-hud :is(.kb-wiki-graph-nav button,.kb-wiki-graph-command) {
+  min-block-size: 1.55rem; border-color: transparent; background: transparent; padding: .12rem .19rem;
+  color: var(--kb-muted); font-size: .73rem; line-height: 1.24;
+}
+.kb-workbench .kb-wiki-graph-hud .kb-wiki-graph-command {
+  display: inline-flex; align-items: center; gap: .35rem; text-align: start; overflow-wrap: anywhere;
+}
+.kb-workbench .kb-wiki-graph-hud .kb-wiki-graph-command::before {
+  content: ""; flex: none; inline-size: .72rem; block-size: .72rem; background: currentColor;
+  mask: var(--kb-graph-command-icon) center / contain no-repeat;
+}
+.kb-wiki-graph-command[data-command="fit"] { --kb-graph-command-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5'/%3E%3C/svg%3E"); }
+.kb-wiki-graph-command[data-command="overview"] { --kb-graph-command-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M9 7 4 12l5 5m-5-5h11c3 0 5 2 5 5'/%3E%3C/svg%3E"); }
+.kb-wiki-graph-command[data-command="motion"] { --kb-graph-command-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M9 6v12m6-12v12'/%3E%3C/svg%3E"); }
+.kb-wiki-graph-canvas[data-animation="paused"] .kb-wiki-graph-command[data-command="motion"] { --kb-graph-command-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23000'%3E%3Cpath d='m8 5 11 7-11 7V5Z'/%3E%3C/svg%3E"); }
+.kb-wiki-graph-command[data-command="replay"] { --kb-graph-command-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M20 12a8 8 0 1 1-3-6m4-2v5h-5'/%3E%3C/svg%3E"); }
+.kb-workbench .kb-wiki-graph-hud button:hover:not(:disabled) { background: var(--kb-subtle); color: var(--kb-text); }
+.kb-wiki-graph-hud .kb-wiki-graph-count {
+  padding-block-start: .3rem; border-block-start: 1px dashed var(--kb-border); line-height: 1.4;
+  font-size: .72rem; color: var(--kb-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.kb-wiki-graph-canvas .kb-wiki-graph-overlay { inset-block-start: .9rem; inset-inline-start: .9rem; inline-size: min(39%, 18.75rem); }
+.kb-wiki-graph-hint {
+  position: absolute; z-index: 1; pointer-events: none; inset-inline-start: .65rem; inset-block-end: .64rem;
+  color: var(--kb-muted); font-size: .74rem; max-inline-size: 50%;
+}
+.kb-wiki-graph-canvas .kb-wiki-graph-stage h3 {
+  inset-block-start: 3.65rem; font-size: .86rem; font-weight: 650; max-inline-size: min(90%, 37ch);
+}
+
+@container (max-width: 760px) {
+  .kb-wiki-graph-canvas { grid-template-columns: minmax(0,1fr); padding: .35rem; min-block-size: 17rem; }
+  .kb-wiki-graph-canvas .kb-wiki-graph-overlay, .kb-wiki-graph-hud {
+    position: relative; inset: auto; inline-size: 100%; max-inline-size: none; margin: 0; min-inline-size: 0;
+  }
+  .kb-wiki-graph-canvas .kb-wiki-graph-overlay { grid-row: 1; }
+  .kb-wiki-graph-hud { grid-row: 2; margin-block-start: .28rem; padding: .28rem .38rem; }
+  .kb-wiki-graph-hud .kb-wiki-graph-nav, .kb-wiki-graph-hud .kb-wiki-graph-legend { justify-content: flex-start; }
+  .kb-wiki-graph-hud .kb-wiki-graph-legend { flex-direction: row; flex-wrap: wrap; gap: .18rem .45rem; }
+  .kb-wiki-graph-action-list { display: flex; flex-wrap: wrap; gap: .13rem .29rem; }
+  .kb-wiki-graph-canvas .kb-wiki-graph-stage { grid-row: 3; min-inline-size: 0; }
+  .kb-wiki-graph-canvas .kb-wiki-graph-stage h3 { position: static; margin: .3rem .25rem 0; }
+  .kb-wiki-graph-canvas .kb-wiki-graph-stage:has(h3) { grid-template-rows: auto minmax(0,1fr); }
+  .kb-wiki-graph-canvas .kb-wiki-graph-stage:has(h3) .kb-wiki-svg { grid-row: 2; }
+  .kb-wiki-graph-hint { display: none; }
+}
+@media (max-width: 600px) {
+  .kb-workbench .kb-wiki-graph-hud :is(.kb-wiki-graph-nav button,.kb-wiki-graph-command) { min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .kb-wiki-graph-world circle[data-selected="true"] { stroke: Highlight; }
+  .kb-wiki-graph-world .kb-wiki-graph-edge { stroke: GrayText; }
+  .kb-wiki-graph-world .kb-wiki-graph-edge[data-adjacent="true"] { stroke: Highlight; }
+  .kb-wiki-graph-arrow { fill: GrayText; }
+  .kb-wiki-graph-arrow[data-adjacent="true"] { fill: Highlight; }
+  .kb-wiki-graph-hull { fill: none; }
+}
+
+/* Keep the complete viewport and HUD in the left column. The reader has its
+   own scroll, so long Wiki articles never push the graph controls away. */
+.kb-wiki-graph-layout {
+  --kb-graph-stage-height: clamp(37rem, 74dvh, 61rem);
+  grid-template-columns: minmax(0,1fr); gap: 0;
+}
+@container (max-width: 760px) {
+  .kb-wiki-graph-layout { --kb-graph-stage-height: clamp(21rem, 55dvh, 37rem); }
+}
+.kb-wiki-graph-layout[data-reading="true"] {
+  grid-template-columns: minmax(0,1.65fr) minmax(18rem,1fr);
+}
+.kb-wiki-graph-reader[hidden] { display: none; }
+.kb-wiki-graph-reader {
+  min-inline-size: 0; block-size: calc(var(--kb-graph-stage-height) + 2px);
+  border: 1px solid var(--kb-border); background: var(--kb-surface);
+  overflow: auto; overscroll-behavior: contain; scroll-padding-block-start: 4rem;
+  overflow-wrap: anywhere;
+  --kb-wiki-accent: var(--kb-symbol);
+  --kb-wiki-hover: var(--kb-subtle);
+  --kb-wiki-line: var(--kb-border);
+}
+.kb-wiki-graph-reader-header {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: .55rem;
+  position: sticky; inset-block-start: 0; z-index: 1;
+  padding: .65rem 1rem; background: var(--kb-surface); border-block-end: 1px solid var(--kb-border);
+}
+.kb-workbench .kb-wiki-graph-reader-title {
+  margin: 0; font-size: 1rem; font-weight: 600; line-height: 1.4;
+}
+.kb-workbench .kb-wiki-graph-reader-close {
+  display: grid; place-items: center; inline-size: 2rem; min-block-size: 2rem; padding: 0;
+  background: transparent; border-color: transparent; color: var(--kb-muted); font-size: 1.3rem;
+}
+.kb-wiki-graph-reader-body { display: grid; gap: .66rem; padding: .83rem 1rem 1rem; min-inline-size: 0; }
+.kb-wiki-graph-reader-meta {
+  display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .55rem; min-inline-size: 0;
+}
+.kb-wiki-graph-reader-meta[hidden], .kb-wiki-graph-reader-neighbors[hidden], .kb-wiki-graph-reader-status:empty { display: none; }
+.kb-wiki-graph-reader-badges { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: .75rem; }
+.kb-wiki-graph-reader-kind {
+  color: color-mix(in oklab, var(--kb-graph-dot) 72%, var(--kb-text));
+  border: 1px solid color-mix(in oklab, var(--kb-graph-dot) 45%, var(--kb-border));
+  background: color-mix(in oklab,var(--kb-graph-dot) 9%,var(--kb-surface)); padding: .12rem .3rem; border-radius: .24rem;
+}
+.kb-workbench .kb-wiki-graph-reader-expand {
+  min-block-size: 1.85rem; border-color: var(--kb-border-active); background: var(--kb-surface);
+  color: var(--kb-text); font-size: .75rem; padding: .26rem .48rem; margin-inline-start: auto;
+}
+.kb-wiki-graph-reader-status, .kb-wiki-graph-reader-neighbors { font-size: .8rem; color: var(--kb-muted); }
+.kb-wiki-graph-reader-article { min-inline-size: 0; }
+.kb-workbench .kb-wiki-graph-reader-headline {
+  margin: .55rem 0 .85rem; color: var(--kb-text); font-size: clamp(1.24rem, 2.3vw, 1.65rem); font-weight: 690;
+}
+.kb-wiki-graph-reader-article .kb-wiki-markdown { max-inline-size: 100%; font-size: .88rem; }
+.kb-workbench .kb-wiki-graph-reader-article .kb-wiki-markdown h4 { font-size: 1.12rem; margin-block: 1.2rem .48rem; }
+.kb-workbench .kb-wiki-graph-reader-article .kb-wiki-markdown h5 { font-size: .98rem; margin-block: .94rem .42rem; }
+/* Keep cross-references distinct from drawer actions, as in the full Wiki reader. */
+.kb-workbench .kb-wiki-graph-reader-article button.kb-wiki-inline-link {
+  display: inline; white-space: normal; padding: 0; margin: 0; min-height: 0;
+  border-width: 0 0 1px; border-radius: 0; border-bottom-style: dashed; border-color: currentColor;
+  background: transparent; color: var(--kb-symbol); font: inherit; text-decoration: none;
+}
+.kb-workbench .kb-wiki-graph-reader-article button.kb-wiki-inline-link:hover { background: transparent; border-bottom-style: solid; }
+.kb-wiki-graph-reader-article .kb-wiki-markdown :is(pre, math[display="block"]) { max-inline-size: 100%; overflow-x: auto; }
+.kb-wiki-graph-reader-footer { display: flex; margin-block-start: .66rem; padding-block-start: .62rem; border-block-start: 1px solid var(--kb-border); }
+@container (max-width: 840px) {
+  .kb-wiki-graph-layout[data-reading="true"] { grid-template-columns: minmax(0,1fr); gap: .52rem; }
+  .kb-wiki-graph-reader { block-size: min(34rem, 72dvh); scroll-margin-block-start: .7rem; }
+}
+@media (max-width: 600px) {
+  .kb-wiki-graph-layout[data-reading="true"] { grid-template-columns: minmax(0,1fr); gap: .52rem; }
+  .kb-wiki-graph-reader { block-size: min(34rem, 72dvh); }
+  .kb-wiki-graph-reader-header, .kb-wiki-graph-reader-body { padding-inline: .7rem; }
+  .kb-workbench .kb-wiki-graph-reader-close { inline-size: 44px; min-block-size: 44px; }
+  .kb-workbench .kb-wiki-graph-reader-expand { min-block-size: 44px; }
+}

@@ -49,9 +49,13 @@ test("catalog merge namespaces match the corresponding bundled plugin declaratio
           ),
         ].map((match) => match[1]),
       );
-    expect(namespaces, entry.package).toEqual(
-      entry.namespace === null ? [] : [entry.namespace],
-    );
+    const expected =
+      "compatibilityNamespaces" in entry
+        ? [...entry.compatibilityNamespaces]
+        : entry.namespace === null
+          ? []
+          : [entry.namespace];
+    expect(namespaces.sort(), entry.package).toEqual(expected.sort());
   }
 });
 
@@ -83,6 +87,35 @@ test("team catalog metadata stays localized and merges only its runtime registra
     expect(matches).toHaveLength(1);
     expect(matches[0]?.title).toBe(title);
     expect(matches[0]?.loaded).toBe(team);
+  }
+});
+
+test("Knowledge Suite is discoverable without claiming a legacy Knowledge Center registration", () => {
+  const legacy: LoadedContribution = {
+    ...contribution,
+    namespace: "knowledge-center",
+    settings: { enabled: true },
+  };
+  for (const [copy, title] of [
+    [enUS.extensions.catalog, "Knowledge Suite"],
+    [zhCN.extensions.catalog, "知识中心套件"],
+  ] as const) {
+    const entries = extensionDirectory([legacy], copy);
+    const suite = entries.find(
+      (entry) => entry.package === "deerflow-extension-knowledge-suite",
+    );
+    expect(suite).toMatchObject({
+      id: "catalog/knowledgeSuite",
+      title,
+      category: "knowledge",
+      guide:
+        "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-knowledge-suite#readme",
+    });
+    expect(suite?.loaded).toBeUndefined();
+    const matches = entries.filter((entry) => entry.id === legacy.namespace);
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.package).toBe("deerflow-extension-knowledge-center");
+    expect(matches[0]?.loaded).toBe(legacy);
   }
 });
 
