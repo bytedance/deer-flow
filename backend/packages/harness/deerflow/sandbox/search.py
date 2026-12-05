@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import collapse_sandbox_path_segments as collapse_sandbox_path_segments
 
 # Repository noise: version-control metadata, dependency trees, build output
 # and editor scratch. These names are machinery, never user content.
@@ -171,29 +172,6 @@ def normalize_sandbox_path(path: str) -> str:
         # POSIX reserves a leading ``//``; the sandboxes treat it as ``/``.
         normalized = "/" + normalized.lstrip("/")
     return normalized
-
-
-def collapse_sandbox_path_segments(path: str, *, treat_backslash_as_sep: bool | None = None) -> str:
-    """Collapse redundant separators and ``.`` segments without resolving ``..``.
-
-    Unlike :func:`normalize_sandbox_path`, this keeps ``..`` segments intact so
-    mount-resolution and validation gates still see and reject traversal
-    attempts instead of lexically collapsing them into another mount.
-
-    By default, ``\\`` is treated as a separator only on Windows
-    (``os.name == "nt"``). On POSIX, backslashes are valid literal filename
-    characters and are preserved in path segments.
-    """
-    if treat_backslash_as_sep is None:
-        treat_backslash_as_sep = os.name == "nt"
-    replaced = path.replace("\\", "/") if treat_backslash_as_sep else path
-    if not replaced:
-        return replaced
-    is_absolute = replaced.startswith("/")
-    parts = [part for part in replaced.split("/") if part and part != "."]
-    if is_absolute:
-        return "/" + "/".join(parts)
-    return "/".join(parts) if parts else "."
 
 
 def is_user_data_path(path: str) -> bool:

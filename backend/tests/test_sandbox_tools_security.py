@@ -453,9 +453,10 @@ def test_volume_mount_config_normalizes_trailing_slashes() -> None:
     assert VolumeMountConfig(host_path="/tmp/host", container_path="/mnt/reports/").container_path == "/mnt/reports"
     assert VolumeMountConfig(host_path="/tmp/host", container_path="/mnt/reports//").container_path == "/mnt/reports"
     assert VolumeMountConfig(host_path="/tmp/host", container_path="/mnt/reports").container_path == "/mnt/reports"
+    assert VolumeMountConfig(host_path="/tmp/host", container_path="/mnt//reports/./daily/").container_path == "/mnt/reports/daily"
 
 
-@pytest.mark.parametrize("raw", ["/", "//", "///", ""])
+@pytest.mark.parametrize("raw", ["/", "//", "///", "", "/.", "/./", "/mnt/user-data/../skills"])
 def test_volume_mount_config_rejects_the_container_root(raw: str) -> None:
     """The container root and a blank value cannot be expressed in the path gates, so reject them at load.
 

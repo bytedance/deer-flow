@@ -32,7 +32,6 @@ from deerflow.sandbox.search import (
     find_glob_matches,
     find_grep_matches,
     is_user_data_path,
-    normalize_sandbox_path,
     path_matches,
 )
 from deerflow.utils.atomic_write import publish_bytes_atomically
@@ -537,6 +536,14 @@ class LocalSandbox(Sandbox):
         """
         super().__init__(id)
         self.path_mappings = path_mappings or []
+        seen_mounts: dict[str, str] = {}
+        for mapping in self.path_mappings:
+            mount_key = collapse_sandbox_path_segments(mapping.container_path)
+            resolved_local = os.path.normcase(os.path.realpath(mapping.local_path))
+            existing = seen_mounts.get(mount_key)
+            if existing is not None and existing != resolved_local:
+                raise ValueError(f"Conflicting path mappings for container_path '{mount_key}': points to different local directories")
+            seen_mounts[mount_key] = resolved_local
         environment = dict(environment) if environment else {}
         # Config-derived keys flow into every subprocess's Popen(env=...); a
         # bad name (``"MY=KEY"``, empty) must fail at construction — a clear
@@ -589,7 +596,7 @@ class LocalSandbox(Sandbox):
     @cached_property
     def _mappings_by_container_specificity(self) -> list[PathMapping]:
         """Mappings ordered most-specific-container-first (for forward resolution)."""
-        return sorted(self.path_mappings, key=lambda m: len(normalize_sandbox_path(m.container_path)), reverse=True)
+        return sorted(self.path_mappings, key=lambda m: len(collapse_sandbox_path_segments(m.container_path)), reverse=True)
 
     @cached_property
     def _mappings_by_local_specificity(self) -> list[PathMapping]:
@@ -644,7 +651,7 @@ class LocalSandbox(Sandbox):
         path_str = collapse_sandbox_path_segments(str(path))
 
         for mapping in self._mappings_by_container_specificity:
-            container_path = normalize_sandbox_path(mapping.container_path)
+            container_path = collapse_sandbox_path_segments(mapping.container_path)
             if container_path == "/":
                 if path_str.startswith("/"):
                     return mapping, path_str.lstrip("/")
@@ -773,7 +780,7 @@ class LocalSandbox(Sandbox):
                 # portion (native-separated on Windows) is normalized to
                 # forward slashes before being spliced in.
                 relative = local_path[len(local_path_resolved) :].lstrip(os.sep).replace(os.sep, "/")
-                container_path = normalize_sandbox_path(mapping.container_path)
+                container_path = collapse_sandbox_path_segments(mapping.container_path)
                 if relative:
                     return f"/{relative}" if container_path == "/" else f"{container_path}/{relative}"
                 return container_path
@@ -1314,7 +1321,7 @@ class LocalSandbox(Sandbox):
         container_prefix = "/" if container_path == "/" else container_path + "/"
         virtual_children: list[PathMapping] = []
         for mapping in self.path_mappings:
-            mapping_container = normalize_sandbox_path(mapping.container_path)
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
             if mapping_container == container_path or not mapping_container.startswith(container_prefix):
                 continue
             child_rel = mapping_container[len(container_prefix) :]
@@ -1367,7 +1374,7 @@ class LocalSandbox(Sandbox):
             # never match, so an already-listed mount (the common case: real
             # nested workspace/uploads/outputs subdirectories under
             # /mnt/user-data) would be appended a second time.
-            mapping_container = normalize_sandbox_path(mapping.container_path)
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
             if mapping_container not in existing_dirs:
                 result.append(f"{mapping_container}/")
 
@@ -1496,7 +1503,7 @@ class LocalSandbox(Sandbox):
         prefix = "/" if normalized_parent == "/" else normalized_parent + "/"
         mounts = None
         for mapping in self.path_mappings:
-            mapping_container = normalize_sandbox_path(mapping.container_path)
+            mapping_container = collapse_sandbox_path_segments(mapping.container_path)
             if mapping_container == normalized_parent or not mapping_container.startswith(prefix):
                 continue
             child = mapping_container[len(prefix) :]
@@ -1580,7 +1587,7 @@ class LocalSandbox(Sandbox):
             line = replace_output_path_matches(
                 line,
                 self._resolved_local_paths[mapping],
-                normalize_sandbox_path(mapping.container_path),
+                collapse_sandbox_path_segments(mapping.container_path),
                 separator_agnostic=True,
             )
         return line

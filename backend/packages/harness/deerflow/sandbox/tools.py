@@ -232,7 +232,7 @@ def _get_skills_host_path() -> str | None:
 
 def _is_skills_path(path: str) -> bool:
     """Check if a path is under the skills container path."""
-    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    skills_prefix = collapse_sandbox_path_segments(_get_skills_container_path())
     normalized = collapse_sandbox_path_segments(path)
     return normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")
 
@@ -405,7 +405,7 @@ def _resolve_skills_path(path: str) -> str:
     Raises:
         FileNotFoundError: If skills directory is not configured or doesn't exist.
     """
-    skills_container = normalize_sandbox_path(_get_skills_container_path())
+    skills_container = collapse_sandbox_path_segments(_get_skills_container_path())
     skills_host = _get_skills_host_path()
     if skills_host is None:
         raise FileNotFoundError(f"Skills directory not available for path: {path}")
@@ -457,7 +457,7 @@ def _resolve_skills_path(path: str) -> str:
 
 def _is_acp_workspace_path(path: str) -> bool:
     """Check if a path is under the ACP workspace virtual path."""
-    acp_prefix = normalize_sandbox_path(_ACP_WORKSPACE_VIRTUAL_PATH)
+    acp_prefix = collapse_sandbox_path_segments(_ACP_WORKSPACE_VIRTUAL_PATH)
     normalized = collapse_sandbox_path_segments(path)
     return normalized == acp_prefix or normalized.startswith(f"{acp_prefix}/")
 
@@ -503,7 +503,7 @@ def _get_custom_mount_for_path(path: str):
     best = None
     best_prefix_len = -1
     for mount in _get_custom_mounts():
-        mount_prefix = normalize_sandbox_path(mount.container_path)
+        mount_prefix = collapse_sandbox_path_segments(mount.container_path)
         if mount_prefix == "/":
             matched = normalized.startswith("/")
         else:

@@ -713,3 +713,103 @@ def test_local_sandbox_list_dir_deduplicates_non_canonical_mount_spelling(tmp_pa
     assert entries.count("/reports/daily/") == 1
     assert "/reports//daily/" not in entries
     assert "/reports/daily/summary.txt" in entries
+
+
+@pytest.mark.parametrize(
+    ("first_mount", "second_mount", "win_mode"),
+    [
+        ("/data/shared", "/data//shared", False),
+        ("/data/shared", "/data/./shared/", False),
+        ("/data/shared", r"/data\shared", True),
+    ],
+)
+def test_conflicting_mounts_normalized_to_same_path_are_rejected(tmp_path: Path, monkeypatch, first_mount: str, second_mount: str, win_mode: bool):
+    """Mounts normalizing to the same container_path with different host dirs must fail fast."""
+    from pydantic import ValidationError
+
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    if win_mode:
+        monkeypatch.setattr(os, "name", "nt")
+
+    with pytest.raises(ValidationError, match="Conflicting sandbox mounts"):
+        SandboxConfig(
+            use="deerflow.sandbox.local:LocalSandboxProvider",
+            mounts=[
+                VolumeMountConfig(host_path=str(dir_a), container_path=first_mount),
+                VolumeMountConfig(host_path=str(dir_b), container_path=second_mount),
+            ],
+        )
+
+    with pytest.raises(ValueError, match="Conflicting path mappings"):
+        LocalSandbox(
+            id="local:conflict",
+            path_mappings=[
+                PathMapping(first_mount, str(dir_a)),
+                PathMapping(second_mount, str(dir_b)),
+            ],
+        )
+
+    # Identical host directory with equivalent spellings is not a conflict.
+    cfg = SandboxConfig(
+        use="deerflow.sandbox.local:LocalSandboxProvider",
+        mounts=[
+            VolumeMountConfig(host_path=str(dir_a), container_path=first_mount),
+            VolumeMountConfig(host_path=str(dir_a), container_path=second_mount),
+        ],
+    )
+    assert [m.container_path for m in cfg.mounts] == ["/data/shared", "/data/shared"]
+
+
+def test_builtin_mounts_keep_original_directories_when_non_canonical_custom_mounts_conflict(isolated_paths, tmp_path: Path):
+    """Non-canonical custom mounts targeting reserved built-in prefixes must be skipped, preserving built-in mounts."""
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "public" / "alpha").mkdir(parents=True)
+    skill_text = "---\nname: alpha\ndescription: builtin skill\n---\nbuiltin-skill\n"
+    (skills_dir / "public" / "alpha" / "SKILL.md").write_text(skill_text, encoding="utf-8")
+
+    decoy_dir = tmp_path / "decoy"
+    (decoy_dir / "alpha").mkdir(parents=True)
+    (decoy_dir / "alpha" / "SKILL.md").write_text("decoy-skill", encoding="utf-8")
+    (decoy_dir / "marker.txt").write_text("from-decoy", encoding="utf-8")
+
+    # Use raw mount objects to exercise LocalSandboxProvider's own reserved-prefix guard as well.
+    raw_mounts = [
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt//user-data/workspace", read_only=False),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt/./skills/public", read_only=True),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt//acp-workspace", read_only=False),
+        SimpleNamespace(host_path=str(decoy_dir), container_path="/mnt/./skills", read_only=True),
+    ]
+    cfg = SimpleNamespace(
+        skills=SimpleNamespace(
+            container_path="/mnt/skills",
+            get_skills_path=lambda: skills_dir,
+            use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+        ),
+        sandbox=SimpleNamespace(use="deerflow.sandbox.local:LocalSandboxProvider", mounts=raw_mounts),
+    )
+
+    with patch("deerflow.config.get_app_config", return_value=cfg):
+        prov = LocalSandboxProvider()
+        sbx = prov.get(prov.acquire("alpha", user_id="default"))
+        assert sbx is not None
+
+        # Built-in /mnt/user-data/workspace resolves to the thread workspace, not decoy_dir.
+        sbx.write_file("/mnt/user-data/workspace/check.txt", "thread-ws")
+        assert sbx.read_file("/mnt/user-data/workspace/check.txt") == "thread-ws"
+        assert not (decoy_dir / "check.txt").exists()
+
+        # Built-in /mnt/skills/public resolves to the real skills tree, not decoy_dir.
+        assert "builtin-skill" in sbx.read_file("/mnt/skills/public/alpha/SKILL.md")
+        assert "builtin-skill" in sbx.read_file("/mnt/skills//public/alpha/SKILL.md")
+
+        # Built-in /mnt/acp-workspace resolves to the thread ACP workspace, not decoy_dir.
+        sbx.write_file("/mnt/acp-workspace/acp.txt", "thread-acp")
+        assert sbx.read_file("/mnt/acp-workspace/acp.txt") == "thread-acp"
+        assert not (decoy_dir / "acp.txt").exists()
