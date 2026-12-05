@@ -743,6 +743,7 @@ class WeComChannel(Channel):
             }
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="wecom",
             external_account_id=user_id,
             workspace_id=workspace_id,

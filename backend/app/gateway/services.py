@@ -56,6 +56,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPU
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
@@ -72,6 +73,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    MemoryStreamBridge,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -190,6 +192,8 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
+            COMPUTER_OBSERVATION_MARKER_KEY,
+            COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
@@ -3710,14 +3714,14 @@ async def sse_consumer(
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse; default callers (joins, stateless ``/api/runs/stream``,
-    tests) keep ``end`` when a terminal record's stream is gone.
+    request's reuse. A valid memory reconnect cursor also requests replay
+    explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
     if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream:
-            # Creating-endpoint retry: a bare `end` looks like the run
-            # produced nothing. Point the client at durable state instead.
+        if emit_gap_on_missing_stream or (isinstance(bridge, MemoryStreamBridge) and bridge.is_replay_cursor(last_event_id)):
+            # A bare `end` can hide events the client has not seen.
+            # Point the client at durable state instead.
             yield format_sse(
                 "gap",
                 {

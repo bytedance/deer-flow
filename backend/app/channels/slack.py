@@ -838,6 +838,7 @@ class SlackChannel(Channel):
 
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="slack",
             external_account_id=user_id,
             workspace_id=team_id,

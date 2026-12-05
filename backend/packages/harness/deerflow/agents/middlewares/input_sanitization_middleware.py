@@ -127,6 +127,10 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "client_context",
         # Run-scoped language preference emitted by DynamicContextMiddleware.
         "response_language_preference",
+        # Computer-use transient observation block (computer/middleware.py):
+        # carries untrusted screen text inside a framework-delimited wrapper.
+        # Forging it in untrusted input mimics a real computer_observe payload.
+        "computer_observation",
         # Common prompt-injection tag patterns
         "system",
         "instruction",

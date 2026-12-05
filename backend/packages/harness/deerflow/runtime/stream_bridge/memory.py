@@ -82,6 +82,11 @@ class MemoryStreamBridge(StreamBridge):
             return None
 
     @staticmethod
+    def is_replay_cursor(event_id: str | None) -> bool:
+        """Check whether the ID has the memory bridge's replay cursor format."""
+        return event_id is not None and MemoryStreamBridge._parse_event_seq(event_id) is not None
+
+    @staticmethod
     def _make_gap(stream: _RunStream, requested_event_id: str | None) -> StreamGap:
         return StreamGap(
             requested_event_id=requested_event_id,
@@ -168,7 +173,7 @@ class MemoryStreamBridge(StreamBridge):
         heartbeat_interval = self._resolve_heartbeat_interval(heartbeat_interval)
         # A reconnect to a missing generation has no history to replay.
         # Leave the registry untouched so a later producer can start fresh.
-        if not self._closing and last_event_id is not None and run_id not in self._streams and self._parse_event_seq(last_event_id) is not None:
+        if not self._closing and run_id not in self._streams and self.is_replay_cursor(last_event_id):
             yield StreamGap(last_event_id, None, None)
             return
         stream = self._get_or_create_stream(run_id)

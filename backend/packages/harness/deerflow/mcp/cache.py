@@ -41,7 +41,7 @@ class _AppliedMcpRevision:
     back to the conservative full reset instead of a selective one.
 
     ``stdio_connections`` maps every enabled stdio server to
-    ``normalized_connection_fingerprint(build_server_params(...))`` — the exact
+    ``stdio_binding_fingerprint(build_server_params(...), env_var)`` — the exact
     digest ``ensure_binding``/``reconcile_bindings`` consume. Those values
     are one-way digests, so resolved ``$VAR`` credentials never appear there.
 
@@ -294,7 +294,7 @@ def _mcp_revision_from_config(config) -> _AppliedMcpRevision:
     """Build the applied-reconciliation revision for a parsed config.
 
     Connection identity is derived through ``build_server_params`` +
-    ``normalized_connection_fingerprint`` — never a ``model_dump()`` of the whole
+    ``stdio_binding_fingerprint`` — never a ``model_dump()`` of the whole
     server — so presentation-only fields (``description``/``routing``/``tools``/
     ``tool_name_prefix``) cannot masquerade as a connection change.
     """
@@ -1054,7 +1054,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
-        enabled_names = list(loaded_config.get_discoverable_mcp_servers())
+        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
         missing_names = [name for name in enabled_names if name not in reusable_entries]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:

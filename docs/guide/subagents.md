@@ -363,8 +363,14 @@ slot. For a user-requested summary or delivery after background work, the option
 keeps ownership when active. See [batch dependencies and follow-up](../../backend/docs/BATCH_CONTINUATION.md)
 for authorization, cancellation, recovery and result semantics.
 
-When a source run fails or hits a hard stop, the Gateway attempts each batch
-cancellation independently. A failed cancellation logs the batch and run IDs.
+After an ordinary source run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching automatic
+follow-ups and stops any run those follow-ups already launched.
+
+On source run interruption, user rollback, or a token or loop hard stop, the
+Gateway cancels batches with a pending or dispatching automatic follow-up. Each
+cancellation is attempted independently. Use the batch panel to stop batches
+submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
 
@@ -404,6 +410,16 @@ Explicitly enabled nested `task` delegation propagates omitted opaque source IDs
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+Explicit item retries atomically check the item's failed status and the retry
+generation observed during the request's repository read. If another request
+retries that observed generation first, the stale request returns HTTP 409,
+preserving the newer attempt and its result even if it has already failed again.
+
+The retry POST carries no client-supplied generation or idempotency key. A delayed
+or replayed POST whose first item read sees a subsequent failure can admit another
+retry and return HTTP 200. Retrying an item in a paused batch still waits for
+explicit resume. Cancelled batches retain their cancelled state.
 
 Direct `create_deerflow_agent(...)` integrations can own the same boundary explicitly instead of relying on Gateway startup. Construct one `SubagentRuntime` and share it across every graph in that application; its `max_running`, ordinary per-run total, bound `task` tool, and optional durable-batch tools then use the same caller-owned snapshot and execution controller. A runtime with a batch repository owns a worker and must be started before graph construction and stopped during application shutdown:
 

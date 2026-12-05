@@ -129,6 +129,7 @@ def test_feishu_connect_command_binds_identity(tmp_path):
         assert handled is True
         assert len(connections) == 1
         assert connections[0]["provider"] == "feishu"
+        assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="feishu", attempt_id=repo.hash_state(state)) == connections[0]["id"]
         assert connections[0]["external_account_id"] == "ou-user-1"
         assert connections[0]["workspace_id"] == "oc-chat-1"
         channel._reply_card.assert_awaited_once_with("om-message-1", "Feishu connected to DeerFlow.")
@@ -213,6 +214,7 @@ def test_dingtalk_connect_command_binds_identity(tmp_path):
         assert handled is True
         assert len(connections) == 1
         assert connections[0]["provider"] == "dingtalk"
+        assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="dingtalk", attempt_id=repo.hash_state(state)) == connections[0]["id"]
         assert connections[0]["external_account_id"] == "staff-user-1"
         assert connections[0]["external_account_name"] == "Alice"
         assert connections[0]["workspace_id"] == "cid-group-1"
@@ -247,6 +249,7 @@ def test_wechat_connect_command_binds_identity(tmp_path):
         assert handled is True
         assert len(connections) == 1
         assert connections[0]["provider"] == "wechat"
+        assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="wechat", attempt_id=repo.hash_state(state)) == connections[0]["id"]
         assert connections[0]["external_account_id"] == "wx-user-1"
         assert connections[0]["workspace_id"] == "wx-user-1"
         channel._send_connection_reply.assert_awaited_once_with("wx-user-1", "ctx-1", "WeChat connected to DeerFlow.")
