@@ -15,7 +15,9 @@ import asyncio
 import hashlib
 import logging
 import re
+import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -660,12 +662,88 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
+# The composer's mention picker opens on an "@" at the start of the text or after
+# one of these characters (mentions/query.ts), so an "@" inside an email
+# address or URL is not a mention. A selected mention may later be wrapped in
+# Markdown emphasis, strikethrough or code, so those markers may sit between
+# the boundary and the "@".
+_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
+
+
+def _continues_label(char: str) -> bool:
+    # The composer's right boundary: a letter, mark, number, "_" or "-".
+    return char in "_-" or unicodedata.category(char)[0] in "LMN"
+
+
+def _ends_label(text: str, end: int, opening: str) -> bool:
+    """Whether a label that stops at end is the whole mention.
+
+    The markers that close an opening run, as in "_@name_", also end it, but
+    "_@name_extra" is still a longer name.
+    """
+    if end == len(text) or not _continues_label(text[end]):
+        return True
+    closing = opening[::-1]
+    after = end + len(closing)
+    return bool(closing) and text.startswith(closing, end) and (after == len(text) or not _continues_label(text[after]))
+
+
+def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+    """Count the "@label" spans in text, matching the longest label first.
+
+    Like restoreReferenceLabels in the composer, each span counts once, so
+    "@Alice Chen" is not also a mention of "Alice".
+    """
+    found: Counter[str] = Counter()
+    position = 0
+    for match in _MENTION_AT.finditer(text):
+        if match.start() < position:
+            continue
+        for label in labels:
+            end = match.end() + len(label)
+            if text.startswith(label, match.end()) and _ends_label(text, end, match.group(1)):
+                found[label] += 1
+                position = end
+                break
+    return found
+
+
+def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+    """Keep the @ selections whose "@label" text survived the edit.
+
+    The composer sends each @ selection as metadata and replaces its token
+    with readable "@label" text, which is what the edit box shows. Deleting
+    that text is how a user drops the selection.
+
+    Selections that share a label, such as two members both shown as
+    "Release / Alice", cannot be told apart in plain text. They are kept only
+    while the edited text still has every "@label" the source text had;
+    otherwise all of them are dropped rather than guessing which one stays.
+    """
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    if not selections:
+        return {}
+    shared = Counter(label for _, label, _ in selections)
+    labels = sorted(shared, key=len, reverse=True)
+    before = _mentioned_labels(source_text, labels)
+    after = _mentioned_labels(replacement_text, labels)
+    kept: dict[str, Any] = {}
+    for key, label, value in selections:
+        if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
+            kept.setdefault(key, []).append(deepcopy(value))
+    return kept
+
+
 def _clean_human_message_for_edit(message: Any, *, replacement_id: str, replacement_text: str) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
     additional_kwargs: dict[str, Any] = {}
     for key in ("files", "referenced_message_contexts"):
         if key in source_kwargs:
             additional_kwargs[key] = deepcopy(source_kwargs[key])
+    additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), replacement_text))
 
     clean_message: dict[str, Any] = {
         "type": "human",

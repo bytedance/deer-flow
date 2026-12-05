@@ -48,6 +48,21 @@ An edit replay that pauses for tool approval stays the current attempt: the edit
 remains in thread state and replaces the source turn in history. Only a failed,
 timed-out or cancelled attempt restores the pre-edit checkpoint; once the pause is
 answered, the resume run is an ordinary run and its failure keeps the edit.
+The edited message copies its uploaded files and quoted-message context from the
+source message. Its @ selections, `skill_references` and `extension_mentions`, are
+copied only while their "@label" text is still in the replacement text: the
+composer sends each selection as metadata and shows it as that text, so the edit
+box shows the selection as text and deleting the text drops it. The "@" must
+start a mention under the composer's picker rule, optionally inside Markdown
+emphasis, strikethrough or code markers such as "**@label**", so "@label" inside
+an email address or URL does not keep a selection, and "@label" followed by a letter,
+mark, number, "_" or "-" is a longer word unless that text closes the opening
+markers, as in "_@label_". As when the composer restores labels,
+the longest label is matched first, so "@Alice Chen" does not also keep a
+selection labeled "Alice". Selections that share a label, such as two members
+shown as "Release / Alice", cannot be told apart in plain text: they are kept
+only while the edited text still has every "@label" the source text had, and are
+all dropped otherwise. Other metadata is not copied.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation
