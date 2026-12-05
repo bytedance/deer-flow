@@ -1,7 +1,13 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import {
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
   CheckIcon,
   Loader2Icon,
+  PackageIcon,
   PencilIcon,
   ThumbsDownIcon,
   ThumbsUpIcon,
@@ -15,6 +21,7 @@ import {
   useState,
   type ImgHTMLAttributes,
 } from "react";
+import { toast } from "sonner";
 
 import { Loader } from "@/components/ai-elements/loader";
 import {
@@ -35,6 +42,7 @@ import {
   resolveArtifactURL,
   resolveMessageImageURL,
 } from "@/core/artifacts/utils";
+import { useAuth } from "@/core/auth/AuthProvider";
 import {
   type RetrievalSource,
   extractCitationSources,
@@ -54,7 +62,9 @@ import {
   parseSlashSkillReference,
   resolveSlashSkillDisplay,
 } from "@/core/skills";
+import { installSkill, SkillRequestError } from "@/core/skills/api";
 import { useSkills } from "@/core/skills/hooks";
+import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { pathOfThread } from "@/core/threads/utils";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -508,9 +518,16 @@ function MessageContent_({
     [contentToDisplay, isHuman, knowledgeSources],
   );
 
+  const hasUploadMetadata =
+    Array.isArray(message.additional_kwargs?.files) &&
+    message.additional_kwargs.files.length > 0;
   const filesList =
     files && files.length > 0 ? (
-      <RichFilesList files={files} threadId={threadId} />
+      <RichFilesList
+        files={files}
+        threadId={threadId}
+        allowSkillInstall={isHuman && hasUploadMetadata}
+      />
     ) : null;
 
   // Uploading state: mock AI message shown while files upload
@@ -733,9 +750,11 @@ function formatBytes(bytes: number): string {
 function RichFilesList({
   files,
   threadId,
+  allowSkillInstall,
 }: {
   files: FileInMessage[];
   threadId: string;
+  allowSkillInstall: boolean;
 }) {
   if (files.length === 0) return null;
   return (
@@ -745,6 +764,7 @@ function RichFilesList({
           key={`${file.filename}-${index}`}
           file={file}
           threadId={threadId}
+          allowSkillInstall={allowSkillInstall}
         />
       ))}
     </div>
@@ -757,9 +777,11 @@ function RichFilesList({
 function RichFileCard({
   file,
   threadId,
+  allowSkillInstall,
 }: {
   file: FileInMessage;
   threadId: string;
+  allowSkillInstall: boolean;
 }) {
   const { t } = useI18n();
   const { select, setOpen } = useArtifacts();
@@ -815,26 +837,106 @@ function RichFileCard({
   }
 
   return (
-    <button
-      type="button"
-      aria-label={`${file.filename} ${getFileTypeLabel(file.filename)} · ${formatBytes(file.size)}`}
-      onClick={() => {
-        select(file.path!);
-        setOpen(true);
-      }}
-      className="bg-background border-border hover:bg-accent focus-visible:ring-ring flex max-w-64 min-w-40 items-center gap-3 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2"
-    >
-      <FileTypeIcon filename={file.filename} />
-      <span className="min-w-0">
-        <FileName
-          filename={file.filename}
-          className="text-foreground text-sm font-medium"
-        />
-        <span className="text-muted-foreground mt-1 block text-xs">
-          {getFileTypeLabel(file.filename)} · {formatBytes(file.size)}
+    <div className="flex max-w-64 min-w-40 flex-col gap-1">
+      <button
+        type="button"
+        aria-label={`${file.filename} ${getFileTypeLabel(file.filename)} · ${formatBytes(file.size)}`}
+        onClick={() => {
+          select(file.path!);
+          setOpen(true);
+        }}
+        className="bg-background border-border hover:bg-accent focus-visible:ring-ring flex max-w-64 min-w-40 items-center gap-3 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2"
+      >
+        <FileTypeIcon filename={file.filename} />
+        <span className="min-w-0">
+          <FileName
+            filename={file.filename}
+            className="text-foreground text-sm font-medium"
+          />
+          <span className="text-muted-foreground mt-1 block text-xs">
+            {getFileTypeLabel(file.filename)} · {formatBytes(file.size)}
+          </span>
         </span>
-      </span>
-    </button>
+      </button>
+      {allowSkillInstall &&
+        file.status === "uploaded" &&
+        file.filename.toLowerCase().endsWith(".skill") && (
+          <UploadedSkillInstallButton
+            key={JSON.stringify([threadId, file.path])}
+            file={file}
+            threadId={threadId}
+          />
+        )}
+    </div>
+  );
+}
+
+function UploadedSkillInstallButton({
+  file,
+  threadId,
+}: {
+  file: FileInMessage;
+  threadId: string;
+}) {
+  const { t } = useI18n();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  // The workspace QueryClient outlives virtualized message cards.
+  const mutationKey = ["uploaded-skill-install", threadId, file.path];
+  const isInstalling = useIsMutating({ mutationKey, exact: true }) > 0;
+  const { mutate } = useMutation({
+    mutationKey,
+    mutationFn: installSkill,
+    networkMode: "always",
+    retry: false,
+    onSuccess: (result) => {
+      if (result.success) {
+        void queryClient.invalidateQueries({ queryKey: ["skills"] });
+        toast.success(result.message);
+      } else {
+        toast.error(result.message || t.settings.skills.installFailed);
+      }
+    },
+    onError: (error) => {
+      console.error("Failed to install uploaded skill:", {
+        threadId,
+        path: file.path,
+        error,
+      });
+      toast.error(
+        error instanceof SkillRequestError && error.isAdminRequired
+          ? t.settings.skills.installAdminRequired
+          : t.settings.skills.installFailed,
+      );
+    },
+  });
+
+  if (user?.system_role !== "admin" || isStaticWebsiteOnly()) return null;
+
+  const handleInstall = () => {
+    // Read synchronously too: a second click can precede the subscribed render.
+    if (!file.path || queryClient.isMutating({ mutationKey, exact: true }))
+      return;
+    mutate({ thread_id: threadId, path: file.path });
+  };
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="self-end"
+      aria-label={`${t.common.install} ${file.filename}`}
+      disabled={isInstalling}
+      onClick={handleInstall}
+    >
+      {isInstalling ? (
+        <Loader2Icon className="size-4 animate-spin" />
+      ) : (
+        <PackageIcon className="size-4" />
+      )}
+      {isInstalling ? t.settings.skills.installingArchive : t.common.install}
+    </Button>
   );
 }
 
