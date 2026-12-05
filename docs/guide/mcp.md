@@ -77,8 +77,10 @@ original submission identity so retries can reconcile the same accepted input.
 
 Markdown and JSON conversation exports from the chat header or sidebar read all
 persisted history pages, including earlier turns outside the loaded view or
-compacted model context. A failed history read stops the export instead of
-downloading a partial transcript. Public demos export their bundled messages.
+compacted model context. When a message is updated, its latest visible text
+appears at its original position in the conversation. A failed history read
+stops the export instead of downloading a partial transcript. Public demos
+export their bundled messages.
 
 Capability Center groups plugins by office collaboration, documents and knowledge, search and research, business and data, and development and operations. The directory includes setup references alongside existing MCP configurations and Lark. Recommended integrations and built-in support do not imply an installed or verified connection; the Installed filter shows configured MCP entries and installed Lark only.
 

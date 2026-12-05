@@ -827,15 +827,19 @@ export function buildThreadMessagesPageUrl(
   return normalizedBaseUrl ? url.toString() : `${url.pathname}${url.search}`;
 }
 
+/**
+ * Return history rows oldest first, including repeated identities within a run.
+ * Callers must use {@link reconcileThreadHistoryRows} or
+ * {@link buildVisibleHistoryMessages} to keep the latest visible content at
+ * the earliest visible sequence for each message.
+ */
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  return dedupeRunMessagesByIdentity(
-    pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.data),
-  );
+  return pages
+    .slice()
+    .reverse()
+    .flatMap((page) => page.data);
 }
 
 /** Read persisted history independently of the loaded UI and compacted state. */
