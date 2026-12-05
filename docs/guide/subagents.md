@@ -253,8 +253,9 @@ with a different `skills` list, or with none, fails with an error that names
 the batch; retry after its items finish, or cancel the batch. So does any run
 once one of the pinned skills was disabled or removed. A running item is
 cancelled when one of its skills is disabled or removed,
-or when its worker cannot renew the pin. A cancelled item keeps its pin until it
-stops. A worker that dies leaves its pin to expire after two batch lease periods
+or when its worker cannot renew the pin before it expires. An item keeps its pin
+until its run and the sandbox cleanup after it have ended, also when it was
+cancelled or timed out. A worker that dies leaves its pin to expire after two batch lease periods
 (`subagent_batches.lease_seconds`).
 
 When the recorded view is missing or no longer current, the item gets a

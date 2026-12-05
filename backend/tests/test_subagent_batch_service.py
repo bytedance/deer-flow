@@ -1619,6 +1619,49 @@ async def test_a_running_execution_keeps_its_view_pin_until_it_stops(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_terminal_execution_keeps_its_view_pin_until_teardown_ends(monkeypatch) -> None:
+    # A hard timeout publishes the outcome before teardown ends; the worker
+    # finalizes after the cleanup grace, but the sandbox still runs on the view.
+    pin = _FakeViewPin()
+    service, state = _view_pin_service(monkeypatch, pin=pin, shares_view=True)
+    execution_done = threading.Event()
+    state.result.execution_done_event = execution_done
+    monkeypatch.setattr(service_module, "_TERMINAL_CLEANUP_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(service_module, "run_on_isolated_subagent_loop", asyncio.ensure_future)
+
+    await asyncio.wait_for(_run_items(service), timeout=5)
+
+    assert state.repository.finalized["succeeded"] is True
+    await asyncio.sleep(0.2)
+    assert pin.released == 0
+    execution_done.set()
+    await _wait_until(lambda: pin.released == 1)
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_execution_keeps_its_view_pin_until_teardown_ends(monkeypatch) -> None:
+    registry = _Registry()
+    execution_done = threading.Event()
+    registry.results["execution-1"] = SimpleNamespace(status=FakeStatus.RUNNING, execution_done_event=execution_done)
+    _install_registry(monkeypatch, registry)
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(poll_interval_seconds=0.1), runtime_config=SubagentRuntimeConfig())
+    pin = _FakeViewPin()
+
+    assert service._release_execution("execution-1", view_pin=pin) is False
+    await _wait_until(lambda: "execution-1" not in registry.results)  # cancelled and terminal
+    await asyncio.sleep(0.2)
+    assert pin.released == 0
+    execution_done.set()
+    await _wait_until(lambda: pin.released == 1)
+
+    # Teardown that outlasts the wait keeps the pin; it expires on its own.
+    stuck = SimpleNamespace(status=FakeStatus.TIMED_OUT, execution_done_event=threading.Event())
+    stubborn = _FakeViewPin()
+    await service_module._release_pin_after_teardown(stuck, stubborn, poll_seconds=0.01, max_wait_seconds=0.05)
+    assert stubborn.released == 0
+
+
+@pytest.mark.asyncio
 async def test_a_worker_cancelled_while_pinning_releases_the_pin_it_got(monkeypatch) -> None:
     started, finish = threading.Event(), threading.Event()
     pin = _FakeViewPin()

@@ -1664,6 +1664,22 @@ def test_refresh_extends_a_pin_on_an_unchanged_view(projection_env, monkeypatch)
         ensure_thread_skill_projection(env.storage, "thread-refresh", {"alpha", "beta"})
 
 
+def test_refresh_does_not_revive_an_expired_pin(projection_env, monkeypatch) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    paths, revision = _published_view(env, "thread-lapsed", {"alpha"})
+    pin = _pin(env, "thread-lapsed", revision, ("alpha",), ttl=30)
+    assert pin is not None
+    expiry = pin.expires_at
+
+    # A stalled heartbeat resumes after expiry; the pin file and the view are unchanged.
+    monkeypatch.setattr(projection, "_now", lambda: expiry + 1)
+    assert pin.is_live() is False
+    assert projection._pin_path(paths.public.parent, "item-1:worker").is_file()
+    assert pin.refresh() is False
+    assert pin.expires_at == expiry
+
+
 def test_refresh_fails_once_a_pinned_skill_is_revoked(projection_env) -> None:
     env = projection_env
     _write_skill(env.skills_root / "public", "alpha")

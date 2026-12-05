@@ -6,7 +6,7 @@ import json
 import logging
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
@@ -158,8 +158,8 @@ async def _release_when_terminal(
 ) -> None:
     """Remove an abandoned execution's registry entry once it stops.
 
-    Its skill view pin, if any, is released then too. A run that ignores
-    cancellation keeps the pin until it expires.
+    Its skill view pin, if any, is released once its teardown ends too. A run
+    that ignores cancellation keeps the pin until it expires.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max_wait_seconds
@@ -167,7 +167,7 @@ async def _release_when_terminal(
         if result.status.is_terminal:
             cleanup_background_task(execution_id)
             if view_pin is not None:
-                await run_file_io(view_pin.release)
+                await _release_pin_after_teardown(result, view_pin, poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
             return
         if loop.time() >= deadline:
             # Cancellation is cooperative, so a run can ignore it. The worker
@@ -176,6 +176,37 @@ async def _release_when_terminal(
             force_cleanup_background_task(execution_id)
             return
         await asyncio.sleep(poll_seconds)
+
+
+async def _release_pin_after_teardown(result: Any, view_pin: ThreadSkillViewPin, *, poll_seconds: float, max_wait_seconds: float) -> None:
+    """Release ``view_pin`` once the execution's cleanup fence opens.
+
+    A hard timeout publishes a terminal outcome while stream and sandbox
+    teardown still run on the pinned view. Waits on the result itself: the
+    deferred registry cleanup removes the entry as the fence opens. Teardown
+    that outlasts the wait keeps the pin until it expires.
+    """
+    execution_done = getattr(result, "execution_done_event", None)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max_wait_seconds
+    while execution_done is not None and not execution_done.is_set():
+        if loop.time() >= deadline:
+            logger.warning("Batch execution teardown still running after %.0fs; its skill view pin of %s expires on its own", max_wait_seconds, view_pin.holder)
+            return
+        await asyncio.sleep(poll_seconds)
+    await run_file_io(view_pin.release)
+
+
+def _schedule_release(release: Coroutine[Any, Any, None], *, execution_id: str) -> None:
+    try:
+        pending = run_on_isolated_subagent_loop(release)
+    except Exception:
+        release.close()
+        logger.warning("Could not schedule registry release for batch execution %s", execution_id, exc_info=True)
+        return
+    _pending_releases.add(pending)
+    pending.add_done_callback(_pending_releases.discard)
+    pending.add_done_callback(lambda done: _log_release_failure(done, execution_id=execution_id))
 
 
 def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
@@ -930,31 +961,35 @@ class SubagentBatchService:
         removal waits on the subagent loop for the run to stop. Waiting past
         the lease is pointless: another worker has reclaimed the item by then.
 
-        Returns whether the execution has stopped. A running one keeps
-        ``view_pin`` until it stops, or until the pin expires.
+        Returns whether the execution has stopped, its teardown included. A
+        running one keeps ``view_pin`` until it stops, or until the pin
+        expires; a terminal one whose teardown still runs (a hard timeout
+        publishes its outcome first) keeps it until the teardown ends.
         """
         result = get_background_task_result(execution_id)
         if result is None:
             return True
         if result.status.is_terminal:
+            # The registry defers the removal itself until teardown ends.
             cleanup_background_task(execution_id)
-            return True
-        request_cancel_background_task(execution_id)
-        release = _release_when_terminal(
-            execution_id,
-            poll_seconds=self._config.poll_interval_seconds,
-            max_wait_seconds=self._config.lease_seconds,
-            view_pin=view_pin,
-        )
-        try:
-            pending = run_on_isolated_subagent_loop(release)
-        except Exception:
-            release.close()
-            logger.warning("Could not schedule registry release for batch execution %s", execution_id, exc_info=True)
+            execution_done = getattr(result, "execution_done_event", None)
+            if view_pin is None or execution_done is None or execution_done.is_set():
+                return True
+            _schedule_release(
+                _release_pin_after_teardown(result, view_pin, poll_seconds=self._config.poll_interval_seconds, max_wait_seconds=self._config.lease_seconds),
+                execution_id=execution_id,
+            )
             return False
-        _pending_releases.add(pending)
-        pending.add_done_callback(_pending_releases.discard)
-        pending.add_done_callback(lambda done: _log_release_failure(done, execution_id=execution_id))
+        request_cancel_background_task(execution_id)
+        _schedule_release(
+            _release_when_terminal(
+                execution_id,
+                poll_seconds=self._config.poll_interval_seconds,
+                max_wait_seconds=self._config.lease_seconds,
+                view_pin=view_pin,
+            ),
+            execution_id=execution_id,
+        )
         return False
 
     async def _check_acceptance_with_lease(self, item, result, app_config, lease: BatchItemLease):

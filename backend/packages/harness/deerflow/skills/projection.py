@@ -1047,9 +1047,12 @@ class ThreadSkillViewPin:
                 if not set(self.skills) <= _enabled_policy_skill_names(self.storage, self.revision.policy):
                     return False
                 with self._guard:
-                    if self._released:
+                    now = _now()
+                    # A lapsed pin stays lapsed even if its file is still
+                    # there: the view may have been rebuilt meanwhile.
+                    if self._released or now >= self.expires_at:
                         return False
-                    expires_at = _now() + self.ttl_seconds
+                    expires_at = now + self.ttl_seconds
                     _write_pin(path, self._payload(expires_at))
                     self.expires_at = expires_at
                 return True
