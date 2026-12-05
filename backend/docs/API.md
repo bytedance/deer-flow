@@ -245,13 +245,15 @@ GET /api/langgraph/threads/{thread_id}/state
     "messages": [...],
     "sandbox": {...},
     "artifacts": [...],
-    "thread_data": {...},
     "title": "Conversation Title"
   },
   "next": [],
   "config": {...}
 }
 ```
+
+The runtime reserves the `thread_data` channel for server-side sandbox paths.
+Public thread state, run results, and state-bearing stream events omit this channel.
 
 #### Get Thread History
 
@@ -267,7 +269,7 @@ entry only when its `checkpoint_id` equals `before`.
 
 Only the newest entry carries `messages`, the `goal` while it is active, and
 `goal_outcome` (the latest met goal, kept until the next goal change). Older
-entries carry only `title` and `thread_data`. `goal_outcome` is server-owned:
+entries carry only `title` when present. `goal_outcome` is server-owned:
 state updates and run input that include it are rejected with 400.
 
 External state updates and run input that supply a non-null `goal` must include

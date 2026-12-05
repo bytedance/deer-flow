@@ -37,7 +37,7 @@
       "reply_message_id"
     ]
   },
-  "history_head_keys": ["title", "thread_data", "messages", "goal", "goal_outcome", "todos"],
+  "history_head_keys": ["title", "messages", "goal", "goal_outcome", "todos"],
   "host_reason_texts": [
     "No visible assistant evidence is available yet.",
     "The turn ended on a question to the user that has not been answered.",

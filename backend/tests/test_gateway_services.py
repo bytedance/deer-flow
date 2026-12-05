@@ -84,6 +84,13 @@ def test_format_sse_end_event_null():
     assert "data: null" in frame
 
 
+def test_format_sse_projects_state_in_buffered_subgraph_frames():
+    from app.gateway.services import format_sse
+
+    frame = format_sse("values|child", {"thread_data": {"workspace_path": "private-work"}, "title": "visible"}, event_id="1-0")
+    assert frame == 'event: values|child\ndata: {"title": "visible"}\nid: 1-0\n\n'
+
+
 def test_format_sse_no_event_id():
     from app.gateway.services import format_sse
 
