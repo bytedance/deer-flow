@@ -1017,20 +1017,34 @@ class _RuntimeConfigTransport:
         self.is_running = False
 
 
-@pytest.mark.parametrize(("failure", "status"), [("start", 400), ("stop", 400), ("revoke", 500), ("readback", 500)])
+@pytest.mark.parametrize(("failure", "status"), [("start", 400), ("stop", 400), ("revoke", 500), ("revoke-after-rotation", 500), ("readback", 500)])
 def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, monkeypatch, failure, status):
     import anyio
 
-    repo = anyio.run(_make_repo, tmp_path)
     path = tmp_path / "runtime-config.json"
-    store = ChannelRuntimeConfigStore(path)
     before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
+    newer = {"enabled": True, "bot_token": "xoxb-new", "app_token": "xapp-new"}
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    if failure == "revoke-after-rotation":
+        symlink_or_skip(path, first)
+        ChannelRuntimeConfigStore(second).set_provider_config("slack", newer)
+    store = ChannelRuntimeConfigStore(path)
     store.set_provider_config("slack", before)
+    repo = anyio.run(_make_repo, tmp_path)
     app = _make_app(_enabled_connections_config(), repo, {"slack": before}, runtime_config_store=store)
     service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
     monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
-    revoke = AsyncMock(side_effect=RuntimeError("fixture repository unavailable"))
+    def rotate():
+        path.unlink()
+        symlink_or_skip(path, second)
+
+    async def fail_revoke(**_kwargs):
+        if failure == "revoke-after-rotation":
+            await asyncio.to_thread(rotate)
+        raise RuntimeError("fixture repository unavailable")
+
+    revoke = AsyncMock(side_effect=fail_revoke)
     readback_failed = threading.Event()
 
     async def seed_connection():
@@ -1038,7 +1052,7 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
 
     try:
         anyio.run(seed_connection)
-        if failure == "revoke":
+        if failure.startswith("revoke"):
             monkeypatch.setattr(repo, "disconnect_provider_connections", revoke)
         if failure == "readback":
             original_read = channel_connections._get_channels_config
@@ -1063,11 +1077,14 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
                 else:
                     response = client.delete("/api/channels/slack/runtime-config")
                 assert response.status_code == status
-                if failure == "revoke":
+                if failure.startswith("revoke"):
                     revoke.assert_awaited_once_with(provider="slack")
                 if failure == "readback":
                     assert readback_failed.is_set()
-                expected = {"enabled": True, "bot_token": "xoxb-new", "app_token": "xapp-new"} if failure == "readback" else before
+                expected = newer if failure in {"readback", "revoke-after-rotation"} else before
+                if failure == "revoke-after-rotation":
+                    assert path.readlink() == second
+                    assert ChannelRuntimeConfigStore(first).get_provider_config("slack") == before
                 active = service.get_channel("slack")
                 assert active is not None and active.is_running and active.token == expected["bot_token"]
                 assert service.get_channel_config("slack") == expected

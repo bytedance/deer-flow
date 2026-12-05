@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -155,6 +155,20 @@ def _runtime_config_sidecar_lock(lock_path: Path) -> Iterator[None]:
                 msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+@dataclass(frozen=True)
+class _RuntimeConfigPublication:
+    revision: os.stat_result
+    data: dict[str, dict[str, Any]]
+    previous: dict[str, Any] | None
+
+    def matches(self, target: Path, data: dict[str, dict[str, Any]]) -> bool:
+        try:
+            current = target.lstat()
+        except FileNotFoundError:
+            return False
+        return os.path.samestat(current, self.revision) and current.st_mtime_ns == self.revision.st_mtime_ns and data == self.data
+
+
 class ChannelRuntimeConfigStore:
     """JSON-backed store for channel credentials entered from the UI.
 
@@ -213,28 +227,36 @@ class ChannelRuntimeConfigStore:
 
     def publish_for_live_update(self, provider: str, config: dict[str, Any] | None) -> Callable[[], bool]:
         """Publish before touching a transport, with revision-guarded recovery."""
-        undo: list[Callable[[], bool]] = []
+        publications: dict[str, _RuntimeConfigPublication] = {}
 
         def restore() -> bool:
             restored = True
-            for revert in reversed(undo):
+            for target, publication in publications.items():
                 try:
-                    if not revert():
+                    if not self._restore_provider(Path(target), provider, publication):
                         restored = False
                 except (OSError, RuntimeError, ValueError):
                     logger.warning("Cannot restore a channel runtime config publication", exc_info=True)
                     restored = False
+            try:
+                with self._lock:
+                    target = _resolve_runtime_config_target(self._path)
+                    self._data = self._load(target, fallback=None)
+                    self._data_path = target
+            except (OSError, RuntimeError, ValueError):
+                logger.warning("Cannot refresh channel runtime config after publication failure", exc_info=True)
+                restored = False
             return restored
 
         try:
-            self._update_provider(provider, _TOMBSTONE if config is None else config, undo=undo)
+            self._update_provider(provider, _TOMBSTONE if config is None else config, publications=publications)
         except (OSError, RuntimeError, ValueError):
-            if not restore():
+            if publications and not restore():
                 logger.warning("Channel runtime config changed while recovering a failed publication for %s", provider)
             raise
         return restore
 
-    def _update_provider(self, provider: str, config: dict[str, Any] | None, *, undo: list[Callable[[], bool]] | None = None) -> bool:
+    def _update_provider(self, provider: str, config: dict[str, Any] | None, *, publications: dict[str, _RuntimeConfigPublication] | None = None) -> bool:
         """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
             while True:
@@ -248,6 +270,11 @@ class ChannelRuntimeConfigStore:
                     fallback = self._data if self._data_path is not None and os.fspath(target) == os.fspath(self._data_path) else None
                     data = self._load(target, fallback=fallback)
                     previous = data.get(provider)
+                    target_key = os.fspath(target)
+                    if publications is not None and (last := publications.get(target_key)) is not None and last.matches(target, data):
+                        # The link returned to a destination this request also
+                        # changed. Keep its original provider settings.
+                        previous = last.previous
                     if config is None:
                         changed = data.pop(provider, None) is not None
                     else:
@@ -255,8 +282,8 @@ class ChannelRuntimeConfigStore:
                         changed = True
                     if changed:
                         revision = self._save(target, data)
-                        if undo is not None:
-                            undo.append(partial(self._restore_provider, target, revision, data, provider, previous))
+                        if publications is not None:
+                            publications[target_key] = _RuntimeConfigPublication(revision, dict(data), previous)
                     # If an operator switched the link during publication, apply
                     # only this provider change to the newly selected snapshot.
                     if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
@@ -265,22 +292,18 @@ class ChannelRuntimeConfigStore:
                     self._data_path = target
                     return changed
 
-    def _restore_provider(self, target: Path, revision: os.stat_result, published: dict[str, dict[str, Any]], provider: str, previous: dict[str, Any] | None) -> bool:
+    def _restore_provider(self, target: Path, provider: str, publication: _RuntimeConfigPublication) -> bool:
         """Restore an active or retired destination while its publication is still ours."""
-        with self._lock, _runtime_config_file_lock(target):
-            current = target.lstat()
+        with _runtime_config_file_lock(target):
             data = self._load(target, fallback=None)
-            unchanged = os.path.samestat(current, revision) and current.st_mtime_ns == revision.st_mtime_ns and data == published
-            if unchanged:
-                if previous is None:
-                    data.pop(provider, None)
-                else:
-                    data[provider] = previous
-                self._save(target, data)
-            with suppress(OSError, RuntimeError):
-                if os.fspath(_resolve_runtime_config_target(self._path)) == os.fspath(target):
-                    self._data, self._data_path = data, target
-            return unchanged
+            if not publication.matches(target, data):
+                return False
+            if publication.previous is None:
+                data.pop(provider, None)
+            else:
+                data[provider] = publication.previous
+            self._save(target, data)
+            return True
 
     @staticmethod
     def _save(path: Path, data: dict[str, dict[str, Any]]) -> os.stat_result:

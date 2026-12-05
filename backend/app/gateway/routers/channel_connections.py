@@ -542,6 +542,23 @@ async def _remove_runtime_channel_if_available(provider: str) -> bool | None:
     return await service.remove_channel(provider)
 
 
+async def _reconcile_runtime_channel(request: Request, provider: str) -> None:
+    from app.channels.service import ChannelService, get_channel_service
+
+    service = get_channel_service()
+    if not isinstance(service, ChannelService):
+        return
+    config = (await _get_channels_config(request)).get(provider)
+    if service.get_channel_config(provider) == config:
+        return
+    if isinstance(config, dict) and config.get("enabled", False):
+        restored = await service.configure_channel(provider, config)
+    else:
+        restored = await service.remove_channel(provider)
+    if not restored:
+        raise RuntimeError(f"Failed to reconcile {provider} transport with restored configuration")
+
+
 @router.get("/providers", response_model=ChannelProvidersResponse)
 async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
     async with _runtime_config_mutation(request):
@@ -638,25 +655,14 @@ async def _disconnect_channel_provider_runtime(provider: str, request: Request) 
             raise
         repo = None
 
-    current_channels_config = await _get_channels_config(request)
-    previous = current_channels_config.get(provider)
-    stopped = False
-
     async def disconnect() -> None:
-        nonlocal stopped
         if await _remove_runtime_channel_if_available(provider) is False:
             display_name = _PROVIDER_META[provider]["display_name"]
             raise HTTPException(status_code=400, detail=f"Failed to stop {display_name} channel. Try again.")
-        stopped = True
         if repo is not None:
             await repo.disconnect_provider_connections(provider=provider)
 
-    async def restore_transport() -> None:
-        if stopped and isinstance(previous, dict) and previous.get("enabled", False):
-            if await _restart_runtime_channel_if_available(provider, previous) is False:
-                logger.error("Failed to restore the %s transport after a failed disconnect", provider)
-
-    live_channels_config = await _change_runtime_channel_config(request, provider, None, disconnect, restore_transport)
+    live_channels_config = await _change_runtime_channel_config(request, provider, None, disconnect)
 
     return _provider_response(config, live_channels_config, provider, _PROVIDER_META[provider])
 
@@ -790,7 +796,6 @@ async def _change_runtime_channel_config(
     provider: str,
     runtime_config: dict[str, Any] | None,
     apply_live: Callable[[], Awaitable[None]],
-    restore_transport: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     async def change() -> dict[str, Any]:
         store = await _get_runtime_config_store(request)
@@ -816,9 +821,9 @@ async def _change_runtime_channel_config(
         except Exception:
             try:
                 restored = await run_drained_write("Restore channel runtime config", undo)
-                if restored and restore_transport is not None:
-                    await restore_transport()
-                if not restored:
+                if restored:
+                    await _reconcile_runtime_channel(request, provider)
+                else:
                     logger.warning("Channel runtime config changed before %s could be restored", provider)
             except Exception:
                 logger.exception("Could not restore channel runtime configuration for %s", provider)

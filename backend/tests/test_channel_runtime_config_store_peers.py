@@ -107,12 +107,12 @@ def test_failed_live_update_does_not_undo_a_newer_destination(tmp_path, change):
         symlink_or_skip(configured, new_target)
 
     assert undo() == (change == "rotation")
-    assert ChannelRuntimeConfigStore(configured).get_provider_config("slack") == newer
+    assert ChannelRuntimeConfigStore(configured).get_provider_config("slack") == store.get_provider_config("slack") == newer
     assert ChannelRuntimeConfigStore(target).get_provider_config("telegram") == TELEGRAM
 
 
-@pytest.mark.parametrize("second_write_fails", [False, True])
-def test_failed_live_update_restores_all_untouched_publications_after_link_rotation(tmp_path, monkeypatch, second_write_fails):
+@pytest.mark.parametrize("rotation", ["once", "back", "second-write-fails"])
+def test_failed_live_update_restores_all_untouched_publications_after_link_rotation(tmp_path, monkeypatch, rotation):
     configured = tmp_path / "runtime-config.json"
     first, second = tmp_path / "first.json", tmp_path / "second.json"
     symlink_or_skip(configured, first)
@@ -124,23 +124,27 @@ def test_failed_live_update_restores_all_untouched_publications_after_link_rotat
 
     def rotate_after_save(target, data):
         attempts.append(target)
-        if target == second and second_write_fails:
+        if target == second and rotation == "second-write-fails":
             raise OSError("fixture second destination unavailable")
         revision = save(target, data)
         if len(attempts) == 1:
             configured.unlink()
             symlink_or_skip(configured, second)
+        elif len(attempts) == 2 and rotation == "back":
+            configured.unlink()
+            symlink_or_skip(configured, first)
         return revision
 
     monkeypatch.setattr(store, "_save", rotate_after_save)
-    if second_write_fails:
+    if rotation == "second-write-fails":
         with pytest.raises(OSError, match="second destination unavailable"):
             store.publish_for_live_update("slack", SLACK)
     else:
         undo = store.publish_for_live_update("slack", SLACK)
         assert undo()
     assert attempts[:2] == [first, second]
-    assert configured.readlink() == second
+    assert configured.readlink() == (first if rotation == "back" else second)
+    assert store.load_all() == {"telegram": TELEGRAM}
     for target in (first, second):
         assert ChannelRuntimeConfigStore(target).load_all() == {"telegram": TELEGRAM}
 

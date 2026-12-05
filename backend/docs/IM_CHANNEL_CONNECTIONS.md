@@ -794,7 +794,7 @@ file, so a downgrade to a build without the table must re-enter UI-configured
 bots. For a symlinked config, the import removes the plaintext destination
 and preserves the configured symlink. The import holds the JSON writer lock
 from the snapshot read through cleanup. If another program replaces the file
-without using that lock, the changed file stays on disk. Review its contents
+without using that lock, cleanup keeps changes it detects. Review the file
 before restarting the Gateway since existing SQL rows take precedence on
 later imports. A readable legacy file that cannot be locked can seed SQL and
 stays on disk for manual cleanup. If the legacy path cannot be resolved or
