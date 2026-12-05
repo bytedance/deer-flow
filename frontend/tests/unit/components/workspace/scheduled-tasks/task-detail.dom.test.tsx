@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 
 import { TaskDetail } from "@/components/workspace/scheduled-tasks/task-detail";
 import type { ChannelConnection } from "@/core/channels/types";
@@ -18,6 +19,7 @@ import type {
   ScheduledTaskRun,
 } from "@/core/scheduled-tasks/types";
 
+import { emulateInsecureClipboard } from "../../../helpers/clipboard";
 import { expectNoRawIdentifiers } from "../../../helpers/readable";
 import { loadLiveMinuteTask } from "../../../helpers/scheduled-fixtures";
 
@@ -428,6 +430,31 @@ describe("TaskDetail", () => {
     );
     expect(visible).not.toContain("boom");
     expectNoRawIdentifiers(visible);
+  });
+
+  test("Copy task ID works without navigator.clipboard and reports a failed copy", async () => {
+    const copied = rs.spyOn(toast, "success");
+    const failed = rs.spyOn(toast, "error");
+    const clipboard = emulateInsecureClipboard(false);
+    try {
+      renderDetail(task());
+      const copy = screen.getByRole("button", { name: "Copy task ID" });
+      fireEvent.click(copy);
+      await waitFor(() =>
+        expect(failed).toHaveBeenCalledWith("Failed to copy to clipboard"),
+      );
+      expect(copied).not.toHaveBeenCalled();
+      fireEvent.click(copy);
+      await waitFor(() => expect(copied).toHaveBeenCalledWith("Copied"));
+      expect(clipboard.copies).toEqual([
+        "task-0123456789abcdef0123",
+        "task-0123456789abcdef0123",
+      ]);
+    } finally {
+      clipboard.restore();
+      copied.mockRestore();
+      failed.mockRestore();
+    }
   });
 
   test("a prompt that wraps past two lines gets Show all, measured not guessed", async () => {

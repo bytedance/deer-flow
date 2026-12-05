@@ -21,14 +21,30 @@ function copyTextWithExecCommand(text: string): boolean {
   textarea.style.top = "-9999px";
   textarea.style.left = "-9999px";
 
+  // A modal dialog or menu traps focus and takes it back from the textarea
+  // before the copy runs. The selection is then empty, so the browser copies
+  // nothing while execCommand still returns true. The copy event fires either
+  // way, and text supplied there does not depend on the selection.
+  const supplyText = (event: Event) => {
+    const data = (event as ClipboardEvent).clipboardData;
+    if (!data) return;
+    data.setData("text/plain", text);
+    event.preventDefault();
+  };
+  const listens =
+    typeof document.addEventListener === "function" &&
+    typeof document.removeEventListener === "function";
+
   let copied = false;
   let appended = false;
   try {
+    if (listens) document.addEventListener("copy", supplyText, true);
     document.body.appendChild(textarea);
     appended = true;
     textarea.select();
     copied = document.execCommand("copy");
   } finally {
+    if (listens) document.removeEventListener("copy", supplyText, true);
     if (appended) {
       const parentNode = textarea.parentNode;
       if (typeof textarea.remove === "function") {
