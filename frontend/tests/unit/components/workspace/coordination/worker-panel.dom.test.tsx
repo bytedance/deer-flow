@@ -1146,6 +1146,7 @@ it("references at the last caret while keeping the worker follow-up draft separa
     target: { value: "See next", selectionStart: 4, selectionEnd: 4 },
   });
   fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue this worker" }));
   const workerInput = screen.getByRole<HTMLTextAreaElement>("textbox", {
     name: "Message this worker",
   });

@@ -3,6 +3,8 @@ import { type TaskSummary } from "./types";
 export const WORKER_REFERENCES_KWARG = "worker_references";
 export const MAX_WORKER_REFERENCES = 8;
 const MAX_WORKER_TITLE_LENGTH = 120;
+const MAX_WORKER_MENTION_SPANS = 32;
+const MAX_EDIT_SNAPSHOTS = 64;
 
 export type WorkerMentionSpan = { start: number; end: number };
 
@@ -52,7 +54,12 @@ export function buildWorkerReferenceMetadata(
         ? { worker_thread_id: reference.workerThreadId }
         : {}),
       ...(reference.mentionSpans?.length
-        ? { mention_spans: reference.mentionSpans }
+        ? {
+            mention_spans: reference.mentionSpans.slice(
+              0,
+              MAX_WORKER_MENTION_SPANS,
+            ),
+          }
         : {}),
     });
     if (result.length === MAX_WORKER_REFERENCES) break;
@@ -203,11 +210,16 @@ function unclaimedSpans(spans: WorkerMentionSpan[], refs: WorkerReference[]) {
   );
 }
 
-export type WorkerReferenceEdit = {
-  text: string;
+type WorkerReferenceEditSnapshot = {
   references: WorkerReference[];
   ambiguous: WorkerReference[];
+};
+
+export type WorkerReferenceEdit = WorkerReferenceEditSnapshot & {
+  text: string;
   detachedTaskIds: Set<string>;
+  explicitlyRemovedTaskIds: Set<string>;
+  history: Map<string, WorkerReferenceEditSnapshot>;
 };
 
 export function startWorkerReferenceEdit(
@@ -260,7 +272,14 @@ export function startWorkerReferenceEdit(
       }
     }
   }
-  return { text, references, ambiguous, detachedTaskIds };
+  return {
+    text,
+    references,
+    ambiguous,
+    detachedTaskIds,
+    explicitlyRemovedTaskIds: new Set(),
+    history: new Map([[text, { references, ambiguous }]]),
+  };
 }
 
 function unchangedEdges(before: string, after: string) {
@@ -286,6 +305,17 @@ export function updateWorkerReferenceEdit(
 ): WorkerReferenceEdit {
   if (text === state.text) return state;
   if (!original.length) return { ...state, text };
+  const previous = state.history.get(text);
+  if (previous) {
+    const stillSelected = (ref: WorkerReference) =>
+      !state.explicitlyRemovedTaskIds.has(ref.taskId);
+    return {
+      ...state,
+      text,
+      references: previous.references.filter(stillSelected),
+      ambiguous: previous.ambiguous.filter(stillSelected),
+    };
+  }
   const titles = original.map((ref) => ref.title);
   const before = state.text;
   const oldMatches = scanMentions(before, titles);
@@ -365,7 +395,14 @@ export function updateWorkerReferenceEdit(
       }
     }
   }
-  return { ...state, text, references, ambiguous };
+  const history = new Map(state.history);
+  if (history.size >= MAX_EDIT_SNAPSHOTS) {
+    // Keep the original draft available even after a long editing session.
+    const [, oldestEdit] = history.keys();
+    if (oldestEdit !== undefined) history.delete(oldestEdit);
+  }
+  history.set(text, { references, ambiguous });
+  return { ...state, text, references, ambiguous, history };
 }
 
 export function selectableWorkerReferences(
@@ -398,26 +435,48 @@ export function selectableWorkerReferences(
   });
 }
 
+export function removeEditedWorkerReference(
+  state: WorkerReferenceEdit,
+  taskId: string,
+): WorkerReferenceEdit {
+  return {
+    ...state,
+    references: state.references.filter((ref) => ref.taskId !== taskId),
+    explicitlyRemovedTaskIds: new Set([
+      ...state.explicitlyRemovedTaskIds,
+      taskId,
+    ]),
+  };
+}
+
 export function selectEditedWorkerReference(
   state: WorkerReferenceEdit,
   reference: WorkerReference,
   span: WorkerMentionSpan | undefined,
   original: readonly WorkerReference[],
 ): WorkerReferenceEdit {
+  const explicitlyRemovedTaskIds = new Set(state.explicitlyRemovedTaskIds);
+  explicitlyRemovedTaskIds.delete(reference.taskId);
   const next = {
     ...state,
+    explicitlyRemovedTaskIds,
     references: [
       ...state.references,
       withMentionSpans(reference, span ? [span] : []),
     ],
   };
   const selectable = selectableWorkerReferences(next, original);
+  const ambiguous = state.ambiguous.filter((ref) =>
+    selectable.some(
+      (option) => option.span && option.reference.taskId === ref.taskId,
+    ),
+  );
   return {
     ...next,
-    ambiguous: state.ambiguous.filter((ref) =>
-      selectable.some(
-        (option) => option.span && option.reference.taskId === ref.taskId,
-      ),
-    ),
+    ambiguous,
+    history: new Map(state.history).set(state.text, {
+      references: next.references,
+      ambiguous,
+    }),
   };
 }

@@ -29,6 +29,7 @@ import { AuthProvider } from "@/core/auth/AuthProvider";
 import { type TaskSummary } from "@/core/coordination/types";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import { enUS } from "@/core/i18n/locales/en-US";
 import {
   buildComposerDraftKey,
   readComposerDraft,
@@ -1334,17 +1335,22 @@ describe("background worker mentions", () => {
   });
 });
 
-it("sends existing worker labels as plain busy input and disables new worker selection", async () => {
+it("rejects busy input with worker references and keeps the draft", async () => {
   const busy = rs.fn().mockResolvedValue(undefined);
-  const token = referenceToken("worker", "worker-0", "Review");
-  saveDraft("busy-worker", `Send ${token} an update`);
+  const info = rs.spyOn(toast, "info");
+  const tokens = [
+    referenceToken("worker", "worker-0", "Review"),
+    referenceToken("worker", "worker-1", "Build"),
+  ];
+  const draft = `Send ${tokens[0]} and ${tokens[1]} an update`;
+  saveDraft("busy-worker", draft);
   const { container } = renderComposer(
     "busy-worker",
     rs.fn(),
     rs.fn(),
     { status: "streaming", onBusySubmit: busy, canCreateRuns: true },
     true,
-    [worker("worker-0", "Review")],
+    [worker("worker-0", "Review"), worker("worker-1", "Build")],
   );
   expect(
     screen.getByRole<HTMLButtonElement>("button", {
@@ -1357,9 +1363,85 @@ it("sends existing worker labels as plain busy input and disables new worker sel
   ).toBeNull();
   fireEvent.submit(container.querySelector("form")!);
   await waitFor(() =>
-    expect(busy).toHaveBeenCalledWith("Send @Review an update", "queue", []),
+    expect(info).toHaveBeenCalledWith(enUS.inputBox.runInputUnsupported),
   );
+  expect(busy).not.toHaveBeenCalled();
+  expect(readReferenceEditor(screen.getByRole("textbox"))).toBe(draft);
+  expect(
+    screen
+      .getAllByTestId("worker-reference-chip")
+      .map((chip) => chip.dataset.reference),
+  ).toEqual(tokens);
 });
+
+it.each(["reorder", "drop", "duplicate", "strip"] as const)(
+  "keeps same-title worker identities when Input Polish tries to %s placeholders",
+  async (rewrite) => {
+    const staging = referenceToken("worker", "staging", "Build");
+    const production = referenceToken("worker", "production", "Build");
+    const draft = `Ask ${staging} to test staging, then ask ${production} to test production.`;
+    saveDraft("polish-same-title", draft);
+    const failed = rs.spyOn(toast, "error");
+    polish.mockImplementation(async ({ text }: { text: string }) => {
+      const [first, second] = text.match(/\[\[DEERFLOW_REF_\d+\]\]/g) ?? [
+        "@Build",
+        "@Build",
+      ];
+      const rewritten = {
+        reorder: `Ask ${second} to test production, then ask ${first} to test staging.`,
+        drop: `Ask ${second} to test production.`,
+        duplicate: `Ask ${second} to test production, then ask ${first} and ${first} to test staging.`,
+        strip:
+          "Ask @Build to test production, then ask @Build to test staging.",
+      };
+      return { rewritten_text: rewritten[rewrite], changed: true };
+    });
+    const submit = rs.fn();
+    const { container } = renderComposer(
+      "polish-same-title",
+      submit,
+      rs.fn(),
+      {},
+      false,
+      [worker("staging", "Build"), worker("production", "Build")],
+    );
+    fireEvent.click(screen.getByTestId("polish-input-button"));
+    const editor = screen.getByRole("textbox");
+
+    if (rewrite === "reorder") {
+      await waitFor(() =>
+        expect(readReferenceEditor(editor)).toBe(
+          `Ask ${production} to test production, then ask ${staging} to test staging.`,
+        ),
+      );
+      fireEvent.submit(container.querySelector("form")!);
+      await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+      const text = submit.mock.calls[0]![0].text as string;
+      const refs = submit.mock.calls[0]![1].additionalKwargs.worker_references;
+      expect(
+        refs.map(
+          ({
+            task_id,
+            mention_spans,
+          }: {
+            task_id: string;
+            mention_spans: { start: number }[];
+          }) => [task_id, text.slice(mention_spans[0]!.start).split(/[,.]/)[0]],
+        ),
+      ).toEqual([
+        ["production", "@Build to test production"],
+        ["staging", "@Build to test staging"],
+      ]);
+    } else {
+      await waitFor(() =>
+        expect(failed).toHaveBeenCalledWith(
+          enUS.inputBox.inputPolishReferenceMismatch,
+        ),
+      );
+      expect(readReferenceEditor(editor)).toBe(draft);
+    }
+  },
+);
 
 it("rejects a pasted draft with more than eight unique workers", async () => {
   const submit = rs.fn();

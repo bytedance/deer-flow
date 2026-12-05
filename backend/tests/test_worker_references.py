@@ -1,5 +1,6 @@
 """Worker references resolve in the current conversation and stay request-local."""
 
+import asyncio
 import json
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -227,3 +228,110 @@ async def test_cache_keeps_unresolved_snapshots_and_evicts_old_runs(monkeypatch)
     assert service.background_view.await_count == 65
     assert len(cache) == 64
     assert next(iter(cache))[0] == "run-1"
+
+
+@pytest.mark.asyncio
+async def test_transient_worker_lookup_failure_degrades_without_peers(monkeypatch, caplog):
+    lookup = AsyncMock(side_effect=[RuntimeError("database temporarily unavailable"), _worker_view("task")])
+    monkeypatch.setattr(coordination_runtime, "_runtime", SimpleNamespace(background_view=lookup))
+    cache = OrderedDict()
+    request = _request([_human("task")])
+
+    assert await assemble_worker_references_request(request, cache=cache) is request
+    assert "database temporarily unavailable" in caplog.text
+    assert not cache
+    retried = await assemble_worker_references_request(request, cache=cache)
+    assert [entry["task_id"] for entry in _entries(retried.messages[0])] == ["task"]
+    assert lookup.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_lookups_overlap_and_transient_failure_is_not_cached(monkeypatch, caplog):
+    started = {task_id: asyncio.Event() for task_id in ("flaky", "ready")}
+    fail_lookup = True
+
+    async def lookup(owner, thread_id, task_id):
+        assert (owner, thread_id) == ("owner", "parent")
+        started[task_id].set()
+        await started["ready" if task_id == "flaky" else "flaky"].wait()
+        if task_id == "flaky" and fail_lookup:
+            raise RuntimeError("database temporarily unavailable")
+        return _worker_view(task_id)
+
+    service = SimpleNamespace(background_view=AsyncMock(side_effect=lookup))
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    cache = OrderedDict()
+    request = _request([_human("flaky", "ready")])
+
+    first = await asyncio.wait_for(assemble_worker_references_request(request, cache=cache), timeout=5)
+    assert [entry["task_id"] for entry in _entries(first.messages[0])] == ["ready"]
+    assert "database temporarily unavailable" in caplog.text
+    assert not cache
+
+    fail_lookup = False
+    retried = await assemble_worker_references_request(request, cache=cache)
+    assert [entry["task_id"] for entry in _entries(retried.messages[0])] == ["flaky", "ready"]
+    cached = await assemble_worker_references_request(request, cache=cache)
+    assert cached.messages == retried.messages
+    assert service.background_view.await_count == 4
+
+
+def _worker_view(task_id):
+    return {"task": {"id": task_id, "title": "Build", "status": "running"}, "execution": None, "assignment": None, "waiting_for_input": False}
+
+
+def _clarification(request_id, *, reply_id=None):
+    prompt = AIMessage(content="Which environment?", tool_calls=[{"name": "ask_clarification", "args": {}, "id": request_id}])
+    receipt = ToolMessage(
+        content="Which environment?",
+        name="ask_clarification",
+        tool_call_id=request_id,
+        artifact={"human_input": {"kind": "human_input_request", "source": "ask_clarification", "request_id": request_id}},
+    )
+    reply = HumanMessage(
+        id=f"reply-{request_id}",
+        content="Staging",
+        additional_kwargs={
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": reply_id or request_id,
+                "response_kind": "text",
+                "value": "Staging",
+            },
+        },
+    )
+    return [prompt, receipt, reply]
+
+
+@pytest.mark.parametrize("scenario", ["linked", "chained", "unlinked", "unlinked-chain", "completed", "new-turn", "other-turn-receipt"])
+@pytest.mark.asyncio
+async def test_worker_references_follow_only_linked_clarification_replies(scenario, monkeypatch):
+    service = SimpleNamespace(background_view=AsyncMock(return_value=_worker_view("task")))
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    first = _clarification("first", reply_id="unknown" if scenario in ("unlinked", "unlinked-chain") else None)
+    messages = [_human("task"), *first]
+    if scenario in ("chained", "unlinked-chain"):
+        messages.extend(_clarification("second"))
+    if scenario == "completed":
+        messages.insert(1, AIMessage(content="Done with the worker"))
+    if scenario == "new-turn":
+        messages.extend([AIMessage(content="Done"), HumanMessage(content="Start over")])
+    if scenario == "other-turn-receipt":
+        messages.insert(-1, HumanMessage(content="A different turn"))
+    request = _request(messages)
+
+    cache = OrderedDict()
+    assembled = await assemble_worker_references_request(request, cache=cache)
+    if scenario in ("linked", "chained"):
+        assert assembled.messages[:-2] == messages[:-1]
+        assert assembled.messages[-1] is messages[-1]
+        assert [entry["task_id"] for entry in _entries(assembled.messages[-2])] == ["task"]
+        again = await assemble_worker_references_request(request, cache=cache)
+        assert again.messages == assembled.messages
+        service.background_view.assert_awaited_once_with("owner", "parent", "task")
+    else:
+        assert assembled is request
+        service.background_view.assert_not_awaited()

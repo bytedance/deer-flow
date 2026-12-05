@@ -169,13 +169,15 @@ async def runtime(host, monkeypatch, tmp_path):
 
     async def answer(state: MessagesState, runtime: Runtime):
         handles.append(runtime.context.get(AGENT_RUNS_CONTEXT_KEY))
+        if observe := getattr(request.app.state, "observe_model_request", None):
+            await observe(state["messages"], runtime)
         prompt = state["messages"][-1].content
         if prompt == "wait":
             entered.set()
             await getattr(request.app.state, "release_worker", asyncio.Event()).wait()
         if present := getattr(request.app.state, "present_worker_report", None):
             await present(prompt, runtime)
-        if prompt in ("clarify project task", "clarify twice", "First answer"):
+        if prompt in ("clarify project task", "clarify twice", "First answer", "clarify twice for @Build"):
             from langchain_core.messages import ToolMessage
 
             question = "Continue?" if prompt == "First answer" else "Which region?"
@@ -2843,6 +2845,69 @@ async def test_worker_tool_submission_identity_follows_assistant_message(worker_
         state.release_worker.set()
 
 
+@pytest.mark.parametrize("scenario", ["linked", "unlinked"])
+@pytest.mark.asyncio
+async def test_gateway_resumes_worker_references_through_clarifications(worker_gateway, monkeypatch, scenario):
+    import json
+
+    from deerflow_extension_api.provenance import read_provenance
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from deerflow import coordination_runtime
+    from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware
+
+    client, runs, state, _, owner = worker_gateway
+    service = state.coordination_workers
+    monkeypatch.setattr(coordination_runtime, "_runtime", service)
+    parent = await runs.create_thread(thread_id="clarify-worker-mentions")
+    task = await service.repo.create(owner, request_id="clarify-worker", objective="Build", title="Build", parent_thread_id=parent)
+    other = await service.repo.create(owner, request_id="other-worker", objective="Private", parent_thread_id="another-thread")
+    middleware = DynamicContextMiddleware(memory_enabled=False)
+    model = GenericFakeChatModel(messages=iter([]))
+    received = []
+
+    async def observe(messages, runtime):
+        async def capture(request):
+            snapshots = []
+            for message in request.messages:
+                provenance = read_provenance(message)
+                if provenance and provenance.producer_kind == "dynamic_context_worker_references":
+                    snapshots.extend(json.loads(message.content.split("\n", 1)[1]))
+            received.append([entry["task_id"] for entry in snapshots])
+            return ModelResponse(result=[])
+
+        await middleware.awrap_model_call(ModelRequest(model=model, messages=messages, runtime=runtime), capture)
+
+    state.observe_model_request = observe
+    url = f"/api/threads/{parent}/runs/wait"
+
+    async def turn(content, **kwargs):
+        response = await client.post(url, json={"assistant_id": "lead_agent", "input": {"messages": [{"role": "user", "content": content, "additional_kwargs": kwargs}]}})
+        assert response.status_code == 200, response.text
+
+    def clarification_answer(value, request_id):
+        return {
+            "hide_from_ui": True,
+            "human_input_response": {
+                "version": 1,
+                "kind": "human_input_response",
+                "source": "ask_clarification",
+                "request_id": request_id,
+                "response_kind": "text",
+                "value": value,
+            },
+        }
+
+    await turn("clarify twice for @Build", worker_references=[{"task_id": task["id"]}, {"task_id": other["id"]}])
+    first_id = "project-task-question" if scenario == "linked" else "unknown-question"
+    await turn("First answer", **clarification_answer("First answer", first_id))
+    await turn("Final answer", **clarification_answer("Final answer", "continue-question"))
+    await turn("New request")
+    expected = [task["id"]] if scenario == "linked" else []
+    assert received == [[task["id"]], expected, expected, []]
+
+
 @pytest.mark.parametrize("second_title", ["Build report", "Build"])
 @pytest.mark.asyncio
 async def test_edit_prepare_resolves_only_selected_worker_results(worker_gateway, monkeypatch, second_title):
@@ -2901,6 +2966,9 @@ async def test_edit_prepare_resolves_only_selected_worker_results(worker_gateway
         [{"task_id": refs[1]["task_id"], "result_summary": "untrusted"}],
         [{"task_id": refs[1]["task_id"], "mention_spans": [{"start": 6, "end": 2}]}],
         [{"task_id": f"task-{index}"} for index in range(9)],
+        [{"task_id": refs[1]["task_id"], "title": "x" * 121}],
+        [{"task_id": refs[1]["task_id"], "worker_thread_id": "x" * 129}],
+        [{"task_id": refs[1]["task_id"], "mention_spans": [{"start": 0, "end": 6}] * 33}],
     ):
         rejected = await client.post(url, json={**request, "worker_references": invalid})
         assert rejected.status_code == 422

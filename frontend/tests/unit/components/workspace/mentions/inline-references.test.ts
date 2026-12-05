@@ -2,6 +2,7 @@ import { describe, expect, it } from "@rstest/core";
 
 import {
   inlineReferences,
+  polishTextWithReferences,
   reconcileConversationReferences,
   referenceToken,
   restoreReferenceLabels,
@@ -86,6 +87,27 @@ describe("polished reference labels", () => {
         "@research then @research and @research",
       ),
     ).toBe(`${token} then ${token} and @research`);
+  });
+  it.each(["worker", "file"] as const)(
+    "refuses to guess identities for a worker and %s with the same label",
+    (kind) => {
+      const a = referenceToken("worker", "a", "Build");
+      const b = referenceToken(kind, "b", "Build");
+      expect(
+        restoreReferenceLabels(`${a} then ${b}`, "@Build first, then @Build"),
+      ).toBeNull();
+    },
+  );
+  it("leaves literal placeholder text intact while round-tripping same-title IDs", () => {
+    const literal = "[[DEERFLOW_REF_1]]";
+    const a = referenceToken("worker", "a", "Build");
+    const b = referenceToken("worker", "b", "Build");
+    const text = `${literal} ${a} ${b}`;
+    const [prefix, first, second] = polishTextWithReferences(text).split(" ");
+    expect(prefix).toBe(literal);
+    expect(restoreReferenceLabels(text, `${second} ${literal} ${first}`)).toBe(
+      `${b} ${literal} ${a}`,
+    );
   });
   it("retains omitted selections in their original order", () => {
     const a = referenceToken("skill", "a", "A");

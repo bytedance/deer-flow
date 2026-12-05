@@ -54,6 +54,7 @@ def _build_system_instruction() -> str:
         "Rewrite the user's rough draft into a clearer instruction for an AI agent before it is sent.\n"
         "Do not answer the task.\n"
         "Preserve the user's language, intent, entities, file paths, URLs, code blocks, and any leading slash command prefix exactly.\n"
+        "Copy each [[DEERFLOW_REF_...]] placeholder exactly once and keep it attached to the same clause if you reorder the draft.\n"
         "Improve the draft by making the goal, scope, constraints, and desired output explicit when they are implied by the draft.\n"
         "For vague quality words such as 'better', 'good-looking', or 'polished', translate them into concrete but generic quality criteria.\n"
         "Do not invent facts, business context, tools, file names, dates, metrics, or user preferences that are not implied.\n"

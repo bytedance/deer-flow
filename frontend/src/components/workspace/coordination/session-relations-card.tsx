@@ -102,7 +102,7 @@ function WorkerRow({ item }: { item: TaskSummary }) {
           type="button"
           variant="ghost"
           size="icon-sm"
-          className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          className="shrink-0 focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
           title={t.coordinationTasks.referenceWorker(title)}
           aria-label={t.coordinationTasks.referenceWorker(title)}
           onClick={() => referenceTask(item.task.id)}

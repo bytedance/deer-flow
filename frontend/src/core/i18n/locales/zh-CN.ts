@@ -628,6 +628,7 @@ export const zhCN: Translations = {
     inputPolishing: "正在优化输入...",
     inputPolishNoChanges: "当前输入已经足够清晰。",
     inputPolishFailed: "优化输入失败。",
+    inputPolishReferenceMismatch: "优化后的文本无法匹配已选引用。",
     inputPolishUndo: "撤销优化",
     inputPolishCancel: "取消优化",
     voiceInputStartLabel: "语音输入",
