@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 68
+config_version: 69
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -901,6 +901,7 @@ tool_groups:
   - name: file:write
   - name: bash
   - name: browser
+  - name: computer
   - name: knowledge
 
 # ============================================================================
@@ -2353,6 +2354,42 @@ hitl_approval:
   non_interactive: deny
   # Maximum matching tool calls in one approval batch; 0 disables the count limit.
   max_actions: 32
+
+# ============================================================================
+# Computer Use (optional desktop automation)
+# ============================================================================
+# Lets the agent operate desktop applications through a per-thread sidecar.
+# Off by default; nothing is installed until an operator opts in.
+# Tools are registered only when hitl_approval.enabled is true and
+# hitl_approval.always_ask_tools contains computer_session_start (and
+# computer_install when local_driver.allow_agent_install is true).
+# To avoid a prompt on every step, list these in hitl_approval.allow_tools:
+#   computer_setup_status, computer_observe, computer_click, computer_type,
+#   computer_key, computer_scroll, computer_drag, computer_request_takeover,
+#   computer_session_close
+# A tool name cannot be in both allow_tools and always_ask_tools.
+# Sessions are process-local: run a single Gateway process.
+# Licences and backend setup: docs/guide/computer-use.md
+computer_use:
+  enabled: false
+  backend: remote_cua  # remote_cua | local_cua_driver
+  idle_timeout_seconds: 900
+  lease:
+    default_ttl_minutes: 15  # Used when the agent does not ask for a TTL.
+    max_ttl_minutes: 60  # Hard ceiling, also for values edited on the approval card.
+  # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
+  # One endpoint serves one conversation at a time.
+  # remote:
+  #   base_url: https://desktop.internal:3211
+  #   token: $CUA_ENV_TOKEN
+  #   allow_insecure_http: false  # true only on a trusted private network.
+  # local_cua_driver: single-user local mode only (DEER_FLOW_AUTH_DISABLED=1,
+  # not production, one Gateway process). Refused everywhere else.
+  # local_driver:
+  #   allow_agent_install: false
+  #   apps:
+  #     - bundle_id: com.apple.TextEdit        # macOS
+  #     # - executable: /usr/bin/gnome-calculator  # Linux, Windows
 
 # ============================================================================
 # ACP Agents Configuration

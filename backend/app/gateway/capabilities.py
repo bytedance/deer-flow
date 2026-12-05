@@ -1,6 +1,7 @@
 """Adapters over existing integration services; no duplicate credential/config store."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from uuid import uuid4
@@ -13,9 +14,16 @@ from app.gateway.routers import integrations, mcp, skills
 from deerflow.capabilities.business import connection_config
 from deerflow.capabilities.catalog import PluginManifest
 from deerflow.capabilities.runtime import ambiguous_installation_ids, installation_id
+from deerflow.community.cua.installer import CuaInstallError, install_cua_driver
+from deerflow.community.cua.status import computer_setup_status
+from deerflow.computer.policy import local_driver_refusal
 from deerflow.config.app_config import AppConfig
+from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.integrations.lark_cli import get_lark_integration_status
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.file_io import await_drained
+
+logger = logging.getLogger(__name__)
 
 
 class CapabilityInstallation(BaseModel):
@@ -220,6 +228,43 @@ class SkillAdapter:
         raise HTTPException(422, "Use the existing skill archive upload API")
 
 
+class ComputerUseAdapter:
+    async def list_installations(self, context: AdapterContext) -> list[CapabilityInstallation]:
+        status = await asyncio.to_thread(computer_setup_status, context.config, probe_permissions=False)
+        return [
+            CapabilityInstallation(
+                id="computer-use",
+                plugin_id="computer-use",
+                reference="computer-use",
+                adapter="computer_use",
+                name="Computer use",
+                scope="user",
+                installed=status.installed,
+                enabled=status.enabled,
+                auth_status="configured" if status.ready else "required",
+                health="unknown",
+                description=status.blockers[0].message if status.blockers else "",
+                version=status.driver_version,
+            )
+        ]
+
+    async def install(self, context: AdapterContext, manifest: PluginManifest, name: str, configuration: dict[str, Any]) -> None:
+        cfg = getattr(context.config, "computer_use", None)
+        if not (isinstance(cfg, ComputerUseConfig) and cfg.enabled is True):
+            raise HTTPException(409, "Computer Use is disabled. Set computer_use.enabled to true in config.yaml.")
+        if cfg.backend != "local_cua_driver":
+            raise HTTPException(409, "Computer Use is configured for a remote desktop runtime; nothing is installed on the Gateway host.")
+        if local_driver_refusal(context.config) is not None:
+            raise HTTPException(409, "Host installation is not allowed in this deployment.")
+        try:
+            await await_drained(asyncio.to_thread(install_cua_driver))
+        except CuaInstallError as exc:
+            if exc.code == "UNSUPPORTED_PLATFORM":
+                raise HTTPException(422, "This platform has no pinned cua-driver build.") from None
+            logger.exception("Failed to install cua-driver runtime (code=%s)", exc.code)
+            raise HTTPException(502, "Failed to install the cua-driver runtime.") from None
+
+
 class AdapterRegistry:
     def __init__(self) -> None:
         self._adapters: dict[str, CapabilityAdapter] = {}
@@ -241,6 +286,7 @@ registry.register("mcp", MCPAdapter())
 registry.register("business", BusinessAdapter())
 registry.register("lark", LarkAdapter())
 registry.register("skills", SkillAdapter())
+registry.register("computer_use", ComputerUseAdapter())
 
 
 async def list_installations(adapter: str, request: Request, config: AppConfig, scope: Literal["deployment", "user", "all"] = "deployment") -> InstallationList:

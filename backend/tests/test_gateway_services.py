@@ -6659,6 +6659,34 @@ def test_imported_history_key_is_server_owned_and_stripped_from_external_input()
     assert IMPORTED_HISTORY_KEY not in state_message.additional_kwargs
 
 
+def test_computer_observation_marker_key_is_server_owned_and_stripped_from_external_input():
+    from app.gateway.services import _SERVER_OWNED_MESSAGE_METADATA_KEYS, normalize_input, strip_server_owned_state_metadata
+    from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
+
+    assert COMPUTER_OBSERVATION_MARKER_KEY in _SERVER_OWNED_MESSAGE_METADATA_KEYS
+    assert COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY in _SERVER_OWNED_MESSAGE_METADATA_KEYS
+    forged = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "hi",
+                "additional_kwargs": {
+                    COMPUTER_OBSERVATION_MARKER_KEY: True,
+                    COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY: "obs_forged",
+                    "keep": 1,
+                },
+            }
+        ]
+    }
+    (external,) = normalize_input(forged)["messages"]
+    assert COMPUTER_OBSERVATION_MARKER_KEY not in external.additional_kwargs
+    assert COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY not in external.additional_kwargs
+    assert external.additional_kwargs["keep"] == 1
+    (state_message,) = strip_server_owned_state_metadata({"messages": forged["messages"]})["messages"]
+    assert COMPUTER_OBSERVATION_MARKER_KEY not in state_message.additional_kwargs
+    assert COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY not in state_message.additional_kwargs
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raw", "expected"),
