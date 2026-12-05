@@ -64,8 +64,13 @@ jobs:
             (
               cd "$package"
               uv venv --python 3.12
-              uv pip install -e ../../backend/packages/extension-api
-              uv pip install -e ".[dev]"
+              if [[ "$package" == "examples/deerflow-extension-knowledge-suite/" ]]; then
+                # The Knowledge Suite requires the harness from this checkout.
+                uv pip install -e ../../backend/packages/extension-api -e ../../backend/packages/harness -e ".[dev]"
+              else
+                uv pip install -e ../../backend/packages/extension-api
+                uv pip install -e ".[dev]"
+              fi
               uv run --no-project pytest -q
               uv run --no-project ruff check .
               uv run --no-project ruff format --check .
