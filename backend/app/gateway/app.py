@@ -907,6 +907,7 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 multi_process=multi_process_deployment(startup_config),
                 lease_owner_id=getattr(getattr(app.state, "run_manager", None), "worker_id", None),
             )
+            app.state.channel_runtime_config_store = channel_service.runtime_config_store
             logger.info("Channel service started: %s", channel_service.get_status())
         except Exception:
             logger.exception("No IM channels configured or channel service failed to start")

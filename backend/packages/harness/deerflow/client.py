@@ -24,6 +24,7 @@ import os
 import tempfile
 import uuid
 from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MethodType
@@ -54,6 +55,7 @@ from deerflow.config.extensions_config import (
     set_raw_skill_enabled,
     validate_raw_extensions_config,
 )
+from deerflow.config.file_signature import read_config_with_signature
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
@@ -302,27 +304,25 @@ class DeerFlowClient:
         self._agent_cache = None
         self._loaded_agent_config = None
 
+    def _invalidate_skill_cache(self, *, user_id: str | None = None) -> None:
+        from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
+
+        try:
+            if user_id is None:
+                clear_skills_system_prompt_cache()
+            else:
+                invalidate_user_skill_cache(user_id)
+        except Exception:
+            logger.warning("Failed to invalidate the skills prompt cache after a config update", exc_info=True)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     @staticmethod
     def _atomic_write_json(path: Path, data: dict) -> None:
-        """Write JSON to *path* atomically (temp file + replace)."""
-        atomic_write_extensions_config(path, data)
-
-    @classmethod
-    def _write_skill_enabled_state(cls, config_path: Path, name: str, enabled: bool) -> None:
-        """Persist one skill state and reload; callers hold the extensions config locks.
-
-        Works on the raw file so ``$VAR`` placeholders are never written back as
-        resolved secrets.
-        """
-        config_data = read_raw_extensions_config(config_path)
-        set_raw_skill_enabled(config_data, name, enabled)
-        validate_raw_extensions_config(config_data)
-        cls._atomic_write_json(config_path, config_data)
-        reload_extensions_config()
+        """Replace the locked JSON destination atomically."""
+        atomic_write_extensions_config(path, data, follow_symlinks=False)
 
     def _get_runnable_config(self, thread_id: str, **overrides) -> RunnableConfig:
         """Build a RunnableConfig for agent invocation."""
@@ -1578,43 +1578,61 @@ class DeerFlowClient:
             raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
 
         pending = None
-        committed_failure = None
-        reloaded = None
-        with extensions_config_write_lock, extensions_config_file_lock(config_path):
-            # The singleton is process-local, so re-read the shared file under
-            # the cross-process lock before merging the replacement MCP map.
-            # Read it raw so sibling keys keep their $VAR placeholders.
-            previous_raw = read_raw_extensions_config(config_path)
-            config_data = copy.deepcopy(previous_raw)
-            config_data["mcpServers"] = copy.deepcopy(mcp_servers)
-            config_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, config_data)
-
-            candidate = validate_raw_extensions_config(config_data)
-            self._atomic_write_json(config_path, config_data)
-            try:
-                reloaded = reload_extensions_config()
-                pending = prepare_mcp_reconciliation(candidate, config_path=config_path)
-            except Exception as exc:
-                # The file is already committed, so detach local state under the
-                # cache condition here and finish teardown after the locks are
-                # released; never report the write as a clean success.
-                committed_failure = (fail_mcp_reconciliation(exc), exc)
-
+        invalidate_caches = False
+        failed = False
         try:
-            if committed_failure is not None:
-                failed_pending, _failure = committed_failure
-                finish_mcp_reconciliation(failed_pending)
-            else:
-                finish_mcp_reconciliation(pending)
+            with extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+                # Read the shared file under the cross-process lock and keep
+                # raw $VAR placeholders in untouched sibling keys.
+                previous_raw = read_raw_extensions_config(target)
+                config_data = copy.deepcopy(previous_raw)
+                config_data["mcpServers"] = copy.deepcopy(mcp_servers)
+                config_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, config_data)
+                candidate = validate_raw_extensions_config(config_data)
+                # The old graph can be stale as soon as the destination moves.
+                # A bind-mount fallback can also modify the file and then raise.
+                invalidate_caches = True
+                reconciling = False
+                try:
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    self._atomic_write_json(target, config_data)
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    reconciling = True
+                    _, signature = read_config_with_signature(target)
+                    reloaded = reload_extensions_config()
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    pending = prepare_mcp_reconciliation(candidate, config_path=config_path, config_signature=signature)
+                except Exception as exc:
+                    try:
+                        pending = fail_mcp_reconciliation(exc)
+                    except Exception:
+                        logger.warning("Failed to detach local MCP cache after a config update error", exc_info=True)
+                    if reconciling:
+                        raise RuntimeError("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server.") from exc
+                    raise
+        except BaseException:
+            failed = True
+            raise
         finally:
-            # The config file is already committed, so an agent built from the
-            # previous MCP tool set must not survive this call even when local
-            # reconciliation or teardown raised.
-            self.reset_agent()
-
-        if committed_failure is not None:
-            _failed_pending, failure = committed_failure
-            raise RuntimeError("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server.") from failure
+            if invalidate_caches:
+                # Finish outside the config locks, preserving a pending
+                # conflict or write failure if teardown also fails.
+                try:
+                    if pending is not None:
+                        finish_mcp_reconciliation(pending)
+                except Exception:
+                    if not failed:
+                        raise
+                    logger.warning("Failed to close retired MCP sessions after a config update error", exc_info=True)
+                finally:
+                    if failed:
+                        # A rotated destination can also change which public
+                        # skills are enabled, even though we wrote the MCP map.
+                        self._invalidate_skill_cache()
+                    self.reset_agent()
         return {"mcp_servers": {name: server.model_dump() for name, server in reloaded.mcp_servers.items()}}
 
     # ------------------------------------------------------------------
@@ -1656,8 +1674,11 @@ class DeerFlowClient:
             ValueError: If the skill is not found, or extensions_config.json
                 is invalid (nothing is written).
             OSError: If the config file cannot be written.
+            RuntimeError: If the shared config destination moves during the
+                update. Retry against the current file.
         """
-        storage = get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config)
+        user_id = get_effective_user_id()
+        storage = get_or_new_user_skill_storage(user_id, app_config=self._app_config)
         skills = storage.load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == name), None)
         if skill is None:
@@ -1665,60 +1686,43 @@ class DeerFlowClient:
 
         # PUBLIC skills → global extensions_config.json (shared state).
         # CUSTOM / LEGACY skills → per-user _skill_states.json (isolated state).
+        from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
         from deerflow.skills.types import SkillCategory
 
-        if skill.category == SkillCategory.PUBLIC:
-            config_path = ExtensionsConfig.resolve_config_path()
-            if config_path is None:
-                raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
-
-            from deerflow.skills.mutations.guard import managed_global_state_write
-            from deerflow.skills.projection import skill_projection_mutation
-
-            removal_names = (name,) if not enabled else ()
-            with managed_global_state_write(storage, name), skill_projection_mutation(storage, "public", remove_names=removal_names):
-                with extensions_config_write_lock, extensions_config_file_lock(config_path):
-                    # The projection lock is cross-process, but the singleton
-                    # cache is not. Reload raw from disk under the config lock.
-                    self._write_skill_enabled_state(config_path, name, enabled)
-        else:
-            # CUSTOM / LEGACY: write per-user state
-            from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
-
-            if isinstance(storage, UserScopedSkillStorage):
+        public = skill.category == SkillCategory.PUBLIC
+        invalidate_caches = False
+        try:
+            if not public and isinstance(storage, UserScopedSkillStorage):
+                # The state can be published before the projection is rebuilt.
+                invalidate_caches = True
                 storage.set_skill_enabled_state(name, enabled)
             else:
-                # Fallback for non-user-scoped storage (unlikely in practice)
                 from deerflow.skills.mutations.guard import managed_global_state_write
+                from deerflow.skills.projection import skill_projection_mutation
 
                 config_path = ExtensionsConfig.resolve_config_path()
                 if config_path is None:
                     raise FileNotFoundError("Cannot locate extensions_config.json. Set DEER_FLOW_EXTENSIONS_CONFIG_PATH or ensure it exists in the project root.")
-                with managed_global_state_write(storage, name), extensions_config_write_lock, extensions_config_file_lock(config_path):
-                    self._write_skill_enabled_state(config_path, name, enabled)
-
-        # Invalidate the prompt cache for this caller (and for all users if
-        # the changed skill is PUBLIC, since PUBLIC state is shared). Mirrors
-        # what ``routers/skills.py::update_skill`` does — without this the
-        # cached enabled-state would stay stale until process restart. See
-        # review feedback on PR #3889.
-        try:
-            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
-
-            skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
-            if skill_category_value == SkillCategory.PUBLIC.value:
-                clear_skills_system_prompt_cache()
-            else:
-                invalidate_user_skill_cache(get_effective_user_id())
-        except Exception as exc:
-            # Don't let cache-invalidation failures mask the actual write
-            # success — log and continue. The stale-cache window is bounded
-            # by the next config reload.
-            import logging
-
-            logging.getLogger(__name__).warning("Failed to invalidate skills prompt cache after update_skill: %s", exc)
-
-        self.reset_agent()
+                removal_names = (name,) if not enabled else ()
+                projection = skill_projection_mutation(storage, "public", remove_names=removal_names) if public else nullcontext()
+                with managed_global_state_write(storage, name), projection, extensions_config_write_lock, extensions_config_file_lock(config_path) as target:
+                    # Preserve the raw placeholders while updating one skill.
+                    config_data = read_raw_extensions_config(target)
+                    set_raw_skill_enabled(config_data, name, enabled)
+                    validate_raw_extensions_config(config_data)
+                    invalidate_caches = True
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    self._atomic_write_json(target, config_data)
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    reload_extensions_config()
+                    if os.fspath(config_path.resolve()) != os.fspath(target):
+                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+        finally:
+            if invalidate_caches:
+                self._invalidate_skill_cache(user_id=None if public else user_id)
+                self.reset_agent()
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:

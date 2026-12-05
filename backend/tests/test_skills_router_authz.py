@@ -23,9 +23,11 @@ import json
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.gateway.auth.models import User
 from app.gateway.deps import get_config
@@ -194,3 +196,60 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     written = json.loads(config_path.read_text(encoding="utf-8"))
     assert written["middlewares"] == ["pkg:Middleware"]
     assert written["mcpInterceptors"] == ["pkg.interceptor:build"]
+
+
+@pytest.mark.parametrize("switch_at", ["validation", "reload"])
+def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(monkeypatch, tmp_path, switch_at):
+    from deerflow.agents.lead_agent import prompt
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.shared_reset_marker import SharedResetChange, SharedResetMarkerTracker
+
+    skill = tmp_path / "skills" / "public" / "demo" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: demo\ndescription: Demo\n---\n", encoding="utf-8")
+    app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "skills": {"path": str(tmp_path / "skills")}})
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    configured, replacement, retired, live = (tmp_path / name for name in ("config.json", "replacement", "retired.json", "live.json"))
+    original = {"skills": {"demo": {"enabled": True}}}
+    for path in (retired, live):
+        path.write_text(json.dumps(original), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    symlink_or_skip(replacement, live)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+
+    marker = prompt.SKILLS_CACHE_RESET_MARKER
+    retired_peer = SharedResetMarkerTracker(marker, resolve_config_path=lambda: retired, poll_interval_seconds=0)
+    assert retired_peer.poll() is None
+    validate = skills_router.validate_raw_extensions_config
+    reload = skills_router.reload_extensions_config
+
+    def validate_then_switch(document):
+        parsed = validate(document)
+        replacement.replace(configured)
+        return parsed
+
+    def reload_then_switch():
+        parsed = reload()
+        replacement.replace(configured)
+        return parsed
+
+    app = _make_app(system_role="admin")
+    app.dependency_overrides[get_config] = lambda: app_config
+    if switch_at == "validation":
+        monkeypatch.setattr(skills_router, "validate_raw_extensions_config", validate_then_switch)
+    else:
+        monkeypatch.setattr(skills_router, "reload_extensions_config", reload_then_switch)
+    with TestClient(app) as client:
+        response = client.put("/api/skills/demo", json={"enabled": False})
+    assert response.status_code == 409, response.text
+    assert json.loads(live.read_text(encoding="utf-8")) == original
+    assert marker.read(live) == (None, None)
+    change = retired_peer.poll()
+    if switch_at == "validation":
+        assert json.loads(retired.read_text(encoding="utf-8")) == original
+        assert change is None
+    else:
+        assert json.loads(retired.read_text(encoding="utf-8"))["skills"]["demo"]["enabled"] is False
+        payload, _ = marker.read(retired)
+        assert payload is not None
+        assert change == SharedResetChange(None, payload.generation)

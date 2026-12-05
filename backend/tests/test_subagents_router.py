@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from app.gateway.routers import subagents as router
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
+from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
+from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
+from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -49,8 +54,8 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             assert name == "planner"
             return definition
 
-        def update(self, value):
-            return value
+        def update_with(self, name, transform):
+            return transform(self.get(name))
 
         def delete(self, name):
             assert name == "planner"
@@ -82,7 +87,7 @@ async def test_managed_subagent_writes_route_through_mutation_drain(monkeypatch,
             _request("admin"),
             router.ManagedSubagentUpdateRequest(enabled=False),
         )
-        expected = store.update
+        expected = store.update_with
     else:
         await router.delete_managed_subagent("planner", _request("admin"))
         expected = store.delete
@@ -342,3 +347,153 @@ async def test_delete_managed_subagent_allows_windows_reserved_names(name: str):
     with pytest.raises(HTTPException) as excinfo:
         await router.delete_managed_subagent(name, _request("admin"))
     assert excinfo.value.status_code == 404
+
+
+@pytest.mark.parametrize("map_key", ["mcpServers", "mcp_servers", "both"])
+async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, monkeypatch, map_key):
+    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.config.subagents_config import SubagentOverrideConfig
+
+    path = tmp_path / "extensions_config.json"
+    servers = {
+        "legacy": {"enabled": True, "command": "fixture"},
+        "declared": {"enabled": True, "command": "fixture", "capability": {"id": "$TEST_MCP_INSTALLATION_ID"}},
+        "disabled": {"enabled": False, "command": "fixture", "capability": {"id": "disabled-id", "plugin_id": "manifest-id"}},
+        "first": {"enabled": True, "command": "fixture", "capability": {"id": "ambiguous-id"}},
+        "second": {"enabled": False, "command": "fixture", "capability": {"id": "ambiguous-id"}},
+        "browser": {
+            "type": "http",
+            "url": "https://tools.example.com/mcp",
+            "capability": {"id": "browser-id"},
+            "user_oauth": {
+                "issuer": "https://auth.example.com",
+                "client_id": "deerflow",
+                "redirect_uri": "https://app.example.com/api/mcp/user-oauth/callback",
+            },
+        },
+    }
+    servers["browser-off"] = {
+        **servers["browser"],
+        "capability": {"id": "browser-off-id"},
+        "user_oauth": {**servers["browser"]["user_oauth"], "enabled": "$TEST_BROWSER_OAUTH_ENABLED"},
+    }
+    monkeypatch.setenv("TEST_BROWSER_OAUTH_ENABLED", "false")
+    monkeypatch.setenv("TEST_MCP_INSTALLATION_ID", "ordinary-fixture-id")
+    document = {map_key if map_key != "both" else "mcpServers": servers}
+    if map_key == "both":
+        document["mcp_servers"] = {"ignored": {"enabled": True, "command": "fixture", "capability": {"id": "ignored-id"}}}
+    path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    set_app_config(
+        AppConfig(
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            subagents=SubagentsAppConfig(agents={"planner": SubagentOverrideConfig(mcp_plugins=[])}),
+        )
+    )
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def provide_test_identity(request: Request, call_next):
+        request.state.user = SimpleNamespace(system_role=request.headers.get("x-test-role", "admin"))
+        return await call_next(request)
+
+    app.include_router(router.router)
+    root = "/api/subagents"
+    body = {"name": "planner", "description": "Planner", "system_prompt": "Plan."}
+    stable_id = installation_id("legacy", {})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for invalid in ("manifest-id", "legacy", "ambiguous-id", "unknown", "ignored-id"):
+            response = await client.post(root, json={**body, "mcp_plugins": [invalid]})
+            assert response.status_code == 422
+        for selection in (["browser-id"], [stable_id, "browser-id"]):
+            response = await client.post(root, json={**body, "mcp_plugins": selection})
+            assert response.status_code == 422, response.text
+            assert "lead agent" in response.json()["detail"]
+        assert all(item["name"] != "planner" for item in (await client.get(root)).json()["subagents"])
+
+        for fields, selection in (
+            ({}, None),
+            ({"mcp_plugins": None}, None),
+            ({"mcp_plugins": []}, []),
+            ({"mcp_plugins": ["$TEST_MCP_INSTALLATION_ID"]}, ["$TEST_MCP_INSTALLATION_ID"]),
+            ({"mcp_plugins": [stable_id, stable_id]}, [stable_id, stable_id]),
+            ({"mcp_plugins": [stable_id, "disabled-id"]}, [stable_id, "disabled-id"]),
+        ):
+            response = await client.post(root, json={**body, **fields})
+            assert response.status_code == 201, response.text
+            assert response.json()["mcp_plugins"] == selection
+            if selection == ["$TEST_MCP_INSTALLATION_ID"]:
+                assert selected_mcp_server_names(selection, ExtensionsConfig.from_file(str(path))) == {"declared"}
+            if selection != [stable_id, "disabled-id"]:
+                assert (await client.delete(f"{root}/planner")).status_code == 204
+
+        for selection in (["unknown"], ["browser-id"], [stable_id, "browser-id"]):
+            response = await client.put(f"{root}/planner", json={"mcp_plugins": selection})
+            assert response.status_code == 422, response.text
+        item = next(item for item in (await client.get(root)).json()["subagents"] if item["name"] == "planner")
+        assert item["mcp_plugins"] == [stable_id, "disabled-id"]
+        assert item["config_overrides"]["mcp_plugins"] == []
+        assert (await client.put(f"{root}/planner", json={"mcp_plugins": []}, headers={"x-test-role": "member"})).status_code == 403
+
+        del servers["legacy"]
+        path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+        for changes, expected in (
+            ({"description": "Renamed"}, [stable_id, "disabled-id"]),
+            ({"mcp_plugins": None}, None),
+            ({"mcp_plugins": ["disabled-id", "browser-off-id"]}, ["disabled-id", "browser-off-id"]),
+            ({"mcp_plugins": []}, []),
+        ):
+            response = await client.put(f"{root}/planner", json=changes)
+            assert response.status_code == 200, response.text
+            assert response.json()["mcp_plugins"] == expected
+
+
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize("delete_first", [False, True], ids=["partial-update", "delete"])
+async def test_managed_update_reads_current_definition_under_the_write_lock(tmp_path, monkeypatch, backend, delete_first):
+    if backend == "sqlite":
+        store = SqlManagedSubagentStore(f"sqlite:///{tmp_path}/managed.db")
+        engine = store._Session.kw["bind"]
+        Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
+        monkeypatch.setattr(router, "get_managed_subagent_store", lambda *_: store)
+    else:
+        store = router.get_managed_subagent_store()
+
+    request = _request("admin")
+    await router.create_managed_subagent(request, router.ManagedSubagentCreateRequest(name="planner", description="Original", system_prompt="Plan."))
+    reached_write = asyncio.Event()
+    release_write = asyncio.Event()
+    drained = router.run_drained_write
+
+    async def pause_first_write(action, func, expected_errors=(), /, *args, **kwargs):
+        if asyncio.current_task() is pending:
+            assert action == "Update managed subagent"
+            reached_write.set()
+            await release_write.wait()
+        return await drained(action, func, expected_errors, *args, **kwargs)
+
+    monkeypatch.setattr(router, "run_drained_write", pause_first_write)
+    pending = asyncio.create_task(router.update_managed_subagent("planner", request, router.ManagedSubagentUpdateRequest(description="Updated")))
+    try:
+        await asyncio.wait_for(reached_write.wait(), timeout=5)
+        if delete_first:
+            await router.delete_managed_subagent("planner", request)
+        else:
+            saved = await router.update_managed_subagent("planner", request, router.ManagedSubagentUpdateRequest(mcp_plugins=[]))
+            assert saved.mcp_plugins == []
+    finally:
+        release_write.set()
+        outcomes = await asyncio.gather(pending, return_exceptions=True)
+
+    (outcome,) = outcomes
+    if delete_first:
+        assert isinstance(outcome, HTTPException)
+        assert outcome.status_code == 404
+        assert store.list() == []
+    else:
+        assert outcome.description == "Updated"
+        assert outcome.mcp_plugins == []
+        persisted = store.get("planner")
+        assert persisted.description == "Updated"
+        assert persisted.mcp_plugins == []

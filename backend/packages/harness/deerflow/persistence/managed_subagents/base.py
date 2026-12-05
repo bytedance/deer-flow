@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import abc
 import re
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -37,12 +37,17 @@ class ManagedSubagentDefinition(BaseModel):
     tools: list[str] | None = None
     disallowed_tools: list[str] = Field(default_factory=lambda: sorted(REQUIRED_DISALLOWED_TOOLS))
     skills: list[str] | None = None
+    mcp_plugins: list[str] | None = None
     model: str = "inherit"
     thinking_enabled: bool | None = None
     reasoning_effort: str | None = None
     max_turns: int = Field(default=50, ge=1)
     timeout_seconds: int = Field(default=900, ge=1)
     enabled: bool = True
+
+    def storage_exclude(self) -> set[str]:
+        """Keep inherited bindings readable by gateways predating MCP bindings."""
+        return {"mcp_plugins"} if self.mcp_plugins is None else set()
 
     @field_validator("name")
     @classmethod
@@ -114,6 +119,10 @@ class ManagedSubagentStore(abc.ABC):
     @abc.abstractmethod
     def update(self, definition: ManagedSubagentDefinition) -> None:
         """Replace one existing definition or raise ``FileNotFoundError``."""
+
+    @abc.abstractmethod
+    def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
+        """Transform and replace the current definition while holding the writer lock."""
 
     @abc.abstractmethod
     def delete(self, name: str) -> bool:

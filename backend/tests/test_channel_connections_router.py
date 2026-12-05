@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import threading
-from tempfile import TemporaryDirectory
+from contextlib import asynccontextmanager
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
+import httpx
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
+from app.channels.service import _CHANNEL_REGISTRY, ChannelService
 from app.gateway.auth.models import User
-from app.gateway.routers import channel_connections
+from app.gateway.routers import channel_connections, channels
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
 from deerflow.persistence.engine import close_engine
+from deerflow.utils.file_lock import advisory_lock_path, legacy_advisory_lock_path
 
 
 @pytest.fixture(autouse=True)
@@ -856,6 +863,97 @@ def test_runtime_config_endpoints_require_admin(tmp_path):
     anyio.run(close_engine)
 
 
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize("failure", ["loop", "unreadable", "readonly-directory", "replace"])
+def test_runtime_config_rejects_unavailable_path_before_changing_channel(tmp_path, monkeypatch, method, failure):
+    import anyio
+
+    if failure in {"unreadable", "readonly-directory"} and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("requires POSIX file permission enforcement")
+
+    path = tmp_path / "channels" / "runtime-config.json"
+    path.parent.mkdir()
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    peer = destination / "peer.json"
+    symlink_or_skip(path, peer)
+    original = b'{"telegram":{"enabled":true}}'
+    if failure == "loop":
+        symlink_or_skip(peer, path)
+    else:
+        peer.write_bytes(original)
+    lock_path = advisory_lock_path(peer)
+    lock_paths = {lock_path}
+    if (legacy := legacy_advisory_lock_path(peer, lock_path)) is not None:
+        lock_paths.add(legacy)
+    for lock in lock_paths:
+        lock.touch()
+
+    store = ChannelRuntimeConfigStore(path)
+    before = store.load_all()
+    replace_attempted = threading.Event()
+    original_replace = type(peer).replace
+
+    def replace(staging, target):
+        if target == peer:
+            assert staging.parent == destination
+            assert staging.read_bytes()
+            replace_attempted.set()
+            raise OSError("simulated runtime config publication failure")
+        return original_replace(staging, target)
+
+    repo = anyio.run(_make_repo, tmp_path)
+    try:
+        if failure == "unreadable":
+            peer.chmod(0)
+            with pytest.raises(PermissionError):
+                peer.read_bytes()
+        elif failure == "readonly-directory":
+            destination.chmod(0o500)
+            assert path.read_bytes() == original
+            for lock in lock_paths:
+                with lock.open("a+b"):
+                    pass
+            with pytest.raises(PermissionError), NamedTemporaryFile(dir=destination):
+                pass
+        elif failure == "replace":
+            monkeypatch.setattr(type(peer), "replace", replace)
+
+        async def seed_connection():
+            await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="U123", status="connected")
+
+        anyio.run(seed_connection)
+        service = SimpleNamespace(configure_channel=AsyncMock(return_value=True), remove_channel=AsyncMock(return_value=True))
+        monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+        app = _make_app(_enabled_connections_config(), repo, _channels_config(), runtime_config_store=store)
+        body = {"values": {"bot_token": "xoxb-fixture", "app_token": "xapp-fixture"}} if method == "POST" else None
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.request(method, "/api/channels/slack/runtime-config", json=body)
+
+        assert replace_attempted.is_set() == (failure == "replace")
+        assert response.status_code == 503
+        service.configure_channel.assert_not_awaited()
+        service.remove_channel.assert_not_awaited()
+        assert anyio.run(repo.list_connections, str(_user().id))[0]["status"] == "connected"
+        assert str(path) not in response.text and str(peer) not in response.text
+        assert "xoxb-fixture" not in response.text
+        assert path.readlink() == peer
+        assert store.load_all() == before
+        assert set(destination.iterdir()) == {peer, *lock_paths}
+    finally:
+        if failure == "unreadable":
+            peer.chmod(0o600)
+        elif failure == "readonly-directory":
+            destination.chmod(0o700)
+        anyio.run(close_engine)
+    if failure == "loop":
+        assert peer.readlink() == path
+    else:
+        assert peer.read_bytes() == original
+        assert ChannelRuntimeConfigStore(path).load_all() == before
+
+
 def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tmp_path, monkeypatch):
     import anyio
 
@@ -902,6 +1000,166 @@ def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tm
     assert runtime_config_store.get_provider_config("slack") == existing_runtime_config
 
     anyio.run(close_engine)
+
+
+class _RuntimeConfigTransport:
+    def __init__(self, *, bus, config):
+        self.is_running = False
+        self.token = config["bot_token"]
+        self.fail_stop = False
+
+    async def start(self):
+        self.is_running = self.token != "reject-start"
+
+    async def stop(self):
+        if self.fail_stop:
+            raise OSError("simulated transport stop failure")
+        self.is_running = False
+
+
+@pytest.mark.parametrize(("failure", "status"), [("start", 400), ("stop", 400), ("revoke", 500), ("revoke-after-rotation", 500), ("readback", 500)])
+def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, monkeypatch, failure, status):
+    import anyio
+
+    path = tmp_path / "runtime-config.json"
+    before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
+    newer = {"enabled": True, "bot_token": "xoxb-new", "app_token": "xapp-new"}
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    if failure == "revoke-after-rotation":
+        symlink_or_skip(path, first)
+        ChannelRuntimeConfigStore(second).set_provider_config("slack", newer)
+    store = ChannelRuntimeConfigStore(path)
+    store.set_provider_config("slack", before)
+    repo = anyio.run(_make_repo, tmp_path)
+    app = _make_app(_enabled_connections_config(), repo, {"slack": before}, runtime_config_store=store)
+    service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+
+    def rotate():
+        path.unlink()
+        symlink_or_skip(path, second)
+
+    async def fail_revoke(**_kwargs):
+        if failure == "revoke-after-rotation":
+            await asyncio.to_thread(rotate)
+        raise RuntimeError("fixture repository unavailable")
+
+    revoke = AsyncMock(side_effect=fail_revoke)
+    readback_failed = threading.Event()
+
+    async def seed_connection():
+        await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="original-user", status="connected")
+
+    try:
+        anyio.run(seed_connection)
+        if failure.startswith("revoke"):
+            monkeypatch.setattr(repo, "disconnect_provider_connections", revoke)
+        if failure == "readback":
+            original_read = channel_connections._get_channels_config
+
+            async def read(request):
+                if service.get_channel("slack").token == "xoxb-new":
+                    readback_failed.set()
+                    raise OSError("fixture readback failure after commit")
+                return await original_read(request)
+
+            monkeypatch.setattr(channel_connections, "_get_channels_config", read)
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            client.portal.call(service.start)
+            original = service.get_channel("slack")
+            assert original is not None and original.is_running
+            original.fail_stop = failure == "stop"
+            try:
+                if failure in {"start", "readback"}:
+                    token = "reject-start" if failure == "start" else "xoxb-new"
+                    response = client.post("/api/channels/slack/runtime-config", json={"values": {"bot_token": token, "app_token": "xapp-new"}})
+                else:
+                    response = client.delete("/api/channels/slack/runtime-config")
+                assert response.status_code == status
+                if failure.startswith("revoke"):
+                    revoke.assert_awaited_once_with(provider="slack")
+                if failure == "readback":
+                    assert readback_failed.is_set()
+                expected = newer if failure in {"readback", "revoke-after-rotation"} else before
+                if failure == "revoke-after-rotation":
+                    assert path.readlink() == second
+                    assert ChannelRuntimeConfigStore(first).get_provider_config("slack") == before
+                active = service.get_channel("slack")
+                assert active is not None and active.is_running and active.token == expected["bot_token"]
+                assert service.get_channel_config("slack") == expected
+                assert store.get_provider_config("slack") == json.loads(path.read_bytes())["slack"] == expected
+                assert client.portal.call(repo.list_connections, str(_user().id))[0]["status"] == "connected"
+                assert not list(tmp_path.glob("*.tmp"))
+            finally:
+                original.fail_stop = False
+                client.portal.call(service.stop)
+    finally:
+        anyio.run(close_engine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "url"), [("GET", "/api/channels/providers"), ("POST", "/api/channels/slack/restart")])
+async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path, monkeypatch, method, url):
+    config = _enabled_connections_config()
+    before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
+    path = tmp_path / "runtime-config.json"
+    store = ChannelRuntimeConfigStore(path)
+    await asyncio.to_thread(store.set_provider_config, "slack", before)
+    app = _make_app(config, None, {"slack": before}, runtime_config_store=store)
+    app.include_router(channels.router)
+    service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    published = threading.Event()
+    release = threading.Event()
+    waiting = asyncio.Event()
+    publish = store.publish_for_live_update
+    guard = channel_connections._runtime_config_mutation
+
+    def pause_after_publication(*args):
+        restore = publish(*args)
+        published.set()
+        assert release.wait(timeout=10)
+        return restore
+
+    @asynccontextmanager
+    async def observe_guard(request):
+        if request.url.path == url:
+            waiting.set()
+        async with guard(request):
+            yield
+
+    monkeypatch.setattr(store, "publish_for_live_update", pause_after_publication)
+    monkeypatch.setattr(channel_connections, "_runtime_config_mutation", observe_guard)
+    monkeypatch.setattr(channels, "_runtime_config_mutation", observe_guard)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await service.start()
+        tasks = []
+        try:
+            bad = {"bot_token": "reject-start", "app_token": "xapp-new"}
+            write = asyncio.create_task(client.post("/api/channels/slack/runtime-config", json={"values": bad}))
+            tasks.append(write)
+            assert await asyncio.to_thread(published.wait, 5)
+            read = asyncio.create_task(client.request(method, url))
+            tasks.append(read)
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            assert not read.done()
+            release.set()
+            assert (await write).status_code == 400
+            response = await read
+            assert response.status_code == 200
+            if method == "POST":
+                assert response.json()["success"]
+            assert service.get_channel_config("slack") == before
+            assert service.get_channel("slack").is_running
+            assert service.get_channel("slack").token == before["bot_token"]
+            assert await asyncio.to_thread(store.get_provider_config, "slack") == before
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.stop()
 
 
 def test_configure_telegram_runtime_uses_new_bot_username_for_deep_link_without_mutating_config(tmp_path):
@@ -1164,6 +1422,40 @@ async def test_runtime_config_commit_drains_persistence_across_cancellation(
             await asyncio.gather(task, return_exceptions=True)
 
     assert persisted["slack"] == expected_persisted
+
+
+@pytest.mark.asyncio
+async def test_cancelled_runtime_config_request_drains_live_application(tmp_path, monkeypatch):
+    path = tmp_path / "runtime-config.json"
+    store = ChannelRuntimeConfigStore(path)
+    app = _make_app(_enabled_connections_config(), None, {}, runtime_config_store=store)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    active = {}
+
+    async def configure(provider, config):
+        entered.set()
+        await release.wait()
+        active[provider] = config
+        return True
+
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: SimpleNamespace(configure_channel=configure))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        values = {"bot_token": "xoxb-fixture", "app_token": "xapp-fixture"}
+        request = asyncio.create_task(client.post("/api/channels/slack/runtime-config", json={"values": values}))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert json.loads(await asyncio.to_thread(path.read_bytes))["slack"] == {"enabled": True, **values}
+            request.cancel()
+            await asyncio.sleep(0)
+            assert not request.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            release.set()
+            await asyncio.gather(request, return_exceptions=True)
+    assert active["slack"] == store.get_provider_config("slack")
 
 
 def test_disconnect_provider_runtime_config_clears_connected_state(tmp_path):

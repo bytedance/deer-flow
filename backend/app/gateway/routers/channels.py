@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app.gateway.deps import require_admin_user
+from app.gateway.routers.channel_connections import _runtime_config_mutation
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,8 @@ async def restart_channel(name: str, request: Request) -> ChannelRestartResponse
     if service is None:
         raise HTTPException(status_code=503, detail="Channel service is not running")
 
-    success = await service.restart_channel(name)
+    async with _runtime_config_mutation(request):
+        success = await service.restart_channel(name)
     if success:
         logger.info("Channel %s restarted successfully", name)
         return ChannelRestartResponse(success=True, message=f"Channel {name} restarted successfully")

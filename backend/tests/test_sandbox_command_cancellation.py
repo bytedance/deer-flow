@@ -35,7 +35,9 @@ async def _pid(path: Path) -> int:
 
 
 def _command(path: Path, *, background: bool) -> str:
-    code = f"import os,time;from pathlib import Path;Path({str(path)!r}).write_text(str(os.getpid()));time.sleep(30)"
+    # Publish the PID only after the fixture file contains a complete value.
+    pending = path.with_suffix(".tmp")
+    code = f"import os,time;from pathlib import Path;Path({str(pending)!r}).write_text(str(os.getpid()));os.replace({str(pending)!r},{str(path)!r});time.sleep(30)"
     command = f"{shlex.quote(sys.executable)} -u -c {shlex.quote(code)}"
     return f"{command} > /dev/null 2>&1 &" if background else command
 

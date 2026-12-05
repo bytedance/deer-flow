@@ -29,6 +29,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from support.symlinks import symlink_or_skip
 
 import deerflow.mcp.cache as cache_module
 from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config
@@ -52,7 +53,7 @@ _TRACKED_GLOBALS = (
     "_cache_generation",
     "_mcp_config_snapshot",
     "_initialized_without_config",
-    "_cache_reset_marker_signature",
+    "_cache_reset_marker_state",
     "_applied_mcp_revision",
     "_server_tool_cache",
 )
@@ -89,7 +90,7 @@ def cache_globals():
         "_config_mtime",
         "_mcp_config_snapshot",
         "_initialized_without_config",
-        "_cache_reset_marker_signature",
+        "_cache_reset_marker_state",
         "_applied_mcp_revision",
     ):
         if hasattr(cache_module, name):
@@ -967,7 +968,7 @@ def test_initialization_records_existing_shared_reset_marker(cache_globals, monk
 
     _initialize_against(monkeypatch, cfg)
 
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
     assert cache_module._is_cache_stale() is False
 
 
@@ -992,6 +993,32 @@ def test_same_shared_reset_generation_is_a_noop(cache_globals, monkeypatch, tmp_
 
     assert cache_module._is_cache_stale() is False
     assert cache_module._is_cache_stale() is False
+
+
+def test_rotation_to_an_identical_config_rebuilds_cached_tools(cache_globals, monkeypatch, tmp_path):
+    retired, live = (tmp_path / name for name in ("retired.json", "live.json"))
+    _write_extensions_config(retired, {"srv1": _server()})
+    live.write_bytes(retired.read_bytes())
+    stat = retired.stat()
+    os.utime(live, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert get_config_signature(retired) == get_config_signature(live)
+    configured = tmp_path / "extensions_config.json"
+    symlink_or_skip(configured, retired)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    catalogs = iter((["previous-catalog"], ["updated-catalog"]))
+
+    async def discover(**_kwargs):
+        return next(catalogs)
+
+    _patch_discovery(monkeypatch, discover)
+    assert cache_module.get_cached_mcp_tools() == ["previous-catalog"]
+    cache_module.MCP_CACHE_RESET_MARKER.publish(configured)
+    staged = tmp_path / "staged.json"
+    symlink_or_skip(staged, live)
+    staged.replace(configured)
+    assert cache_module.MCP_CACHE_RESET_MARKER.current_signature(configured) is None
+    assert cache_module.get_cached_mcp_tools() == ["updated-catalog"]
+    assert cache_module.get_cached_mcp_tools() == ["updated-catalog"]
 
 
 def test_shared_reset_during_initialization_discards_stale_tools(cache_globals, monkeypatch, tmp_path):

@@ -263,11 +263,16 @@ async def batch_task(
     run_id = context.get("run_id")
     identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
     submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    config_snapshot = asdict(config)
+    # Older workers unpack this mapping directly into SubagentConfig.
+    config_snapshot.pop("mcp_plugins")
+    config_snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
     execution_spec = {
-        "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
+        "subagent_config": config_snapshot,
         "parent_model": metadata.get("model_name"),
         "tool_groups": metadata.get("tool_groups"),
-        "mcp_plugins": metadata.get("mcp_plugins"),
+        # Freeze the effective selection so a retry does not re-read the registry.
+        "mcp_plugins": config.mcp_plugins if config.mcp_plugins is not None else metadata.get("mcp_plugins"),
         "user_role": context.get("user_role"),
         "oauth_provider": context.get("oauth_provider"),
         "oauth_id": context.get("oauth_id"),

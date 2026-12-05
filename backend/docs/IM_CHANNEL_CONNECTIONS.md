@@ -791,9 +791,43 @@ cannot decrypt read as not configured. The first start after the upgrade
 imports an existing `{DEER_FLOW_HOME}/channels/runtime-config.json` (a
 provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
-bots. With `database.backend: memory` that file (mode `0600`, saves under an
-advisory sidecar lock) remains the store; use it only where the DeerFlow data
-directory is already trusted as secret storage. WeChat QR login auth state
+bots. For a symlinked config, the import removes the plaintext destination
+and preserves the configured symlink. The import holds the JSON writer lock
+from the snapshot read through cleanup. If another program replaces the file
+without using that lock, cleanup keeps changes it detects. Review the file
+before restarting the Gateway since existing SQL rows take precedence on
+later imports. A readable legacy file that cannot be locked can seed SQL and
+stays on disk for manual cleanup. If the legacy path cannot be resolved or
+read, startup logs a warning, keeps the entry for repair, and uses the providers
+already in SQL. Startup sweeps stale credential staging
+files beside both the symlink and its destination. With `database.backend: memory` that file (mode `0600`, saves under an
+advisory sidecar lock) remains the store. Use it only where the DeerFlow data
+directory is already trusted as secret storage. If this path cannot be resolved
+or read, startup logs a warning and continues using the YAML configuration.
+A missing destination directory is created on the first write. With the JSON
+backend, the Gateway publishes the provider change before starting or stopping
+its transport or revoking its connections. A failed publication returns `503`
+before those operations run. If a later transport or repository step fails, the
+Gateway attempts to restore the previous provider settings while it still owns
+the published revision. A competing file update takes precedence. If recovery
+fails, check the Gateway logs, repair the storage or transport, and retry the
+intended operation. A Gateway crash between the file write and the live
+operations can leave the file ahead of the transport or connection records.
+
+For a symlinked runtime config, keep its destination directory writable. An update checks the destination
+after acquiring its sidecar lock and again before acknowledging the operation.
+If the link changed, the update reloads the live file under its own lock and
+applies the provider change there. A newly selected file that is unreadable
+or invalid is preserved and the update fails.
+Every provider entry must be a JSON object. A malformed entry prevents saves,
+disconnects and removals until the file is repaired.
+
+Stop older JSON store writers before upgrading or rolling back a symlinked
+runtime config. An older writer replaces the symlink itself on save. Other
+older writers may still be queued on the former destination's lock while
+new writes use the replacement file's lock. To rotate the link without
+changing the retired file, pause writes during the switch.
+WeChat QR login auth state
 follows the local-runtime model and may persist a QR-derived bot token in the
 channel state directory.
 

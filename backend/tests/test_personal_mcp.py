@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langchain_core.tools import ToolException
+from support.symlinks import symlink_or_skip
 
 from app.gateway.routers import personal_mcp
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -107,6 +108,28 @@ def test_persistent_same_name_connections_are_owner_only(personal_client):
     # A fresh read from disk, not a request-local cache, retains each owner.
     assert len(load_user_mcp_config("alice").get_enabled_mcp_servers()) == 2
     assert not load_user_mcp_config("bob").get_enabled_mcp_servers()
+
+
+def test_personal_config_rotation_before_write_preserves_both_destinations(personal_client, tmp_path, monkeypatch):
+    configured = user_mcp_config_path("alice")
+    configured.parent.mkdir(parents=True)
+    retired, live, replacement = (tmp_path / name for name in ("retired.json", "live.json", "replacement"))
+    for path in (retired, live):
+        path.write_text('{"mcpServers": {}}', encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    symlink_or_skip(replacement, live)
+    check = personal_mcp.ambiguous_installation_ids
+
+    def check_then_rotate(servers):
+        result = check(servers)
+        replacement.replace(configured)
+        return result
+
+    monkeypatch.setattr(personal_mcp, "ambiguous_installation_ids", check_then_rotate)
+    result = create(personal_client, "alice")
+    assert result.status_code == 409, result.text
+    assert configured.resolve() == live.resolve()
+    assert all(json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {}} for path in (retired, live))
 
 
 @pytest.mark.parametrize("contents", ["{", "[]"])
@@ -203,6 +226,26 @@ def test_catalog_listing_and_installation_respect_owner(personal_client, monkeyp
         assert response.status_code == 200, response.text
         assert {item["name"] for item in response.json()["items"]} == expected
         assert "Bearer alice" not in response.text
+
+
+def test_deployment_alias_is_not_discovered_as_a_personal_installation(personal_client):
+    from app.gateway.deps import get_config
+    from app.gateway.routers import capabilities
+
+    app = personal_client.app
+    app.include_router(capabilities.router)
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace()
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcp_servers": {"unlisted": {"type": "http", "url": "https://example.com/mcp"}}}), encoding="utf-8", newline="\n")
+
+    headers = {"test-user": "alice"}
+    personal = personal_client.get("/api/mcp/personal/config", headers=headers)
+    catalog = personal_client.get("/api/capabilities/installations/mcp?scope=user", headers=headers)
+    assert personal.status_code == catalog.status_code == 200
+    assert personal.json()["mcp_servers"] == {}
+    assert catalog.json()["items"] == []
+    assert load_user_mcp_config("alice").mcp_servers == {}
 
 
 def test_tool_assembly_combines_platform_and_only_current_owner(personal_client, monkeypatch, tmp_path):

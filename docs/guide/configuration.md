@@ -301,6 +301,9 @@ fences, including unclosed fences, in complete and streamed replies.
    someone who can read both files. Losing the key requires restoring the backup.
    Reads and writes fail if the catalog cannot be decrypted, rather than replacing it.
    This storage is independent of the SQL backend and works with read-only YAML mounts.
+   If the encrypted catalog is a symlink, stop Gateways that lock the symlink
+   destination before allowing upgraded Gateways to write to the shared catalog.
+   Upgraded Gateways lock and replace the catalog entry itself.
 
    When several models are configured, open either model picker and use the
    star beside a model to favorite it. Favorites appear first in both the main

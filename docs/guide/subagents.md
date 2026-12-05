@@ -473,3 +473,59 @@ Discovery exemptions apply only to the actual framework-generated helper
 instances; an ordinary tool with the same name still follows the name policy.
 
 Middleware tool declarations follow LangChain's `Sequence` contract, including lists and tuples. Restricted subagents reject non-sequence containers such as sets and generators before consuming them; the default `disallowed_tools=["task"]` also counts as a restriction. Global authorization retains its existing list/tuple declaration requirement. Extensions remain trusted operator code; tool configuration is not an isolation boundary for extension code.
+
+## MCP tool selection
+
+Deployment MCP installations use the active map in `extensions_config.json`.
+Both `mcpServers` and `mcp_servers` are accepted. When both keys are present,
+the Gateway and runtime use `mcpServers`.
+
+In a custom or managed subagent definition, omit `mcp_plugins` or set it to
+`null` to inherit the lead agent's selection. An empty list selects no MCP
+tools. A nonempty list selects those installation IDs independently of the lead
+agent. Use the installation IDs from Capability Center. Browser OAuth tools
+are available only to the lead agent. Omit those installation IDs from YAML
+subagent bindings and overrides. Managed subagent writes reject them.
+
+Under `subagents.agents.<name>` in `config.yaml`, a list takes precedence over
+the built-in, custom, or managed definition, including an empty list. Omitting
+the override or setting it to `null` keeps the definition's selection.
+
+Both `task` and `batch_task` use the effective selection. A durable batch saves
+it at submission and uses it again on retry. An existing `tools` allowlist
+still matches exact tool names, including selected MCP tools, and
+`disallowed_tools` takes precedence. The parent tool groups, tool permissions,
+MCP credential authority, user scope, and approval policies still apply.
+When a worker recovers a batch that inherits a personal MCP installation, it
+discovers the connection from the batch owner's current personal catalog.
+
+Managed updates apply the supplied fields to the current stored definition.
+Concurrent updates to different fields preserve both changes when every
+Gateway writing to the shared catalog runs a version with atomic updates.
+File-backed catalogs keep hidden lock files beside the definitions and reuse
+them after deletion and recreation. Keep those lock files while a Gateway
+can access the catalog. When upgrading from a build that locks the destination
+of a managed definition symlink, stop its writers before allowing updated
+Gateways to write to that catalog.
+
+### Upgrading gateways with shared managed-subagent storage
+
+When Gateway versions share a batch store, drain and stop older workers
+before enabling personal MCP selections in durable batches. An older worker
+can claim a batch but will miss the submitting owner's personal tools on
+recovery. Keep older workers drained until batches that need those tools
+finish, including before a rollback.
+
+During a rolling upgrade, leave managed bindings set to inherit until every
+Gateway that reads the shared catalog supports independent bindings. A saved
+empty or nonempty list is an explicit binding and requires the new version.
+Legacy file-backed gateways skip those definitions. Legacy SQL-backed gateways
+can fail to load the entire catalog.
+
+For a rollback that must preserve explicit selections, keep a separate copy of
+the catalog for the old version. Otherwise, while the new Gateway is still
+running, export the selections you need to recover and update each affected
+definition with `{"mcp_plugins": null}` to deliberately restore inheritance.
+Verify that the shared catalog has no stored `mcp_plugins` keys before
+starting a legacy Gateway. Apply the same update to any definitions written
+with a stored null by an earlier build of this feature.

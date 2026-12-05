@@ -65,10 +65,12 @@ of an already encoded frame.
 first state snapshot, emitting only the suffix after the streamed text.
 
 For `DeerFlowClient(agent_name="researcher")`, the named agent's `mcp_plugins`
-selection applies to both the lead agent and its `task` / `batch_task`
-delegations: `null` inherits all enabled MCP plugins, `[]` selects none, and
-installation IDs select only those plugins. Call `client.reset_agent()` after
-editing the saved agent configuration to refresh the selection.
+selection applies to the lead agent. `null` uses all enabled MCP plugins, `[]`
+selects none, and a list selects installation IDs. The `task` and `batch_task`
+delegations inherit that selection by default. A subagent can define its own
+selection under [Subagents](subagents.md#mcp-tool-selection). Durable batches
+retain their effective selection from submission. Call `client.reset_agent()`
+after editing the saved lead agent configuration to refresh its selection.
 
 The named agent's `tool_groups` also selects configured and extension tools for
 the embedded lead agent and its delegations. `null` inherits all groups, `[]`
@@ -110,6 +112,11 @@ An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits
 to the file are still detected. Call `reload_app_config()` without a path to resume
 ambient config discovery, or `reset_app_config()` to clear the cached selection.
+
+If the extensions config link changes during `update_mcp_config()` or
+`update_skill()`, the call can report a conflict after saving to the previous
+destination. The client invalidates its cached graph so the next turn can use
+the current destination. Check the active configuration before retrying.
 
 For database-backed run events, deleting a run preserves its thread's sequence watermark. Thread deletion removes that watermark once no events remain, allowing a recreated thread to restart at sequence 1. Owner-scoped deletion preserves the watermark when another owner's events remain.
 
@@ -161,6 +168,10 @@ client.set_goal("thread-1", "finish the implementation and make all tests pass")
 client.get_goal("thread-1")       # {"goal": {...}} or {"goal": None}
 client.clear_goal("thread-1")
 ```
+
+If the shared extensions config symlink moves during a public skill update,
+`update_skill()` raises `RuntimeError`. Retry after the symlink points to the
+intended configuration.
 
 When continuing a thread, `values` still contains the full conversation state, while `messages-tuple` and `end.usage` cover only the current turn.
 

@@ -27,8 +27,8 @@ def user_mcp_config_path(user_id: str) -> Path:
     return get_paths().user_dir(user_id) / "integrations" / "mcp.json"
 
 
-def read_user_mcp_config(user_id: str) -> dict[str, Any]:
-    path = user_mcp_config_path(user_id)
+def read_user_mcp_config(user_id: str, *, locked_path: Path | None = None) -> dict[str, Any]:
+    path = locked_path if locked_path is not None else user_mcp_config_path(user_id)
     if not path.exists():
         return {"mcpServers": {}}
     return read_raw_extensions_config(path)

@@ -11,6 +11,7 @@ closes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import sqlalchemy as sa
 from cryptography.fernet import Fernet
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from support.symlinks import symlink_or_skip
 
 from app.channels.runtime_config_store import (
     RUNTIME_CHANNEL_DISABLED_FLAG,
@@ -30,10 +32,13 @@ from app.channels.runtime_config_store import (
     SqlChannelRuntimeConfigStore,
     resolve_runtime_config_store,
 )
+from app.channels.service import ChannelService, _prepare_runtime_config
+from deerflow.config import paths
 from deerflow.config.app_config import AppConfig
 from deerflow.config.credentials_key import CredentialsCipher
 from deerflow.persistence.base import Base
 from deerflow.persistence.channel_runtime_configs import ChannelRuntimeConfigRow, SqlChannelRuntimeConfigRepository
+from deerflow.persistence.engine import close_engine, init_engine_from_config
 from deerflow.persistence.postgres_schema import dsn_with_search_path
 
 SLACK = {"enabled": True, "bot_token": "xoxb-secret-token", "app_token": "xapp-secret-token"}
@@ -225,6 +230,141 @@ def test_replicas_importing_the_same_file_neither_duplicate_nor_fail(session_fac
     assert _store(session_factory, cipher=cipher).versions() == {"slack": 1}
 
 
+def test_import_removes_the_plaintext_target_of_a_symlink(session_factory, tmp_path):
+    from support.symlinks import symlink_or_skip
+
+    from app.channels.runtime_config_store import ChannelRuntimeConfigStore
+
+    configured = tmp_path / "runtime-config.json"
+    target = tmp_path / "current.json"
+    symlink_or_skip(configured, target)
+    config = {"enabled": True, "bot_token": "fixture-token"}
+    ChannelRuntimeConfigStore(configured).set_provider_config("telegram", config)
+    assert target.is_file()
+
+    store = _store(session_factory, cipher=_cipher(), legacy_path=configured)
+    assert store.import_legacy_json() == 1
+    assert store.get_provider_config("telegram") == config
+    assert configured.is_symlink()
+    assert not target.exists()
+    assert store.import_legacy_json() == 0
+
+
+@pytest.mark.parametrize("import_to_sql", [False, True], ids=["json-startup", "sql-import"])
+def test_symlinked_legacy_store_cleans_both_credential_staging_locations(session_factory, tmp_path, import_to_sql):
+    import os
+    import time
+
+    from support.symlinks import symlink_or_skip
+
+    from app.channels.credential_staging import credential_staging_prefix
+    from app.channels.runtime_config_store import ChannelRuntimeConfigStore
+
+    configured = tmp_path / "runtime-config.json"
+    target = tmp_path / "active" / "current.json"
+    target.parent.mkdir()
+    _write_legacy(target, {"telegram": {"enabled": True, "bot_token": "fixture-token"}})
+    symlink_or_skip(configured, target)
+    expected_removed = []
+    expected_preserved = []
+    stale = time.time() - 48 * 60 * 60
+    for path in (configured, target):
+        prefix = credential_staging_prefix(path)
+        orphan = path.with_name(f"{prefix}orphan.tmp")
+        orphan.write_bytes(path.read_bytes())
+        os.utime(orphan, (stale, stale))
+        expected_removed.append(orphan)
+        fresh = path.with_name(f"{prefix}fresh.tmp")
+        fresh.write_bytes(path.read_bytes())
+        expected_preserved.append(fresh)
+
+    if import_to_sql:
+        assert _store(session_factory, cipher=_cipher(), legacy_path=configured).import_legacy_json() == 1
+    else:
+        assert ChannelRuntimeConfigStore(configured).get_provider_config("telegram")["bot_token"] == "fixture-token"
+
+    assert all(path.is_file() for path in expected_preserved)
+    assert not any(path.exists() for path in expected_removed)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory, tmp_path, monkeypatch, linked):
+    entry = tmp_path / "runtime-config.json"
+    target = tmp_path / "actual-config.json" if linked else entry
+    _write_legacy(target, {"slack": SLACK})
+    if linked:
+        symlink_or_skip(entry, target)
+    telegram = {"enabled": True, "bot_token": "fixture-telegram"}
+    pending = tmp_path / "replacement.json"
+    _write_legacy(pending, {"telegram": telegram})
+    store = _store(session_factory, cipher=_cipher(), legacy_path=entry)
+    insert = store._repo.insert_missing
+
+    def publish_after_commit(*args, **kwargs):
+        count = insert(*args, **kwargs)
+        pending.replace(target)
+        return count
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store._repo, "insert_missing", publish_after_commit)
+        assert store.import_legacy_json() == 1
+    assert not pending.exists()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"telegram": telegram}
+    assert store.load_all() == {"slack": SLACK}
+
+    assert store.import_legacy_json() == 1
+    assert store.load_all() == {"slack": SLACK, "telegram": telegram}
+    assert not target.exists()
+    if linked:
+        assert entry.readlink() == target
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX file permission enforcement")
+def test_readonly_legacy_file_can_seed_sql_without_being_removed(session_factory, tmp_path):
+    parent = tmp_path / "readonly"
+    parent.mkdir()
+    path = parent / "runtime-config.json"
+    _write_legacy(path, {"slack": SLACK})
+    original = path.read_bytes()
+    parent.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            (parent / "write-probe").touch()
+        store = _store(session_factory, cipher=_cipher(), legacy_path=path)
+        assert store.import_legacy_json() == 1
+        assert store.load_all() == {"slack": SLACK}
+        assert path.read_bytes() == original
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises actual POSIX lock ownership")
+def test_sql_migration_holds_the_legacy_writer_lock_until_cleanup(session_factory, tmp_path, monkeypatch):
+    import fcntl
+
+    from deerflow.utils.file_lock import advisory_lock_path
+
+    path = tmp_path / "runtime-config.json"
+    _write_legacy(path, {"slack": SLACK})
+    store = _store(session_factory, cipher=_cipher(), legacy_path=path)
+    insert = store._repo.insert_missing
+    checked = False
+
+    def check_migration_lock(*args, **kwargs):
+        nonlocal checked
+        with advisory_lock_path(path).open("a+b") as peer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(peer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checked = True
+        return insert(*args, **kwargs)
+
+    monkeypatch.setattr(store._repo, "insert_missing", check_migration_lock)
+    assert store.import_legacy_json() == 1
+    assert checked
+    assert store.load_all() == {"slack": SLACK}
+    assert not path.exists()
+
+
 def test_a_corrupt_legacy_file_is_kept(session_factory, tmp_path):
     legacy = tmp_path / "runtime-config.json"
     legacy.write_text("{not json", encoding="utf-8")
@@ -271,12 +411,201 @@ def test_no_legacy_file_is_a_no_op(session_factory, tmp_path):
     assert _store(session_factory, cipher=_cipher()).import_legacy_json() == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_kind", ["loop", "directory", "missing", "file", "symlink"])
+async def test_channel_preparation_preserves_sql_config_during_legacy_import(tmp_path, monkeypatch, caplog, legacy_kind):
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path / "home"))
+    app_config = _app_config(tmp_path, "sqlite")
+    app_config.channel_connections.enabled = True
+    app_config.channel_connections.slack.enabled = True
+    app_config.channel_connections.telegram.enabled = True
+    legacy = tmp_path / "home" / "channels" / "runtime-config.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    target = legacy.with_name("target.json")
+    telegram = {"enabled": True, "bot_token": "fixture-telegram"}
+    if legacy_kind == "loop":
+        symlink_or_skip(legacy, target)
+        symlink_or_skip(target, legacy)
+    elif legacy_kind == "directory":
+        legacy.mkdir()
+    elif legacy_kind == "file":
+        _write_legacy(legacy, {"telegram": telegram})
+    elif legacy_kind == "symlink":
+        _write_legacy(target, {"telegram": telegram})
+        symlink_or_skip(legacy, target)
+
+    cipher = _cipher()
+    await init_engine_from_config(app_config.database)
+    try:
+        store = resolve_runtime_config_store(app_config, cipher=cipher)
+        store.set_provider_config("slack", SLACK)
+        channels_config = {}
+        prepared = await asyncio.to_thread(_prepare_runtime_config, channels_config, app_config, credentials_cipher=cipher)
+        assert channels_config["slack"]["bot_token"] == SLACK["bot_token"]
+        expected = {"slack": SLACK}
+        versions = {"slack": 1}
+        if legacy_kind in {"file", "symlink"}:
+            expected["telegram"] = telegram
+            versions["telegram"] = 1
+            assert channels_config["telegram"]["bot_token"] == telegram["bot_token"]
+        assert prepared.load_all() == expected
+        service = await asyncio.to_thread(ChannelService.from_app_config, app_config, credentials_cipher=cipher)
+        assert service._runtime_config_store.load_all() == expected
+        assert service._runtime_config_store.versions() == versions
+        if legacy_kind in {"loop", "symlink"}:
+            assert legacy.is_symlink() and legacy.readlink() == target
+        if legacy_kind == "loop":
+            assert target.is_symlink() and target.readlink() == legacy
+        elif legacy_kind == "directory":
+            assert legacy.is_dir()
+        else:
+            assert not legacy.exists() and not target.exists()
+        warnings = [record.getMessage() for record in caplog.records if record.name == "app.channels.runtime_config_store" and record.levelno >= logging.WARNING]
+        if legacy_kind in {"loop", "directory"}:
+            assert any(str(legacy) in message and "skipping the import" in message for message in warnings)
+        else:
+            assert not warnings
+    finally:
+        await close_engine()
+
+
 # -- selection -------------------------------------------------------------
 
 
 def _app_config(tmp_path, backend: str) -> AppConfig:
     database = {"backend": backend, "sqlite_dir": str(tmp_path)} if backend != "memory" else {"backend": "memory"}
     return AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, "database": database})
+
+
+@pytest.mark.parametrize("loop_length", [1, 2])
+def test_json_channel_preparation_keeps_an_unresolved_entry_for_repair(tmp_path, monkeypatch, caplog, loop_length):
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path))
+    config = _app_config(tmp_path, "memory")
+    config.channel_connections.enabled = True
+    config.channel_connections.slack.enabled = True
+    configured = tmp_path / "channels" / "runtime-config.json"
+    configured.parent.mkdir()
+    target = configured if loop_length == 1 else configured.with_name("target.json")
+    symlink_or_skip(configured, target)
+    if loop_length == 2:
+        symlink_or_skip(target, configured)
+
+    service = ChannelService.from_app_config(config)
+    store = service._runtime_config_store
+    assert isinstance(store, ChannelRuntimeConfigStore)
+    assert store.load_all() == {}
+    assert any(record.levelno == logging.WARNING and str(configured) in record.getMessage() for record in caplog.records)
+    for update in (
+        lambda: store.set_provider_config("slack", SLACK),
+        lambda: store.set_provider_disconnected("slack"),
+        lambda: store.remove_provider_config("slack"),
+    ):
+        with pytest.raises((OSError, RuntimeError)):
+            update()
+        assert configured.readlink() == target and target.readlink() == configured
+        assert store.load_all() == {}
+        assert set(configured.parent.iterdir()) == {configured, target}
+
+    target.unlink()
+    _write_legacy(target, {"telegram": {"enabled": True}})
+    store.set_provider_config("slack", SLACK)
+    expected = {"telegram": {"enabled": True}, "slack": SLACK}
+    if loop_length == 2:
+        assert configured.readlink() == target
+    assert store.load_all() == json.loads(target.read_text(encoding="utf-8")) == expected
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("destination", ["missing", "readonly", "file"])
+def test_channel_preparation_defers_creating_the_runtime_config_destination(tmp_path, monkeypatch, backend, destination):
+    if destination == "readonly" and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("requires POSIX file permission enforcement")
+
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path))
+    config = _app_config(tmp_path, backend)
+    config.channel_connections.enabled = True
+    config.channel_connections.slack.enabled = True
+    yaml_config = {"enabled": True, "bot_token": "from-yaml"}
+    config.model_extra["channels"] = {"slack": yaml_config}
+    configured = tmp_path / "channels" / "runtime-config.json"
+    configured.parent.mkdir()
+    parent = tmp_path / "destination"
+    target = parent / "missing" / "runtime-config.json"
+    symlink_or_skip(configured, target)
+    if destination == "file":
+        parent.touch()
+    else:
+        parent.mkdir()
+    if destination == "readonly":
+        parent.chmod(0o500)
+    try:
+        if destination == "readonly":
+            assert configured.resolve() == target
+            with pytest.raises(PermissionError):
+                target.parent.mkdir()
+        # No engine is initialized, so the SQL configuration falls back to JSON.
+        service = ChannelService.from_app_config(config)
+        store = service._runtime_config_store
+        assert isinstance(store, ChannelRuntimeConfigStore)
+        assert store.load_all() == {}
+        assert service._config["slack"] == yaml_config
+        assert configured.readlink() == target
+        if destination != "file":
+            assert not target.parent.exists()
+        if destination != "missing":
+            with pytest.raises(OSError):
+                store.set_provider_config("slack", SLACK)
+            assert store.load_all() == {}
+            assert configured.readlink() == target
+    finally:
+        if destination == "readonly":
+            parent.chmod(0o700)
+    if destination == "file":
+        parent.unlink()
+    store.set_provider_config("slack", SLACK)
+    assert configured.readlink() == target
+    assert json.loads(target.read_bytes()) == store.load_all() == {"slack": SLACK}
+    assert ChannelService.from_app_config(config)._config["slack"] == SLACK
+
+
+def test_json_store_can_write_after_link_is_repaired_to_new_directory(tmp_path):
+    configured = tmp_path / "runtime-config.json"
+    symlink_or_skip(configured, configured)
+    store = ChannelRuntimeConfigStore(configured)
+    target = tmp_path / "restored" / "runtime-config.json"
+    configured.unlink()
+    symlink_or_skip(configured, target)
+
+    store.set_provider_config("slack", SLACK)
+
+    assert configured.readlink() == target
+    assert json.loads(target.read_text(encoding="utf-8")) == store.load_all() == {"slack": SLACK}
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX file permission enforcement")
+def test_json_store_keeps_unreadable_target_until_permissions_are_restored(tmp_path):
+    configured = tmp_path / "runtime-config.json"
+    target = configured.with_name("committed.json")
+    telegram = {"enabled": True, "bot_token": "fixture-telegram"}
+    original = {"telegram": telegram}
+    _write_legacy(target, original)
+    symlink_or_skip(configured, target)
+    target.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            target.read_bytes()
+        store = ChannelRuntimeConfigStore(configured)
+        assert store.load_all() == {}
+        with pytest.raises(PermissionError):
+            store.set_provider_config("slack", SLACK)
+        assert configured.readlink() == target
+        assert store.load_all() == {}
+    finally:
+        target.chmod(0o600)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == original
+    store.set_provider_config("slack", SLACK)
+    assert json.loads(target.read_text(encoding="utf-8")) == store.load_all() == {**original, "slack": SLACK}
 
 
 def test_a_memory_database_keeps_the_json_file(tmp_path):

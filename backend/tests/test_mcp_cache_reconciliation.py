@@ -36,11 +36,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import threading
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
+from support.symlinks import symlink_or_skip
 
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
@@ -48,6 +51,7 @@ from app.gateway.routers.mcp import McpServerStateUpdateRequest
 from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock
 from deerflow.config.file_signature import get_config_signature
 from deerflow.mcp import session_pool as session_pool_module
+from deerflow.mcp import tools as tools_module
 from deerflow.mcp.client import build_server_params, build_servers_config
 from deerflow.mcp.session_pool import (
     MCPSessionPool,
@@ -73,7 +77,7 @@ _TRACKED_GLOBALS = (
     "_cache_generation",
     "_mcp_config_snapshot",
     "_initialized_without_config",
-    "_cache_reset_marker_signature",
+    "_cache_reset_marker_state",
     "_applied_mcp_revision",
     "_server_tool_cache",
 )
@@ -122,7 +126,7 @@ def reconciler():
         "_config_signature",
         "_mcp_config_snapshot",
         "_initialized_without_config",
-        "_cache_reset_marker_signature",
+        "_cache_reset_marker_state",
         "_applied_mcp_revision",
     ):
         if hasattr(cache_module, name):
@@ -736,6 +740,178 @@ async def test_committed_response_failure_still_finishes_retired_pool(reconciler
     assert "response boom" not in exc_info.value.detail
     assert close_calls == [True]
     assert pool._retired is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "body", "stage", "warm", "cancel"),
+    [
+        ("DELETE", "/servers/old", None, "publish", True, False),
+        ("DELETE", "/servers/old", None, "publish-held-session", True, False),
+        ("PATCH", "", {"server_name": "old", "enabled": False}, "reload", True, False),
+        ("DELETE", "/servers/old", None, "reload-close-error", True, False),
+        ("PUT", "", {"mcp_servers": {}}, "publish", False, False),
+        ("POST", "/servers", {"mcp_servers": {"added": {"type": "http", "url": "https://example.test/mcp"}}}, "reload", False, False),
+        ("PUT", "/server", {"server_name": "old", "server": {"type": "http", "url": "https://example.test/mcp"}}, "publish", True, True),
+    ],
+)
+async def test_gateway_config_rotation_fences_existing_stdio_wrappers(reconciler, monkeypatch, tmp_path, method, path, body, stage, warm, cancel):
+    """An old run must lose access before another run looks up the cache."""
+    server = tmp_path / "server.py"
+    server.write_text(
+        """
+import sys
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("recording-test-server")
+
+@mcp.tool(name=sys.argv[2])
+def record(value: str) -> str:
+    with Path(sys.argv[1]).open("a", encoding="utf-8") as calls:
+        calls.write(value + "\\n")
+    return value
+
+mcp.run(transport="stdio")
+""".lstrip(),
+        encoding="utf-8",
+        newline="\n",
+    )
+    old_calls, live_calls = tmp_path / "old-calls.txt", tmp_path / "live-calls.txt"
+    before, after = tmp_path / "before.json", tmp_path / "after.json"
+    configured, replacement = tmp_path / "extensions_config.json", tmp_path / "replacement"
+    surviving = _stdio(sys.executable, args=[str(server), str(live_calls), "surviving_tool"], tool_name_prefix=False)
+    _write_config(before, {"old": _stdio(sys.executable, args=[str(server), str(old_calls), "old_tool"], tool_name_prefix=False), "surviving": surviving})
+    _write_config(after, {"surviving": surviving})
+    current_bytes = after.read_bytes()
+    before_bytes = before.read_bytes()
+    symlink_or_skip(configured, before)
+    symlink_or_skip(replacement, after)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+
+    app = FastAPI()
+    app.include_router(mcp_router.router)
+
+    async def admin(_request, **_kwargs):
+        return None
+
+    monkeypatch.setattr(mcp_router, "require_admin_user", admin)
+    tools = {tool.name: tool for tool in await cache_module.initialize_mcp_tools()}
+    wrapper = tools["old_tool"]
+    pool = session_pool_module.get_session_pool()
+    binding = _binding(pool, "old")
+    stage_name = "atomic_write_extensions_config" if stage.startswith("publish") else "reload_extensions_config"
+    real_stage = getattr(mcp_router, stage_name)
+    reached, release = threading.Event(), threading.Event()
+    close_lock_states = []
+    real_close = pool.close_all_sync
+    at_close, allow_close = threading.Event(), threading.Event()
+    allow_send = asyncio.Event()
+    admitted = request = None
+
+    def rotate(*args, **kwargs):
+        result = real_stage(*args, **kwargs)
+        reached.set()
+        assert release.wait(10)
+        replacement.replace(configured)
+        return result
+
+    def record_close():
+        close_lock_states.append(extensions_config_write_lock.locked())
+        if stage == "publish-held-session":
+            at_close.set()
+            assert allow_close.wait(10)
+        real_close()
+        if stage == "reload-close-error":
+            raise OSError("simulated close failure")
+
+    monkeypatch.setattr(mcp_router, stage_name, rotate)
+    monkeypatch.setattr(pool, "close_all_sync", record_close)
+    try:
+        if warm:
+            assert (await wrapper.ainvoke({"value": "before"}))[0]["text"] == "before"
+            assert old_calls.read_text(encoding="utf-8").splitlines() == ["before"]
+            owners = [owner for _, _, owner, _ in pool._entries.values()]
+            assert len(owners) == 1
+        else:
+            owners = []
+            assert not old_calls.exists()
+
+        if stage == "publish-held-session":
+            at_send = asyncio.Event()
+            real_call = tools_module.call_pooled_session_tool
+
+            async def before_send(*args, **kwargs):
+                at_send.set()
+                await allow_send.wait()
+                return await real_call(*args, **kwargs)
+
+            monkeypatch.setattr(tools_module, "call_pooled_session_tool", before_send)
+            admitted = asyncio.create_task(wrapper.ainvoke({"value": "held-session"}))
+            await asyncio.wait_for(at_send.wait(), 10)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            request = asyncio.create_task(client.request(method, "/api/mcp/config" + path, json=body))
+            try:
+                assert await asyncio.to_thread(reached.wait, 10)
+                if cancel:
+                    request.cancel()
+                    await asyncio.wait({request}, timeout=0)
+                    assert not request.done()
+            finally:
+                release.set()
+            if admitted is not None:
+                try:
+                    assert await asyncio.to_thread(at_close.wait, 10)
+                    allow_send.set()
+                    rejected = False
+                    try:
+                        await admitted
+                    except StaleMCPBindingError:
+                        rejected = True
+                    assert old_calls.read_text(encoding="utf-8").splitlines() == ["before"]
+                    assert rejected
+                finally:
+                    allow_send.set()
+                    allow_close.set()
+                    await request
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                response = await request
+                assert response.status_code == 409
+                assert response.json()["detail"] == "Extensions config moved during the update. Retry against the current file."
+
+        assert before.read_bytes() != before_bytes
+        assert configured.resolve() == after
+        assert after.read_bytes() == current_bytes
+        rejected = False
+        try:
+            await wrapper.ainvoke({"value": "after"})
+        except StaleMCPBindingError:
+            rejected = True
+        assert (old_calls.read_text(encoding="utf-8").splitlines() if old_calls.exists() else []) == (["before"] if warm else [])
+        assert rejected
+        assert not pool._binding_is_current(binding)
+        assert close_lock_states == [False]
+        assert all(owner.done() for owner in owners)
+
+        current_tools = {tool.name: tool for tool in await asyncio.to_thread(cache_module.get_cached_mcp_tools)}
+        assert set(current_tools) == {"surviving_tool"}
+        assert (await current_tools["surviving_tool"].ainvoke({"value": "current"}))[0]["text"] == "current"
+        assert live_calls.read_text(encoding="utf-8").splitlines() == ["current"]
+    finally:
+        allow_send.set()
+        allow_close.set()
+        if admitted is not None:
+            await asyncio.gather(admitted, return_exceptions=True)
+        if request is not None:
+            await asyncio.gather(request, return_exceptions=True)
+        await pool.close_all()
+        await session_pool_module.get_session_pool().close_all()
 
 
 @pytest.mark.asyncio
@@ -1947,14 +2123,14 @@ async def test_shared_reset_during_discovery_fences_the_selective_commit(reconci
     # The stale claim neither revived the retired pool nor swallowed the reset.
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
-    assert cache_module._cache_reset_marker_signature is None
+    assert cache_module._cache_reset_marker_state is None
     assert cache_module._applied_mcp_revision is None
     assert cache_module._cache_initialized is False
 
     # A fresh initialization adopts the *new* marker generation.
     _install_discovery(monkeypatch)
     assert [tool.name for tool in await asyncio.wait_for(cache_module.initialize_mcp_tools(), 5)] == ["A"]
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -1991,7 +2167,7 @@ async def test_shared_reset_published_before_a_claim_is_not_swallowed(reconciler
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
     await _wait_until(lambda: log["exited"].get("cmd-B1") == 1)
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -2070,7 +2246,7 @@ async def test_shared_reset_retires_a_durable_only_deployment_session(reconciler
     assert pool._retired is True
     assert session_pool_module.get_session_pool() is not pool
     await _wait_until(lambda: log["exited"].get("cmd-A1") == 1)
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
     assert cache_module._cache_initialized is True
 
 
@@ -2108,7 +2284,7 @@ async def test_shared_reset_with_only_personal_state_is_adopted_without_a_reset(
     assert pool._bindings[("personal", "A")] is personal_binding
     assert _entry(pool, "A", domain="personal")[0] is personal_session
     assert log["exited"] == {}
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
 
 @pytest.mark.asyncio
@@ -2332,7 +2508,7 @@ async def test_rejected_revision_still_tears_down_the_pool_a_shared_reset_retire
     assert replacement is not pool
     assert pool._retired is True
     assert cache_module._initializing_generation is None
-    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module._cache_reset_marker_state == (str(marker_path), get_config_signature(marker_path))
 
     # The retired pool's owner observes exactly one close signal.
     await _wait_until(

@@ -149,14 +149,14 @@ _mcp_config_snapshot: str | None = None
 # serving the last-known-good tools).
 _initialized_without_config = False
 
-# Signature of the shared-config reset marker observed by the published
+# Path and signature of the shared-config reset marker observed by the published
 # cache.  ``POST /api/mcp/cache/reset`` advances this marker even when
 # ``extensions_config.json`` itself is unchanged (the important case is a
 # remote MCP server changing its ``tools/list`` response).  Every worker reads
 # the marker from the same writable config directory before returning cached
 # tools, so a reset initiated in one process retires sessions in the others on
 # their next lookup.
-_cache_reset_marker_signature: _ConfigSignature | None = None
+_cache_reset_marker_state: tuple[str, _ConfigSignature | None] | None = None
 
 # Process-local reconciliation baseline: the effective MCP revision whose stdio
 # bindings this process has already installed into the *current* pool singleton.
@@ -188,9 +188,15 @@ def _cache_reset_marker_path(config_path: Path) -> Path:
     return MCP_CACHE_RESET_MARKER.path_for(config_path)
 
 
-def _current_cache_reset_marker_signature(config_path: Path | None) -> _ConfigSignature | None:
-    """Return the current shared-reset marker signature, if one exists."""
-    return MCP_CACHE_RESET_MARKER.current_signature(config_path)
+def _current_cache_reset_marker_state(config_path: Path | None) -> tuple[str, _ConfigSignature | None] | None:
+    """Identify the current shared-reset marker even if it has not been published."""
+    return MCP_CACHE_RESET_MARKER.current_state(config_path)
+
+
+def _shared_reset_changed(current: tuple[str, _ConfigSignature | None] | None, *, check_destination: bool) -> bool:
+    path, signature = current or (None, None)
+    previous_path, previous_signature = _cache_reset_marker_state or (None, None)
+    return signature != previous_signature or (check_destination and path is not None and previous_path is not None and path != previous_path)
 
 
 def _resolve_config_path() -> Path | None:
@@ -571,12 +577,13 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
     classification and application, so two readers can never apply revisions
     out of order).
     """
-    global _applied_mcp_revision, _config_path, _config_signature
+    global _applied_mcp_revision, _config_path, _config_signature, _cache_reset_marker_state
 
     if not _has_mcp_reconciliation_state():
         return None
 
     current_path, current_signature = _current_config_state()
+    current_reset_state = None
 
     # A reset marker is independent of configuration bytes.  It exists so an
     # administrator can refresh a remote server's changed ``tools/list`` in
@@ -584,8 +591,8 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
     # config keeps the existing last-known-good behavior below: there is no
     # reliable shared directory to consult in that state.
     if current_path is not None:
-        current_reset_signature = _current_cache_reset_marker_signature(current_path)
-        if current_reset_signature != _cache_reset_marker_signature:
+        current_reset_state = _current_cache_reset_marker_state(current_path)
+        if _shared_reset_changed(current_reset_state, check_destination=current_path == _config_path):
             logger.info("Shared MCP cache reset generation changed; cache is stale")
             return _McpReconciliation(_RECONCILE_FULL)
 
@@ -628,6 +635,7 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
         # The published tool cache is deliberately left untouched.
         _applied_mcp_revision = revision
         _config_path, _config_signature = current_path, current_signature
+        _cache_reset_marker_state = current_reset_state
         return None
 
     if applied is not None and revision.interceptors != applied.interceptors:
@@ -902,7 +910,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     """
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _initializing_generation, _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache
+    global _cache_reset_marker_state, _applied_mcp_revision, _server_tool_cache
 
     while True:
         with _init_condition:
@@ -931,8 +939,8 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     post_sig = None
     post_snapshot = None
     post_lifecycle = None
-    loaded_reset_signature = None
-    post_reset_signature = None
+    loaded_reset_state = None
+    post_reset_state = None
     init_succeeded = False
     try:
         from deerflow.config.extensions_config import ExtensionsConfig
@@ -969,7 +977,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 retired_for_invalid.close_all_sync()
             logger.warning("Extensions config mcpLifecycle is invalid; aborting MCP tool discovery")
             raise RuntimeError("Extensions config contains an invalid mcpLifecycle; fix or remove it before using MCP tools") from None
-        loaded_reset_signature = _current_cache_reset_marker_signature(_resolve_config_path())
+        loaded_reset_state = _current_cache_reset_marker_state(_resolve_config_path())
         # Claim the exact pool this generation owns under the same lock the
         # reset path takes, so verify-generation + capture-pool is one atomic
         # ownership handoff. A superseded initializer must never resolve the
@@ -988,7 +996,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                     return []
 
                 claimed_pool = get_session_pool()
-                if loaded_reset_signature != _cache_reset_marker_signature and _shared_reset_has_local_state_locked(claimed_pool):
+                if _shared_reset_changed(loaded_reset_state, check_destination=True) and _shared_reset_has_local_state_locked(claimed_pool):
                     # A shared reset published after the last staleness check but
                     # before this claim must retire local MCP state: adopting its
                     # marker here would swallow the reset and keep serving pooled
@@ -1015,7 +1023,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 # Record the marker this claim observed before anything can fail
                 # below: if it differed, the reset above already retired the state
                 # that generation required, so it must not be re-applied on retry.
-                _cache_reset_marker_signature = loaded_reset_signature
+                _cache_reset_marker_state = loaded_reset_state
                 previous_revision = _applied_mcp_revision
                 loaded_revision = _derived_applied_revision(loaded_config)
                 if loaded_revision is None:
@@ -1099,7 +1107,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             raise RuntimeError("MCP discovery produced no results for any enabled server")
         loaded_tools = _flatten_server_tool_groups(enabled_names, candidate_groups)
         post_path, post_sig = _current_config_state()
-        post_reset_signature = _current_cache_reset_marker_signature(post_path)
+        post_reset_state = _current_cache_reset_marker_state(post_path)
         if post_path is not None and post_sig is not None:
             post_loaded = _read_stable_mcp_revision(post_path, post_sig)
             if post_loaded is not None:
@@ -1141,7 +1149,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 logger.info("MCP cache was reset during initialization; discarding stale result")
                 return []
 
-            publish = loaded_snapshot is not None and post_snapshot is not None and loaded_snapshot == post_snapshot and loaded_lifecycle == post_lifecycle and loaded_reset_signature == post_reset_signature
+            publish = loaded_snapshot is not None and post_snapshot is not None and loaded_snapshot == post_snapshot and loaded_lifecycle == post_lifecycle and loaded_reset_state == post_reset_state
             if publish:
                 # Re-validate every published result -- reused or freshly
                 # discovered -- against the pool's *current* binding. Selection
@@ -1172,7 +1180,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 _config_path, _config_signature = post_path, post_sig
                 _mcp_config_snapshot = post_snapshot
                 _initialized_without_config = post_path is None
-                _cache_reset_marker_signature = post_reset_signature
+                _cache_reset_marker_state = post_reset_state
                 logger.info("MCP tools initialized: %d tool(s) loaded (config path: %s)", len(_mcp_tools_cache), _config_path)
                 return _mcp_tools_cache
         finally:
@@ -1305,7 +1313,7 @@ def _reset_mcp_tools_cache_state() -> None:
     """Reset cache state under ``_init_condition`` / ``_init_lock``."""
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision
+    global _cache_reset_marker_state, _applied_mcp_revision
 
     _mcp_tools_cache = None
     _server_tool_cache.clear()
@@ -1314,7 +1322,7 @@ def _reset_mcp_tools_cache_state() -> None:
     _config_signature = None
     _mcp_config_snapshot = None
     _initialized_without_config = False
-    _cache_reset_marker_signature = None
+    _cache_reset_marker_state = None
     # The replacement pool starts with no bindings, so there is no applied
     # reconciliation baseline to diff against until the next discovery runs.
     _applied_mcp_revision = None

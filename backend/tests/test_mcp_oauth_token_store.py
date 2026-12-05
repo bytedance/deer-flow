@@ -11,6 +11,7 @@ replica or restart that falls back to an already-used seed fails loudly.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import uuid
@@ -23,9 +24,12 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from cryptography.fernet import Fernet
+from fastapi import FastAPI
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from support.symlinks import symlink_or_skip
 
+from app.gateway.routers import mcp as mcp_router
 from deerflow.config.credentials_key import CredentialsCipher
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp import oauth_store
@@ -548,6 +552,76 @@ def test_forgetting_unconfigured_connections_deletes_only_that_owners_other_rows
     # An owner with no connections left loses every row.
     assert store.forget_unconfigured("bob", set()) == 1
     assert [row.owner_user_id for row in _rows(session_factory)] == ["", "alice"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["signature", "reload", "rotation", "rotation-with-reload-error"])
+async def test_delete_mcp_server_prunes_tokens_for_the_committed_active_config(session_factory, cipher, tmp_path, monkeypatch, failure):
+    path = target = tmp_path / "extensions_config.json"
+    live = None
+    if failure.startswith("rotation"):
+        target, live = tmp_path / "previous.json", tmp_path / "current.json"
+        replacement = tmp_path / "replacement"
+        symlink_or_skip(path, target)
+        symlink_or_skip(replacement, live)
+
+    definition = {
+        "type": "http",
+        "url": "https://mcp.example.invalid/mcp",
+        "oauth": {"token_url": "https://auth.example.invalid/token", "grant_type": "refresh_token", "refresh_token": "refresh-0"},
+    }
+    target.write_text(json.dumps({"mcpServers": {SERVER: definition, "kept": definition}}), encoding="utf-8")
+    if live is not None:
+        live.write_text(json.dumps({"mcpServers": {"current": definition}}), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+
+    oauth = _config().mcp_servers[SERVER].oauth
+    fingerprint = oauth_config_fingerprint(oauth)
+    request_fingerprint = oauth_token_request_fingerprint(oauth)
+    store = McpOAuthTokenStore(SqlMcpOAuthTokenRepository(session_factory), cipher=cipher)
+    set_mcp_oauth_token_store(store)
+    for name in (SERVER, "kept" if live is None else "current"):
+        key = McpOAuthTokenKey.for_server(name, None)
+        lease = store.claim(key, fingerprint=fingerprint, expected_version=None)
+        assert lease is not None
+        assert store.save(key, lease_owner=lease, fingerprint=fingerprint, request_fingerprint=request_fingerprint, access_token="access-1", refresh_token="refresh-1", token_type="Bearer", expires_at=None, rotated=True)
+
+    app = FastAPI()
+    app.include_router(mcp_router.router)
+
+    async def admin(_request, **_kwargs):
+        return None
+
+    calls = []
+    real_reload = mcp_router.reload_extensions_config
+
+    def fail_after_save(*_args):
+        assert set(json.loads(target.read_text(encoding="utf-8"))["mcpServers"]) == {"kept"}
+        calls.append(failure)
+        if live is not None:
+            replacement.replace(path)
+        if failure == "rotation":
+            return real_reload()
+        raise OSError("fixture config read failure")
+
+    monkeypatch.setattr(mcp_router, "require_admin_user", admin)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        with monkeypatch.context() as faults:
+            faults.setattr(mcp_router, "read_config_with_signature" if failure == "signature" else "reload_extensions_config", fail_after_save)
+            response = await client.delete(f"/api/mcp/config/servers/{SERVER}")
+        assert calls == [failure]
+        assert response.status_code == (409 if failure == "rotation" else 500)
+        if live is not None:
+            assert path.resolve() == live
+            assert json.loads(live.read_text(encoding="utf-8"))["mcpServers"] == {"current": definition}
+            assert {row.server_key for row in _rows(session_factory)} == {SERVER, "current"}
+        else:
+            assert {row.server_key for row in _rows(session_factory)} == {"kept"}
+            recreated = await client.post("/api/mcp/config/servers", json={"mcp_servers": {SERVER: definition}})
+            assert recreated.status_code == 200
+            reloaded = store.load(McpOAuthTokenKey.for_server(SERVER, None), fingerprint=fingerprint, request_fingerprint=request_fingerprint)
+            assert reloaded.token is None
 
 
 @pytest.mark.asyncio

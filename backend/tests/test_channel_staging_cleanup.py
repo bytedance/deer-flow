@@ -62,6 +62,24 @@ def cleanup_fails(monkeypatch):
     monkeypatch.setattr(Path, "unlink", exploding_unlink)
 
 
+@pytest.fixture
+def runtime_replace_blocked(tmp_path, monkeypatch):
+    destination = tmp_path / "channels.json"
+    obstruction = tmp_path / "obstruction"
+    _block_destination(obstruction)
+    replace = Path.replace
+    attempted = []
+
+    def replace_into_obstruction(staged, target):
+        if target == destination:
+            attempted.append(staged)
+            return replace(staged, obstruction)
+        return replace(staged, target)
+
+    monkeypatch.setattr(Path, "replace", replace_into_obstruction)
+    return destination, attempted
+
+
 class _CloseFails:
     """A staged file whose ``close()`` always fails, so cleanup has two broken steps."""
 
@@ -91,14 +109,16 @@ def test_json_channel_store_keeps_the_save_error(tmp_path, cleanup_fails, caplog
     assert "Failed to remove temporary channel store file" in caplog.text
 
 
-def test_runtime_config_store_keeps_the_save_error(tmp_path, cleanup_fails, caplog):
-    store = ChannelRuntimeConfigStore(tmp_path / "channels.json")
-    _block_destination(store._path)
+def test_runtime_config_store_keeps_the_save_error(runtime_replace_blocked, cleanup_fails, caplog):
+    path, attempted = runtime_replace_blocked
+    store = ChannelRuntimeConfigStore(path)
 
     with caplog.at_level(logging.WARNING), pytest.raises(BLOCKED_RENAME_ERRORS) as raised:
-        store._save({"feishu": {"app_id": "id"}})
+        store.set_provider_config("feishu", {"app_id": "id"})
 
     _assert_blocked_rename_error(raised.value)
+    (staged,) = attempted
+    assert staged.is_file()
     assert "Failed to remove temporary channel runtime config file" in caplog.text
 
 
@@ -126,7 +146,7 @@ def test_runtime_config_store_keeps_the_close_error_and_still_unlinks(tmp_path, 
     monkeypatch.setattr("tempfile.NamedTemporaryFile", lambda *args, **kwargs: _CloseFails(staged))
 
     with caplog.at_level(logging.WARNING), pytest.raises(OSError) as raised:
-        store._save({"feishu": {"app_id": "id"}})
+        store.set_provider_config("feishu", {"app_id": "id"})
 
     assert raised.value.errno == 9
     assert "Failed to close temporary channel runtime config file" in caplog.text
@@ -134,13 +154,16 @@ def test_runtime_config_store_keeps_the_close_error_and_still_unlinks(tmp_path, 
     assert not staged.exists()
 
 
-def test_runtime_config_store_still_removes_the_staged_file(tmp_path):
-    store = ChannelRuntimeConfigStore(tmp_path / "channels.json")
-    _block_destination(store._path)
+def test_runtime_config_store_still_removes_the_staged_file(tmp_path, runtime_replace_blocked):
+    path, attempted = runtime_replace_blocked
+    store = ChannelRuntimeConfigStore(path)
 
-    with pytest.raises(BLOCKED_RENAME_ERRORS):
-        store._save({"feishu": {"app_id": "id"}})
+    with pytest.raises(BLOCKED_RENAME_ERRORS) as raised:
+        store.set_provider_config("feishu", {"app_id": "id"})
 
+    _assert_blocked_rename_error(raised.value)
+    (staged,) = attempted
+    assert not staged.exists()
     assert _staged_files(tmp_path) == []
 
 

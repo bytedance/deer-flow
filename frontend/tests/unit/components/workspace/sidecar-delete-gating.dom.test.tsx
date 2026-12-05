@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, rs } from "@rstest/core";
+import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, type ReactNode } from "react";
@@ -100,6 +100,17 @@ function buildTree(
     </I18nProvider>
   );
 }
+
+beforeEach(() => {
+  const fetch = globalThis.fetch;
+  rs.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/mock/api/threads/sidecar-thread-1/history") {
+      return Promise.resolve(Response.json([]));
+    }
+    return fetch(input, init);
+  });
+});
 
 afterEach(() => {
   rs.restoreAllMocks();

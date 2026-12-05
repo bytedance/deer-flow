@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import zipfile
@@ -17,8 +18,10 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_saver, put_goal_write, put_thread
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage  # noqa: F401
 from langchain_core.tools import StructuredTool
+from support.symlinks import symlink_or_skip
 from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
 
 from app.gateway.routers.mcp import McpConfigResponse
@@ -33,7 +36,7 @@ from deerflow.client import DeerFlowClient, StreamEvent, _CachedAgent
 from deerflow.config.agents_config import AgentConfig
 from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
 from deerflow.config.database_config import DatabaseConfig
-from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, reload_extensions_config
 from deerflow.config.paths import Paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.lease import ensure_sandbox_lease_owner, get_sandbox_lease_manager
@@ -41,6 +44,193 @@ from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbo
 from deerflow.skills.types import SkillCategory
 from deerflow.tools.mcp_metadata import tag_mcp_tool
 from deerflow.uploads.manager import PathTraversalError
+
+
+@pytest.mark.parametrize(
+    ("update", "fault"),
+    [
+        ("mcp", "validation-error"),
+        ("mcp", "before-write"),
+        ("mcp", "write-error"),
+        ("mcp", "publish"),
+        ("mcp", "after-reload"),
+        ("mcp", "signature-error"),
+        ("mcp", "prepare-error"),
+        ("mcp", "finish-error"),
+        ("mcp", "conflict-and-finish-error"),
+        ("skill", "before-write"),
+        ("skill", "write-error"),
+        ("skill", "publish"),
+        ("skill", "after-reload"),
+        ("skill", "reload-error"),
+        ("skill", "conflict-and-cache-error"),
+    ],
+)
+def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update, fault):
+    import deerflow.client as embedded
+    from deerflow.agents.lead_agent import prompt
+    from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+    from deerflow.mcp import cache as mcp_cache
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.session_pool import get_session_pool
+
+    observed = {}
+
+    class InspectingModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            observed["tools"] = {tool.name for tool in tools}
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            observed["prompt"] = next(message.content for message in messages if isinstance(message, SystemMessage))
+            return super()._generate(messages, *args, **kwargs)
+
+    skills_root = tmp_path / "skills"
+    skill = skills_root / "public" / "fixture-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: fixture-skill\ndescription: Fixture skill\n---\nInstructions.\n", encoding="utf-8")
+    server = tmp_path / "server.py"
+    server.write_text(
+        'import sys\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP("fixture")\n@mcp.tool(name=sys.argv[1])\ndef identify() -> str:\n    return sys.argv[1]\nmcp.run(transport="stdio")\n',
+        encoding="utf-8",
+    )
+
+    def mcp_config(tool):
+        return {"fixture": {"enabled": True, "type": "stdio", "command": sys.executable, "args": [str(server), tool]}}
+
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\ntitle:\n  enabled: false\nmemory:\n  enabled: false\nskills:\n  path: {json.dumps(str(skills_root))}\n  deferred_discovery: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    configured = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
+    retired, live = (tmp_path / name for name in ("old.json", "new.json"))
+    initial = {"mcpServers": mcp_config("fixture_before") if update == "mcp" else {}, "skills": {"fixture-skill": {"enabled": True}}}
+    original = {"mcpServers": mcp_config("fixture_live") if update == "mcp" else {}, "skills": {"fixture-skill": {"enabled": False}}}
+    retired.write_text(json.dumps(initial), encoding="utf-8")
+    live.write_text(json.dumps(original), encoding="utf-8")
+    symlink_or_skip(configured, retired)
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, live)
+    model = InspectingModel(responses=[AIMessage(content="observed", id="fixture-response")])
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: model)
+    # Keep marker polling in its normal throttled window so it cannot do the
+    # embedded writer's local cache invalidation for it.
+    monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", SharedResetMarkerTracker(prompt.SKILLS_CACHE_RESET_MARKER, clock=lambda: 1.0))
+    reset_mcp_tools_cache()
+    try:
+        client = DeerFlowClient(config_path=str(config))
+        list(client.stream("observe", thread_id="before-update"))
+        assert "<name>fixture-skill</name>" in observed["prompt"]
+        if update == "mcp":
+            assert "fixture_fixture_before" in observed["tools"]
+        graph_before = client._agent
+        pool_before = get_session_pool()
+        real_publish = client._atomic_write_json
+        real_validate = embedded.validate_raw_extensions_config
+        real_finish = mcp_cache.finish_mcp_reconciliation
+        real_clear = prompt.clear_skills_system_prompt_cache
+        injection = OSError(f"injected {fault}")
+
+        def validate_then_rotate(document):
+            value = real_validate(document)
+            replacement.replace(configured)
+            return value
+
+        def publish_then_rotate(path, document):
+            real_publish(path, document)
+            replacement.replace(configured)
+
+        def reload_then_fail_or_rotate():
+            if fault == "reload-error":
+                raise injection
+            value = reload_extensions_config()
+            replacement.replace(configured)
+            return value
+
+        def fail(*args, **kwargs):
+            raise injection
+
+        def finish_then_fail(pending):
+            real_finish(pending)
+            raise injection
+
+        def clear_then_fail():
+            real_clear()
+            raise injection
+
+        def fail_replacement(source, destination, **kwargs):
+            if Path(destination) == retired:
+                raise injection
+            return real_replace(source, destination, **kwargs)
+
+        real_replace = os.replace
+        conflict_during_publish = fault in {"publish", "conflict-and-finish-error", "conflict-and-cache-error"}
+        rotated = conflict_during_publish or fault in {"before-write", "after-reload"}
+        wrapped = fault in {"after-reload", "signature-error", "prepare-error"} and update == "mcp"
+        committed = fault not in {"validation-error", "before-write", "write-error"}
+        with monkeypatch.context() as patch:
+            if fault == "before-write":
+                patch.setattr(embedded, "validate_raw_extensions_config", validate_then_rotate)
+            elif fault == "validation-error":
+                patch.setattr(embedded, "validate_raw_extensions_config", fail)
+            elif fault == "write-error":
+                patch.setattr(os, "replace", fail_replacement)
+            elif conflict_during_publish:
+                patch.setattr(client, "_atomic_write_json", publish_then_rotate)
+            elif fault in {"after-reload", "reload-error"}:
+                patch.setattr("deerflow.client.reload_extensions_config", reload_then_fail_or_rotate)
+            elif fault == "signature-error":
+                patch.setattr(embedded, "read_config_with_signature", fail)
+            elif fault == "prepare-error":
+                patch.setattr(mcp_cache, "prepare_mcp_reconciliation", fail)
+            if fault in {"finish-error", "conflict-and-finish-error"}:
+                patch.setattr(mcp_cache, "finish_mcp_reconciliation", finish_then_fail)
+            if fault == "conflict-and-cache-error":
+                patch.setattr(prompt, "clear_skills_system_prompt_cache", clear_then_fail)
+
+            error_type = RuntimeError if rotated or wrapped else OSError
+            with pytest.raises(error_type) as raised:
+                if update == "mcp":
+                    client.update_mcp_config(mcp_config("fixture_committed"))
+                else:
+                    client.update_skill("fixture-skill", enabled=False)
+            primary = raised.value.__cause__ if wrapped else raised.value
+            if rotated:
+                assert primary is not None and "Extensions config moved" in str(primary)
+            else:
+                assert primary is injection
+
+        assert configured.resolve() == (live if rotated else retired).resolve()
+        assert json.loads(live.read_text(encoding="utf-8")) == original
+        saved = json.loads(retired.read_text(encoding="utf-8"))
+        if not committed:
+            assert saved == initial
+        elif update == "mcp":
+            assert saved["mcpServers"] == mcp_config("fixture_committed")
+        else:
+            assert saved["skills"]["fixture-skill"]["enabled"] is False
+
+        observed.clear()
+        list(client.stream("observe again", thread_id="after-update"))
+        skill_stays_enabled = not rotated and (update == "mcp" or not committed)
+        assert ("<name>fixture-skill</name>" in observed["prompt"]) == skill_stays_enabled
+        if fault == "validation-error":
+            assert client._agent is graph_before
+        else:
+            assert client._agent is not graph_before
+        if update == "mcp":
+            expected_tool = "live" if rotated else ("committed" if committed else "before")
+            assert {name for name in observed["tools"] if name.startswith("fixture_fixture_")} == {f"fixture_fixture_{expected_tool}"}
+            if fault not in {"validation-error", "finish-error"}:
+                assert get_session_pool() is not pool_before
+    finally:
+        reset_mcp_tools_cache()
+        prompt.clear_skills_system_prompt_cache()
+
 
 # ---------------------------------------------------------------------------
 # Fixtures

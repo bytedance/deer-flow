@@ -47,8 +47,51 @@ def test_discovery_never_exposes_connection_secrets_and_tolerates_legacy_extras(
         assert excluded not in result.text
 
 
-def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identity(capability_client):
+def test_legacy_expanded_deployment_id_keeps_saved_bindings(capability_client, monkeypatch):
+    from deerflow.capabilities.runtime import selected_mcp_server_names
+
     client, path = capability_client
+    monkeypatch.setenv("DEPLOYMENT_INSTALLATION_ID", "existing-selection")
+    monkeypatch.setenv("IGNORED_INSTALLATION_ID", "ignored-installation-value")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["mcpServers"]["legacy"]["capability"]["id"] = "$DEPLOYMENT_INSTALLATION_ID"
+    document["mcp_servers"] = {"ignored": {"capability": {"id": "$IGNORED_INSTALLATION_ID"}}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    config = ExtensionsConfig.from_file(str(path))
+    assert selected_mcp_server_names(["existing-selection"], config) == {"legacy"}
+    assert selected_mcp_server_names(["$DEPLOYMENT_INSTALLATION_ID"], config) == {"legacy"}
+    discovery = client.get("/api/capabilities/installations/mcp", headers={"test-role": "user"})
+    assert discovery.json()["items"][0]["id"] == "$DEPLOYMENT_INSTALLATION_ID"
+    assert "existing-selection" not in discovery.text
+    assert "existing-selection" not in config.model_dump_json()
+    assert "ignored-installation-value" not in config.model_dump_json()
+
+    response = client.post(
+        "/api/mcp/config/servers",
+        json={"mcp_servers": {"other": {"type": "http", "url": "https://example.test", "capability": {"id": "existing-selection"}}}},
+    )
+    assert response.status_code == 400
+    assert json.loads(path.read_text(encoding="utf-8")) == document
+
+    document["mcpServers"]["other"] = {"enabled": False, "capability": {"id": "existing-selection"}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    config = ExtensionsConfig.from_file(str(path))
+    assert selected_mcp_server_names(["existing-selection"], config) == set()
+    assert selected_mcp_server_names(["$DEPLOYMENT_INSTALLATION_ID"], config) == {"legacy"}
+
+
+@pytest.mark.parametrize("map_key", ["mcpServers", "mcp_servers", "both"])
+def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identity(capability_client, map_key):
+    client, path = capability_client
+    original = json.loads(path.read_text(encoding="utf-8"))
+    ignored = {"ignored": {"enabled": False, "capability": {"id": "ignored-id"}}}
+    if map_key == "mcp_servers":
+        original[map_key] = original.pop("mcpServers")
+    elif map_key == "both":
+        original["mcp_servers"] = ignored
+        map_key = "mcpServers"
+    path.write_text(json.dumps(original), encoding="utf-8", newline="\n")
     body = {"plugin_id": "github", "name": "team-code", "configuration": {"enabled": True, "type": "http", "url": "https://example.test/mcp", "headers": {"Authorization": "Bearer team-secret"}}}
     response = client.post("/api/capabilities/installations", json=body)
     assert response.status_code == 200, response.text
@@ -56,12 +99,13 @@ def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identi
     identity = installed["id"]
     assert installed["plugin_id"] == "github"
     raw = json.loads(path.read_text())
-    assert raw["mcpServers"]["legacy"]["headers"]["Authorization"] == "Bearer private-secret"
-    assert raw["mcpServers"]["team-code"]["headers"]["Authorization"] == "Bearer team-secret"
+    assert ("mcpServers" in raw) == (map_key == "mcpServers")
+    assert raw[map_key]["legacy"]["headers"]["Authorization"] == "Bearer private-secret"
+    assert raw[map_key]["team-code"]["headers"]["Authorization"] == "Bearer team-secret"
     # Old clients do not know about capability metadata; editing must retain identity.
     result = client.put("/api/mcp/config/server", json={"server_name": "team-code", "server": {"enabled": False, "type": "http", "url": "https://example.test/new", "headers": {"Authorization": "***"}}})
     assert result.status_code == 200, result.text
-    saved = json.loads(path.read_text())["mcpServers"]["team-code"]
+    saved = json.loads(path.read_text())[map_key]["team-code"]
     assert saved["capability"]["id"] == identity
     assert saved["capability"]["plugin_id"] == "github"
     assert saved["headers"]["Authorization"] == "Bearer team-secret"
@@ -69,10 +113,12 @@ def test_catalog_install_edit_disable_delete_preserves_existing_store_and_identi
     duplicate = client.post("/api/capabilities/installations", json=body)
     assert duplicate.status_code == 409
     assert client.delete("/api/mcp/config/servers/team-code").status_code == 200
-    assert set(json.loads(path.read_text())["mcpServers"]) == {"legacy"}
+    assert set(json.loads(path.read_text())[map_key]) == {"legacy"}
     recreated = client.post("/api/capabilities/installations", json=body)
     replacement = next(item for item in recreated.json()["items"] if item["name"] == "team-code")
     assert replacement["id"] != identity
+    if map_key == "mcpServers" and "mcp_servers" in original:
+        assert json.loads(path.read_text(encoding="utf-8"))["mcp_servers"] == ignored
 
 
 def test_only_admin_may_install_and_bad_configuration_is_422(capability_client):

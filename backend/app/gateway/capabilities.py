@@ -13,12 +13,13 @@ from app.gateway.deps import get_current_user_from_request, is_admin_user
 from app.gateway.routers import integrations, mcp, skills
 from deerflow.capabilities.business import connection_config
 from deerflow.capabilities.catalog import PluginManifest
-from deerflow.capabilities.runtime import ambiguous_installation_ids, installation_id
+from deerflow.capabilities.runtime import ambiguous_installation_ids, deployment_installation_aliases, installation_id
 from deerflow.community.cua.installer import CuaInstallError, install_cua_driver
 from deerflow.community.cua.status import computer_setup_status
 from deerflow.computer.policy import local_driver_refusal
 from deerflow.config.app_config import AppConfig
 from deerflow.config.computer_use_config import ComputerUseConfig
+from deerflow.config.extensions_config import ExtensionsConfig, McpUserOAuthConfig
 from deerflow.integrations.lark_cli import get_lark_integration_status
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.file_io import await_drained
@@ -33,6 +34,7 @@ class CapabilityInstallation(BaseModel):
     name: str
     description: str = ""
     selectable: bool = True
+    subagent_unsupported_reason: str | None = Field(default=None, exclude=True)
     installed: bool = True
     enabled: bool | None = None
     version: str | None = None
@@ -103,11 +105,13 @@ class MCPAdapter:
                 raw_config = await asyncio.to_thread(read_user_mcp_config, context.user_id)
             except ValueError as exc:
                 mcp._raise_invalid_mcp_configuration(str(exc), cause=exc)
-            servers = mcp._mcp_server_responses_from_raw(raw_config)
+            servers = mcp._mcp_server_responses_from_raw(raw_config, key="mcpServers")
         else:
             servers = await asyncio.to_thread(mcp._load_raw_mcp_server_responses)
         result = []
-        ambiguous = ambiguous_installation_ids({name: server.model_dump() for name, server in servers.items()})
+        definitions = {name: server.model_dump() for name, server in servers.items()}
+        legacy_ids = deployment_installation_aliases(definitions) if context.scope == "deployment" else None
+        ambiguous = ambiguous_installation_ids(definitions, legacy_ids=legacy_ids)
         for name, server in servers.items():
             raw = server.model_dump()
             metadata = raw.get("capability") or {}
@@ -124,10 +128,20 @@ class MCPAdapter:
             # Public discovery projects explicit safe fields, never connection
             # URLs, commands, env, OAuth configuration, or another user's IDs.
             identity = installation_id(name, raw)
+            subagent_unsupported_reason = None
+            if raw.get("user_oauth") is not None:
+                try:
+                    oauth = McpUserOAuthConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw["user_oauth"]))
+                except ValidationError:
+                    subagent_unsupported_reason = "invalid browser OAuth configuration"
+                else:
+                    if oauth.enabled:
+                        subagent_unsupported_reason = "browser OAuth is available only to the lead agent"
             result.append(
                 CapabilityInstallation(
                     id=f"ambiguous:{installation_id(name, {})}" if identity in ambiguous else identity,
                     selectable=identity not in ambiguous,
+                    subagent_unsupported_reason=subagent_unsupported_reason,
                     health="ambiguous" if identity in ambiguous else "unknown",
                     plugin_id=metadata.get("plugin_id") if isinstance(metadata.get("plugin_id"), str) else None,
                     adapter="mcp",

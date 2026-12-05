@@ -63,13 +63,14 @@ async def _load(owner: str, config):
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def get_user_mcp_tools():
+def get_user_mcp_tools(*, owner: str | None = None):
     """Discover from one literal snapshot, with an ownership check on every call.
 
     Deliberately keep personal discovery out of the deployment's singleton
     cache. Stdio session reuse remains owner/thread/revision-scoped.
     """
-    owner = resolve_runtime_user_id(None)
+    if owner is None:
+        owner = resolve_runtime_user_id(None)
     config = load_user_mcp_config(owner)
     if not config.get_enabled_mcp_servers():
         return [], config

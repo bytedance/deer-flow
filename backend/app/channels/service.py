@@ -658,38 +658,46 @@ class ChannelService:
 
         return await self._start_channel(name, config)
 
+    @property
+    def runtime_config_store(self) -> RuntimeConfigStore | None:
+        return self._runtime_config_store
+
     async def configure_channel(self, name: str, config: dict[str, Any]) -> bool:
         """Apply runtime config for a channel and restart it if the service is running."""
         async with self._channel_lock(name):
+            previous = self._config.get(name)
+            previous_channel = self._channels.get(name)
+            accepted = False
             self._bump_config_epoch(name)
             try:
                 self._config[name] = dict(config)
-                if not self._running:
-                    return True
-                # The caller just supplied the authoritative config (e.g. credentials
-                # entered in the browser that are never written to config.yaml) — a
-                # file reload here would clobber it with the stale on-disk entry.
-                return await self._restart_channel_locked(name, reload_config=False, accept_peer_leader=True)
+                accepted = not self._running or await self._restart_channel_locked(name, reload_config=False, accept_peer_leader=True)
             finally:
+                if not accepted:
+                    if previous is None:
+                        self._config.pop(name, None)
+                    else:
+                        self._config[name] = previous
                 self._bump_config_epoch(name)
+            if not accepted and previous_channel is not None and previous and previous.get("enabled") and name not in self._channels:
+                if not await self._restart_channel_locked(name, reload_config=False, accept_peer_leader=True):
+                    logger.warning("Could not restart %s on its previous configuration", name)
+            return accepted
 
     async def remove_channel(self, name: str) -> bool:
         """Remove runtime config for a channel and stop it if currently running."""
         async with self._channel_lock(name):
             self._bump_config_epoch(name)
             try:
-                self._config.pop(name, None)
                 channel = self._channels.get(name)
-                if channel is None:
-                    await self._release_idle_lease(name)
-                    return True
-                # Stop-then-drop with the shared ownership rule: a channel whose
-                # stop() fails stays tracked (and returns False) instead of being
-                # popped first and leaking its subscribed listener on failure.
-                await self._stop_and_discard_channel(name, channel)
-                if self._channels.get(name) is channel:
-                    logger.warning("Removal incomplete: %s channel failed to stop and remains tracked", name)
-                    return False
+                if channel is not None:
+                    # A failed stop leaves the tracked channel and its config
+                    # available for the next attempt.
+                    await self._stop_and_discard_channel(name, channel)
+                    if self._channels.get(name) is channel:
+                        logger.warning("Removal incomplete: %s channel failed to stop and remains tracked", name)
+                        return False
+                self._config.pop(name, None)
                 await self._release_idle_lease(name)
                 logger.info("Channel stopped and removed")
                 return True

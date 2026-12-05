@@ -17,6 +17,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
     shared_tool = StructuredTool.from_function(lambda: "shared", name="shared_tool", description="Shared tool")
     cache = [shared_tool]
     owners = []
+    personal_owners = []
 
     async def discover(_config, user_id, selected, discovery_status=None):
         owners.append((user_id, selected))
@@ -24,9 +25,13 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         tag_mcp_tool(tool, server_name="shared", transport="stdio")
         return [tool]
 
+    def discover_personal(*, owner):
+        personal_owners.append(owner)
+        return [], ExtensionsConfig()
+
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
     monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: cache)
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", discover_personal)
     monkeypatch.setattr("deerflow.mcp.tools.get_user_scoped_stdio_mcp_tools", discover)
     monkeypatch.setattr("deerflow.tools.tools.resolve_variable", lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"))
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", _make_config)
@@ -37,6 +42,7 @@ def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_priva
         assert private.invoke({}) == owner
         assert cache == [shared_tool]
     assert owners == [("alice", None), ("bob", None), ("alice", None)]
+    assert personal_owners == ["alice", "bob", "alice"]
 
 
 def _make_config():
@@ -141,3 +147,47 @@ def test_tool_assembly_logs_diagnostics_for_non_config_failures(monkeypatch, cap
 
     assert "retired pool close failed: pipe still open" in caplog.text
     assert any(record.exc_info is not None for record in caplog.records)
+
+
+def test_browser_oauth_discovery_requires_lead_owner(monkeypatch):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+    config = ExtensionsConfig.model_validate(
+        {
+            "mcpServers": {
+                "deployment-service": {
+                    "type": "http",
+                    "url": "https://tools.example.com/mcp",
+                    "capability": {"id": "installation-id"},
+                    "user_oauth": {
+                        "issuer": "https://auth.example.com",
+                        "client_id": "deerflow",
+                        "redirect_uri": "https://app.example.com/api/mcp/user-oauth/callback",
+                    },
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: config)
+    monkeypatch.setattr("deerflow.mcp.cache.refresh_mcp_cache_if_active", lambda: False)
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+    browser_tool = tag_mcp_tool(
+        StructuredTool.from_function(lambda: "result", name="browser_tool", description="Fixture tool"),
+        server_name="deployment-service",
+        transport="http",
+    )
+    calls = []
+
+    async def discover(config_arg, owner, selection):
+        calls.append((config_arg, owner, selection))
+        return [browser_tool]
+
+    monkeypatch.setattr("deerflow.mcp.tools.get_browser_mcp_tools", discover)
+    options = {"app_config": _make_config(), "groups": ["mcp"], "mcp_plugins": ["installation-id"], "subagent_enabled": False}
+    assert browser_tool not in get_available_tools(**options)
+    assert calls == []
+    assert browser_tool in get_available_tools(mcp_browser_user="owner", **options)
+    assert calls == [(config, "owner", {"deployment-service"})]

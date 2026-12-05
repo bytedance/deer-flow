@@ -40,7 +40,7 @@ def test_restart_sweeps_crash_orphans_without_touching_other_state(tmp_path, mon
         store = ChannelRuntimeConfigStore(target)
 
         def save(token):
-            store._save({"slack": {"bot_token": token}})
+            store.set_provider_config("slack", {"bot_token": token})
     else:
         channel = WechatChannel(bus=MessageBus(), config={"state_dir": str(tmp_path)})
 
