@@ -80,11 +80,7 @@ class Search:
         def rerank_enabled(dataset):
             # The boolean switch uses the connection already admitted for this
             # library; the old mapping still opts in only its explicit target.
-            return rerank is True or (
-                legacy is not None
-                and dataset.binding.connection_id == legacy.connection_id
-                and dataset.binding.space.tenant_id == legacy.tenant_id
-            )
+            return rerank is True or (legacy is not None and dataset.binding.connection_id == legacy.connection_id and dataset.binding.space.tenant_id == legacy.tenant_id)
 
         # Scores from the reranker and recall are not comparable across libraries.
         # With opt-in reorder by per-library position, not score; preserve native

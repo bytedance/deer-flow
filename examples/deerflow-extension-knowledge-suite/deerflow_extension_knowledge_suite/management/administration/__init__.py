@@ -17,7 +17,7 @@ import httpx
 from ..contracts import ManagementCredentialUnavailable
 from ._payloads import MAX_BODY, MODEL_KEYS, approved_model_origin, build_body, model_endpoint_origin, origin, reject_managed_provider, validate_model_spec
 from ._project import clean_output, model_usage, project, secret_values
-from ._routes import ROUTES, build_query, checked_id, plain_text, select
+from ._routes import ROUTES, build_query, checked_id, select
 
 __all__ = ["WeKnoraAdministration", "WeKnoraModelInUse"]
 
@@ -131,7 +131,8 @@ class WeKnoraAdministration:
                 and (current.get("type") == model_type or provider == "generic")
                 and current.get("configuration_editable") is not False
                 and isinstance(params, dict)
-                and params.get("provider") == provider and params.get("base_url") == endpoint
+                and params.get("provider") == provider
+                and params.get("base_url") == endpoint
             ):
                 return params["base_url"]
         raise ValueError("Test and save this new connection in WeKnora first")

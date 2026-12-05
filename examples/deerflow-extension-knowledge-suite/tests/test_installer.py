@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+
 @pytest.mark.parametrize(
     "key,value",
     [
@@ -325,13 +326,27 @@ def test_replace_connection_uses_dotenv_after_any_package_install(installer, mon
     project = Path(args[1]).parents[2]
     dotenv = project / ".env"
     dotenv.write_text("WEKNORA_TENANT_ID=721\nWEKNORA_BASE_URL=${WEKNORA_HOST}\n")
-    monkeypatch.setenv("COMPOSE_OUTPUT", json.dumps({"services": {"probe": {"environment": {
-        "WEKNORA_TENANT_ID": "721", "WEKNORA_BASE_URL": "http://new-weknora:8080",
-    }}}}))
+    monkeypatch.setenv(
+        "COMPOSE_OUTPUT",
+        json.dumps(
+            {
+                "services": {
+                    "probe": {
+                        "environment": {
+                            "WEKNORA_TENANT_ID": "721",
+                            "WEKNORA_BASE_URL": "http://new-weknora:8080",
+                        }
+                    }
+                }
+            }
+        ),
+    )
     monkeypatch.setenv("WEKNORA_ADMIN_KEY", "do-not-persist-this-key")
     result = subprocess.run(
         [*args, mode, "--replace-connection", "--postgres-container", "named-postgres", "--runtime-role", "app"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     compose, *steps, replace = logfile.read_text().splitlines()
@@ -367,12 +382,15 @@ def test_replace_requires_explicit_tenant_before_work(installer):
     assert not logfile.exists() and not sql_input.exists()
 
 
-@pytest.mark.parametrize("base_url", [
-    "http://10.999.0.1",
-    "http://weknora%2fother",
-    "http://[::1]suffix",
-    "http://[::1]:",
-])
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://10.999.0.1",
+        "http://weknora%2fother",
+        "http://[::1]suffix",
+        "http://[::1]:",
+    ],
+)
 def test_replace_rejects_urls_the_runtime_cannot_use(installer, monkeypatch, base_url):
     args, logfile, sql_input = installer
     monkeypatch.setenv("WEKNORA_TENANT_ID", "721")

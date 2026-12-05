@@ -432,11 +432,14 @@ def model_settings_fixture(model_type, **parameters):
     }
 
 
-@pytest.mark.parametrize("model_id,kind,settings", [
-    ("text-new", "KnowledgeQA", {"context_window": 8192}),
-    ("embed-old", "Embedding", {"embedding_parameters": {"dimension": 1024}}),
-    ("rank-old", "Rerank", {}),
-])
+@pytest.mark.parametrize(
+    "model_id,kind,settings",
+    [
+        ("text-new", "KnowledgeQA", {"context_window": 8192}),
+        ("embed-old", "Embedding", {"embedding_parameters": {"dimension": 1024}}),
+        ("rank-old", "Rerank", {}),
+    ],
+)
 def test_edit_saved_model_without_manual_origins_preserves_connection(harness, monkeypatch, model_id, kind, settings):
     client, state = harness
     monkeypatch.delenv("KNOWLEDGE_PLATFORM_MODEL_ORIGINS", raising=False)
@@ -486,11 +489,14 @@ def test_embedding_patch_preserves_stored_compat_and_locks_dimension(harness, mo
     assert len(state["writes"]) == 1
 
 
-@pytest.mark.parametrize("model_id,kind,native_route", [
-    ("text-new", "KnowledgeQA", "/api/v1/initialization/remote/check"),
-    ("embed-old", "Embedding", "/api/v1/initialization/embedding/test"),
-    ("rank-old", "Rerank", "/api/v1/initialization/rerank/check"),
-])
+@pytest.mark.parametrize(
+    "model_id,kind,native_route",
+    [
+        ("text-new", "KnowledgeQA", "/api/v1/initialization/remote/check"),
+        ("embed-old", "Embedding", "/api/v1/initialization/embedding/test"),
+        ("rank-old", "Rerank", "/api/v1/initialization/rerank/check"),
+    ],
+)
 def test_replacement_key_probe_is_bound_to_saved_model_and_never_writes(harness, monkeypatch, model_id, kind, native_route):
     client, state = harness
     monkeypatch.delenv("KNOWLEDGE_PLATFORM_MODEL_ORIGINS", raising=False)
@@ -555,8 +561,8 @@ def test_saved_model_probe_uses_only_id_and_safe_fixed_sample_without_allowlist(
     assert len(state["saved_probes"]) == 1
     body = state["saved_probes"][0]
     assert b'name="input"' in body and b'name="options"' in body
-    assert b'model.invalid' not in body and b'synthetic-protocol' not in body
-    assert b'apiKey' not in body and b'provider' not in body
+    assert b"model.invalid" not in body and b"synthetic-protocol" not in body
+    assert b"apiKey" not in body and b"provider" not in body
     assert state["calls"][-1] == ("POST", f"/api/v1/models/{model_id}/debug", "synthetic-admin")
     assert not state["probes"]
     state["probe_available"] = False
@@ -686,8 +692,12 @@ def test_library_lists_do_not_advertise_disabled_management(harness, denied):
 def registered_text_model(**overrides):
     return {
         **model_settings_fixture("KnowledgeQA"),
-        "id": "text-new", "name": "registered", "tenant_id": 10000,
-        "is_builtin": False, "source": "remote", "status": "active",
+        "id": "text-new",
+        "name": "registered",
+        "tenant_id": 10000,
+        "is_builtin": False,
+        "source": "remote",
+        "status": "active",
         **overrides,
     }
 
@@ -696,8 +706,7 @@ def test_draft_model_probe_without_allowlist_reuses_exact_weknora_connection(har
     client, state = harness
     monkeypatch.delenv("KNOWLEDGE_PLATFORM_MODEL_ORIGINS", raising=False)
     state["model_rows"] = [registered_text_model()]
-    draft = {"modelName": "another-chat", "provider": "generic",
-             "baseUrl": "https://model.invalid/v1", "apiKey": "draft-only-key"}
+    draft = {"modelName": "another-chat", "provider": "generic", "baseUrl": "https://model.invalid/v1", "apiKey": "draft-only-key"}
     result = client.post(D + "/models/tests/text", headers=A, json=draft)
     assert result.status_code == 200, result.text
     assert result.json()["available"] is True
@@ -709,14 +718,17 @@ def test_draft_model_probe_without_allowlist_reuses_exact_weknora_connection(har
     assert not state["writes"]
 
 
-@pytest.mark.parametrize("row,change", [
-    ({}, {"baseUrl": "https://model.invalid/different-base"}),
-    ({}, {"provider": "unrelated"}),
-    ({"tenant_id": 10001}, {}),
-    ({"is_builtin": True}, {}),
-    ({"status": "inactive"}, {}),
-    ({"type": "Embedding", "parameters": {"provider": "openai", "base_url": "https://model.invalid/v1"}}, {"provider": "openai"}),
-])
+@pytest.mark.parametrize(
+    "row,change",
+    [
+        ({}, {"baseUrl": "https://model.invalid/different-base"}),
+        ({}, {"provider": "unrelated"}),
+        ({"tenant_id": 10001}, {}),
+        ({"is_builtin": True}, {}),
+        ({"status": "inactive"}, {}),
+        ({"type": "Embedding", "parameters": {"provider": "openai", "base_url": "https://model.invalid/v1"}}, {"provider": "openai"}),
+    ],
+)
 def test_draft_model_probe_never_dials_an_unregistered_connection(harness, monkeypatch, row, change):
     client, state = harness
     monkeypatch.delenv("KNOWLEDGE_PLATFORM_MODEL_ORIGINS", raising=False)
@@ -725,7 +737,6 @@ def test_draft_model_probe_never_dials_an_unregistered_connection(harness, monke
     result = client.post(D + "/models/tests/text", headers=A, json=draft)
     assert result.status_code == (403 if row.get("tenant_id") else 422)
     assert not state["probes"] and not state["saved_probes"]
-
 
 
 def test_draft_model_probe_without_key_never_uses_inherited_operator_credentials(harness, monkeypatch):
@@ -762,12 +773,15 @@ def test_registered_generic_connection_supports_draft_tests_and_creates_for_all_
     assert state["writes"][-1]["parameters"] == params
 
 
-@pytest.mark.parametrize("parameters", [
-    {"provider": "generic", "base_url": "https://another.invalid/v1", "api_key": "draft"},
-    {"provider": "generic", "base_url": "https://model.invalid/v2", "api_key": "draft"},
-    {"provider": "unrelated", "base_url": "https://model.invalid/v1", "api_key": "draft"},
-    {"provider": "generic", "base_url": "https://model.invalid/v1"},
-])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"provider": "generic", "base_url": "https://another.invalid/v1", "api_key": "draft"},
+        {"provider": "generic", "base_url": "https://model.invalid/v2", "api_key": "draft"},
+        {"provider": "unrelated", "base_url": "https://model.invalid/v1", "api_key": "draft"},
+        {"provider": "generic", "base_url": "https://model.invalid/v1"},
+    ],
+)
 def test_no_allowlist_create_keeps_unregistered_connections_and_inherited_keys_blocked(harness, monkeypatch, parameters):
     client, state = harness
     monkeypatch.delenv("KNOWLEDGE_PLATFORM_MODEL_ORIGINS", raising=False)

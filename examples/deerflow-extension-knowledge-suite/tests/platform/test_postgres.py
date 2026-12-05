@@ -44,9 +44,7 @@ def _table_names(conn):
 def test_migration_directory_packages_initial_sql_connection_helpers_and_guide():
     module = importlib.import_module("deerflow_extension_knowledge_suite.platform.postgres")
     directory = Path(module.__file__).with_name("migrations")
-    assert sorted(path.name for path in directory.glob("*.sql")) == [
-        "001_initial.sql", "replace-weknora-connection.sql", "seed-weknora-connection.sql"
-    ]
+    assert sorted(path.name for path in directory.glob("*.sql")) == ["001_initial.sql", "replace-weknora-connection.sql", "seed-weknora-connection.sql"]
     assert (directory / "postgresql.md").is_file()
 
 
@@ -172,12 +170,15 @@ def test_reinstall_can_register_an_empty_tenant_policy(database):
     assert after.document == {"authorization_mode": "tenant_roles", "connections": [_weknora("721", "http://new-weknora:8080", managed=False)]}
 
 
-@pytest.mark.parametrize("mode,connections", [
-    ("explicit", [_weknora()]),
-    ("tenant_roles", [_weknora(), {**_weknora(), "id": "other"}]),
-    ("tenant_roles", [{**_weknora(), "id": "other"}]),
-    ("tenant_roles", [{**_weknora(), "tenant_wide_access": False}]),
-])
+@pytest.mark.parametrize(
+    "mode,connections",
+    [
+        ("explicit", [_weknora()]),
+        ("tenant_roles", [_weknora(), {**_weknora(), "id": "other"}]),
+        ("tenant_roles", [{**_weknora(), "id": "other"}]),
+        ("tenant_roles", [{**_weknora(), "tenant_wide_access": False}]),
+    ],
+)
 def test_reinstall_refuses_to_change_an_incompatible_policy(database, mode, connections):
     _, store = repo(database)
     store.replace({"authorization_mode": mode, "connections": connections}, expected_revision=0)
@@ -187,13 +188,16 @@ def test_reinstall_refuses_to_change_an_incompatible_policy(database, mode, conn
     assert store.read() == before
 
 
-@pytest.mark.parametrize("extra,connection_fields", [
-    ({}, {"extra": False}),
-    ({}, {"management_enabled": "true"}),
-    ({}, {"tenant_id": 312}),
-    ({"grants": [{"space": "another-policy"}]}, {}),
-    ({"policy": {"spaces": {"another-policy": {}}}}, {}),
-])
+@pytest.mark.parametrize(
+    "extra,connection_fields",
+    [
+        ({}, {"extra": False}),
+        ({}, {"management_enabled": "true"}),
+        ({}, {"tenant_id": 312}),
+        ({"grants": [{"space": "another-policy"}]}, {}),
+        ({"policy": {"spaces": {"another-policy": {}}}}, {}),
+    ],
+)
 def test_reinstall_refuses_malformed_or_explicit_grant_state(database, extra, connection_fields):
     _, store = repo(database)
     current = {"authorization_mode": "tenant_roles", "connections": [{**_weknora(), **connection_fields}], **extra}
