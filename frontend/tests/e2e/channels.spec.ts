@@ -22,6 +22,7 @@ type MockChannelProvider = {
   connectable: boolean;
   auth_mode: string;
   connection_status: string;
+  personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
   credential_fields?: Array<{
     name: string;
@@ -41,6 +42,7 @@ function defaultProviders(): MockChannelProvider[] {
     connectable: true,
     auth_mode: authMode,
     connection_status: "connected",
+    personal_binding_enabled: false,
     credential_fields: [
       {
         name: "token",
@@ -86,6 +88,7 @@ function mockChannelsAPI(
         mode: "binding_code",
         url: null,
         code: "abc123",
+        attempt_id: "slack-bind-attempt",
         instruction: "Send /connect abc123 to the DeerFlow Slack bot.",
         expires_in: 600,
       }),
@@ -94,6 +97,233 @@ function mockChannelsAPI(
 }
 
 test.describe("IM channels", () => {
+  test("uses the provider summary until the first connection list is available", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page);
+    const slack = defaultProviders().find((p) => p.provider === "slack")!;
+    mockChannelsAPI(page, [{ ...slack, personal_binding_enabled: true }]);
+    let listUnavailable = true;
+    await page.route("**/api/channels/connections", (route) =>
+      listUnavailable
+        ? route.fulfill({ status: 503 })
+        : route.fulfill({ json: { connections: [] } }),
+    );
+
+    await page.goto("/workspace/chats/new?settings=channels");
+    const settings = page.getByRole("dialog", {
+      name: "Settings",
+      exact: true,
+    });
+    const button = (name: string) =>
+      settings.getByRole("button", { name, exact: true });
+    await expect(settings.getByRole("alert")).toHaveText(
+      "Could not load your connected accounts.",
+      { timeout: 15_000 },
+    );
+    await expect(
+      settings.getByText("Connected", { exact: true }),
+    ).toBeVisible();
+    await expect(button("Add connection")).toBeVisible();
+    await expect(button("Unlink my account")).toHaveCount(0);
+
+    listUnavailable = false;
+    await button("Appearance").click();
+    await button("Channels").click();
+    await expect(settings.getByRole("alert")).toHaveCount(0);
+    await expect(
+      settings.getByText("Not connected", { exact: true }),
+    ).toBeVisible();
+    await expect(button("Connect")).toBeVisible();
+  });
+
+  for (const role of ["user", "admin"] as const) {
+    test(`add a second Slack workspace and unlink only the first as ${role}`, async ({
+      page,
+    }) => {
+      mockLangGraphAPI(page);
+      const slack = {
+        ...defaultProviders().find(
+          (provider) => provider.provider === "slack",
+        )!,
+        personal_binding_enabled: true,
+      };
+      let issued = 0;
+      mockChannelsAPI(page, [slack], () => issued++);
+      await page.route("**/api/v1/auth/me", (route) =>
+        route.fulfill({
+          json: { id: "alice", email: "alice@example.test", system_role: role },
+        }),
+      );
+      let workspaces = ["A"];
+      let confirmed = false;
+      let pendingReads = 0;
+      let disabled = 0;
+      const unlinked: string[] = [];
+      await page.route("**/api/channels/connections", (route) =>
+        route.fulfill({
+          json: {
+            connections: workspaces.map((id) => ({
+              id,
+              provider: "slack",
+              status: "connected",
+              external_account_name: "Alice",
+              workspace_id: id,
+              workspace_name: `Workspace ${id}`,
+              scopes: [],
+              metadata: {},
+            })),
+          },
+        }),
+      );
+      await page.route(
+        "**/api/channels/slack/connect/slack-bind-attempt",
+        (route) => {
+          if (!confirmed) pendingReads++;
+          return route.fulfill({
+            json: { connection_id: confirmed ? "B" : null },
+          });
+        },
+      );
+      await page.route("**/api/channels/connections/*", (route) => {
+        expect(route.request().method()).toBe("DELETE");
+        const id = new URL(route.request().url()).pathname.split("/").pop()!;
+        unlinked.push(id);
+        workspaces = workspaces.filter((item) => item !== id);
+        return route.fulfill({ status: 204 });
+      });
+      await page.route("**/api/channels/slack/runtime-config", (route) => {
+        expect(route.request().method()).toBe("DELETE");
+        disabled++;
+        workspaces = [];
+        Object.assign(slack, {
+          configured: false,
+          connectable: false,
+          connection_status: "not_connected",
+        });
+        return route.fulfill({ json: slack });
+      });
+
+      await page.goto("/workspace/chats/new");
+      const menu = page.getByRole("button", { name: /Settings and more/ });
+      await menu.click();
+      await page.keyboard.press("Escape");
+      const refreshed = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === "/api/v1/auth/me",
+      );
+      await page.evaluate(() =>
+        document.dispatchEvent(new Event("visibilitychange")),
+      );
+      await refreshed;
+      await menu.click();
+      await page.getByRole("menuitem", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Channels", exact: true }).click();
+      const settings = page.getByRole("dialog", {
+        name: "Settings",
+        exact: true,
+      });
+      const row = (id: string) =>
+        settings.getByRole("listitem").filter({ hasText: `Workspace ${id}` });
+      await expect(row("A")).toBeVisible();
+      const disable = settings.getByRole("button", {
+        name: "Disable channel",
+        exact: true,
+      });
+      if (role === "user") {
+        await expect(disable).toHaveCount(0);
+        await expect(
+          settings.getByRole("button", { name: "Modify", exact: true }),
+        ).toHaveCount(0);
+      }
+      await settings
+        .getByRole("button", { name: "Add connection", exact: true })
+        .click();
+      const binding = page.getByRole("dialog", {
+        name: "Connect Slack",
+        exact: true,
+      });
+      await expect.poll(() => pendingReads).toBeGreaterThan(0);
+      await expect(
+        binding.getByText("/connect abc123", { exact: true }),
+      ).toBeVisible();
+      expect(issued).toBe(1);
+      workspaces.push("B");
+      confirmed = true;
+      await binding.getByRole("button", { name: "Done", exact: true }).click();
+      await expect(row("B")).toBeVisible();
+      await row("A").getByRole("button", { name: "Unlink my account" }).click();
+      await expect(row("A")).toHaveCount(0);
+      await expect(row("B")).toBeVisible();
+      expect(unlinked).toEqual(["A"]);
+      expect(disabled).toBe(0);
+
+      if (role === "admin") {
+        await disable.click();
+        const confirmation = page.getByRole("alertdialog");
+        await confirmation
+          .getByRole("button", { name: "Cancel", exact: true })
+          .click();
+        await expect(confirmation).toBeHidden();
+        await expect(row("B")).toBeVisible();
+        expect(disabled).toBe(0);
+        await disable.click();
+        await confirmation
+          .getByRole("button", { name: "Disable channel", exact: true })
+          .click();
+        await expect.poll(() => disabled).toBe(1);
+        await expect(row("B")).toHaveCount(0);
+      }
+    });
+  }
+
+  test("a loginless WeChat bot can reconnect for notifications after unlink", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page);
+    const wechat = {
+      ...defaultProviders().find((provider) => provider.provider === "wechat")!,
+      proactive_notifications: true,
+    };
+    mockChannelsAPI(page, [wechat]);
+    await page.route("**/api/channels/connections", (route) =>
+      route.fulfill({
+        json: {
+          connections: [
+            { id: "wx-user", provider: "wechat", status: "revoked" },
+          ],
+        },
+      }),
+    );
+    await page.route("**/api/channels/wechat/connect", (route) =>
+      route.fulfill({
+        json: {
+          provider: "wechat",
+          mode: "binding_code",
+          code: "fresh-code",
+          attempt_id: "fresh-attempt",
+          expires_in: 600,
+        },
+      }),
+    );
+    await page.goto("/workspace/chats/new?settings=channels");
+    const settings = page.getByRole("dialog", {
+      name: "Settings",
+      exact: true,
+    });
+    await expect(
+      settings.getByText("Connected", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      settings.getByRole("button", { name: "Unlink my account" }),
+    ).toHaveCount(0);
+    await settings
+      .getByRole("button", { name: "Reconnect for notifications" })
+      .click();
+    await expect(
+      page.getByText("/connect fresh-code", { exact: true }),
+    ).toBeVisible();
+  });
+
   test("sidebar and settings expose channel connections", async ({ page }) => {
     mockLangGraphAPI(page);
     mockChannelsAPI(page);
@@ -133,6 +363,16 @@ test.describe("IM channels", () => {
 
     const dialog = page.getByRole("dialog", { name: "Settings" });
     await expect(dialog.getByRole("button", { name: "Modify" })).toHaveCount(8);
+    // This deployment has working local bots and no personal connections.
+    await expect(
+      dialog.getByRole("button", { name: "Unlink my account" }),
+    ).toHaveCount(0);
+    await expect(
+      dialog.getByRole("button", { name: "Add connection" }),
+    ).toHaveCount(0);
+    await expect(
+      dialog.getByRole("button", { name: "Disable channel" }),
+    ).toHaveCount(channelProviders.length);
   });
 
   test("only enabled providers are shown and runtime setup stays editable", async ({
@@ -155,6 +395,7 @@ test.describe("IM channels", () => {
               enabled: true,
               configured: slackConfigured,
               connectable: slackConfigured,
+              personal_binding_enabled: false,
               auth_mode: "binding_code",
               connection_status: slackConfigured
                 ? "connected"
@@ -218,6 +459,7 @@ test.describe("IM channels", () => {
           enabled: true,
           configured: true,
           connectable: true,
+          personal_binding_enabled: false,
           auth_mode: "binding_code",
           connection_status: "connected",
           credential_fields: [],
@@ -435,6 +677,7 @@ test.describe("IM channels", () => {
         enabled: true,
         configured: true,
         connectable: true,
+        personal_binding_enabled: false,
         auth_mode: "binding_code",
         connection_status: "connected",
         credential_fields: [
@@ -561,11 +804,19 @@ test("WeChat QR setup keeps account binding separate and supports manual entry",
         provider: "wechat",
         mode: "binding_code",
         code: "demo-code",
+        attempt_id: "wechat-binding-attempt",
         instruction: "Send /connect demo-code to the WeChat bot.",
         expires_in: 600,
       },
     });
   });
+  await page.route(
+    "**/api/channels/wechat/connect/wechat-binding-attempt",
+    (route) =>
+      route.fulfill({
+        json: { connection_id: bound ? "wechat-binding" : null },
+      }),
+  );
 
   await page.goto("/workspace/chats/new");
   const sidebar = page.locator("[data-sidebar='sidebar']");
@@ -702,7 +953,9 @@ test("WeChat phone pairing code leads to persistent connection success", async (
                 provider: {
                   ...wechat,
                   configured: true,
+                  connectable: true,
                   connection_status: "connected",
+                  personal_binding_enabled: false,
                 },
               }
             : { ...session, status: "verification_required" },

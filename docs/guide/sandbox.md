@@ -113,6 +113,21 @@ again. A confirmed exit or disappearance allows AIO to reclaim or create a
 sandbox. A late release from the old client affects only that instance, even
 when the replacement has the same sandbox ID.
 
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
+
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
+
 On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
 `deerflow.generation` label on each launch. After a connection failure, it checks
 that the same labelled instance owns the published API port before and after the

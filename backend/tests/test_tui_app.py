@@ -67,6 +67,27 @@ async def _fill_scrollable_transcript(app: DeerFlowTUI, pilot) -> VerticalScroll
     return scroll
 
 
+def test_tui_launch_reports_an_unverified_resume_and_closes_session(monkeypatch, capsys):
+    from deerflow.tui.app import run_tui
+
+    closed = []
+
+    class UnavailableSession(_FakeSession):
+        def resolve_thread(self, plan):
+            raise ValueError("Could not verify saved thread ID 'planning'.")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("deerflow.tui.session.open_session", UnavailableSession)
+    run = DeerFlowTUI.run
+    monkeypatch.setattr(DeerFlowTUI, "run", lambda app: run(app, headless=True))
+
+    assert run_tui(LaunchPlan(mode="tui", thread_id="planning")) == 1
+    assert closed == [True]
+    assert "Could not verify saved thread ID" in capsys.readouterr().err
+
+
 @pytest.mark.asyncio
 async def test_app_runs_a_turn_and_renders_streamed_assistant():
     session = _FakeSession()

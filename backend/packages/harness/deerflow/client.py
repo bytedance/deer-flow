@@ -808,6 +808,13 @@ class DeerFlowClient:
             pass
         return {"goal": None}
 
+    def has_thread(self, thread_id: str) -> bool:
+        """Return whether the checkpointer has a root-namespace checkpoint for *thread_id*."""
+        validate_thread_id(thread_id)
+        checkpointer = self._get_thread_checkpointer()
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        return checkpointer.get_tuple(config) is not None
+
     def list_threads(self, limit: int = 10, *, sort_by: Literal["created_at", "updated_at"] = "created_at") -> dict:
         """List the recent N threads.
 

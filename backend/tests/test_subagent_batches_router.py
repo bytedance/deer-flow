@@ -1,18 +1,31 @@
+import asyncio
 import json
 import re
+from datetime import UTC, datetime
+from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+import pytest_asyncio
+from _router_auth_helpers import make_authed_test_app
 from fastapi import HTTPException
 from sqlalchemy import event, update
+from support.subagent_batches import RetrySession, create_batch, fail_first_item, item_state
+from support.subagent_batches import batch_repository as batch_repository
 
 from app.gateway.app import create_app
+from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
 from app.gateway.routers import subagent_batches
 from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.subagent_batches_config import SubagentBatchesConfig
+from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+from deerflow.persistence.thread_meta import ThreadMetaRepository
+from deerflow.subagents import batch_service
 
 
 def _batch(**overrides):
@@ -249,3 +262,115 @@ async def test_jsonl_export_reads_full_results_in_small_pages(monkeypatch) -> No
     assert [json.loads(line)["id"] for line in payload.splitlines()] == [f"item-{index}" for index in range(25)]
     assert max(repo.limits) <= 10
     assert len(repo.limits) > 2
+
+
+class _RetryStatus(Enum):
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def is_terminal(self):
+        return self is not _RetryStatus.RUNNING
+
+
+@pytest_asyncio.fixture
+async def retry_api(batch_repository, tmp_path, monkeypatch):
+    repo = batch_repository
+    user = SimpleNamespace(id="user-1", system_role="user")
+    app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+    app.include_router(subagent_batches.router)
+
+    @app.middleware("http")
+    async def session_source(request, call_next):
+        request.state.auth_source = AUTH_SOURCE_SESSION
+        return await call_next(request)
+
+    state = SimpleNamespace(app=app, repo=repo, results={}, starts=0, output=tmp_path / "executions.txt")
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def execute_async(self, prompt, task_id=None):
+            state.starts += 1
+            # One append per launch exposes an unintended extra execution.
+            with state.output.open("a", encoding="utf-8") as stream:
+                stream.write("fixed-work\n")
+            execution_id = f"{task_id}:{state.starts}"
+            state.results[execution_id] = SimpleNamespace(status=_RetryStatus.RUNNING, result="fixed report", error=None, stop_reason=None, token_usage_records=[], bash_executions=[])
+            return execution_id
+
+    def cancel(execution_id):
+        state.results[execution_id].status = _RetryStatus.CANCELLED
+
+    monkeypatch.setattr(batch_service, "SubagentExecutor", Executor)
+    monkeypatch.setattr(batch_service, "SubagentStatus", _RetryStatus)
+    monkeypatch.setattr(batch_service, "get_background_task_result", state.results.get)
+    monkeypatch.setattr(batch_service, "cleanup_background_task", lambda _: None)
+    monkeypatch.setattr(batch_service, "request_cancel_background_task", cancel)
+    monkeypatch.setattr(batch_service, "resolve_subagent_model_name", lambda *args, **kwargs: "fixed-model")
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+    state.service = batch_service.SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(lease_seconds=30, poll_interval_seconds=0.1),
+        runtime_config=SubagentRuntimeConfig(),
+        app_config=SimpleNamespace(),
+    )
+    app.state.subagent_batch_repo = repo
+    app.state.subagent_batch_service = state.service
+    app.state.subagent_batches_available = True
+    app.state.thread_store = ThreadMetaRepository(repo._sf)
+    try:
+        await app.state.thread_store.create("thread-1", user_id="user-1")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            state.client = client
+            yield state
+    finally:
+        await state.service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+async def test_stale_retry_returns_conflict_and_only_fresh_retry_launches_again(retry_api, monkeypatch):
+    api = retry_api
+    await create_batch(api.repo, count=1, max_attempts=1)
+    item = await fail_first_item(api.repo, datetime.now(UTC))
+    url = f"/api/threads/thread-1/subagent-batches/batch-1/items/{item['id']}/retry"
+    before = {}
+
+    async def execute(*, succeeded):
+        await api.service.run_once(now=datetime.now(UTC))
+        async with asyncio.timeout(10):
+            while (await item_state(api.repo._sf, item["id"]))["status"] != "running":
+                await asyncio.sleep(0)
+        for execution_id in api.service._execution_ids.values():
+            result = api.results[execution_id]
+            result.status = _RetryStatus.COMPLETED if succeeded else _RetryStatus.FAILED
+            result.error = None if succeeded else "new execution failure"
+        await asyncio.wait_for(asyncio.gather(*list(api.service._executions.values())), 10)
+
+    async def advance_winner():
+        monkeypatch.setattr(api.app.state, "subagent_batch_repo", api.repo)
+        assert (await api.client.post(url)).status_code == 200
+        await execute(succeeded=False)
+        before.update(await item_state(api.repo._sf, item["id"]))
+        assert before["status"] == "failed" and before["error"] == "new execution failure"
+
+    stale = SubagentBatchRepository(lambda: RetrySession(api.repo._sf(), after_read=advance_winner))
+    monkeypatch.setattr(api.app.state, "subagent_batch_repo", stale)
+    response = await api.client.post(url)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Only failed items of a batch that is not cancelled can be retried"
+    assert await item_state(api.repo._sf, item["id"]) == before
+    assert api.starts == 1
+    assert api.output.read_text(encoding="utf-8") == "fixed-work\n"
+
+    assert (await api.client.post(url)).status_code == 200
+    await execute(succeeded=True)
+    assert api.starts == 2
+    assert api.output.read_text(encoding="utf-8") == "fixed-work\n" * 2
+    exported = await api.client.get("/api/threads/thread-1/subagent-batches/batch-1/results.jsonl")
+    assert exported.status_code == 200
+    assert [(row["status"], row["result"]) for row in map(json.loads, exported.text.splitlines())] == [("succeeded", "fixed report")]
