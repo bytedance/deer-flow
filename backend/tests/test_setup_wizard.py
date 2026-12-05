@@ -210,13 +210,15 @@ class TestProviders:
         import json
 
         import httpx
-        from langchain_core.messages import HumanMessage
+        import langsmith
+        from langchain_core.messages import HumanMessage, ToolMessage
 
         from deerflow.config.app_config import AppConfig
         from deerflow.models.factory import create_chat_model
         from deerflow.models.patched_minimax import PatchedChatMiniMax
 
         monkeypatch.setenv("MINIMAX_API_KEY", "test-minimax-key")
+        monkeypatch.delenv("OPENAI_PROXY", raising=False)
 
         provider = next(p for p in LLM_PROVIDERS if p.name == provider_name)
         content = build_minimal_config(
@@ -236,22 +238,41 @@ class TestProviders:
 
         def _handler(request: httpx.Request) -> httpx.Response:
             captured.append((request, json.loads(request.content.decode("utf-8"))))
+            if len(captured) == 1:
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_details": [{"text": "step 1"}],
+                    "tool_calls": [
+                        {
+                            "id": "call_weather_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city": "Tokyo"}',
+                            },
+                        }
+                    ],
+                }
+                finish_reason = "tool_calls"
+            else:
+                message = {
+                    "role": "assistant",
+                    "content": "    example()\n",
+                }
+                finish_reason = "stop"
             return httpx.Response(
                 200,
                 json={
-                    "id": "chatcmpl-minimax-test",
+                    "id": f"chatcmpl-minimax-test-{len(captured)}",
                     "object": "chat.completion",
                     "created": 1700000000,
                     "model": model_cfg["model"],
                     "choices": [
                         {
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": "ok",
-                                "reasoning_details": [{"text": "step 1"}],
-                            },
-                            "finish_reason": "stop",
+                            "message": message,
+                            "finish_reason": finish_reason,
                         }
                     ],
                 },
@@ -266,16 +287,23 @@ class TestProviders:
                 http_client=http_client,
             )
             assert isinstance(chat_model, PatchedChatMiniMax)
-            result = chat_model.invoke(
-                [
-                    HumanMessage(content="hello", name="user-input"),
-                    HumanMessage(content="summary", name="summary"),
-                ]
-            )
+            history = [
+                HumanMessage(content="hello", name="user-input"),
+                HumanMessage(content="summary", name="summary"),
+            ]
+            with langsmith.tracing_context(enabled=False):
+                first_result = chat_model.invoke(history)
+                second_result = chat_model.invoke(
+                    [
+                        *history,
+                        first_result,
+                        ToolMessage(content="Sunny 22C", tool_call_id="call_weather_1"),
+                    ]
+                )
         finally:
             http_client.close()
 
-        assert len(captured) == 1
+        assert len(captured) == 2
         request, wire = captured[0]
         assert request.url.host == expected_host
         assert request.headers.get("authorization") == "Bearer test-minimax-key"
@@ -283,7 +311,16 @@ class TestProviders:
         assert wire.get("max_tokens") == 4096
         assert "max_completion_tokens" not in wire
         assert wire.get("reasoning_split") is True
-        assert result.additional_kwargs.get("reasoning_content") == "step 1"
+        assert first_result.additional_kwargs.get("reasoning_content") == "step 1"
+        assert [tc["id"] for tc in first_result.tool_calls] == ["call_weather_1"]
+
+        second_request, second_wire = captured[1]
+        assert second_request.url.host == expected_host
+        assistant_messages = [msg for msg in second_wire["messages"] if msg.get("role") == "assistant"]
+        assert len(assistant_messages) == 1
+        assert assistant_messages[0].get("reasoning_content") == "step 1"
+        assert [tc["id"] for tc in assistant_messages[0].get("tool_calls", [])] == ["call_weather_1"]
+        assert second_result.content == "    example()\n"
 
     def test_anthropic_preset_excludes_retired_sonnet_4_5(self):
         anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
