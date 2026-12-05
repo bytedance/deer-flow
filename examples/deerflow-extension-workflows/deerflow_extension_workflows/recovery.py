@@ -36,13 +36,15 @@ class Recovery:
         from .service import text
 
         run_id = text(payload["run_id"], 64)
-        return await self.restore_body(self.owner(context), run_id, context.agent_runs)
+        return await self.restore_body(self.owner(context), run_id, context.agent_runs, session_recovery=True)
 
-    async def restore_body(self, owner, run_id, runs):
+    async def restore_body(self, owner, run_id, runs, *, session_recovery=False):
         from .service import identity
 
         async with self.launch_lock:
             record = await asyncio.to_thread(self.store.get, owner, run_id)
+            if record.get("reconciliation_pending_recovery") and not session_recovery:
+                raise ValueError("Reconciled workflow requires authenticated manual recovery")
             if run_id in self.entries:
                 return {"run_id": run_id, "status": record["status"]}
             if record["status"] != "recoverable" or record.get("recovery_version") != RECOVERY_VERSION:
@@ -71,6 +73,8 @@ class Recovery:
             for artifact in record.get("artifacts", []):
                 await asyncio.to_thread(self.store.artifact, owner, run_id, artifact["version"])
             entry["replay"] = copy.deepcopy(record["journal"])
+            entry["reconciliation_replay"] = copy.deepcopy(record.get("reconciliation_replay", {}))
+            record.pop("reconciliation_pending_recovery", None)
             record.update(status="queued", error=None)
             await self.save(owner, record)
             self.publish(entry)
@@ -79,7 +83,13 @@ class Recovery:
     def grant_usable(self, record):
         grant = record.get("grant")
         return (
-            isinstance(grant, dict) and grant.get("version") == 1 and grant.get("revoked") is not True and isinstance(grant.get("expires_at"), (int, float)) and grant["expires_at"] > time.time() and isinstance(grant.get("authority"), dict)
+            not record.get("reconciliation_pending_recovery")
+            and isinstance(grant, dict)
+            and grant.get("version") == 1
+            and grant.get("revoked") is not True
+            and isinstance(grant.get("expires_at"), (int, float))
+            and grant["expires_at"] > time.time()
+            and isinstance(grant.get("authority"), dict)
         )
 
     def grant_validator(self, owner, run_id):
@@ -143,6 +153,14 @@ class Recovery:
                 return expected["responses"]
             entry["recover_frame"] = True
         else:
+            # A resolved error invalidates its response and later frames, but
+            # not the durable identity/input of any already-started request.
+            # Match each such bridge request once before allowing row reuse.
+            requests = entry.get("reconciliation_replay", {})
+            for message in frame["messages"]:
+                old = requests.pop(str(message.get("id")), None)
+                if old == message:
+                    entry["recover_frame"] = True
             item = {"frame": copy.deepcopy(frame), "responses": None}
             size = len(json.dumps(item).encode())
             if record.get("journal_bytes", 0) + size > 4 * 1024 * 1024:
