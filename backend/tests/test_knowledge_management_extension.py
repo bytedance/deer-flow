@@ -11,7 +11,7 @@ pytestmark = pytest.mark.bundled_extension
 
 
 @pytest.fixture
-def management(monkeypatch):
+def management(monkeypatch, request):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / "examples/deerflow-extension-knowledge-management"))
     from deerflow_extension_knowledge_management.weknora import WeKnoraManagement
@@ -25,6 +25,8 @@ def management(monkeypatch):
         assert request.headers["X-API-Key"] == "synthetic-secret"
         if state["code"] != 200:
             return httpx.Response(state["code"], text="synthetic-secret private error")
+        if request.url.path == "/api/v1/knowledge-bases/kb-1/knowledge":
+            return httpx.Response(200, json={"success": True, **state["page"]})
         if request.url.path == "/api/v1/knowledge-bases/kb-1":
             data = {"id": "kb-1", "capabilities": {"wiki": True, "graph": True, "vector": True}, "chunking_config": state.get("chunking_config", {"chunk_size": 1024, "chunk_overlap": 128})}
         else:
@@ -42,7 +44,96 @@ def management(monkeypatch):
             }
         ]
     }
+    if hasattr(request, "param"):
+        config["connections"][0]["grants"][0]["operations"] = request.param
     return WeKnoraManagement(config, transport=httpx.MockTransport(handler)), calls, state
+
+
+@pytest.mark.asyncio
+async def test_document_listing_requires_its_own_grant_and_validates_upstream_page(management):
+    from deerflow_extension_knowledge_management.contracts import DocumentQuery, ManagementContext
+    from deerflow_extension_knowledge_management.weknora import WeKnoraManagement
+
+    provider, calls, state = management
+    context = ManagementContext(ExtensionPrincipal("alice", is_admin=True))
+    query = DocumentQuery()
+    with pytest.raises(PermissionError):
+        await provider.list_documents(context, "local", "kb-1", query)
+    assert not calls
+
+    config = provider.settings.model_dump(mode="json")
+    config["connections"][0]["grants"][0]["operations"].append("list_documents")
+    provider = WeKnoraManagement(config, transport=provider.transport)
+    state["page"] = {"data": None, "total": 0}
+    assert (await provider.list_documents(context, "local", "kb-1", query)).items == []
+    doc = {"id": "doc-1", "title": "Handbook", "knowledge_base_id": "other"}
+    state["page"] = {"data": [doc], "total": 1}
+    with pytest.raises(PermissionError):
+        await provider.list_documents(context, "local", "kb-1", query)
+    doc["knowledge_base_id"] = "kb-1"
+    state["page"]["total"] = "1"
+    with pytest.raises(RuntimeError, match="document list"):
+        await provider.list_documents(context, "local", "kb-1", query)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query_page", "size", "content_size"), [(1, 20, 900_000), (2, 5, 1_200_000), (3, 5, 900_000)])
+async def test_full_manual_records_are_projected_in_bounded_pages(management, query_page, size, content_size):
+    from deerflow_extension_knowledge_management.contracts import DocumentQuery, ManagementContext
+    from deerflow_extension_knowledge_management.weknora import WeKnoraManagement
+
+    provider, _, _ = management
+    config = provider.settings.model_dump(mode="json")
+    config["connections"][0]["grants"][0]["operations"] = ["list_documents"]
+    records = [{"id": f"doc-{i}", "knowledge_base_id": "kb-1", "title": "Handbook", "metadata": {"content": "x" * content_size}} for i in range(12)]
+
+    def handler(request):
+        params = request.url.params
+        assert params["keyword"] == "Handbook"
+        batch = int(params["page_size"])
+        start = (int(params["page"]) - 1) * batch
+        return httpx.Response(200, json={"success": True, "data": records[start : start + batch], "total": len(records)})
+
+    provider = WeKnoraManagement(config, transport=httpx.MockTransport(handler))
+    page = await provider.list_documents(ManagementContext(ExtensionPrincipal("alice", is_admin=True)), "local", "kb-1", DocumentQuery(search="Handbook", page=query_page, page_size=size))
+    start = (query_page - 1) * size
+    assert [item.document_id for item in page.items] == [r["id"] for r in records[start : start + size]]
+    assert page.total == len(records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "insert", "replace"])
+async def test_listing_uses_one_snapshot_or_rejects_a_changed_batch(management, change):
+    from deerflow_extension_knowledge_management.contracts import DocumentQuery, ManagementContext
+    from deerflow_extension_knowledge_management.weknora import WeKnoraManagement
+
+    template, _, _ = management
+    config = template.settings.model_dump(mode="json")
+    config["connections"][0]["grants"][0]["operations"] = ["list_documents"]
+    docs = [{"id": f"d{i}", "knowledge_base_id": "kb-1", "title": "Manual"} for i in range(20)]
+    pages = []
+
+    def handler(request):
+        size = int(request.url.params["page_size"])
+        start = (int(request.url.params["page"]) - 1) * size
+        pages.append((start, size))
+        if change != "none" and size == 20:
+            return httpx.Response(200, content=b"x" * (4 * 1024 * 1024 + 1))
+        if start > 0:
+            docs.insert(0, {**docs[0], "id": "new"})
+            if change == "replace":
+                docs.pop()
+        return httpx.Response(200, json={"success": True, "data": docs[start : start + size], "total": len(docs)})
+
+    provider = WeKnoraManagement(config, transport=httpx.MockTransport(handler))
+    listing = provider.list_documents(ManagementContext(ExtensionPrincipal("alice", is_admin=True)), "local", "kb-1", DocumentQuery())
+    if change == "none":
+        assert [d.document_id for d in (await listing).items] == [d["id"] for d in docs]
+        assert pages == [(0, 20)]
+    else:
+        with pytest.raises(FileExistsError, match="changed during pagination"):
+            await listing
+        assert pages == [(0, 20), (0, 10), (10, 10)]
 
 
 @pytest.mark.asyncio
@@ -199,6 +290,20 @@ def api(management):
 
 
 API_BASE = "/api/extensions/knowledge-management/connections/local/bases/kb-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("management", [["capabilities", "list_documents"]], indirect=True)
+async def test_standalone_discovery_excludes_platform_list_route(api, management):
+    from deerflow_extension_knowledge_management.contracts import ManagementContext
+
+    app, principal, _, _ = api
+    provider, _, _ = management
+    upstream = await provider.capabilities(ManagementContext(principal["value"]), "local", "kb-1")
+    assert "list_documents" in upstream.operations
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(API_BASE + "/capabilities")
+        assert response.json()["operations"] == ["capabilities"]
 
 
 @pytest.mark.asyncio
@@ -406,11 +511,12 @@ async def test_missing_credential_never_uses_another_connection(management, monk
 
 @pytest.mark.asyncio
 async def test_declared_optional_operations_fail_closed(management):
-    from deerflow_extension_knowledge_management.contracts import ManagementContext, ManagementProvider, ProcessingOptions
+    from deerflow_extension_knowledge_management.contracts import DocumentListingProvider, ManagementContext, ManagementProvider, ProcessingOptions
 
     class CatalogOnly(ManagementProvider):
         pass
 
+    assert not isinstance(CatalogOnly(), DocumentListingProvider)
     with pytest.raises(NotImplementedError):
         await CatalogOnly().upload(ManagementContext(ExtensionPrincipal("alice", is_admin=True)), "connection", "base", "file.txt", b"text", ProcessingOptions())
 

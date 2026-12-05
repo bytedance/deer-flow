@@ -196,7 +196,10 @@ export function mountCenter(root, context) {
     const taskSection = make("section");
     let uncertain = false;
     let readEpoch = 0;
+    let directoryVersion = 0;
+    let refreshDirectory;
     const readVersions = new Map();
+    let latestReveal;
     const warning = make("div", "", { class: "warning" });
     warning.hidden = true;
     const acknowledge = button(w.reconcile, () => {
@@ -208,6 +211,8 @@ export function mountCenter(root, context) {
     const mutationControls = [];
     const controls = () => {
       for (const node of mutationControls) node.disabled = busy || uncertain;
+      for (const button of content.querySelectorAll("[data-directory-status]"))
+        button.disabled = busy;
       spaces.disabled = bases.disabled = reload.disabled = busy;
     };
     const write = async (action, operation) => {
@@ -217,6 +222,7 @@ export function mountCenter(root, context) {
       controls();
       error.textContent = "";
       let submitted = false;
+      const importing = ["manual", "url", "upload"].includes(action);
       try {
         // Refresh capabilities before every explicit write; server admission is authoritative.
         const fresh = await request(`${prefix}/capabilities`);
@@ -224,6 +230,7 @@ export function mountCenter(root, context) {
         if (!fresh.operations.includes(action))
           throw Object.assign(new Error("Unsupported"), { status: 422 });
         submitted = true;
+        if (importing) directoryVersion++;
         const result = await operation();
         if (!active(g)) return;
         record(result);
@@ -238,10 +245,13 @@ export function mountCenter(root, context) {
         }
       } finally {
         busy = false;
-        if (active(g)) controls();
+        if (active(g)) {
+          controls();
+          if (importing && submitted) refreshDirectory?.();
+        }
       }
     };
-    const jsonWrite = (path, body) =>
+    const postJSON = (path, body) =>
       request(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -415,8 +425,9 @@ export function mountCenter(root, context) {
       if (records.size > 50) records.delete(records.keys().next().value);
       renderRecords();
     };
-    const lookup = async (id) => {
+    const lookup = async (id, source) => {
       if (busy) return;
+      if (source) latestReveal = source;
       const epoch = readEpoch;
       const version = (readVersions.get(id) ?? 0) + 1;
       readVersions.set(id, version);
@@ -426,9 +437,93 @@ export function mountCenter(root, context) {
         epoch === readEpoch &&
         version === readVersions.get(id) &&
         !busy
-      )
+      ) {
         record(result);
+        if (
+          source &&
+          latestReveal === source &&
+          content.contains(source) &&
+          rows.getRootNode().activeElement === source
+        )
+          rows.querySelector(`[id="doc-${CSS.escape(id)}"]`)?.focus();
+      }
     };
+    if (operations.has("list_documents")) {
+      const directory = make("section");
+      const form = make("form", "", { class: "lookup" });
+      const input = make("input", "", { type: "search", maxlength: "200" });
+      form.append(
+        field(w.searchTitle, input),
+        make("button", w.search, { type: "submit" }),
+      );
+      const feedback = make("p", "", { role: "status" });
+      const list = make("div");
+      let search = "";
+      let page = 1;
+      const pageSize = 20;
+      const previous = button(w.previous, () => void load(page - 1));
+      const next = button(w.next, () => void load(page + 1));
+      const retry = button(w.retryPage, () => void load(page));
+      const navigation = make("div", "", { class: "actions" });
+      navigation.append(previous, next);
+      directory.append(
+        make("h3", w.documents),
+        form,
+        feedback,
+        retry,
+        list,
+        navigation,
+      );
+      async function load(requestedPage) {
+        page = requestedPage;
+        const version = ++directoryVersion;
+        retry.hidden = true;
+        feedback.textContent = w.loading;
+        list.replaceChildren();
+        navigation.hidden = true;
+        try {
+          const data = await postJSON(`${prefix}/documents/search`, {
+            search,
+            page: requestedPage,
+            page_size: pageSize,
+          });
+          if (!active(g) || version !== directoryVersion) return;
+          for (const doc of data.items) {
+            const row = make("article");
+            row.append(make("h4", doc.title), make("pre", doc.document_id));
+            if (operations.has("status")) {
+              const check = button(
+                w.lookup,
+                () => void run(() => lookup(doc.document_id, check)),
+              );
+              check.setAttribute("data-directory-status", "");
+              check.disabled = busy;
+              row.append(check);
+            }
+            list.append(row);
+          }
+          feedback.textContent = data.items.length
+            ? `${w.page} ${page}`
+            : w.noDocuments;
+          previous.disabled = page === 1;
+          next.disabled = page * pageSize >= data.total;
+          navigation.hidden = previous.disabled && next.disabled;
+        } catch (cause) {
+          if (active(g) && version === directoryVersion) {
+            feedback.textContent = message(cause);
+            retry.hidden = false;
+          }
+        }
+      }
+      listen(form, "submit", (event) => {
+        event.preventDefault();
+        search = input.value.trim();
+        void load(1);
+      });
+      refreshDirectory = () => void load(page);
+      content.append(directory);
+      void load(1);
+    }
     if (operations.has("status")) {
       const form = make("form", "", { class: "lookup" });
       const id = make("input", "", { required: "", maxlength: "256" });
@@ -445,6 +540,8 @@ export function mountCenter(root, context) {
       });
     }
     function renderRecords() {
+      const focused = rows.getRootNode().activeElement;
+      const focusedId = rows.contains(focused) ? focused?.id : null;
       rows.replaceChildren();
       mutationControls.splice(
         0,
@@ -466,7 +563,10 @@ export function mountCenter(root, context) {
           ? w[stateKey]
           : w.unknown;
         row.append(
-          make("h4", result.document_id),
+          make("h4", result.document_id, {
+            id: `doc-${result.document_id}`,
+            tabindex: "-1",
+          }),
           make(
             "p",
             `${w.state}: ${state} · ${result.searchable === true ? w.searchable : w.notSearchable}`,
@@ -493,7 +593,7 @@ export function mountCenter(root, context) {
           const yes = button(w.confirm, () => {
             confirm.hidden = true;
             void write(action, () =>
-              jsonWrite(
+              postJSON(
                 `${prefix}/documents/${enc(result.document_id)}/${action}`,
                 {},
               ),
@@ -516,6 +616,10 @@ export function mountCenter(root, context) {
         rows.append(row);
       }
       controls();
+      if (focusedId)
+        rows
+          .querySelector(`#${CSS.escape(focusedId)}`)
+          ?.focus({ preventScroll: true });
     }
     taskSection.append(rows, make("p", w.snapshots, { class: "note" }));
     content.append(section, taskSection, future);

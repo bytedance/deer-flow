@@ -65,7 +65,9 @@ def build_router(provider: ManagementProvider) -> APIRouter:
 
     @router.get(prefix + "/capabilities")
     async def capabilities(connection: str, base: str, context: ManagementContext = Depends(_context)):
-        return await _invoke(provider.capabilities(context, connection, base))
+        result = await _invoke(provider.capabilities(context, connection, base))
+        # Document listing is exposed only on space-scoped platform routes.
+        return result.model_copy(update={"operations": result.operations - {"list_documents"}})
 
     @router.post(prefix + "/documents", status_code=202)
     async def ingest(request: Request, connection: str, base: str, context: ManagementContext = Depends(_context)):

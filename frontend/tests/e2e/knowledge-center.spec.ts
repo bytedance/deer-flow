@@ -48,11 +48,13 @@ async function setup(
     writeStatus?: number;
     disabled?: boolean;
     empty?: boolean;
+    listDocuments?: boolean;
   } = {},
 ) {
   mockLangGraphAPI(page);
   const calls: Request[] = [];
   let operations = [...resource.operations];
+  if (options.listDocuments) operations.push("list_documents");
   await page.route("**/api/plugins**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const entry = `/api/plugins/knowledge-center/assets/${"a".repeat(64)}/static/index.mjs`;
@@ -157,6 +159,208 @@ async function setup(
     },
   };
 }
+
+test("finds a document after reopening and looks up its current status", async ({
+  page,
+}) => {
+  const { calls } = await setup(page, { listDocuments: true });
+  const path = `${api}/spaces/team/resources/resource-a/documents`;
+  let failSecondPage = true;
+  await page.route(`**${path}/search`, async (route) => {
+    expect(new URL(route.request().url()).search).toBe("");
+    expect(route.request().method()).toBe("POST");
+    const params = route.request().postDataJSON() as {
+      search: string;
+      page: number;
+    };
+    const matches = params.search === "handbook";
+    const secondPage = params.page === 2;
+    if (secondPage && failSecondPage) {
+      failSecondPage = false;
+      return route.fulfill({ status: 409, json: {} });
+    }
+    const items = matches
+      ? ["doc-1", "duplicate"].map((document_id) => ({
+          document_id,
+          title: "Team handbook",
+        }))
+      : [
+          {
+            document_id: secondPage ? "page-two-id" : "page-one-id",
+            title: secondPage ? "Second page document" : "Other document",
+          },
+        ];
+    return route.fulfill({ json: { items, total: matches ? 2 : 21 } });
+  });
+  await page.goto(pageURL, { waitUntil: "domcontentloaded" });
+  await expect(
+    page.getByRole("heading", { name: "Other document" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await page.getByRole("button", { name: "Retry this page" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Second page document" }),
+  ).toBeVisible();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.getByLabel("Document title").fill("handbook");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  const row = page
+    .getByRole("article")
+    .filter({ has: page.getByRole("heading", { name: "Team handbook" }) })
+    .filter({ has: page.getByText("doc-1", { exact: true }) });
+  await expect(row).toBeVisible();
+  expect(
+    calls.filter((r) => r.url().endsWith("/documents/doc-1")),
+  ).toHaveLength(0);
+  await row.getByRole("button", { name: "Check status" }).click();
+  await expect(
+    page.getByText("Processing state: Completed", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "doc-1" })).toBeFocused();
+});
+
+test("directory lookups preserve the latest focus and remain available after an uncertain write", async ({
+  page,
+}) => {
+  await setup(page, { listDocuments: true });
+  const path = `${api}/spaces/team/resources/resource-a/documents`;
+  await page.route(`**${path}/search`, (route) =>
+    route.fulfill({
+      json: {
+        items: ["A", "B"].map((id) => ({
+          title: `Manual ${id}`,
+          document_id: id,
+        })),
+        total: 2,
+      },
+    }),
+  );
+  let releaseA!: () => void;
+  const holdA = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  let finishWrite!: () => void;
+  const writing = new Promise<void>((resolve) => {
+    finishWrite = resolve;
+  });
+  await page.route(`**${path}/A`, async (route) => {
+    await holdA;
+    await route.fulfill({ json: { ...result, document_id: "A" } });
+  });
+  await page.route(`**${path}/B`, (route) =>
+    route.fulfill({ json: { ...result, document_id: "B" } }),
+  );
+  await page.route(`**${path}`, async (route) => {
+    await writing;
+    await route.fulfill({ status: 504, json: {} });
+  });
+  const check = (id: string) =>
+    page
+      .getByRole("article")
+      .filter({
+        has: page.getByRole("heading", { name: `Manual ${id}`, exact: true }),
+      })
+      .getByRole("button", { name: "Check status" });
+  try {
+    await page.goto(pageURL, { waitUntil: "domcontentloaded" });
+    await check("A").click();
+    await check("B").click();
+    const headingB = page.getByRole("heading", { name: "B", exact: true });
+    await expect(headingB).toBeFocused();
+    releaseA();
+    await expect(
+      page.getByRole("heading", { name: "A", exact: true }),
+    ).toBeVisible();
+    await expect(headingB).toBeFocused();
+    let releaseLookup!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    await page.route(`**${path}/A`, async (route) => {
+      await pending;
+      await route.fulfill({
+        json: { ...result, document_id: "A", state: "running" },
+      });
+    });
+    try {
+      await check("A").click();
+      const search = page.getByLabel("Document title");
+      await search.fill("draft");
+      releaseLookup();
+      await expect(
+        page
+          .getByRole("article")
+          .filter({
+            has: page.getByRole("heading", { name: "A", exact: true }),
+          }),
+      ).toContainText("Running");
+      await expect(search).toBeFocused();
+    } finally {
+      releaseLookup();
+    }
+    await page.getByLabel("Title", { exact: true }).fill("Manual");
+    await page.getByLabel("Document text").fill("Updated content");
+    await page.getByRole("button", { name: "Submit document" }).click();
+    await expect(check("B")).toBeDisabled();
+    finishWrite();
+    await expect(
+      page.getByText(/The provider may have accepted/),
+    ).toBeVisible();
+    await expect(check("B")).toBeEnabled();
+  } finally {
+    releaseA();
+    finishWrite();
+  }
+});
+
+test("a successful import refreshes the directory and supersedes its pending read", async ({
+  page,
+}) => {
+  await setup(page, { listDocuments: true });
+  const path = `${api}/spaces/team/resources/resource-a/documents`;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  await page.route(`**${path}/search`, async (route) => {
+    if (++reads === 1) {
+      await held;
+      return route.fulfill({ json: { items: [], total: 0 } });
+    }
+    return route.fulfill({
+      json: {
+        items: [{ document_id: "doc-1", title: "New handbook" }],
+        total: 1,
+      },
+    });
+  });
+  try {
+    await page.goto(pageURL, { waitUntil: "domcontentloaded" });
+    await expect.poll(() => reads).toBe(1);
+    await page.getByLabel("Title", { exact: true }).fill("New handbook");
+    await page.getByLabel("Document text", { exact: true }).fill("Content");
+    await page.getByRole("button", { name: "Submit document" }).click();
+    const title = page.getByRole("heading", { name: "New handbook" });
+    await expect(title).toBeVisible();
+    const stale = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `${path}/search` &&
+        r.request().method() === "POST",
+    );
+    release();
+    await (await stale).finished();
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await expect(title).toBeVisible();
+  } finally {
+    release();
+  }
+});
 
 for (const zh of [false, true]) {
   test(`knowledge center import, status and explicit processing (${zh ? "zh mobile" : "en desktop"})`, async ({

@@ -5,12 +5,12 @@ Providers own execution and resource authorization; submission is not completion
 """
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from deerflow_extension_api.auth import ExtensionPrincipal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
-Operation = Literal["capabilities", "status", "upload", "url", "manual", "reprocess", "cancel"]
+Operation = Literal["capabilities", "status", "list_documents", "upload", "url", "manual", "reprocess", "cancel"]
 
 
 class ManagementCredentialUnavailable(RuntimeError):
@@ -62,11 +62,30 @@ class IngestRequest(Model):
         return self
 
 
-class ProcessingResult(Model):
+class ResourceResult(Model):
     version: Literal[1] = 1
     provider: str
     connection_id: str
     dataset_id: str
+
+
+class DocumentQuery(Model):
+    search: str = Field(default="", max_length=200)
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=20, ge=1, le=100)
+
+
+class DocumentSummary(Model):
+    document_id: str = Field(min_length=1, max_length=256)
+    title: str = Field(max_length=500)
+
+
+class DocumentPage(ResourceResult):
+    items: list[DocumentSummary]
+    total: int = Field(ge=0, strict=True)
+
+
+class ProcessingResult(ResourceResult):
     document_id: str
     state: Literal["queued", "running", "completed", "failed", "cancelled", "unknown"]
     provider_state: str
@@ -79,6 +98,12 @@ class Capabilities(Model):
     operations: frozenset[Operation]
     processing_options: frozenset[str]
     pipeline: dict[str, Literal["provider_managed", "unsupported"]]
+
+
+@runtime_checkable
+class DocumentListingProvider(Protocol):
+    async def list_documents(self, context: ManagementContext, connection: str, base: str, query: DocumentQuery) -> DocumentPage:
+        raise NotImplementedError
 
 
 class ManagementProvider(Protocol):
