@@ -208,12 +208,12 @@ async def _get_runtime_config_store(request: Request) -> RuntimeConfigStore:
 
 @asynccontextmanager
 async def _runtime_config_mutation(request: Request) -> AsyncIterator[None]:
-    store = await _get_runtime_config_store(request)
-    if not isinstance(store, ChannelRuntimeConfigStore):
+    store = getattr(request.app.state, "channel_runtime_config_store", None)
+    if store is not None and not isinstance(store, ChannelRuntimeConfigStore):
         yield
         return
-    # The JSON backend is single-process. Order the publication and its live
-    # application together, while letting the file lock go before network I/O.
+    # JSON belongs to one Gateway process. Keep readiness and restarts from
+    # applying a publication while its transport change can still fail.
     lock = getattr(request.app.state, "channel_runtime_config_mutation_lock", None)
     if lock is None:
         lock = request.app.state.channel_runtime_config_mutation_lock = asyncio.Lock()
@@ -544,6 +544,11 @@ async def _remove_runtime_channel_if_available(provider: str) -> bool | None:
 
 @router.get("/providers", response_model=ChannelProvidersResponse)
 async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
+    async with _runtime_config_mutation(request):
+        return await _get_channel_providers(request)
+
+
+async def _get_channel_providers(request: Request) -> ChannelProvidersResponse:
     config = await _get_channel_connections_config(request)
     channels_config = await _get_channels_config(request)
     repo = None
@@ -658,6 +663,11 @@ async def _disconnect_channel_provider_runtime(provider: str, request: Request) 
 
 @router.post("/{provider}/connect", response_model=ChannelConnectResponse)
 async def connect_channel_provider(provider: str, request: Request, response: Response, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
+    async with _runtime_config_mutation(request):
+        return await _connect_channel_provider(provider, request, response, body)
+
+
+async def _connect_channel_provider(provider: str, request: Request, response: Response, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
     config = await _get_channel_connections_config(request)
     channels_config = await _get_channels_config(request)
     if not config.enabled:

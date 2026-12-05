@@ -212,12 +212,29 @@ class ChannelRuntimeConfigStore:
         return configs
 
     def publish_for_live_update(self, provider: str, config: dict[str, Any] | None) -> Callable[[], bool]:
-        """Publish before touching a transport, with a revision-guarded undo for lifecycle failures."""
-        _, undo = self._update_provider(provider, _TOMBSTONE if config is None else config, capture_undo=True)
-        assert undo is not None
-        return undo
+        """Publish before touching a transport, with revision-guarded recovery."""
+        undo: list[Callable[[], bool]] = []
 
-    def _update_provider(self, provider: str, config: dict[str, Any] | None, *, capture_undo: bool = False) -> tuple[bool, Callable[[], bool] | None]:
+        def restore() -> bool:
+            restored = True
+            for revert in reversed(undo):
+                try:
+                    if not revert():
+                        restored = False
+                except (OSError, RuntimeError, ValueError):
+                    logger.warning("Cannot restore a channel runtime config publication", exc_info=True)
+                    restored = False
+            return restored
+
+        try:
+            self._update_provider(provider, _TOMBSTONE if config is None else config, undo=undo)
+        except (OSError, RuntimeError, ValueError):
+            if not restore():
+                logger.warning("Channel runtime config changed while recovering a failed publication for %s", provider)
+            raise
+        return restore
+
+    def _update_provider(self, provider: str, config: dict[str, Any] | None, *, undo: list[Callable[[], bool]] | None = None) -> bool:
         """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
             while True:
@@ -236,37 +253,34 @@ class ChannelRuntimeConfigStore:
                     else:
                         data[provider] = dict(config)
                         changed = True
-                    undo = None
                     if changed:
                         revision = self._save(target, data)
-                        if capture_undo:
-                            undo = partial(self._restore_provider, target, revision, data, provider, previous)
+                        if undo is not None:
+                            undo.append(partial(self._restore_provider, target, revision, data, provider, previous))
                     # If an operator switched the link during publication, apply
                     # only this provider change to the newly selected snapshot.
                     if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
                         continue
                     self._data = data
                     self._data_path = target
-                    return changed, undo
+                    return changed
 
     def _restore_provider(self, target: Path, revision: os.stat_result, published: dict[str, dict[str, Any]], provider: str, previous: dict[str, Any] | None) -> bool:
-        """Restore only our own publication. A peer write or link rotation wins."""
+        """Restore an active or retired destination while its publication is still ours."""
         with self._lock, _runtime_config_file_lock(target):
-            live_target = _resolve_runtime_config_target(self._path)
-            if os.fspath(live_target) != os.fspath(target):
-                return False
-            current = target.stat()
+            current = target.lstat()
             data = self._load(target, fallback=None)
-            if not os.path.samestat(current, revision) or current.st_mtime_ns != revision.st_mtime_ns or data != published:
-                self._data, self._data_path = data, target
-                return False
-            if previous is None:
-                data.pop(provider, None)
-            else:
-                data[provider] = previous
-            self._save(target, data)
-            self._data, self._data_path = data, target
-            return True
+            unchanged = os.path.samestat(current, revision) and current.st_mtime_ns == revision.st_mtime_ns and data == published
+            if unchanged:
+                if previous is None:
+                    data.pop(provider, None)
+                else:
+                    data[provider] = previous
+                self._save(target, data)
+            with suppress(OSError, RuntimeError):
+                if os.fspath(_resolve_runtime_config_target(self._path)) == os.fspath(target):
+                    self._data, self._data_path = data, target
+            return unchanged
 
     @staticmethod
     def _save(path: Path, data: dict[str, dict[str, Any]]) -> os.stat_result:
@@ -325,8 +339,7 @@ class ChannelRuntimeConfigStore:
         self._update_provider(provider, _TOMBSTONE)
 
     def remove_provider_config(self, provider: str) -> bool:
-        changed, _ = self._update_provider(provider, None)
-        return changed
+        return self._update_provider(provider, None)
 
     def versions(self) -> dict[str, int]:
         # One process owns the file (a ``memory`` database cannot be shared), so

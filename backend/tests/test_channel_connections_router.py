@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from contextlib import asynccontextmanager
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,7 +21,7 @@ from support.symlinks import symlink_or_skip
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
 from app.channels.service import _CHANNEL_REGISTRY, ChannelService
 from app.gateway.auth.models import User
-from app.gateway.routers import channel_connections
+from app.gateway.routers import channel_connections, channels
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
 from deerflow.persistence.engine import close_engine
@@ -1078,6 +1079,69 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
                 client.portal.call(service.stop)
     finally:
         anyio.run(close_engine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "url"), [("GET", "/api/channels/providers"), ("POST", "/api/channels/slack/restart")])
+async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path, monkeypatch, method, url):
+    config = _enabled_connections_config()
+    before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
+    path = tmp_path / "runtime-config.json"
+    store = ChannelRuntimeConfigStore(path)
+    await asyncio.to_thread(store.set_provider_config, "slack", before)
+    app = _make_app(config, None, {"slack": before}, runtime_config_store=store)
+    app.include_router(channels.router)
+    service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    published = threading.Event()
+    release = threading.Event()
+    waiting = asyncio.Event()
+    publish = store.publish_for_live_update
+    guard = channel_connections._runtime_config_mutation
+
+    def pause_after_publication(*args):
+        restore = publish(*args)
+        published.set()
+        assert release.wait(timeout=10)
+        return restore
+
+    @asynccontextmanager
+    async def observe_guard(request):
+        if request.url.path == url:
+            waiting.set()
+        async with guard(request):
+            yield
+
+    monkeypatch.setattr(store, "publish_for_live_update", pause_after_publication)
+    monkeypatch.setattr(channel_connections, "_runtime_config_mutation", observe_guard)
+    monkeypatch.setattr(channels, "_runtime_config_mutation", observe_guard)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await service.start()
+        tasks = []
+        try:
+            bad = {"bot_token": "reject-start", "app_token": "xapp-new"}
+            write = asyncio.create_task(client.post("/api/channels/slack/runtime-config", json={"values": bad}))
+            tasks.append(write)
+            assert await asyncio.to_thread(published.wait, 5)
+            read = asyncio.create_task(client.request(method, url))
+            tasks.append(read)
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            assert not read.done()
+            release.set()
+            assert (await write).status_code == 400
+            response = await read
+            assert response.status_code == 200
+            if method == "POST":
+                assert response.json()["success"]
+            assert service.get_channel_config("slack") == before
+            assert service.get_channel("slack").is_running
+            assert service.get_channel("slack").token == before["bot_token"]
+            assert await asyncio.to_thread(store.get_provider_config, "slack") == before
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.stop()
 
 
 def test_configure_telegram_runtime_uses_new_bot_username_for_deep_link_without_mutating_config(tmp_path):
