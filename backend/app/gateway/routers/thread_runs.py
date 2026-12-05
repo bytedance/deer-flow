@@ -1148,12 +1148,15 @@ async def stream_run(
     """
     bridge = get_stream_bridge(request)
     run_mgr = get_run_manager(request)
-    record = await start_run(
+    # created and reused describe this request, not the shared cached record,
+    # whose idempotency_reused flag any overlapping retry sets.
+    started = await start_run_reporting_reuse(
         body,
         thread_id,
         request,
         idempotency_key=_scope_http_run_idempotency_key(request, thread_id, idempotency_key),
     )
+    record = started.record
 
     # Same shape join already rejects: a reused store-only handle on a
     # process-local bridge has no owner stream. Subscribing would create an
@@ -1172,7 +1175,10 @@ async def stream_run(
             record,
             request,
             run_mgr,
-            emit_gap_on_missing_stream=record.idempotency_reused,
+            # Only the creating request may cancel on disconnect; a retry that
+            # closes its stream must not interrupt the run it joined.
+            apply_on_disconnect=started.created,
+            emit_gap_on_missing_stream=started.reused,
         ),
         media_type="text/event-stream",
         # LangGraph Platform includes run metadata in Content-Location.
