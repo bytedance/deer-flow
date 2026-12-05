@@ -127,8 +127,10 @@ images and binary blocks are excluded. Visible attachment references stay as tex
 this feature does not copy attachment bytes. A source ID includes its content and
 message identity, so changing a message produces a different source version.
 Text includes plain string content and mixed lists of strings and `type: text`
-blocks, in their original order. Other typed blocks remain excluded even if they
-carry a `text` field. The same extraction is used for active-history search.
+blocks, in their original order. Whitespace-only sources are skipped, and text
+with visible content retains its original whitespace. Other typed blocks remain
+excluded even if they carry a `text` field. The same extraction is used for
+active-history search.
 Valid user answers from clarification cards are included even when their
 `HumanMessage` is hidden from the UI; hidden framework injections remain excluded.
 
@@ -156,7 +158,8 @@ Retention is bounded by the configured batch/record/text limits and a 32,768-pag
 SQLite ceiling (128 MiB for the default page size). Each capture keeps its own
 batch and gives priority to the most recent references from the input
 checkpoint. Any remaining slots keep other stored batches in insertion order,
-newest first. A recapture moves its reference to the end of the next checkpoint
+newest first. A compaction with no archivable sources leaves the archive and its
+retention order intact. A recapture moves its reference to the end of the next checkpoint
 without duplicating sources. If that checkpoint is never saved, later captures
 still use the last saved order. Older checkpoints may return
 `partially_expired` or `unavailable`; missing sources must be re-verified.
