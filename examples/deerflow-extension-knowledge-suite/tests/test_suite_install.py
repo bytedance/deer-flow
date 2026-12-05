@@ -76,7 +76,7 @@ def readme_example(heading: str, language: str) -> str:
 
 
 def test_readme_documents_environment_placeholders():
-    example = readme_example("环境变量", "dotenv")
+    example = readme_example("Environment variables", "dotenv")
     values = dict(line.split("=", 1) for line in example.splitlines() if line and not line.startswith("#"))
     assert values == {
         "WEKNORA_BASE_URL": "http://weknora-api:8080",
@@ -89,7 +89,7 @@ def test_readme_documents_environment_placeholders():
 
 def test_sample_config_resolves_the_installed_chat_provider(monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_PLATFORM_DATABASE_URL", "postgresql://test.invalid/suite")
-    config = yaml.safe_load(readme_example("插件配置", "yaml"))
+    config = yaml.safe_load(readme_example("Plugin configuration", "yaml"))
     app_config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}, **config})
     (spec,) = app_config.plugins
     loaded, diagnostics = load_extensions([spec])

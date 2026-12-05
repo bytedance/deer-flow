@@ -219,6 +219,10 @@ export const zhCN: Translations = {
         "deerflow-extension-knowledge-center",
         "zh-CN",
       ),
+      knowledgeSuite: bundledCopy(
+        "deerflow-extension-knowledge-suite",
+        "zh-CN",
+      ),
       skillEvolution: bundledCopy(
         "deerflow-extension-skill-evolution",
         "zh-CN",
