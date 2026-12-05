@@ -2829,15 +2829,17 @@ def test_gpt6_explicit_responses_config_wins_on_custom_endpoint(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("extra_fields", "env_vars"),
+    ("extra_fields", "env_vars", "call_kwargs"),
     [
-        ({}, {}),
-        ({"base_url": "https://api.openai.com/v1/", "use_responses_api": True}, {}),
-        ({"base_url": "HTTPS://API.OPENAI.COM:443/v1/", "use_responses_api": True}, {}),
-        ({"openai_api_base": "https://api.openai.com/v1", "use_responses_api": True}, {}),
-        ({"base_url": "https://api.openai.com/v1", "openai_api_base": "https://proxy.example.com/v1", "use_responses_api": True}, {}),
-        ({"use_responses_api": True}, {"OPENAI_BASE_URL": "https://api.openai.com/v1/"}),
-        ({"use_responses_api": True}, {"OPENAI_API_BASE": "https://api.openai.com/v1", "OPENAI_BASE_URL": "https://proxy.example.com/v1"}),
+        ({}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1/", "use_responses_api": True}, {}, {}),
+        ({"base_url": "HTTPS://API.OPENAI.COM:443/v1/", "use_responses_api": True}, {}, {}),
+        ({"openai_api_base": "https://api.openai.com/v1", "use_responses_api": True}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1", "openai_api_base": "https://proxy.example.com/v1", "use_responses_api": True}, {}, {}),
+        ({"use_responses_api": True}, {"OPENAI_BASE_URL": "https://api.openai.com/v1/"}, {}),
+        ({"use_responses_api": True}, {"OPENAI_API_BASE": "https://api.openai.com/v1", "OPENAI_BASE_URL": "https://proxy.example.com/v1"}, {}),
+        ({"base_url": "https://api.openai.com/v1", "output_version": "responses/v1"}, {}, {}),
+        ({"base_url": "https://api.openai.com/v1"}, {}, {"reasoning": {"effort": "medium"}}),
     ],
     ids=[
         "omitted_base_url",
@@ -2847,9 +2849,11 @@ def test_gpt6_explicit_responses_config_wins_on_custom_endpoint(monkeypatch):
         "base_url_overrides_openai_api_base",
         "official_env_var",
         "openai_api_base_env_precedence",
+        "implicit_responses_output_version",
+        "implicit_responses_reasoning_dict",
     ],
 )
-def test_gpt6_official_openai_routes_strip_sampling_parameters(monkeypatch, extra_fields, env_vars):
+def test_gpt6_official_openai_routes_strip_sampling_parameters(monkeypatch, extra_fields, env_vars, call_kwargs):
     """Official OpenAI GPT-6 configs must strip unsupported sampling params on Responses routes,
     not only managed presets with an exact literal ``https://api.openai.com/v1`` ``base_url``.
     """
@@ -2908,11 +2912,12 @@ def test_gpt6_official_openai_routes_strip_sampling_parameters(monkeypatch, extr
             attach_tracing=False,
             http_client=http_client,
             max_retries=0,
+            **call_kwargs,
         )
         client.invoke([HumanMessage("hi")])
 
-    assert client.use_responses_api is True
     assert len(bodies) == 1
+    assert "input" in bodies[0]
     for key in ("temperature", "top_p", "top_logprobs"):
         assert key not in bodies[0]
 
@@ -3003,6 +3008,44 @@ def test_gpt6_non_official_endpoints_keep_sampling_parameters(monkeypatch, use_c
     _patch_factory(monkeypatch, cfg, model_class=_capturing_class(target_cls, captured))
     factory_module.create_chat_model(name="gpt-6-non-official")
 
+    assert captured.get("temperature") == 0.4
+    assert captured.get("top_p") == 0.8
+    assert captured.get("top_logprobs") == 2
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "call_kwargs"),
+    [
+        ({"base_url": "https://api.openai.com/v1", "output_version": "responses/v1", "use_responses_api": False}, {}),
+        ({"base_url": "https://api.openai.com/v1", "use_responses_api": False}, {"reasoning": {"effort": "medium"}}),
+    ],
+    ids=["explicit_false_with_output_version", "explicit_false_with_reasoning_dict"],
+)
+def test_gpt6_explicit_use_responses_api_false_keeps_sampling_parameters(monkeypatch, extra_fields, call_kwargs):
+    """Explicit ``use_responses_api=False`` must stay on Chat Completions and keep sampling params."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    model = ModelConfig(
+        name="gpt-6-opt-out",
+        display_name="GPT-6 opt-out",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="gpt-6.1-sol",
+        temperature=0.4,
+        top_p=0.8,
+        top_logprobs=2,
+        **extra_fields,
+    )
+    cfg = _make_app_config([model])
+
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+    factory_module.create_chat_model(name="gpt-6-opt-out", **call_kwargs)
+
+    assert captured.get("use_responses_api") is False
     assert captured.get("temperature") == 0.4
     assert captured.get("top_p") == 0.8
     assert captured.get("top_logprobs") == 2

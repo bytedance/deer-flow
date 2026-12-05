@@ -593,6 +593,20 @@ def _is_official_openai_endpoint(model_class: type, model_settings: dict) -> boo
     return True
 
 
+def _uses_openai_responses_api(model_settings: dict) -> bool:
+    """Whether ``BaseChatOpenAI`` will route requests through ``/v1/responses``."""
+    explicit = model_settings.get("use_responses_api")
+    if isinstance(explicit, bool):
+        return explicit
+    if model_settings.get("output_version") == "responses/v1" or bool(model_settings.get("use_previous_response_id")):
+        return True
+    responses_only_keys = ("context_management", "include", "previous_response_id", "reasoning", "text", "truncation")
+    if any(model_settings.get(key) is not None for key in responses_only_keys):
+        return True
+    model_kwargs = model_settings.get("model_kwargs")
+    return isinstance(model_kwargs, dict) and any(model_kwargs.get(key) is not None for key in responses_only_keys)
+
+
 def _is_reasoning_effort_none(model_settings: dict) -> bool:
     effort = model_settings.get("reasoning_effort")
     if effort is not None:
@@ -794,7 +808,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     if (
         _is_official_openai_endpoint(model_class, effective_model_settings)
         and effective_model_settings.get("model") in OPENAI_GPT6_MODELS
-        and effective_model_settings.get("use_responses_api") is True
+        and _uses_openai_responses_api(effective_model_settings)
         and not _is_reasoning_effort_none(effective_model_settings)
     ):
         # Resolve templates, request effort and caller overrides before filtering.
