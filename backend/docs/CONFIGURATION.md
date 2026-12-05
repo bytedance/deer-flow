@@ -1738,6 +1738,8 @@ verifies the runtime's identity and retires a confirmed failure under the
 ownership lease before acquiring a replacement. The Kubernetes provisioner
 reports whether the sandbox container is crash-looping. An indeterminate
 provisioner status alone keeps the cached sandbox eligible for reuse.
+If teardown deletes the Service before it can delete the Pod, the next
+acquire uses Pod presence and identity to resume cleanup of the quarantined Pod.
 
 Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
 Docker network restrictions still apply, and failures reported by an existing
