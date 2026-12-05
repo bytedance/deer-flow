@@ -29,6 +29,10 @@ class TaskConflict(ValueError):
     """The requested update conflicts with the current task state."""
 
 
+class TaskCancelPermissionRequired(PermissionError):
+    """Cancelling active child workers requires runs:cancel permission."""
+
+
 def _request_id(value: str) -> None:
     if not value.strip() or len(value) > 200:
         raise ValueError("Request ID must contain 1 to 200 characters")
@@ -383,15 +387,18 @@ class CoordinationTaskRepository:
                 row.execution_epoch += 1
                 _touch(row)
 
-    async def suppress_parent_thread(self, owner_id: str, thread_id: str) -> list[tuple[str, int]]:
+    async def suppress_parent_thread(self, owner_id: str, thread_id: str, *, allow_cancel: bool = True) -> list[tuple[str, int]]:
         """Fence admission and wakeups before deleting a parent conversation."""
         async with self._write() as session:
             query = select(CoordinationTaskRow).filter_by(owner_id=owner_id, parent_thread_id=thread_id)
             roots = query.with_only_columns(CoordinationTaskRow.root_id).distinct().order_by(CoordinationTaskRow.root_id)
             for root_id in (await session.scalars(roots)).all():
                 await session.execute(select(CoordinationTaskRow.id).filter_by(id=root_id, owner_id=owner_id).with_for_update())
+            tasks = (await session.scalars(query.execution_options(populate_existing=True))).all()
+            if not allow_cancel and any(task.status in _OPEN or task.status == TaskStatus.CANCELLING for task in tasks):
+                raise TaskCancelPermissionRequired("Deleting a thread with active child workers requires runs:cancel")
             cancelling = []
-            for task in (await session.scalars(query)).all():
+            for task in tasks:
                 task.wakeup_state = None
                 if task.status in _OPEN:
                     self._begin_cancellation(await self._subtree(session, task))

@@ -26,7 +26,7 @@ from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
-from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointLineageTimeoutError,
@@ -876,7 +876,14 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     run_manager = get_run_manager(request)
     workers = getattr(request.app.state, "coordination_workers", None)
     if workers is not None:
-        await await_drained(workers.delete_parent_thread(user_id, thread_id))
+        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+        auth = getattr(request.state, "auth", None)
+        allow_cancel = auth is None or auth.has_permission("runs", "cancel")
+        try:
+            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
+        except TaskCancelPermissionRequired:
+            require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
     # First, so a failure leaves the thread intact and the deletion retryable.

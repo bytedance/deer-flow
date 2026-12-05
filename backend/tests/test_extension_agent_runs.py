@@ -3472,6 +3472,66 @@ async def test_deleting_parent_stops_active_worker_and_suppresses_pending_wakeup
 
 
 @pytest.mark.asyncio
+async def test_deleting_parent_with_active_worker_requires_runs_cancel_permission(worker_gateway, runtime):
+    import asyncio
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+
+    client, runs, state, parent_entered, owner = worker_gateway
+    _, _, request, _, _ = runtime
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    parent = await runs.create_thread(thread_id="delete-parent-no-cancel")
+    plain = await runs.create_thread(thread_id="delete-plain-no-cancel")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(parent_entered.wait(), 5)
+    incarnation = (await state.thread_store.get(parent, user_id=owner))["incarnation"]
+    worker_entered = asyncio.Event()
+
+    async def hold_worker(prompt, _runtime):
+        if prompt == "long worker turn":
+            worker_entered.set()
+            await asyncio.Event().wait()
+
+    state.present_worker_report = hold_worker
+    finished_id = (await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "completed", "assistant-completed", "Completed", "First turn", "lead_agent", runs, incarnation, {}, {}, None)))["task"]["id"]
+    active_id = (await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "started", "assistant-started", "Started", "long worker turn", "lead_agent", runs, incarnation, {}, {}, None)))["task"]["id"]
+    await service.recover_once()
+    await asyncio.wait_for(worker_entered.wait(), 5)
+    active = await _wait_for_worker(client, active_id, "execution", "status", "running")
+    await _wait_for_worker(client, finished_id, "task", "status", "succeeded")
+    state.release_worker.set()
+    parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+    active_before = await service.repo.get(owner, active_id)
+
+    request.state.auth.permissions = ["threads:delete"]
+    denied = await client.delete(f"/api/threads/{parent}")
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == "Permission denied: runs:cancel"
+    assert await state.thread_store.get(parent, user_id=owner) is not None
+    active_after = await service.repo.get(owner, active_id)
+    assert active_after["status"] == "running"
+    assert active_after["execution_epoch"] == active_before["execution_epoch"]
+    assert active_after["parent_thread_id"] == parent
+    assert (await state.run_store.get(active["execution"]["run_id"], user_id=owner))["status"] == "running"
+    assert (await service.repo.get(owner, finished_id))["parent_thread_id"] == parent
+    assert [row[0] for row in await service.repo.wakeup_page("")] == [finished_id]
+
+    deleted_plain = await client.delete(f"/api/threads/{plain}")
+    assert deleted_plain.is_success, deleted_plain.text
+    assert await state.thread_store.get(plain, user_id=owner) is None
+
+    request.state.auth.permissions = ["threads:delete", "runs:cancel"]
+    deleted_parent = await client.delete(f"/api/threads/{parent}")
+    assert deleted_parent.is_success, deleted_parent.text
+    assert await state.thread_store.get(parent, user_id=owner) is None
+    assert (await service.repo.get(owner, active_id))["status"] == "cancelled"
+    assert (await state.run_store.get(active["execution"]["run_id"], user_id=owner))["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
 async def test_worker_receipt_and_wakeup_metadata_cannot_be_forged(worker_gateway):
     from langgraph.config import get_config
 

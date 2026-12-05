@@ -596,10 +596,10 @@ class CoordinationWorkers:
                 return  # The Coordinator's children are still running.
             self._recovery_wakeup.set()
 
-    async def delete_parent_thread(self, owner, thread_id):
+    async def delete_parent_thread(self, owner, thread_id, *, allow_cancel: bool = True):
         from deerflow.runtime.runs.manager import ConflictError
 
-        tasks = await self.repo.suppress_parent_thread(owner, thread_id)
+        tasks = await self.repo.suppress_parent_thread(owner, thread_id, allow_cancel=allow_cancel)
         if not tasks:
             return
         state = self._host.app.state
@@ -630,7 +630,7 @@ class CoordinationWorkers:
                     group.create_task(stop(task_id, epoch))
         except TimeoutError:
             raise ConflictError("Worker cancellation is still in progress") from None
-        await self.repo.suppress_parent_thread(owner, thread_id)
+        await self.repo.suppress_parent_thread(owner, thread_id, allow_cancel=allow_cancel)
 
     async def cancel(self, runs, owner, task_id, revision):
         task = await self.repo.request_cancel(owner, task_id, expected_revision=revision)
