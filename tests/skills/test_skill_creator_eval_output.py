@@ -64,6 +64,30 @@ def test_drains_completed_child_output(evaluator, monkeypatch, tmp_path, event_k
         child.stdout.close()
 
 
+def test_missing_claude_cli_fails_eval(monkeypatch, tmp_path):
+    # Use the real importable module (not the fixture's synthetic one) so the
+    # worker function stays picklable for the ProcessPoolExecutor.
+    monkeypatch.syspath_prepend(str(SKILL_ROOT))
+    import scripts.run_eval as evaluator
+
+    def missing_claude(cmd, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "claude")
+
+    monkeypatch.setattr(evaluator.subprocess, "Popen", missing_claude)
+    # The monkeypatch above only applies in this process. Spawned workers
+    # (macOS/Windows) import the module fresh and look `claude` up on PATH,
+    # so also point PATH at an empty directory: every worker then takes the
+    # missing-executable branch deterministically instead of launching a
+    # developer's configured Claude CLI (or passing with an inert fake).
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    eval_set = [{"query": "What is two plus two?", "should_trigger": False}]
+    with pytest.raises(evaluator.EvalLaunchError):
+        evaluator.run_eval(eval_set, "example", "description", 1, 5, tmp_path, runs_per_query=1)
+    assert not list((tmp_path / ".claude/commands").glob("*.md"))
+
+
 def test_evaluator_import_preserves_bytecode_setting(monkeypatch, tmp_path):
     isolated = tmp_path / "skill"
     shutil.copytree(SKILL_ROOT, isolated, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))

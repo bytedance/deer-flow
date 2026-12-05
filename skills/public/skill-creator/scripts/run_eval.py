@@ -184,6 +184,10 @@ def run_single_query(
             command_file.unlink()
 
 
+class EvalLaunchError(Exception):
+    """Raised when the evaluator itself cannot start (e.g. the `claude` CLI is missing)."""
+
+
 def run_eval(
     eval_set: list[dict],
     skill_name: str,
@@ -223,6 +227,12 @@ def run_eval(
                 query_triggers[query] = []
             try:
                 query_triggers[query].append(future.result())
+            except OSError as e:
+                # A launch failure (e.g. the `claude` executable is missing)
+                # is not an observed outcome: abort instead of scoring it.
+                raise EvalLaunchError(
+                    f"Failed to start the evaluator worker: {e}"
+                ) from e
             except Exception as e:
                 print(f"Warning: query failed: {e}", file=sys.stderr)
                 query_triggers[query].append(False)
@@ -292,17 +302,21 @@ def main():
     if args.verbose:
         print(f"Evaluating: {description}", file=sys.stderr)
 
-    output = run_eval(
-        eval_set=eval_set,
-        skill_name=name,
-        description=description,
-        num_workers=args.num_workers,
-        timeout=args.timeout,
-        project_root=project_root,
-        runs_per_query=args.runs_per_query,
-        trigger_threshold=args.trigger_threshold,
-        model=args.model,
-    )
+    try:
+        output = run_eval(
+            eval_set=eval_set,
+            skill_name=name,
+            description=description,
+            num_workers=args.num_workers,
+            timeout=args.timeout,
+            project_root=project_root,
+            runs_per_query=args.runs_per_query,
+            trigger_threshold=args.trigger_threshold,
+            model=args.model,
+        )
+    except EvalLaunchError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if args.verbose:
         summary = output["summary"]
