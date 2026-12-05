@@ -9,7 +9,7 @@ description: 本教程引导你将 DeerFlow 部署到生产环境，使用 Docke
 
 ## 前置条件
 
-- 已安装 Docker 和 Docker Compose
+- 已安装 Docker、Docker Compose v2.24 或更新版本，以及 Make
 - 服务器或 VM（Linux 推荐）
 - LLM API Key
 
@@ -44,20 +44,20 @@ EOF
 ### 4. 启动服务
 
 ```bash
-docker compose -f docker/docker-compose-dev.yaml up -d
+make up
 ```
 
 ### 5. 验证部署
 
 ```bash
-# 检查所有服务健康状态
-curl http://localhost:2026/api/models
+# 通过 nginx 检查网关是否就绪
+curl -fsS http://localhost:2026/health/ready
 
-# 查看服务日志
-docker compose -f docker/docker-compose-dev.yaml logs -f
+# 跟踪生产环境日志
+make prod-logs
 ```
 
-访问 `http://your-server:2026` 开始使用。
+在浏览器中打开 `BETTER_AUTH_URL` 所配置的公网地址，并访问 `/workspace`。
 
 ## 生产注意事项
 

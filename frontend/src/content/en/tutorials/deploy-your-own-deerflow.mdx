@@ -11,7 +11,7 @@ This tutorial guides you through deploying DeerFlow to a production environment 
 
 ## Prerequisites
 
-- Docker and Docker Compose installed
+- Docker, Docker Compose v2.24 or newer, and Make
 - A server or VM (Linux recommended)
 - LLM API key
 
@@ -48,20 +48,20 @@ EOF
 ### Start the services
 
 ```bash
-docker compose -f docker/docker-compose-dev.yaml up -d
+make up
 ```
 
 ### Verify the deployment
 
 ```bash
-# Check all services are healthy
-curl http://localhost:2026/api/models
+# Check Gateway readiness through nginx
+curl -fsS http://localhost:2026/health/ready
 
-# Follow logs
-docker compose -f docker/docker-compose-dev.yaml logs -f
+# Follow production logs
+make prod-logs
 ```
 
-Open `http://your-server:2026` in your browser.
+Open `/workspace` on the public origin you configured in `BETTER_AUTH_URL`.
 
 </Steps>
 
