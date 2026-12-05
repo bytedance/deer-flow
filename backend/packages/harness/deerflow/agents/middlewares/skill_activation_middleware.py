@@ -945,17 +945,13 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse | AIMessage:
-        # Sync-chain twin of the async publication: when authorization is
-        # enabled and persisted entries exist, resolve one registry snapshot
-        # plus the synchronous authorize() decisions and publish the path-keyed
-        # map for the durable renderer. Passive steps (no entries) publish
-        # nothing and pay no I/O, mirroring the async empty-paths guard.
+        # Publish even when no entries remain so the durable renderer hides
+        # skills restored from older checkpoints. Empty paths skip registry I/O.
         if self._skill_authorization is not None:
             _, entry_paths = self._candidate_activation_targets(request)
-            if entry_paths:
-                names, registry = self._canonical_names_for_paths(entry_paths)
-                decisions = self._collect_sync_activation_decisions(names)
-                self._publish_entry_decisions(request, entry_paths, registry, decisions)
+            names, registry = self._canonical_names_for_paths(entry_paths)
+            decisions = self._collect_sync_activation_decisions(names)
+            self._publish_entry_decisions(request, entry_paths, registry, decisions)
         prepared, activation = self._handle_model_request(request, hook="wrap_model_call")
         if isinstance(prepared, AIMessage):
             return prepared
