@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 from langchain.tools import tool
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -36,14 +37,8 @@ _api_key_warned: set[str] = set()
 
 def _get_api_key(tool_name: str = "web_search") -> str | None:
     config = get_app_config().get_tool_config(tool_name)
-    if config is not None:
-        api_key = (config.model_extra or {}).get("api_key")
-        if isinstance(api_key, str) and api_key.strip():
-            return api_key.strip()
-    env_key = os.getenv("CLORO_API_KEY")
-    if isinstance(env_key, str) and env_key.strip():
-        return env_key.strip()
-    return None
+    configured = resolve_api_key((config.model_extra or {}).get("api_key")) if config is not None else None
+    return configured or resolve_api_key(os.getenv("CLORO_API_KEY"))
 
 
 def _count_for_request(value: object) -> int:
@@ -117,12 +112,14 @@ def _cloro_post(api_key: str, query: str, payload: dict[str, object]) -> tuple[d
             response = client.post(_CLORO_GOOGLE_ENDPOINT, headers=headers, json=payload)
         response.raise_for_status()
         data = response.json()
+    # Upstream bodies and exception messages can echo request data, so only the
+    # HTTP status or the exception type reaches the log and the tool result.
     except httpx.HTTPStatusError as e:
-        logger.error("cloro API returned HTTP %s: %s", e.response.status_code, (e.response.text or "")[:500])
+        logger.error("cloro API returned HTTP %s", e.response.status_code)
         return None, json.dumps({"error": f"cloro API error: HTTP {e.response.status_code}", "query": query}, ensure_ascii=False)
     except Exception as e:
-        logger.error("cloro request failed: %s: %s", type(e).__name__, str(e)[:500])
-        return None, json.dumps({"error": str(e)[:500], "query": query}, ensure_ascii=False)
+        logger.error("cloro request failed: %s", type(e).__name__)
+        return None, json.dumps({"error": f"cloro request failed: {type(e).__name__}", "query": query}, ensure_ascii=False)
 
     if not isinstance(data, dict):
         logger.error("cloro returned an unexpected payload type: %s", type(data).__name__)
@@ -170,8 +167,14 @@ def _ai_overview(result: dict) -> dict | None:
     text = overview.get("text")
     if not isinstance(text, str) or not text.strip():
         return None
+    raw_sources = overview.get("sources")
+    if raw_sources is not None and not isinstance(raw_sources, list):
+        # A malformed sources container drops the sources only; the overview
+        # text and the organic results stay.
+        logger.error("cloro returned unexpected 'aioverview.sources' payload type: %s", type(raw_sources).__name__)
+        raw_sources = None
     sources = []
-    for source in overview.get("sources") or []:
+    for source in raw_sources or []:
         if not isinstance(source, dict):
             continue
         url = _result_url(source.get("url"))

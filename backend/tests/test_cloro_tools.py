@@ -2,6 +2,8 @@
 
 import json
 import logging
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -95,6 +97,17 @@ class TestGetApiKey:
                 from deerflow.community.cloro.tools import _get_api_key
 
                 assert _get_api_key("web_search") == "env-key"
+        finally:
+            patcher.stop()
+
+    def test_env_template_placeholder_is_not_a_key(self):
+        """``make config`` copies ``.env.example`` verbatim, so its sample value means no key."""
+        patcher, _ = _patch_config({"api_key": "your-cloro-api-key"})
+        try:
+            with patch.dict("os.environ", {"CLORO_API_KEY": "your-cloro-api-key"}):
+                from deerflow.community.cloro.tools import _get_api_key
+
+                assert _get_api_key("web_search") is None
         finally:
             patcher.stop()
 
@@ -315,13 +328,6 @@ class TestWebSearchTool:
 
         assert result == {"error": f"cloro API error: HTTP {status}", "query": "q"}
 
-    def test_network_exception_returns_error_json(self, mock_config_with_key):
-        with patch("deerflow.community.cloro.tools.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__.return_value.post.side_effect = httpx.ConnectError("boom")
-            result = _run("q")
-
-        assert result == {"error": "boom", "query": "q"}
-
     def test_long_query_is_truncated(self, mock_config_with_key):
         with patch("deerflow.community.cloro.tools.httpx.Client") as mock_client:
             mock_post = mock_client.return_value.__enter__.return_value.post
@@ -343,3 +349,49 @@ class TestWebSearchTool:
 
         assert result["total_results"] == 1
         assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer env-key"
+
+
+class TestOfflineTransport:
+    """The real tool through an offline HTTPX transport."""
+
+    @staticmethod
+    def _use_transport(monkeypatch, respond):
+        import deerflow.community.cloro.tools as tools
+
+        client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+        monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+
+    def test_scalar_ai_overview_sources_keep_the_organic_results(self, monkeypatch, caplog):
+        overview = {"text": "An overview.", "sources": 5}
+        self._use_transport(monkeypatch, lambda request: httpx.Response(200, json=_google_payload(_organic_rows(2), aioverview=overview)))
+        patcher, _ = _patch_config({"api_key": "k", "ai_overview": True})
+        try:
+            with caplog.at_level(logging.ERROR):
+                result = _run("q")
+        finally:
+            patcher.stop()
+
+        assert [r["url"] for r in result["results"]] == ["https://example.com/1", "https://example.com/2"]
+        assert result["ai_overview"] == {"text": "An overview.", "sources": []}
+        assert "'aioverview.sources' payload type: int" in caplog.text
+
+    def test_http_error_keeps_the_upstream_body_out_of_logs_and_output(self, monkeypatch, mock_config_with_key, caplog):
+        body = {"success": False, "error": {"message": "query secret-marker rejected"}}
+        self._use_transport(monkeypatch, lambda request: httpx.Response(400, json=body))
+        with caplog.at_level(logging.DEBUG):
+            result = _run("q")
+
+        assert result == {"error": "cloro API error: HTTP 400", "query": "q"}
+        assert "secret-marker" not in caplog.text
+        assert "HTTP 400" in caplog.text
+
+    def test_transport_error_reports_the_exception_type_only(self, monkeypatch, mock_config_with_key, caplog):
+        def respond(request):
+            raise httpx.ConnectError("connect to secret-marker failed", request=request)
+
+        self._use_transport(monkeypatch, respond)
+        with caplog.at_level(logging.DEBUG):
+            result = _run("q")
+
+        assert result == {"error": "cloro request failed: ConnectError", "query": "q"}
+        assert "secret-marker" not in caplog.text
