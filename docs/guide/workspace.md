@@ -56,9 +56,15 @@ with references. A draft restored by undo survives an older send of identical
 text. Polishing preserves the field or keeps the original draft if the rewrite
 cannot identify it. Choosing a new template cancels the current polish request.
 
+The background worker panel shows progress and artifacts. Reply in the panel
+when a worker asks for clarification or tool approval. Choose **Continue this
+worker** to write a follow-up. Sending a follow-up to a completed or failed
+worker reopens it. In the full worker conversation, use **Queue** to send a
+text update while it is running.
+
 If a background worker’s authorization expires, select **Renew authorization**
 in its panel or full conversation to resume sending messages and replying to
-requests. Use a follow-up message to continue a worker’s conversation.
+requests.
 
 ## Search conversations and messages
 

@@ -3,7 +3,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronDown, File, Maximize2, Square, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import {
@@ -49,6 +49,7 @@ import { uuid } from "@/core/utils/uuid";
 import { ArtifactsProvider } from "../artifacts/context";
 import { MessageList } from "../messages";
 import { ThreadContext } from "../messages/context";
+import { textOnlyPromptEvents } from "../text-only-prompt-events";
 
 import { useWorkerPanel } from "./context";
 import {
@@ -71,8 +72,10 @@ export function WorkerThreadPanel() {
   if (!item) {
     return (
       <div className="flex h-full flex-col">
-        <header className="flex items-center justify-between border-b px-3 py-2">
-          <span className="text-sm">{t.coordinationTasks.relations}</span>
+        <header className="border-border/70 flex h-12 shrink-0 items-center gap-1 border-b px-3">
+          <span className="flex-1 text-sm">
+            {t.coordinationTasks.relations}
+          </span>
           <Button
             variant="ghost"
             size="icon-sm"
@@ -122,6 +125,8 @@ function WorkerConversation({
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const reopenHintId = useId();
   const actionInFlight = useRef(false);
   const retry = useRef<{ payload: string; requestId: string } | null>(null);
   const { task, assignment, execution } = item;
@@ -144,6 +149,12 @@ function WorkerConversation({
   const needsApproval =
     stream.hasPendingApproval ||
     execution?.pending_input?.kind === "hitl_approval";
+  const pendingInput = execution?.pending_input;
+  const replyRequired =
+    item.waiting_for_input &&
+    (execution?.pause_kind === "clarification" ||
+      pendingInput?.kind === "interrupt");
+  const settled = task.status === "succeeded" || task.status === "failed";
   const status = workerStatus(item);
   const statusLabel = useWorkerStatusLabel(status);
   const authorizationRequired = item.authorization_required;
@@ -152,6 +163,10 @@ function WorkerConversation({
     canCreateRuns &&
     !authorizationRequired &&
     !["cancelling", "cancelled"].includes(task.status);
+  const canContinue = editable && !needsApproval && !item.waiting_for_input;
+  const showComposer =
+    (canContinue && composerOpen) ||
+    (editable && !needsApproval && replyRequired);
   const canCancel =
     hasPermission(user, PERMISSIONS.RUNS_CANCEL) &&
     ["queued", "running"].includes(task.status);
@@ -251,7 +266,7 @@ function WorkerConversation({
       className="bg-background flex size-full min-w-0 flex-col"
       aria-label={title}
     >
-      <header className="flex min-h-12 shrink-0 items-center gap-1 border-b px-2">
+      <header className="border-border/70 flex h-12 shrink-0 items-center gap-1 border-b px-3">
         <div className="min-w-0 flex-1">
           {tasks.length > 1 ? (
             <DropdownMenu>
@@ -404,7 +419,10 @@ function WorkerConversation({
       </div>
 
       {!!execution?.artifacts?.length && (
-        <details className="text-muted-foreground shrink-0 border-t px-3 py-2 text-xs">
+        <details
+          open
+          className="text-muted-foreground max-h-32 shrink-0 overflow-y-auto border-t px-3 py-2 text-xs"
+        >
           <summary className="cursor-pointer">
             {t.coordinationTasks.artifacts}
           </summary>
@@ -426,59 +444,86 @@ function WorkerConversation({
         </details>
       )}
 
-      <div className="shrink-0 px-3 pt-2 pb-3">
-        <PromptInputProvider>
-          <PromptInput
-            className="bg-background/85 rounded-2xl *:data-[slot='input-group']:rounded-2xl"
-            disabled={!editable || needsApproval}
-            maxFiles={0}
-            onSubmit={async ({ text }) => {
-              const message = text.trim();
-              if (!message || busy || !editable || needsApproval)
-                throw new Error("Worker input is unavailable");
-              const pendingInput = execution?.pending_input;
-              if (
-                item.waiting_for_input &&
-                (execution?.pause_kind === "clarification" ||
-                  pendingInput?.kind === "interrupt")
-              ) {
-                await send({
-                  value: message,
-                  expectedInterruptId:
-                    pendingInput?.interrupt_id ??
-                    pendingInput?.request?.request_id,
-                });
-              } else {
-                await send({ content: message });
-              }
-            }}
-          >
-            <PromptInputBody>
-              <PromptInputTextarea
-                className="min-h-14 text-sm"
-                maxLength={16384}
-                disabled={!editable || needsApproval}
-                placeholder={
-                  authorizationRequired
-                    ? t.coordinationTasks.authorizationRequired
-                    : needsApproval
-                      ? t.coordinationTasks.needsApproval
-                      : t.coordinationTasks.followUp
+      {showComposer ? (
+        <div className="shrink-0 px-3 pt-2 pb-3" {...textOnlyPromptEvents}>
+          {settled && (
+            <p id={reopenHintId} className="text-muted-foreground mb-2 text-xs">
+              {t.coordinationTasks.sendingReopensWorker}
+            </p>
+          )}
+          <PromptInputProvider>
+            <PromptInput
+              className="bg-background/85 rounded-2xl *:data-[slot='input-group']:rounded-2xl"
+              maxFiles={0}
+              onSubmit={async ({ text, files }) => {
+                const message = text.trim();
+                if (!message || files.length || busy || !showComposer)
+                  throw new Error("Worker input is unavailable");
+                if (replyRequired) {
+                  await send({
+                    value: message,
+                    expectedInterruptId:
+                      pendingInput?.interrupt_id ??
+                      pendingInput?.request?.request_id,
+                  });
+                } else {
+                  await send({ content: message });
+                  if (settled) setComposerOpen(false);
                 }
-                aria-label={t.coordinationTasks.followUp}
-              />
-            </PromptInputBody>
-            <PromptInputFooter className="justify-end">
-              <PromptInputSubmit
-                aria-label={t.sidecar.send}
-                className="rounded-full"
-                disabled={!editable || busy || needsApproval}
-                variant="outline"
-              />
-            </PromptInputFooter>
-          </PromptInput>
-        </PromptInputProvider>
-      </div>
+              }}
+            >
+              <PromptInputBody>
+                <PromptInputTextarea
+                  className="max-h-36 min-h-16 text-sm"
+                  maxLength={16384}
+                  autoFocus={!replyRequired}
+                  placeholder={t.coordinationTasks.followUp}
+                  aria-label={t.coordinationTasks.followUp}
+                  aria-describedby={settled ? reopenHintId : undefined}
+                />
+              </PromptInputBody>
+              <PromptInputFooter className="justify-end">
+                {!replyRequired && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => setComposerOpen(false)}
+                  >
+                    {t.common.cancel}
+                  </Button>
+                )}
+                <PromptInputSubmit
+                  aria-label={t.sidecar.send}
+                  className="rounded-full"
+                  disabled={busy}
+                  variant="outline"
+                />
+              </PromptInputFooter>
+            </PromptInput>
+          </PromptInputProvider>
+        </div>
+      ) : canContinue ? (
+        <div className="flex shrink-0 justify-end px-3 pt-2 pb-3">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => setComposerOpen(true)}
+          >
+            {t.coordinationTasks.continueWorker}
+          </Button>
+        </div>
+      ) : (
+        needsApproval &&
+        !stream.approvalRequests.length && (
+          <p className="text-muted-foreground shrink-0 px-3 pt-2 pb-3 text-xs">
+            {t.coordinationTasks.needsApproval}
+          </p>
+        )
+      )}
     </section>
   );
 }

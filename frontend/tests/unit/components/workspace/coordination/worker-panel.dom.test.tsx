@@ -247,6 +247,16 @@ function workerInput() {
   });
 }
 
+function expectComposerHidden() {
+  expect(
+    screen.queryByRole("textbox", { name: "Message this worker" }),
+  ).toBeNull();
+}
+
+function continueWorker() {
+  return screen.getByRole("button", { name: "Continue this worker" });
+}
+
 function sendButton() {
   return screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
 }
@@ -334,7 +344,11 @@ it("sends a follow-up on the original worker thread without crypto.randomUUID", 
       .getAttribute("href"),
   ).toBe("/workspace/chats/coord-worker-Review");
   expect(screen.queryByText("Artifacts")).toBeNull();
+  expectComposerHidden();
+  fireEvent.click(continueWorker());
+  expect(screen.getByText("Sending will reopen this worker")).toBeDefined();
   fireEvent.change(workerInput(), { target: { value: "Revise this" } });
+  expect(screen.getByText("Sending will reopen this worker")).toBeDefined();
   fireEvent.click(sendButton());
   await waitFor(() =>
     expect(mocks.fetchWrite).toHaveBeenCalledWith(
@@ -346,6 +360,66 @@ it("sends a follow-up on the original worker thread without crypto.randomUUID", 
     request_id: expect.stringMatching(uuidV4),
     content: "Revise this",
   });
+  await waitFor(expectComposerHidden);
+});
+
+it.each(["succeeded", "running"] as const)(
+  "shows the %s worker's progress and artifacts with a dismissible follow-up",
+  (status) => {
+    const task = worker("Review", status);
+    task.execution!.artifacts = [
+      { id: "output", source_path: "/outputs/review.md" },
+    ];
+    openWorker(task);
+    expect(screen.getByText("Worker messages")).toBeDefined();
+    expect(screen.getByText("review.md").closest("details")?.open).toBe(true);
+    expectComposerHidden();
+    fireEvent.click(continueWorker());
+    fireEvent.change(workerInput(), {
+      target: { value: "Discard this draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expectComposerHidden();
+    fireEvent.click(continueWorker());
+    expect(workerInput().value).toBe("");
+  },
+);
+
+it("closes the follow-up composer when selecting a different worker", () => {
+  function SwitchWorker() {
+    const { openTask } = useWorkerPanel();
+    return (
+      <>
+        <button type="button" onClick={() => openTask("Review")}>
+          Open Review
+        </button>
+        <button type="button" onClick={() => openTask("Research")}>
+          Open Research
+        </button>
+      </>
+    );
+  }
+  render(
+    <Providers>
+      <WorkerPanelProvider
+        tasks={[worker("Review", "succeeded"), worker("Research", "running")]}
+        onOpen={() => undefined}
+      >
+        <SwitchWorker />
+        <WorkerThreadPanel />
+      </WorkerPanelProvider>
+    </Providers>,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Open Review" }));
+  fireEvent.click(continueWorker());
+  fireEvent.change(workerInput(), { target: { value: "Revise this" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
+  expectComposerHidden();
+  fireEvent.click(screen.getByRole("button", { name: "Open Review" }));
+  expectComposerHidden();
+  fireEvent.click(continueWorker());
+  expect(workerInput().value).toBe("");
 });
 
 it("binds an inline clarification reply to the pause without crypto.randomUUID", async () => {
@@ -361,6 +435,9 @@ it("binds an inline clarification reply to the pause without crypto.randomUUID",
   });
   mocks.fetchWrite.mockResolvedValue(Response.json(task));
   openWorker(task);
+  expect(
+    screen.queryByRole("button", { name: "Continue this worker" }),
+  ).toBeNull();
   fireEvent.change(workerInput(), { target: { value: "West" } });
   fireEvent.click(sendButton());
   await waitFor(() =>
@@ -382,6 +459,7 @@ it("keeps the same request ID for a retry and changes it when either pause ID ch
     const task = worker("Review", "running", true);
     Object.assign(task.execution!, {
       id,
+      pause_kind: null,
       pending_input: { kind: "interrupt", interrupt_id: interruptId },
     });
     return task;
@@ -457,9 +535,10 @@ it("keeps worker input locked until an authorized renewal refreshes the task", a
   expect(screen.getByRole("alert").textContent).toContain(
     "This worker’s authorization has expired.",
   );
-  expect(workerInput().disabled).toBe(true);
-  expect(workerInput().placeholder).toBe("Authorization expired");
-  expect(sendButton().disabled).toBe(true);
+  expectComposerHidden();
+  expect(
+    screen.queryByRole("button", { name: "Continue this worker" }),
+  ).toBeNull();
   expect(mocks.messages.mock.lastCall?.[0].onSubmitHumanInput).toBeUndefined();
   expect(mocks.messages.mock.lastCall?.[0].onSubmitApproval).toBeUndefined();
   const renew = screen.getByRole<HTMLButtonElement>("button", {
@@ -474,10 +553,14 @@ it("keeps worker input locked until an authorized renewal refreshes the task", a
   await act(async () => finishRenewal());
   await waitFor(() => expect(mocks.getTask).toHaveBeenCalledTimes(2));
   expect(renew.disabled).toBe(true);
-  expect(sendButton().disabled).toBe(true);
+  expectComposerHidden();
+  expect(
+    screen.queryByRole("button", { name: "Continue this worker" }),
+  ).toBeNull();
   await act(async () => finishRefresh(renewed));
   await screen.findByText("Running");
   expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(continueWorker());
   expect(workerInput().disabled).toBe(false);
   expect(sendButton().disabled).toBe(false);
 });
@@ -532,7 +615,7 @@ it("shows the expired grant without offering renewal to a read-only viewer", () 
   expect(
     screen.queryByRole("button", { name: "Renew authorization" }),
   ).toBeNull();
-  expect(workerInput().disabled).toBe(true);
+  expectComposerHidden();
 });
 
 it("keeps input locked and offers a manual retry after renewal fails", async () => {
@@ -551,8 +634,10 @@ it("keeps input locked and offers a manual retry after renewal fails", async () 
     expect(renew.disabled).toBe(false);
   });
   expect(mocks.fetchWrite).toHaveBeenCalledTimes(1);
-  expect(workerInput().disabled).toBe(true);
-  expect(sendButton().disabled).toBe(true);
+  expectComposerHidden();
+  expect(
+    screen.queryByRole("button", { name: "Continue this worker" }),
+  ).toBeNull();
 });
 
 it("cancels the selected worker using its current revision and refreshes the status", async () => {
@@ -646,16 +731,13 @@ it.each(["durable", "live"] as const)(
       </Providers>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", {
-      name: "Message this worker",
-    });
-    expect(input.disabled).toBe(true);
-    expect(input.placeholder).toBe(
-      "Review the tool approval above to continue.",
-    );
+    expectComposerHidden();
     expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled,
-    ).toBe(true);
+      screen.queryByRole("button", { name: "Continue this worker" }),
+    ).toBeNull();
+    expect(
+      screen.getByText("Review the tool approval above to continue."),
+    ).toBeDefined();
   },
 );
 
@@ -693,6 +775,7 @@ it.each(["durable", "live"] as const)(
       </Providers>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+    expectComposerHidden();
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
     fireEvent.click(screen.getByRole("button", { name: "Submit decisions" }));
 

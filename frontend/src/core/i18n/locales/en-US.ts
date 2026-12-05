@@ -929,6 +929,10 @@ export const enUS: Translations = {
     authorizationExpired: "This worker’s authorization has expired.",
     renewAuthorization: "Renew authorization",
     followUp: "Message this worker",
+    continueWorker: "Continue this worker",
+    sendingReopensWorker: "Sending will reopen this worker",
+    textOnly:
+      "Workers accept text only. Remove attachments and references to send.",
     loadFailed: "Could not load this worker.",
     actionFailed: "Could not update this worker.",
     retry: "Retry",

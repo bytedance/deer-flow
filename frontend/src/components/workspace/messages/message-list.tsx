@@ -356,6 +356,7 @@ export function MessageList({
   editLockedByGoal = false,
   canBranch = false,
   enableSidecarActions = true,
+  enableConversationQuotes = true,
   enableConversationOutline = false,
   sidecarSurface = false,
   initialScroll = "smooth",
@@ -406,6 +407,7 @@ export function MessageList({
   editLockedByGoal?: boolean;
   canBranch?: boolean;
   enableSidecarActions?: boolean;
+  enableConversationQuotes?: boolean;
   enableConversationOutline?: boolean;
   sidecarSurface?: boolean;
   initialScroll?: ConversationProps["initial"];
@@ -1934,17 +1936,19 @@ export function MessageList({
           data-sidecar-selection-toolbar
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
         >
-          <Button
-            className="h-8 rounded-full px-2.5 text-xs"
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleAddSelectionToConversation}
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <MessageCircleIcon className="size-3.5" />
-            {t.sidecar.addToConversation}
-          </Button>
+          {enableConversationQuotes && (
+            <Button
+              className="h-8 rounded-full px-2.5 text-xs"
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={handleAddSelectionToConversation}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              {t.sidecar.addToConversation}
+            </Button>
+          )}
           {!sidecarSurface && (
             <Button
               className="h-8 rounded-full px-2.5 text-xs"
