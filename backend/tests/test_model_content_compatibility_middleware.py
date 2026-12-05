@@ -642,7 +642,8 @@ async def test_text_only_image_projection_is_transient_and_idempotent(block):
 
 @pytest.mark.parametrize("chain", ["lead", "subagent"])
 @pytest.mark.parametrize("supports_vision", [False, True])
-def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, supports_vision):
+@pytest.mark.parametrize("source", ["mcp", "native-responses"])
+def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, supports_vision, source):
     import httpx
     from langchain.agents import create_agent
     from langchain_core.tools import StructuredTool
@@ -665,7 +666,12 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
         middlewares = build_subagent_runtime_middlewares(app_config=app_config, model_name="configured")
     compatibility = next(m for m in middlewares if isinstance(m, ModelContentCompatibilityMiddleware))
     image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lH0AAAAASUVORK5CYII="
-    content, artifact = _convert_call_tool_result(CallToolResult(content=[TextContent(type="text", text="Screenshot captured"), ImageContent(type="image", data=image, mimeType="image/png")]))
+    if source == "mcp":
+        content, artifact = _convert_call_tool_result(CallToolResult(content=[TextContent(type="text", text="Screenshot captured"), ImageContent(type="image", data=image, mimeType="image/png")]))
+        sent_image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}
+    else:
+        content, artifact = [{"type": "text", "text": "Screenshot captured"}, {"type": "input_image", "image_url": f"data:image/png;base64,{image}", "detail": "high"}], None
+        sent_image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}", "detail": "high"}}
 
     def capture():
         """Capture a screenshot through MCP."""
@@ -678,7 +684,7 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
 
         payload = json.loads(request.content)
         payloads.append(payload)
-        if len(payloads) == 1:
+        if not any(sent["role"] == "tool" for sent in payload["messages"]):
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_capture", "type": "function", "function": {"name": "capture", "arguments": "{}"}}]}
         else:
             for index, sent in enumerate(payload["messages"]):
@@ -686,28 +692,38 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
                     # Chat Completions: "For tool messages, only type `text` is supported."
                     error = f"Invalid 'messages[{index}]'. Image URLs are only allowed for messages with role 'user', but this message with role 'tool' contains an image URL."
                     return httpx.Response(400, json={"error": {"message": error, "type": "invalid_request_error"}})
+                if sent["role"] == "user" and isinstance(sent["content"], list) and any(part.get("type") not in ("text", "image_url", "input_audio", "file") for part in sent["content"]):
+                    error = f"Invalid 'messages[{index}].content': a user message accepts text, image_url, input_audio and file parts."
+                    return httpx.Response(400, json={"error": {"message": error, "type": "invalid_request_error"}})
             images = [block for message in payload["messages"] if isinstance(message.get("content"), list) for block in message["content"] if block.get("type") == "image_url"]
             if images and not supports_vision:
                 return httpx.Response(400, json={"error": {"message": "This model does not support image inputs", "type": "invalid_request_error"}})
             assert bool(images) is supports_vision
             if supports_vision:
                 assert [sent["role"] for sent in payload["messages"]][-2:] == ["tool", "user"]
-                assert images == [part for part in payload["messages"][-1]["content"] if part["type"] == "image_url"]
+                assert images == [part for part in payload["messages"][-1]["content"] if part["type"] == "image_url"] == [sent_image]
             assert "Screenshot captured" in str(payload["messages"])
             message = {"role": "assistant", "content": "Image result handled"}
         return httpx.Response(
-            200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "configured", "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if len(payloads) == 1 else "stop"}]}
+            200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "configured", "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}]}
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         model = ChatOpenAI(model="configured", api_key="synthetic-test-key", http_client=client, max_retries=0, use_responses_api=False)
         graph = create_agent(model, tools=[StructuredTool.from_function(capture, response_format="content_and_artifact")], middleware=[compatibility], checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "mcp-image"}}
-        result = graph.invoke({"messages": [HumanMessage(content="Capture the page")]}, config=config)
+        if source == "mcp":
+            result = graph.invoke({"messages": [HumanMessage(content="Capture the page")]}, config=config)
+        else:
+            # A thread that switched from a Responses API model: its stored
+            # tool result holds an input_image block.
+            call = AIMessage(content="", tool_calls=[{"name": "capture", "args": {}, "id": "call_capture"}])
+            graph.update_state(config, {"messages": [HumanMessage(content="Capture the page"), call, ToolMessage(content=content, tool_call_id="call_capture", name="capture")]}, as_node="tools")
+            result = graph.invoke(None, config=config)
         assert result["messages"][-1].content == "Image result handled"
         stored = graph.get_state(config).values["messages"]
         assert next(message for message in stored if isinstance(message, ToolMessage)).content == content
-    assert len(payloads) == 2
+    assert len(payloads) == (2 if source == "mcp" else 1)
 
 
 def _chat_model(kind: str):
