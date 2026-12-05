@@ -1055,6 +1055,7 @@ class DingTalkChannel(Channel):
 
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="dingtalk",
             external_account_id=sender_staff_id,
             external_account_name=sender_nick or None,

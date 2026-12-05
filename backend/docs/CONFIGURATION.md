@@ -2780,6 +2780,35 @@ Approval permits an execution attempt. Guardrails, read-before-write rules,
 sandbox restrictions and tool-account authorization still run afterward.
 
 
+## Computer Use
+
+Optional, per-thread desktop automation sidecar. Disabled by default and hot-reloadable.
+Requires `hitl_approval.enabled: true`, `computer_session_start` in `hitl_approval.always_ask_tools`
+(plus `computer_install` when `local_driver.allow_agent_install: true`), and a single Gateway process.
+See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeover flow, and licences.
+
+| Field | Default | Constraints |
+| --- | --- | --- |
+| `computer_use.enabled` | `false` | Boolean; disabled by default |
+| `computer_use.backend` | `"remote_cua"` | `"remote_cua"` or `"local_cua_driver"` |
+| `computer_use.idle_timeout_seconds` | `900` | Integer `60`–`3600` (booleans rejected) |
+| `computer_use.lease.default_ttl_minutes` | `15` | Integer `1`–`60`, must not exceed `max_ttl_minutes` |
+| `computer_use.lease.max_ttl_minutes` | `60` | Integer `1`–`60` |
+| `computer_use.observation.max_frames` | `2` | Integer `1`–`2` |
+| `computer_use.observation.max_text_chars` | `12000` | Integer `1000`–`60000` |
+| `computer_use.observation.max_elements` | `250` | Integer `1`–`2000` |
+| `computer_use.observation.max_image_dimension` | `1280` | Integer `256`–`2048` |
+| `computer_use.stream.enabled` | `true` | Boolean |
+| `computer_use.stream.frame_interval_ms` | `1000` | Integer `200`–`5000` |
+| `computer_use.stream.max_image_dimension` | `1280` | Integer `256`–`2048` |
+| `computer_use.remote.base_url` | `null` | HTTP(S) base URL without credentials, query, fragment, or whitespace |
+| `computer_use.remote.token` | `null` | `SecretStr`; supports `$ENV_VAR` resolution and support-bundle redaction |
+| `computer_use.remote.timeout_seconds` | `30` | Finite float `> 0` and `<= 120` (booleans rejected) |
+| `computer_use.remote.allow_insecure_http` | `false` | Boolean; allow non-loopback plain HTTP only on trusted private networks |
+| `computer_use.local_driver.allow_agent_install` | `false` | Boolean; exposes approval-gated `computer_install` only in single-user local mode |
+| `computer_use.local_driver.apps` | `[]` | List of `{bundle_id}` or `{executable}` (exactly one non-empty; `executable` must be an absolute path) |
+
+
 ## Best Practices
 
 1. **Place `config.yaml` in project root** - Set `DEER_FLOW_PROJECT_ROOT` if the runtime starts elsewhere

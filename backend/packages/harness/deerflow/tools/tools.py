@@ -176,6 +176,7 @@ def get_available_tools(
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None = None,
     mcp_discovery_status: dict[str, bool] | None = None,
+    include_computer_tools: bool = False,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -200,6 +201,9 @@ def get_available_tools(
         scheduler_capability: Current-run host grant for conversation schedule
             management or own-schedule stopping. Omitted for embedded,
             bootstrap and subagent assembly.
+        include_computer_tools: Assemble computer_* tools. Only the interactive
+            lead assembly passes true; embedded, bootstrap, subagent and
+            approval-escape callers keep the default.
 
     Returns:
         List of available tools.
@@ -270,6 +274,17 @@ def get_available_tools(
     if model_config is not None and model_config.supports_vision:
         builtin_tools.append(view_image_tool)
         logger.info(f"Including view_image_tool for model '{model_name}' (supports_vision=True)")
+    if include_computer_tools:
+        from deerflow.community.cua.tools import build_computer_tools
+        from deerflow.computer.policy import model_accepts_images
+
+        builtin_tools.extend(
+            build_computer_tools(
+                config,
+                accepts_images=model_accepts_images(model_config, chat_model),
+                groups=groups,
+            )
+        )
 
     # Get cached MCP tools if enabled
     # NOTE: We use ExtensionsConfig.from_file() instead of config.extensions

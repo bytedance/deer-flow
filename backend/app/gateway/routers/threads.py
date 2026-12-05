@@ -991,6 +991,14 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     except Exception:
         logger.debug("Could not close browser session for %s (not critical)", sanitize_log_param(thread_id))
 
+    # Tear down any process-local Computer Use session across all incarnations (best-effort).
+    try:
+        from deerflow.computer import get_computer_session_manager
+
+        await get_computer_session_manager().close_thread(user_id=user_id, thread_id=thread_id)
+    except Exception:
+        logger.debug("Could not close computer session for %s (not critical)", sanitize_log_param(thread_id))
+
     # Tear down persistent MCP sessions scoped to this user/thread (best-effort).
     # The same invariant as the browser session above applies, and harder: a
     # persistent stdio MCP server such as Playwright keeps retained pages and

@@ -13,13 +13,18 @@ import asyncio
 import logging
 import threading
 import uuid
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, MutableMapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
+
+from langgraph._internal._constants import CONFIG_KEY_CALL
 
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
-from deerflow.sandbox.exceptions import SandboxNotFoundError
+from deerflow.sandbox.exceptions import SandboxNotFoundError, SandboxRuntimeError
 from deerflow.sandbox.recovery import SandboxInstanceRef, SandboxRecoveryDrainRequired, supports_instance_recovery
 
 if TYPE_CHECKING:
@@ -44,7 +49,7 @@ SANDBOX_SERVER_OWNED_CONTEXT_KEYS = frozenset(
 )
 
 
-async def _drain_task_after_cancellation[T](task: asyncio.Task[T]) -> T:
+async def _drain_task_after_cancellation[T](task: asyncio.Future[T]) -> T:
     """Wait for ``task`` even if the current task is cancelled again.
 
     Lifecycle reconciliation must keep its serializer until provider work has
@@ -523,11 +528,19 @@ class SandboxLeaseManager:
         cleanup of the sealed generation. Sending shell cleanup through its
         old endpoint could reach an unrelated replacement.
         """
+        owners = [owner_id]
+        lease = _tool_lease.get()
+        if lease is not None and lease.graph_owners.get(self) == owner_id:
+            # A tool reacquiring its own sealed client can surrender its
+            # borrower along with its graph holder. Concurrent tools retain
+            # their independent holders until they finish or reacquire.
+            owners.append(lease.owner)
         with self._metadata_lock:
-            binding = self._bindings_by_owner.get(owner_id)
-            if binding is None or binding.thread_key != key or binding.resource != ref:
+            matching = [owner for owner in owners if (binding := self._bindings_by_owner.get(owner)) and binding.thread_key == key and binding.resource == ref]
+            if not matching:
                 return False
-            _, release_provider = self._remove_binding_locked(owner_id)
+            for owner in matching:
+                _, release_provider = self._remove_binding_locked(owner)
             has_other_holders = bool(self._owners_by_sandbox.get(ref))
         if release_provider:
             self._release_if_idle(ref, owner_id)
@@ -632,28 +645,28 @@ class SandboxLeaseManager:
             )
         return ref
 
-    def _retain_binding(self, owner_id: str, sandbox_id: str, key: tuple[str, str], *, release_on_last: bool) -> tuple[_LeaseBinding | None, bool]:
+    def _retain_binding(self, owner_id: str, sandbox_id: _LeaseResource, key: tuple[str, str], *, release_on_last: bool) -> tuple[_LeaseBinding | None, bool]:
         if self._instance_leases:
             # retain() attaches to an explicitly supplied, trusted client id.
             # Checkpoint restoration uses reuse_or_acquire_ref() and its scoped lookup.
             binding = self._bind_live_client(owner_id, sandbox_id, key, release_on_last=release_on_last, allow_unscoped_borrow=True)
             if binding is None:
-                raise SandboxNotFoundError("Cannot retain an unavailable sandbox", sandbox_id=sandbox_id)
+                raise SandboxNotFoundError("Cannot retain an unavailable sandbox", sandbox_id=_resource_id(sandbox_id))
             _, previous, release_previous = binding
             return previous, release_previous
         with self._metadata_lock:
-            return self._bind_locked(owner_id, sandbox_id, key, release_on_last=release_on_last)
+            return self._bind_locked(owner_id, _resource_id(sandbox_id), key, release_on_last=release_on_last)
 
     def retain(
         self,
         owner_id: str,
-        sandbox_id: str,
+        sandbox_id: _LeaseResource,
         *,
         thread_id: str,
         user_id: str,
         release_on_last: bool = True,
     ) -> None:
-        """Attach an execution to an inherited or checkpointed sandbox id.
+        """Attach an execution to a trusted sandbox ID or an exact client reference.
 
         ``release_on_last=False`` is for a borrower: it fences the client and
         owns command-scope cleanup without requesting a park itself. A normal
@@ -668,7 +681,7 @@ class SandboxLeaseManager:
     async def retain_async(
         self,
         owner_id: str,
-        sandbox_id: str,
+        sandbox_id: _LeaseResource,
         *,
         thread_id: str,
         user_id: str,
@@ -958,6 +971,14 @@ class SandboxLeaseManager:
                 raise cancellation
             raise cancellation
 
+    def bound_instance(self, owner_id: str, sandbox_id: str) -> Sandbox | None:
+        """Read the exact instance still held by this owner, including a retired generation."""
+        with self._metadata_lock:
+            binding = self._bindings_by_owner.get(owner_id)
+            if binding is not None and isinstance(binding.resource, SandboxInstanceRef) and binding.resource.sandbox_id == sandbox_id:
+                return binding.resource.sandbox
+        return None
+
     def binding_for(self, owner_id: str) -> str | None:
         """Return the sandbox bound to an owner; intended for diagnostics/tests."""
         with self._metadata_lock:
@@ -1016,9 +1037,245 @@ def sandbox_prewarm_cleanup_registered(context: Any) -> bool:
     return isinstance(context, dict) and context.get(SANDBOX_PREWARM_CLEANUP_CONTEXT_KEY) is _PREWARM_CLEANUP_MARKER
 
 
+@dataclass(slots=True)
+class _ExecutorWorker:
+    lease: _ToolLease
+    finished: Future[None] | None = None
+
+    def run(self, function, *args):
+        previous = getattr(_running_worker, "current", None)
+        _running_worker.current = self
+        try:
+            return function(*args)
+        finally:
+            _running_worker.current = previous
+            if self.finished is not None:
+                self.finished.set_result(None)
+                with self.lease.lock:
+                    self.lease.workers.discard(self.finished)
+
+
+# LangChain itself copies ContextVars inside the submitted callable. Use a
+# thread-local for the lifetime of the work item enclosing that context.
+_running_worker = threading.local()
+_executor_lease: ContextVar[_ToolLease | None] = ContextVar("sandbox_executor_lease", default=None)
+
+
+class _ExecutorSubmissions:
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.submit = loop.run_in_executor
+        self.previous_override = vars(loop).get("run_in_executor")
+        self.users = 0
+
+    def __call__(self, executor, func, *args):
+        lease = _executor_lease.get()
+        if lease is None or executor is not None and not isinstance(executor, ThreadPoolExecutor):
+            return self.submit(executor, func, *args)
+        return self.submit(executor, _ExecutorWorker(lease).run, func, *args)
+
+
+@contextmanager
+def _observe_executor(lease: _ToolLease) -> Iterator[None]:
+    """Track the real worker boundary even when a tool overrides its async entry.
+
+    Concurrent calls on the loop share one interceptor. ContextVars restrict
+    it to this tool's submissions, and only workers that bind the lease count.
+    """
+    loop = asyncio.get_running_loop()
+    observer = loop.run_in_executor
+    if not isinstance(observer, _ExecutorSubmissions):
+        observer = _ExecutorSubmissions(loop)
+        loop.run_in_executor = observer
+    observer.users += 1
+    token = _executor_lease.set(lease)
+    try:
+        yield
+    finally:
+        _executor_lease.reset(token)
+        observer.users -= 1
+        if observer.users == 0 and loop.run_in_executor is observer:
+            if observer.previous_override is None:
+                del loop.run_in_executor
+            else:
+                loop.run_in_executor = observer.previous_override
+
+
+@dataclass(slots=True)
+class _ToolLease:
+    runtime: object
+    cleanup: ExitStack | AsyncExitStack | None
+    owner: str = field(default_factory=lambda: f"tool:{uuid.uuid4()}")
+    managers: set[SandboxLeaseManager] = field(default_factory=set)
+    graph_owners: dict[SandboxLeaseManager, str] = field(default_factory=dict)
+    shell_clients: set[SandboxInstanceRef] = field(default_factory=set)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    workers: set[Future[None]] = field(default_factory=set)
+
+    def bind(self, provider: SandboxProvider) -> str:
+        manager = get_sandbox_lease_manager(provider)
+        with self.lock:
+            if self.cleanup is None:
+                raise SandboxRuntimeError("Sandbox tool call has already finished")
+            if manager not in self.managers:
+                if isinstance(self.cleanup, AsyncExitStack):
+                    self.cleanup.push_async_callback(manager.release_async, self.owner)
+                else:
+                    self.cleanup.callback(manager.release, self.owner)
+                self.managers.add(manager)
+            worker = getattr(_running_worker, "current", None)
+            if worker is not None and worker.lease is self and worker.finished is None:
+                worker.finished = Future()
+                self.workers.add(worker.finished)
+        return self.owner
+
+    def track_shell(self, sandbox: Sandbox) -> None:
+        with self.lock:
+            if self.cleanup is None:
+                raise SandboxRuntimeError("Sandbox tool call has already finished")
+            self.shell_clients.add(SandboxInstanceRef(sandbox.id, sandbox))
+
+    def _cancel_worker(self) -> list[Future[None]]:
+        with self.lock:
+            # Fence a shell whose worker is still acquiring the client. A shell
+            # admitted before this point observes the signal even if it has
+            # not yet submitted its command.
+            self.cleanup = None
+            workers = list(self.workers)
+        for ref in self.shell_clients:
+            try:
+                ref.sandbox.request_command_cancel(self.owner)
+            except Exception:
+                logger.warning("Could not signal cancelled sandbox command", exc_info=True)
+        return workers
+
+    async def drain_workers(self) -> None:
+        workers = self._cancel_worker()
+        if workers:
+            await _drain_task_after_cancellation(asyncio.gather(*(asyncio.wrap_future(worker) for worker in workers)))
+
+    async def run_tool[T](self, operation: Awaitable[T]) -> T:
+        with _observe_executor(self):
+            try:
+                return await operation
+            except asyncio.CancelledError:
+                await self.drain_workers()
+                raise
+
+
+_tool_lease: ContextVar[_ToolLease | None] = ContextVar("sandbox_tool_lease", default=None)
+
+
+@contextmanager
+def _tool_lease_scope(runtime: Any, cleanup: ExitStack | AsyncExitStack) -> Iterator[_ToolLease | None]:
+    """Give an ownerless ToolRuntime a lease bounded by its middleware invocation."""
+    if runtime is None or isinstance(getattr(runtime, "context", None), MutableMapping):
+        yield None
+        return
+
+    # Tool execution and outer result processing share one lifetime. A separate
+    # tool call still owns its own scope, even on the same graph or thread.
+    current = _tool_lease.get()
+    if current is not None and current.runtime is runtime:
+        yield current
+        return
+
+    lease = _ToolLease(runtime, cleanup)
+    token = _tool_lease.set(lease)
+    try:
+        yield lease
+    finally:
+        with lease.lock:
+            lease.cleanup = None
+            if isinstance(cleanup, AsyncExitStack) and lease.workers:
+                # A tool can handle cancellation and return successfully while
+                # its executor worker is still running. Drain before releasing.
+                cleanup.push_async_callback(lease.drain_workers)
+        _tool_lease.reset(token)
+
+
+@contextmanager
+def sandbox_tool_lease_scope(runtime: Any) -> Iterator[None]:
+    with ExitStack() as cleanup, _tool_lease_scope(runtime, cleanup):
+        yield
+
+
+@asynccontextmanager
+async def sandbox_tool_lease_scope_async(runtime: Any) -> AsyncIterator[_ToolLease | None]:
+    async with AsyncExitStack() as cleanup:
+        with _tool_lease_scope(runtime, cleanup) as lease:
+            yield lease
+
+
+def instance_lease_owner(runtime: Any, provider: SandboxProvider) -> str | None:
+    """Bind to the run when possible, otherwise to the tool that acquired the client."""
+    lease = _tool_lease.get()
+    if lease is not None and lease.runtime is runtime:
+        return lease.bind(provider)
+    return ensure_sandbox_lease_owner(runtime.context)
+
+
+_graph_owners_lock = threading.Lock()
+_graph_owners: WeakKeyDictionary[ExitStack | AsyncExitStack, dict[SandboxLeaseManager, str]] = WeakKeyDictionary()
+
+
+def graph_instance_lease_owner(runtime: Any, manager: SandboxLeaseManager) -> str | None:
+    """Hold an ownerless graph's client until its Pregel invocation exits."""
+    lease = _tool_lease.get()
+    if lease is None or lease.runtime is not runtime:
+        return None
+    # LangGraph 1.2.x (locked in backend/uv.lock) has no public graph-finalizer
+    # hook for middleware. Its dispatcher schedules pushes on the owning
+    # Pregel loop, whose stack also drains on interrupts and stream close.
+    # Hand-invoked middleware has no such boundary and keeps its tool lease.
+    config = getattr(runtime, "config", None) or {}
+    dispatch = config.get("configurable", {}).get(CONFIG_KEY_CALL)
+    schedule = getattr(dispatch, "keywords", {}).get("schedule_task")
+    stack = getattr(getattr(schedule, "__self__", None), "stack", None)
+    if not isinstance(stack, (ExitStack, AsyncExitStack)):
+        return None
+
+    with _graph_owners_lock:
+        owners = _graph_owners.setdefault(stack, {})
+        if manager not in owners:
+            owner = owners[manager] = f"graph:{uuid.uuid4()}"
+            # The graph's background executor must finish in-flight node work
+            # before we close admission. Exit stacks unwind from the right;
+            # adding to the left registers this after the framework's drains.
+            if isinstance(stack, AsyncExitStack):
+                cleanup = AsyncExitStack()
+                cleanup.push_async_callback(manager.release_async, owner)
+                stack._exit_callbacks.appendleft((False, cleanup.__aexit__))
+            else:
+                cleanup = ExitStack()
+                cleanup.callback(manager.release, owner)
+                stack._exit_callbacks.appendleft((True, cleanup.__exit__))
+        lease.graph_owners[manager] = owners[manager]
+        return owners[manager]
+
+
+def sandbox_for_tool_result(runtime: Any, provider: SandboxProvider, sandbox_id: str) -> Sandbox | None:
+    """Prefer the producing call's leased client over a same-ID replacement."""
+    if not supports_instance_recovery(provider):
+        return provider.get(sandbox_id)
+    lease = _tool_lease.get()
+    if lease is not None and lease.runtime is runtime and lease.managers:
+        return get_sandbox_lease_manager(provider).bound_instance(lease.owner, sandbox_id)
+    return None
+
+
+def sandbox_tool_owner(runtime: Any, *, shell_client: Sandbox | None = None) -> str | None:
+    """Read the admitted tool's owner for shell command execution and cancellation."""
+    lease = _tool_lease.get()
+    if lease is not None and lease.runtime is runtime and lease.managers:
+        if shell_client is not None and getattr(shell_client, "supports_command_cancellation", False):
+            lease.track_shell(shell_client)
+        return lease.owner
+    return sandbox_lease_owner(runtime.context)
+
+
 def ensure_sandbox_lease_owner(context: Any) -> str | None:
     """Create one ephemeral owner id in a mutable runtime context."""
-    if not isinstance(context, dict):
+    if not isinstance(context, MutableMapping):
         return None
     existing = context.get(SANDBOX_LEASE_OWNER_CONTEXT_KEY)
     if isinstance(existing, str) and existing:
@@ -1030,7 +1287,7 @@ def ensure_sandbox_lease_owner(context: Any) -> str | None:
 
 def sandbox_lease_owner(context: Any) -> str | None:
     """Read an execution owner without creating one for direct tool callers."""
-    if not isinstance(context, dict):
+    if not isinstance(context, MutableMapping):
         return None
     owner_id = context.get(SANDBOX_LEASE_OWNER_CONTEXT_KEY)
     return owner_id if isinstance(owner_id, str) and owner_id else None
@@ -1047,7 +1304,7 @@ def sandbox_command_scope(context: Any) -> str | None:
 def _sandbox_execution_lease(context: Any) -> tuple[str, str] | None:
     """Return a bound execution lease without initializing a provider."""
     owner_id = sandbox_lease_owner(context)
-    if owner_id is None or not isinstance(context, dict):
+    if owner_id is None or not isinstance(context, MutableMapping):
         return None
     sandbox_id = context.get("sandbox_id")
     if not isinstance(sandbox_id, str) or not sandbox_id:

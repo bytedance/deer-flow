@@ -153,7 +153,7 @@ test("catalog navigation, search, details, and migrated settings", async ({
   await expect(
     page.getByRole("heading", { name: "能力中心", exact: true }),
   ).toBeVisible();
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   await expect(page.locator("a[href='/workspace/capabilities']")).toBeVisible();
   await screenshot(page, "capability-center-plugins.png");
 
@@ -282,7 +282,7 @@ test("plugin filters remain usable after an MCP refetch fails", async ({
     return route.fallback();
   });
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   const installed = page.getByRole("tab", { name: "Installed", exact: true });
   await installed.click();
   await expect(page.locator("article")).toHaveCount(5);
@@ -320,7 +320,7 @@ test("plugin categories, setup guides, and installed state remain distinct", asy
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   for (const name of [
     "办公协作",
     "文档与知识",
@@ -381,7 +381,7 @@ test("English plugin catalog preview", async ({ page }) => {
   await page.setViewportSize({ width: 1512, height: 1850 });
   await mockCatalog(page);
   await page.goto("/workspace/capabilities");
-  await expect(page.locator("article")).toHaveCount(17);
+  await expect(page.locator("article")).toHaveCount(18);
   await screenshot(page, "capability-catalog-en.png");
 });
 

@@ -1429,6 +1429,7 @@ class BuzzChannel(Channel):
                 owner_user_id = state["owner_user_id"]
                 await self._connection_repo.upsert_connection(
                     owner_user_id=state["owner_user_id"],
+                    binding_attempt_id=state.get("attempt_id"),
                     provider="buzz",
                     external_account_id=author,
                     workspace_id=self._workspace_id,
