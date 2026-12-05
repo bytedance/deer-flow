@@ -303,9 +303,29 @@ async def test_synthesize_malformed_output_raises_synthesis_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_synthesize_code_fenced_json_is_accepted(monkeypatch):
-    _mock_llm(monkeypatch, "```json\n" + _verdict("Finish the report.") + "\n```")
+@pytest.mark.parametrize(
+    ("prefix", "fenced"),
+    [
+        pytest.param("", True, id="fenced"),
+        pytest.param("Source [1] confirms the objective.\r\n", True, id="fenced-after-citation"),
+        pytest.param("Source [1] confirms the objective.\r\n", False, id="unfenced-after-citation"),
+    ],
+)
+async def test_synthesize_accepts_json_with_fence_or_citation(monkeypatch, prefix, fenced):
+    payload = _verdict("Finish the report.")
+    if fenced:
+        payload = f"```json\r\n{payload}\r\n```"
+    _mock_llm(monkeypatch, prefix + payload)
     assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
+
+
+def test_synthesize_ignores_trailing_prose_with_braces():
+    assert goal_synthesis._parse_synthesis_response(_verdict("Ship it.") + "\nKeep the {version} placeholder.") == "Ship it."
+
+
+def test_parse_goal_synthesis_rejects_objective_nested_in_array():
+    with pytest.raises(GoalSynthesisError, match="JSON must be an object"):
+        goal_synthesis._parse_synthesis_response('[{"objective":"Ship it."},{"objective":"Wait."}]\nKeep the {version} placeholder.')
 
 
 @pytest.mark.asyncio
