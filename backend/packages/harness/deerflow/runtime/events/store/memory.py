@@ -24,12 +24,8 @@ class MemoryRunEventStore(RunEventStore):
         # kept in seq order so message pagination is O(log m + page) via bisect
         # instead of re-scanning every event on each request.
         self._messages: dict[str, list[dict]] = {}  # thread_id -> seq-sorted message list
-        # Run-keyed projections of the two lists above (same dict objects, no
-        # copies), kept in seq order. Per-run reads then cost O(events-in-run)
-        # instead of O(events-in-thread): without these, ``list_events`` and
-        # ``list_messages_by_run`` re-scan the whole thread's event log on every
-        # request even though one run holds only a handful of events. This is
-        # the per-run analogue of the thread-wide ``_messages`` projection.
+        # Run-keyed projections share records with the thread projections.
+        # Keeping them in seq order lets per-run readers bisect cursor bounds.
         self._events_by_run: dict[str, dict[str, list[dict]]] = {}  # thread_id -> run_id -> seq-sorted events
         self._messages_by_run: dict[str, dict[str, list[dict]]] = {}  # thread_id -> run_id -> seq-sorted messages
         self._seq_counters: dict[str, int] = {}  # thread_id -> last assigned seq
@@ -173,31 +169,40 @@ class MemoryRunEventStore(RunEventStore):
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
     ):
-        # ``_events_by_run`` is already scoped to this run and seq-ordered, so we
-        # touch only this run's events instead of scanning the whole thread.
+        if limit == 0 or (event_types is not None and not event_types):
+            return []
         run_events = self._events_by_run.get(thread_id, {}).get(run_id, [])
-        if event_types is not None:
-            run_events = [e for e in run_events if e["event_type"] in event_types]
-        if task_id is not None:
-            run_events = [e for e in run_events if (e.get("metadata") or {}).get("task_id") == task_id]
-        if after_seq is not None:
-            run_events = [e for e in run_events if e.get("seq", 0) > after_seq]
-        return deepcopy(run_events[:limit])
+        start = 0 if after_seq is None else bisect.bisect_right(run_events, after_seq, key=lambda e: e["seq"])
+        if event_types is None and task_id is None:
+            stop = start + limit if limit > 0 else max(start, len(run_events) + limit)
+            return deepcopy(run_events[start:stop])
+
+        page = []
+        for index in range(start, len(run_events)):
+            event = run_events[index]
+            if event_types is not None and event["event_type"] not in event_types:
+                continue
+            if task_id is not None and (event.get("metadata") or {}).get("task_id") != task_id:
+                continue
+            page.append(event)
+            if len(page) == limit:
+                break
+
+        # A negative limit drops the last matching records from the full suffix.
+        if limit < 0:
+            del page[limit:]
+        return deepcopy(page)
 
     async def list_messages_by_run(self, thread_id, run_id, *, limit=50, before_seq=None, after_seq=None, user_id: str | None | _AutoSentinel = AUTO):
-        # Per-run, messages-only, seq-sorted: the seq window is a contiguous
-        # slice located with bisect (O(log m_run)) over only this run's
-        # messages, instead of re-scanning the whole thread's event log.
         messages = self._messages_by_run.get(thread_id, {}).get(run_id, [])
-        lo = 0 if after_seq is None else bisect.bisect_right(messages, after_seq, key=lambda e: e["seq"])
         hi = len(messages) if before_seq is None else bisect.bisect_left(messages, before_seq, key=lambda e: e["seq"])
-        window = messages[lo:hi]
-        # An ``after_seq`` cursor pages forward (first ``limit``); otherwise
-        # return the last ``limit`` (the latest page, or the page ending just
-        # before ``before_seq``). Matches the prior filter-based semantics.
         if after_seq is not None:
-            return deepcopy(window[:limit])
-        return deepcopy(window[-limit:])
+            lo = bisect.bisect_right(messages, after_seq, key=lambda e: e["seq"])
+            hi = min(hi, lo + limit) if limit >= 0 else max(lo, hi + limit)
+        else:
+            # In window[-limit:], zero keeps the whole window and negatives skip its first rows.
+            lo = max(0, hi - limit) if limit > 0 else -limit
+        return deepcopy(messages[lo:hi])
 
     async def get_last_visible_ai_seq_by_run(self, thread_id, run_ids, *, user_id: str | None | _AutoSentinel = AUTO):
         result: dict[str, int] = {}

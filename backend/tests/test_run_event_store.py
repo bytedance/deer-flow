@@ -349,6 +349,28 @@ class TestFindLatestAiMessageRunIds:
         assert calls == (1 if malformed_page == "missing-seq" else 2)
 
 
+class _TrackedRunRecords(list[dict]):
+    """Measure index reads and slice allocations on a real run projection."""
+
+    def __init__(self, records):
+        super().__init__(records)
+        self.accessed_indices = []
+        self.slice_lengths = []
+
+    def __iter__(self):
+        for index, record in enumerate(super().__iter__()):
+            self.accessed_indices.append(index)
+            yield record
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(key, slice):
+            self.slice_lengths.append(len(result))
+        else:
+            self.accessed_indices.append(key)
+        return result
+
+
 # -- list_events --
 
 
@@ -371,12 +393,88 @@ class TestListEvents:
         assert events[0]["event_type"] == "llm_end"
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("event_types", [[], (), set()], ids=["list", "tuple", "set"])
+    async def test_empty_event_types_skips_run_records(self, store, monkeypatch, event_types):
+        await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
+        records = _TrackedRunRecords(store._events_by_run["t1"]["r1"])
+        monkeypatch.setitem(store._events_by_run["t1"], "r1", records)
+
+        assert await store.list_events("t1", "r1", event_types=event_types, after_seq=0) == []
+        assert records.accessed_indices == []
+        assert records.slice_lengths == []
+
+    @pytest.mark.anyio
     async def test_only_returns_specified_run(self, store):
         await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
         await store.put(thread_id="t1", run_id="r2", event_type="llm_end", category="trace")
         events = await store.list_events("t1", "r1")
         assert len(events) == 1
         assert events[0]["run_id"] == "r1"
+
+    @pytest.mark.anyio
+    async def test_filtered_page_stops_after_enough_candidates(self, store, monkeypatch):
+        for seq in range(1, 10_001):
+            await store.put(
+                thread_id="t1",
+                run_id="r1",
+                event_type="subagent.start" if seq % 4 == 1 else "subagent.step",
+                category="subagent",
+                metadata={"task_id": "task-b" if seq % 4 == 3 else "task-a"},
+            )
+
+        records = _TrackedRunRecords(store._events_by_run["t1"]["r1"])
+        monkeypatch.setitem(store._events_by_run["t1"], "r1", records)
+        page = await store.list_events("t1", "r1", event_types=["subagent.step"], task_id="task-a", after_seq=9000, limit=50)
+
+        assert [event["seq"] for event in page] == list(range(9002, 9101, 2))
+        assert len(records.accessed_indices) + sum(records.slice_lengths) <= 100 + len(records).bit_length()
+        assert records.accessed_indices[-100:] == list(range(9000, 9100))
+
+    @pytest.mark.anyio
+    async def test_sparse_filters_page_across_interleaved_runs(self, store):
+        for run_id, event_type, task_id in (
+            ("r1", "subagent.step", "task-a"),
+            ("r2", "subagent.step", "task-a"),
+            ("r1", "subagent.start", "task-a"),
+            ("r1", "subagent.step", None),
+            ("r1", "subagent.step", "task-a"),
+            ("r2", "subagent.step", "task-a"),
+            ("r1", "subagent.step", "task-a"),
+            ("r1", "subagent.step", "task-b"),
+            ("r1", "subagent.step", "task-a"),
+        ):
+            metadata = {"tags": ["saved"]}
+            if task_id is not None:
+                metadata["task_id"] = task_id
+            await store.put(thread_id="t1", run_id=run_id, event_type=event_type, category="subagent", content={"parts": ["saved"]}, metadata=metadata)
+
+        unfiltered = await store.list_events("t1", "r1", after_seq=2, limit=2)
+        assert [event["seq"] for event in unfiltered] == [3, 4]
+
+        filters = {"event_types": ["subagent.step"], "task_id": "task-a"}
+        first = await store.list_events("t1", "r1", **filters, after_seq=2, limit=2)
+        assert [event["seq"] for event in first] == [5, 7]
+        tail = await store.list_events("t1", "r1", **filters, after_seq=first[-1]["seq"], limit=2)
+        assert [event["seq"] for event in tail] == [9]
+        assert await store.list_events("t1", "r1", **filters, after_seq=10) == []
+        assert await store.list_events("t1", "r1", task_id="missing") == []
+
+        first[0]["content"]["parts"].append("changed")
+        first[0]["metadata"]["tags"].append("changed")
+        reread = (await store.list_events("t1", "r1", **filters, after_seq=2, limit=1))[0]
+        assert reread["content"] == {"parts": ["saved"]}
+        assert reread["metadata"] == {"tags": ["saved"], "task_id": "task-a"}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(("limit", "unfiltered", "filtered"), [(0, [], []), (-1, [2, 3], [3]), (-4, [], [])])
+    async def test_non_positive_limit_keeps_slice_semantics(self, store, limit, unfiltered, filtered):
+        for event_type in ("subagent.step", "subagent.start", "subagent.step", "subagent.step"):
+            await store.put(thread_id="t1", run_id="r1", event_type=event_type, category="subagent")
+
+        page = await store.list_events("t1", "r1", after_seq=1, limit=limit)
+        assert [event["seq"] for event in page] == unfiltered
+        page = await store.list_events("t1", "r1", after_seq=1, event_types=["subagent.step"], limit=limit)
+        assert [event["seq"] for event in page] == filtered
 
 
 # -- list_messages_by_run --
@@ -392,6 +490,55 @@ class TestListMessagesByRun:
         assert len(messages) == 1
         assert messages[0]["run_id"] == "r1"
         assert messages[0]["category"] == "message"
+
+    @pytest.mark.anyio
+    async def test_latest_page_slices_only_requested_messages(self, store, monkeypatch):
+        for _ in range(10_000):
+            await store.put(thread_id="t1", run_id="r1", event_type="ai_message", category="message")
+
+        records = _TrackedRunRecords(store._messages_by_run["t1"]["r1"])
+        monkeypatch.setitem(store._messages_by_run["t1"], "r1", records)
+        page = await store.list_messages_by_run("t1", "r1", limit=50)
+
+        assert [message["seq"] for message in page] == list(range(9951, 10_001))
+        assert records.slice_lengths == [50]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ({"limit": 2}, [6, 8]),
+            ({"before_seq": 7, "limit": 2}, [4, 6]),
+            ({"after_seq": 3, "limit": 2}, [4, 6]),
+            ({"after_seq": 1, "before_seq": 8, "limit": 1}, [4]),
+            ({"after_seq": 4, "before_seq": 6}, []),
+            ({"after_seq": 6, "before_seq": 6}, []),
+            ({"after_seq": 8, "before_seq": 4}, []),
+            ({"after_seq": 9}, []),
+            ({"after_seq": 3, "before_seq": 8, "limit": 0}, []),
+            ({"before_seq": 7, "limit": 0}, [1, 4, 6]),
+            ({"limit": 0}, [1, 4, 6, 8]),
+            ({"after_seq": 1, "before_seq": 8, "limit": -1}, [4]),
+            ({"before_seq": 7, "limit": -1}, [4, 6]),
+            ({"limit": -1}, [4, 6, 8]),
+            ({"after_seq": 6, "before_seq": 2, "limit": -1}, []),
+        ],
+    )
+    async def test_exclusive_cursor_pages_across_message_sequence_gaps(self, store, options, expected):
+        for run_id, category in (
+            ("r1", "message"),
+            ("r2", "message"),
+            ("r1", "trace"),
+            ("r1", "message"),
+            ("r2", "message"),
+            ("r1", "message"),
+            ("r1", "trace"),
+            ("r1", "message"),
+        ):
+            await store.put(thread_id="t1", run_id=run_id, event_type="llm.ai.response", category=category)
+
+        page = await store.list_messages_by_run("t1", "r1", **options)
+        assert [message["seq"] for message in page] == expected
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("backend", ["memory", "jsonl", "db"])
