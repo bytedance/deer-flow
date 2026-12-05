@@ -342,11 +342,15 @@ def test_open_create_labels_sandbox_identity_and_mode(monkeypatch):
 
     backend.create(thread_id="thread", sandbox_id="labelled-open")
 
-    assert captured["labels"] == {
+    labels = captured["labels"]
+    # The per-start token identifies this exact start to a later reconcile.
+    start_token = labels.pop("deerflow.start_token")
+    assert labels == {
         "deerflow.sandbox_id": "labelled-open",
         "deerflow.role": "sandbox",
         "deerflow.network_mode": "open",
     }
+    assert len(start_token) == 32
 
 
 def test_create_internal_network_isolates_both_gateway_families_and_labels_policy(monkeypatch):

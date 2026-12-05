@@ -53,6 +53,11 @@ def published_port(cmd):
     return int(cmd[cmd.index("-p") + 1].split(":")[-2])
 
 
+def run_labels(cmd):
+    """Return the labels a ``docker run`` command passed to the runtime."""
+    return dict(value.split("=", 1) for flag, value in zip(cmd, cmd[1:], strict=False) if flag == "--label")
+
+
 def assert_port_reserved(allocator):
     with pytest.raises(RuntimeError, match="No available port"):
         allocator.allocate(BASE_PORT, max_range=1)
@@ -265,11 +270,14 @@ def test_retry_removes_owned_created_container_before_starting(monkeypatch):
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
 
     def timed_out(cmd, **kwargs):
+        # The container the timed-out run created carries the labels it was
+        # given, including the per-start token recorded for reconciliation.
+        leftover["Config"]["Labels"] = run_labels(cmd)
         events.append(("timeout", published_port(cmd)))
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
@@ -333,6 +341,58 @@ def test_retry_keeps_a_created_container_it_cannot_prove_it_owns(monkeypatch):
     assert_port_reserved(allocator)
 
 
+@pytest.mark.parametrize(
+    "labels",
+    [{"deerflow.start_token": "another-start"}, {}],
+    ids=["newer-generation", "no-start-token"],
+)
+def test_retry_never_removes_a_container_from_another_start(monkeypatch, caplog, labels):
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    foreign = {
+        "Id": "other-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:10.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {
+            "Labels": {
+                "deerflow.role": "sandbox",
+                "deerflow.sandbox_id": "sandbox",
+                "deerflow.network_mode": "open",
+                **labels,
+            }
+        },
+        "NetworkSettings": {"Networks": {}},
+    }
+    removed = []
+
+    def timed_out(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.create("thread", "sandbox")
+
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([foreign]), stderr="", returncode=0)
+        if cmd[:2] == ["docker", "rm"]:
+            removed.append(cmd[-1])
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    with caplog.at_level(logging.WARNING, logger=local_backend.logger.name):
+        backend._reconcile_uncertain_open_start("sandbox")
+
+    # The same sandbox identity under the same name is not this start's
+    # leftover; only the per-start label can prove provenance.
+    assert removed == []
+    assert any("was not created by a recorded start" in record.getMessage() for record in caplog.records)
+    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
+    assert_port_reserved(allocator)
+
+
 def test_retry_warns_when_it_retains_a_running_leftover(monkeypatch, caplog):
     backend, allocator = make_backend(monkeypatch, "docker")
     container_name = "offline-sandbox-sandbox"
@@ -341,7 +401,7 @@ def test_retry_warns_when_it_retains_a_running_leftover(monkeypatch, caplog):
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": True, "Status": "running"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
 
@@ -396,11 +456,12 @@ def test_retry_keeps_port_when_leftover_removal_is_uncertain(monkeypatch, failur
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
 
     def timed_out(cmd, **kwargs):
+        leftover["Config"]["Labels"] = run_labels(cmd)
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
@@ -432,11 +493,12 @@ def test_retry_keeps_port_when_leftover_started_before_removal(monkeypatch):
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
 
     def timed_out(cmd, **kwargs):
+        leftover["Config"]["Labels"] = run_labels(cmd)
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
@@ -472,7 +534,7 @@ def test_retry_keeps_port_when_name_was_reused_after_leftover_disappeared(monkey
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
     replacement = {
@@ -480,12 +542,13 @@ def test_retry_keeps_port_when_name_was_reused_after_leftover_disappeared(monkey
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:10.000000000Z",
         "State": {"Running": True, "Status": "running"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {"deerflow.start_token": "newer-start"}},
         "NetworkSettings": {"Networks": {}},
     }
     inspections = []
 
     def timed_out(cmd, **kwargs):
+        leftover["Config"]["Labels"] = run_labels(cmd)
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
@@ -519,12 +582,13 @@ def test_retry_releases_port_when_leftover_disappeared_and_name_is_vacant(monkey
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
     inspections = []
 
     def timed_out(cmd, **kwargs):
+        leftover["Config"]["Labels"] = run_labels(cmd)
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
@@ -556,12 +620,13 @@ def test_retry_keeps_port_when_leftover_has_no_runtime_generation(monkeypatch):
         "Name": f"/{container_name}",
         "Created": "2026-12-03T00:00:00.000000000Z",
         "State": {"Running": False, "Status": "created"},
-        "Config": {"Labels": {"deerflow.role": "sandbox", "deerflow.sandbox_id": "sandbox", "deerflow.network_mode": "open"}},
+        "Config": {"Labels": {}},
         "NetworkSettings": {"Networks": {}},
     }
     removals = []
 
     def timed_out(cmd, **kwargs):
+        leftover["Config"]["Labels"] = run_labels(cmd)
         raise subprocess.TimeoutExpired(cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(local_backend.subprocess, "run", timed_out)
