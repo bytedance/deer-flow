@@ -218,6 +218,20 @@ class TestWriteGate:
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
         assert "cannot be read" in result.content
 
+    def test_existing_file_with_read_io_error_blocks(self):
+        import errno
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        mw = _middleware({self.PATH: OSError(errno.EIO, "cannot read", self.PATH)})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
+        assert "cannot read" in result.content
+
     @pytest.mark.parametrize(
         ("name", "args"),
         [

@@ -53,9 +53,13 @@ _B64_WHITESPACE = str.maketrans("", "", " \t\r\n")
 
 
 def _base64_unavailable(message: str) -> bool:
-    """Whether a failed exec means the image has no ``base64`` command."""
+    """Whether a failed exec means the image has no ``base64`` command.
+
+    A missing *file* also reports "No such file or directory"; only a
+    command-not-found diagnostic may trigger the cat fallback.
+    """
     text = (message or "").lower()
-    return "base64" in text and any(marker in text for marker in ("not found", "no such file", "not recognized", "command not found"))
+    return "base64" in text and any(marker in text for marker in ("not found", "not recognized"))
 
 
 class BoxliteBox(Sandbox):
@@ -298,17 +302,20 @@ class BoxliteBox(Sandbox):
         lowered = text.lower()
         if "permission denied" in lowered:
             return PermissionError(errno.EACCES, text or "permission denied", resolved)
-        if "no such file" in lowered:
-            return FileNotFoundError(resolved)
         if "is a directory" in lowered:
             return IsADirectoryError(errno.EISDIR, text or "is a directory", resolved)
-        try:
-            exists = self._sh(f"test -e {shlex.quote(resolved)}")
-        except Exception:
-            return OSError(errno.EIO, text or f"cannot read '{resolved}'", resolved)
-        if exists.exit_code == 1:
+        # "No such file or directory" can describe the command (execvp) rather
+        # than the file, so probe before allowing the gate to create it.
+        if self._path_missing(resolved):
             return FileNotFoundError(resolved)
         return OSError(errno.EIO, text or f"cannot read '{resolved}'", resolved)
+
+    def _path_missing(self, resolved: str) -> bool:
+        try:
+            probe = self._sh(f"test -e {shlex.quote(resolved)}")
+        except Exception:
+            return False
+        return probe.exit_code == 1
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         self._write_bytes(self._resolve_path(path), content.encode("utf-8"), append=append)
