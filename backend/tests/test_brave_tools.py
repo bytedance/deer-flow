@@ -135,6 +135,15 @@ class TestGetApiKey:
 
                 assert _get_api_key() == "env-key"
 
+    def test_uses_supplied_extras_snapshot_without_rereading_config(self):
+        with patch("deerflow.community.brave.tools.get_app_config") as mock:
+            with patch.dict("os.environ", {"BRAVE_SEARCH_API_KEY": "env-key"}, clear=True):
+                from deerflow.community.brave.tools import _get_api_key
+
+                assert _get_api_key("web_search", extras={"api_key": "snap-key"}) == "snap-key"
+                assert _get_api_key("web_search", extras={}) == "env-key"
+            mock.assert_not_called()
+
 
 class TestWebSearchTool:
     def test_basic_search_returns_normalized_results(self, mock_config_with_key):
@@ -738,3 +747,340 @@ def test_coerce_max_results_inf_falls_back_to_default():
     import deerflow.community.brave.tools as brave_mod
 
     assert brave_mod._coerce_max_results(float("inf")) == brave_mod._DEFAULT_MAX_RESULTS
+
+
+class TestBraveDomainFilters:
+    """Offline HTTPX transport tests for Brave web_search deployment domain filters."""
+
+    @staticmethod
+    def _invoke_web_search(
+        monkeypatch: pytest.MonkeyPatch,
+        extra: dict | None,
+        payload: dict | list | None = None,
+        *,
+        query: str = "news",
+        status_code: int = 200,
+        call_args: dict | None = None,
+    ) -> tuple[dict, list[httpx.Request]]:
+        from types import SimpleNamespace
+
+        import deerflow.community.brave.tools as brave_mod
+
+        tool_config = SimpleNamespace(model_extra=extra) if extra is not None else None
+        app_config = SimpleNamespace(get_tool_config=MagicMock(return_value=tool_config))
+        monkeypatch.setattr(brave_mod, "get_app_config", lambda: app_config)
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "synthetic-brave-key")
+
+        real_client = httpx.Client
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            body = payload if payload is not None else {"web": {"results": []}}
+            return httpx.Response(
+                status_code,
+                content=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(
+            brave_mod,
+            "httpx",
+            SimpleNamespace(
+                Client=lambda **kwargs: real_client(transport=transport, **kwargs),
+                HTTPStatusError=httpx.HTTPStatusError,
+            ),
+        )
+
+        result = json.loads(brave_mod.web_search_tool.invoke({"query": query, **(call_args or {})}))
+        app_config.get_tool_config.assert_called_once_with("web_search")
+        return result, requests
+
+    @pytest.mark.parametrize("extra", [None, {}, {"include_domains": [], "exclude_domains": []}])
+    def test_empty_domain_filters_preserve_request_and_envelope(self, monkeypatch, extra):
+        payload = {
+            "web": {
+                "results": [
+                    {"title": "First", "url": "https://example.com/a", "description": "one"},
+                    {"title": "Second", "url": "https://other.com/b", "description": "two"},
+                ]
+            }
+        }
+        result, requests = self._invoke_web_search(monkeypatch, extra, payload)
+
+        assert result == {
+            "query": "news",
+            "total_results": 2,
+            "results": [
+                {"title": "First", "url": "https://example.com/a", "content": "one"},
+                {"title": "Second", "url": "https://other.com/b", "content": "two"},
+            ],
+        }
+        assert len(requests) == 1
+        assert requests[0].url.path == "/res/v1/web/search"
+        assert requests[0].url.params["q"] == "news"
+        assert requests[0].url.params["count"] == "5"
+
+    @pytest.mark.parametrize("extra", [None, {}, {"include_domains": [], "exclude_domains": []}])
+    def test_empty_upstream_without_filters_keeps_no_results_error(self, monkeypatch, extra):
+        result, requests = self._invoke_web_search(monkeypatch, extra, {"web": {"results": []}})
+        assert result == {"error": "No results found", "query": "news"}
+        assert len(requests) == 1
+
+    @pytest.mark.parametrize(
+        ("extra", "rows"),
+        [
+            ({"include_domains": ["example.com"]}, []),
+            ({"exclude_domains": ["ads.example.com"]}, []),
+            ({"include_domains": ["example.com"]}, [{"title": "Outside", "url": "https://outside.com/a", "description": "no match"}]),
+        ],
+        ids=["include-upstream-empty", "exclude-upstream-empty", "all-filtered-out"],
+    )
+    def test_empty_upstream_or_fully_filtered_results_return_success(self, monkeypatch, extra, rows):
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            extra,
+            {"web": {"results": rows}},
+        )
+        assert result == {"query": "news", "total_results": 0, "results": []}
+        assert len(requests) == 1
+
+    def test_domain_filters_are_stable_and_exclude_takes_precedence(self, monkeypatch):
+        rows = [
+            {"title": "Python", "url": "https://docs.python.org/3/", "description": "docs"},
+            {"title": "MDN", "url": "https://developer.mozilla.org/en-US/", "description": "mdn"},
+            {"title": "Allowed", "url": "https://sub.example.com/a", "description": "allowed"},
+            {"title": "Excluded", "url": "https://bad.example.com/a", "description": "excluded"},
+            {"title": "Suffix", "url": "https://notexample.com/a", "description": "suffix"},
+            {"title": "IDNA", "url": "https://xn--bcher-kva.de/a", "description": "idna"},
+            {"title": "IDNA2008", "url": "https://xn--strae-oqa.example/a", "description": "idna2008"},
+        ]
+        extra = {
+            "include_domains": ["docs.python.org", "developer.mozilla.org", "example.com", "bücher.de", "straße.example"],
+            "exclude_domains": ["bad.example.com"],
+        }
+        result, requests = self._invoke_web_search(monkeypatch, extra, {"web": {"results": rows}})
+
+        assert [row["title"] for row in result["results"]] == ["Python", "MDN", "Allowed", "IDNA", "IDNA2008"]
+        assert result["results"][0] == {"title": "Python", "url": "https://docs.python.org/3/", "content": "docs"}
+        assert result["total_results"] == 5
+        assert len(requests) == 1
+        assert requests[0].url.params["q"] == "news"
+
+    @pytest.mark.parametrize(
+        ("domain", "result_url"),
+        [
+            ("ΤΕΛΟΣ-2026.example", "https://xn---2026-09d6b6azbg.example/a"),
+            ("xn---2026-09d6b6azbg.example", "https://ΤΕΛΟΣ-2026.example/a"),
+            ("bücher.de。", "https://xn--bcher-kva.de/a"),
+            ("ab--docs.example.com", "https://ab--docs.example.com/a"),
+        ],
+    )
+    def test_domain_filters_preserve_uts46_casing_and_ascii_compatibility(self, monkeypatch, domain, result_url):
+        rows = [{"title": "Match", "url": result_url, "description": ""}]
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            {"include_domains": [domain]},
+            {"web": {"results": rows}},
+        )
+        assert result == {"query": "news", "total_results": 1, "results": [{"title": "Match", "url": result_url, "content": ""}]}
+        assert len(requests) == 1
+
+    def test_filtering_does_not_add_a_local_max_results_slice(self, monkeypatch):
+        rows = [{"title": f"Result {i}", "url": f"https://sub{i}.example.com", "description": ""} for i in range(3)]
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            {"include_domains": ["example.com"], "max_results": 1},
+            {"web": {"results": rows}},
+        )
+        assert result["total_results"] == 3
+        assert [row["title"] for row in result["results"]] == ["Result 0", "Result 1", "Result 2"]
+        assert len(requests) == 1
+        assert requests[0].url.params["count"] == "1"
+
+    def test_malformed_url_behavior_changes_only_when_filtering(self, monkeypatch):
+        payload = {"web": {"results": [{"title": "Malformed", "url": "not a URL", "description": "x"}]}}
+        unfiltered, _ = self._invoke_web_search(monkeypatch, {}, payload)
+        filtered, _ = self._invoke_web_search(monkeypatch, {"exclude_domains": ["blocked.com"]}, payload)
+
+        assert unfiltered["total_results"] == 1
+        assert unfiltered["results"][0]["url"] == ""
+        assert filtered == {"query": "news", "total_results": 0, "results": []}
+
+    def test_all_malformed_entries_still_return_format_error_when_filtering(self, monkeypatch):
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            {"include_domains": ["example.com"]},
+            {"web": {"results": [None, "bad-entry", 123]}},
+        )
+        assert result == {"error": "Brave Search returned an unexpected response format", "query": "news"}
+        assert len(requests) == 1
+
+    @pytest.mark.parametrize(
+        ("extra", "secret"),
+        [
+            ({"include_domains": 54321}, "54321"),
+            ({"include_domains": None}, "None"),
+            ({"include_domains": [f"d{i}.example.com" for i in range(11)]}, "d0.example.com"),
+            ({"exclude_domains": ["https://private.example/secret"]}, "private.example"),
+        ],
+    )
+    def test_invalid_domain_filters_fail_before_http_without_disclosure(self, monkeypatch, caplog, extra, secret):
+        import logging
+
+        caplog.set_level(logging.ERROR, logger="deerflow.community.brave.tools")
+        query = "private-search-text"
+        result, requests = self._invoke_web_search(monkeypatch, extra, query=query)
+
+        field = next(iter(extra))
+        assert field in result["error"]
+        assert result["query"] == query
+        assert query not in result["error"]
+        assert secret not in result["error"]
+        assert requests == []
+        assert len(caplog.records) == 1
+        assert caplog.records[0].name == "deerflow.community.brave.tools"
+        assert caplog.records[0].levelname == "ERROR"
+        message = caplog.records[0].getMessage()
+        assert field in message
+        assert query not in message
+        assert secret not in message
+
+    def test_invalid_domain_filters_fail_before_api_key_check(self, monkeypatch, caplog):
+        import logging
+        from types import SimpleNamespace
+
+        import deerflow.community.brave.tools as brave_mod
+
+        tool_config = SimpleNamespace(model_extra={"include_domains": "not-a-list"})
+        monkeypatch.setattr(brave_mod, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _name: tool_config))
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+        caplog.set_level(logging.WARNING, logger="deerflow.community.brave.tools")
+
+        result = json.loads(brave_mod.web_search_tool.invoke({"query": "news"}))
+
+        assert "include_domains" in result["error"]
+        assert "BRAVE_SEARCH_API_KEY" not in result["error"]
+        assert "web_search" not in brave_mod._api_key_warned
+        assert all(record.levelno != logging.WARNING for record in caplog.records)
+
+    def test_http_failure_with_filters_stays_an_error(self, monkeypatch):
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            {"include_domains": ["example.com"]},
+            {"message": "rate limited"},
+            status_code=429,
+        )
+        assert len(requests) == 1
+        assert result == {"error": "Brave Search API error: HTTP 429", "query": "news"}
+
+    def test_network_error_with_filters_stays_an_error(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import deerflow.community.brave.tools as brave_mod
+
+        tool_config = SimpleNamespace(model_extra={"api_key": "synthetic-brave-key", "include_domains": ["example.com"]})
+        app_config = SimpleNamespace(get_tool_config=MagicMock(return_value=tool_config))
+        monkeypatch.setattr(brave_mod, "get_app_config", lambda: app_config)
+
+        real_client = httpx.Client
+
+        def fail(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        transport = httpx.MockTransport(fail)
+        monkeypatch.setattr(
+            brave_mod,
+            "httpx",
+            SimpleNamespace(
+                Client=lambda **kwargs: real_client(transport=transport, **kwargs),
+                HTTPStatusError=httpx.HTTPStatusError,
+            ),
+        )
+
+        result = json.loads(brave_mod.web_search_tool.invoke({"query": "news"}))
+        assert result["query"] == "news"
+        assert "connection refused" in result["error"]
+        assert "results" not in result
+        app_config.get_tool_config.assert_called_once_with("web_search")
+
+    def test_query_site_operator_cannot_bypass_local_filter_and_keeps_time_range(self, monkeypatch):
+        rows = [
+            {"title": "Evil", "url": "https://evil.com/page", "description": "bypass"},
+            {"title": "Good", "url": "https://docs.python.org/3/", "description": "docs"},
+        ]
+        result, requests = self._invoke_web_search(
+            monkeypatch,
+            {"include_domains": ["docs.python.org"]},
+            {"web": {"results": rows}},
+            query="  site:evil.com python  ",
+            call_args={"time_range": "week"},
+        )
+        assert result == {
+            "query": "site:evil.com python",
+            "total_results": 1,
+            "results": [{"title": "Good", "url": "https://docs.python.org/3/", "content": "docs"}],
+        }
+        assert len(requests) == 1
+        assert requests[0].url.params["q"] == "site:evil.com python"
+        assert requests[0].url.params["freshness"] == "pw"
+
+    def test_domain_filters_do_not_change_model_schema(self, monkeypatch):
+        import deerflow.community.brave.tools as brave_mod
+
+        result, _ = self._invoke_web_search(monkeypatch, {"include_domains": ["example.com"]}, {"web": {"results": []}})
+        assert result["total_results"] == 0
+        assert set(brave_mod.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results", "time_range"}
+
+    def test_web_domain_filters_do_not_affect_image_search(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import deerflow.community.brave.tools as brave_mod
+
+        configs = {
+            "web_search": SimpleNamespace(model_extra={"api_key": "web-key", "include_domains": "invalid-for-web"}),
+            "image_search": SimpleNamespace(model_extra={"api_key": "img-key", "max_results": 3}),
+        }
+        monkeypatch.setattr(brave_mod, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda name: configs.get(name)))
+
+        real_client = httpx.Client
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                content=json.dumps(
+                    {
+                        "results": [
+                            {
+                                "title": "Cat",
+                                "url": "https://other-host.example/cat",
+                                "source": "other-host.example",
+                                "properties": {"url": "https://cdn.other-host.example/cat.jpg", "width": 800, "height": 600},
+                                "thumbnail": {"src": "https://imgs.search.brave.com/thumb.jpg", "width": 200, "height": 150},
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(
+            brave_mod,
+            "httpx",
+            SimpleNamespace(
+                Client=lambda **kwargs: real_client(transport=transport, **kwargs),
+                HTTPStatusError=httpx.HTTPStatusError,
+            ),
+        )
+
+        parsed = json.loads(brave_mod.image_search_tool.invoke({"query": "cat"}))
+        assert len(requests) == 1
+        assert requests[0].url.path == "/res/v1/images/search"
+        assert requests[0].url.params["q"] == "cat"
+        assert requests[0].headers["X-Subscription-Token"] == "img-key"
+        assert parsed["total_results"] == 1
+        assert parsed["results"][0]["source_url"] == "https://other-host.example/cat"
