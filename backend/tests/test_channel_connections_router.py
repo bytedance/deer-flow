@@ -1035,6 +1035,7 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
     service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
     monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+
     def rotate():
         path.unlink()
         symlink_or_skip(path, second)
