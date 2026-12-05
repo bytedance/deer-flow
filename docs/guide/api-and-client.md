@@ -16,7 +16,11 @@ Cancel idempotency is scoped to what the request asks for. An
 retry while that rollback is still finalizing also keeps its acceptance, but
 only while the owning worker can still finish it: once that worker's lease
 has lapsed, a cancelled run is never reclaimed, so the retry returns `409`
-rather than reporting an acceptance nobody can execute. A
+rather than reporting an acceptance nobody can execute. When the serving
+worker can read the durable row and confirm that lease has lapsed, that
+`409` says the accepted rollback's executor is no longer alive; a run
+cancelled without a recorded rollback keeps the distinct "without an
+accepted rollback" detail. A
 `action=rollback` request on a run cancelled without an accepted rollback is
 a different request, not a retry: the pre-run rollback point no longer
 exists, so both `POST /cancel` and the `POST` stream join return `409`

@@ -3608,6 +3608,25 @@ class RunManager:
                 timeout,
             )
 
+    @staticmethod
+    def _consume_abandoned_reads(reads: list[asyncio.Task], pending: set[asyncio.Task]) -> None:
+        """Retrieve timed-out read outcomes so teardown sees no stray I/O.
+
+        A read that finished after its cancellation was requested may have
+        committed a row snapshot; the worker was already signalled with the
+        harvest-time winner, so the late result is dropped, not re-delivered.
+        Failures and reads still active past the budget are logged.
+        """
+        for task in reads:
+            if task in pending or not task.done():
+                logger.warning("Shutdown winner read still active after the drain budget; its store session may close during teardown")
+                continue
+            if task.cancelled():
+                continue
+            error = task.exception()
+            if error is not None:
+                logger.warning("Shutdown winner read failed during drain: %r", error)
+
     async def shutdown(self, *, timeout: float = 5.0) -> None:
         """Cancel and bounded-await all in-flight runs on process shutdown.
 
@@ -3663,6 +3682,7 @@ class RunManager:
         # reject the completion CAS of a run still finishing its terminal
         # tail inside this drain.
         pending_winners: dict[str, str] = {}
+        abandoned_reads: list[asyncio.Task] = []
         if self._store is not None and self.heartbeat_enabled and unsignalled:
             # A bounded fraction of the drain budget keeps a slow store from
             # starving cancellation while still reading a winner the store can
@@ -3682,6 +3702,10 @@ class RunManager:
             for run_id, task in reads.items():
                 if task not in done:
                     task.cancel()
+                    # A timed-out read still owns store resources (an async
+                    # SQL session). Keep it in the bounded drain below so
+                    # teardown cannot dispose the engine under its cleanup.
+                    abandoned_reads.append(task)
                     continue
                 if task.cancelled():
                     continue
@@ -3723,8 +3747,7 @@ class RunManager:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
             return
 
-        tasks = [record.task for record in inflight]
-        _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        _, pending = await asyncio.wait([record.task for record in inflight], timeout=max(0.0, deadline - loop.time()))
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
@@ -3787,6 +3810,17 @@ class RunManager:
         if pending:
             logger.warning("Run drain exceeded %.1fs on shutdown; %d run task(s) still active and may race checkpointer teardown", timeout, len(pending))
         logger.info("Drained %d in-flight run(s) on shutdown (%d settled within %.1fs)", len(inflight), len(inflight) - len(pending), timeout)
+
+        # Timed-out winner reads drain AFTER the status persistence: a
+        # cancellation-resistant read cleanup (a session closing on a wedged
+        # pooled connection) must not burn the budget the trailing
+        # interrupted-status writes need, or a healthy store loses the
+        # terminal row to orphan reconciliation. The wait stays bounded and
+        # still precedes shutdown's return, so read sessions finish closing
+        # before the Gateway disposes the persistence engine.
+        if abandoned_reads:
+            _, reads_pending = await asyncio.wait(abandoned_reads, timeout=max(0.0, deadline - loop.time()))
+            self._consume_abandoned_reads(abandoned_reads, reads_pending)
         await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
 
 

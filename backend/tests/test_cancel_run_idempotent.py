@@ -406,3 +406,129 @@ class TestRollbackRetryRequiresLiveExecutor:
             assert await peer.cancel("run-live-owner", action="rollback") == CancelOutcome.not_cancellable
 
         asyncio.run(run())
+
+    def test_http_detail_distinguishes_dead_executor_from_never_accepted(self):
+        """The 409 detail must not tell the client a durably accepted rollback
+        was never accepted: with the executor's lease lapsed, both POST cancel
+        and POST stream say the rollback is no longer available, while a row
+        without a recorded rollback keeps the never-accepted wording."""
+        store = MemoryRunStore()
+
+        async def setup():
+            expired = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
+            for run_id, action in (("run-dead-rollback", "rollback"), ("run-dead-interrupt", None)):
+                await store.put(
+                    run_id,
+                    thread_id=THREAD_ID,
+                    status="interrupted",
+                    created_at=datetime.now(UTC).isoformat(),
+                    owner_worker_id="dead-worker",
+                    lease_expires_at=expired,
+                )
+                if action is not None:
+                    store._runs[run_id]["cancel_action"] = action
+
+        asyncio.run(setup())
+        peer = _make_durable_manager(store, "worker-b")
+        client = _make_app(peer)
+
+        for route in ("cancel", "stream"):
+            resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-dead-rollback/{route}", params={"action": "rollback"})
+            assert resp.status_code == 409, f"{route}: expected 409, got {resp.status_code}: {resp.text}"
+            detail = resp.json()["detail"]
+            assert "accepted rollback" in detail and "no longer available" in detail, detail
+            assert "without an accepted rollback" not in detail, detail
+
+            resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-dead-interrupt/{route}", params={"action": "rollback"})
+            assert resp.status_code == 409
+            assert "without an accepted rollback" in resp.json()["detail"]
+
+    def test_accepted_rollback_recheck_stays_bounded_and_logs_failure(self, caplog):
+        """The accepted-rollback re-read on the 409 path must not hang the
+        rejection under store pressure: a read slower than the bound (or a
+        failing one) falls back to False and the failure is logged. Exercised
+        on the helper directly — cancel() itself has pre-existing unbounded
+        store reads outside this change's scope."""
+        import logging
+        import time
+
+        store = MemoryRunStore()
+
+        async def run():
+            expired = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
+            await store.put(
+                "run-slow-recheck",
+                thread_id=THREAD_ID,
+                status="interrupted",
+                created_at=datetime.now(UTC).isoformat(),
+                owner_worker_id="dead-worker",
+                lease_expires_at=expired,
+            )
+            store._runs["run-slow-recheck"]["cancel_action"] = "rollback"
+            peer = _make_durable_manager(store, "worker-b")
+            record = await peer.get("run-slow-recheck")
+            assert record is not None and record.store_only
+
+            async def slow_get(run_id, **kwargs):
+                await asyncio.sleep(30)
+                return await MemoryRunStore.get(store, run_id, **kwargs)
+
+            store.get = slow_get
+            started = time.monotonic()
+            assert await thread_runs._rollback_was_accepted(peer, record) is False
+            elapsed = time.monotonic() - started
+            assert elapsed < 5.0, f"the recheck hung on an unbounded read ({elapsed:.2f}s)"
+
+            async def raising_get(run_id, **kwargs):
+                raise RuntimeError("store down")
+
+            store.get = raising_get
+            assert await thread_runs._rollback_was_accepted(peer, record) is False
+
+        with caplog.at_level(logging.WARNING, logger="app.gateway.routers.thread_runs"):
+            asyncio.run(run())
+        assert caplog.text.count("classify the rejected rollback retry") == 2, caplog.text
+
+    def test_http_detail_keeps_generic_wording_for_live_executor(self):
+        """A rejection caused by cancel()'s own transient store failure must
+        not claim the executor is dead: the row's lease is live, the very
+        next retry succeeds, so the detail keeps the generic wording."""
+        store = MemoryRunStore()
+
+        async def setup():
+            live = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+            await store.put(
+                "run-live-transient",
+                thread_id=THREAD_ID,
+                status="interrupted",
+                created_at=datetime.now(UTC).isoformat(),
+                owner_worker_id="alive-worker",
+                lease_expires_at=live,
+            )
+            store._runs["run-live-transient"]["cancel_action"] = "rollback"
+
+        asyncio.run(setup())
+        peer = _make_durable_manager(store, "worker-b")
+        client = _make_app(peer)
+
+        original_get = store.get
+        calls = 0
+
+        async def flaky_get(run_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                # Hydration succeeds; cancel()'s own read fails transiently
+                # (outcome unknown -> 409); the detail re-read succeeds.
+                raise RuntimeError("transient store failure")
+            return await original_get(run_id, **kwargs)
+
+        store.get = flaky_get
+        resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-live-transient/cancel", params={"action": "rollback"})
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert "no longer alive" not in detail and "no longer available" not in detail, f"live executor declared dead: {detail}"
+
+        store.get = original_get
+        retry = client.post(f"/api/threads/{THREAD_ID}/runs/run-live-transient/cancel", params={"action": "rollback"})
+        assert retry.status_code == 202, f"the retry the detail declared impossible succeeded: {retry.status_code}"
