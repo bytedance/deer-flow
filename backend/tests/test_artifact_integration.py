@@ -358,3 +358,75 @@ def test_corner_quoted_artifact_resolves_after_source_message_is_gone(tmp_path, 
     assert reads == [real_ref]
     assert result.content == "report contents"
     assert registry[0]["display_name"] == filename
+
+
+def test_unknown_artifact_handle_in_task_settles_delegation_ledger_as_failed():
+    from deerflow.subagents.status_contract import read_subagent_result_metadata
+
+    executed: list[str] = []
+
+    @tool("task")
+    def task_tool(description: str, prompt: str, subagent_type: str) -> str:
+        """Delegate a job."""
+        executed.append(description)
+        return "should not run"
+
+    seen_prompts: list[list] = []
+
+    class _RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_prompts.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = _RecordingModel(
+        responses=[
+            AIMessage(
+                content="",
+                id="ai-task-bad-handle",
+                tool_calls=[
+                    {
+                        "name": "task",
+                        "id": "call_task_bad_handle",
+                        "args": {
+                            "description": "summarize stale artifact",
+                            "prompt": "Read art_deadbeef and summarize it.",
+                            "subagent_type": "general-purpose",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content="The artifact handle is invalid; I will locate the file first.", id="ai-final"),
+        ]
+    )
+    agent = create_agent(
+        model=model,
+        tools=[task_tool],
+        # Production order: ArtifactResolutionMiddleware sits ahead of DurableContextMiddleware.
+        middleware=[ArtifactResolutionMiddleware(), ArtifactCaptureMiddleware(), DurableContextMiddleware()],
+        state_schema=ThreadState,
+        checkpointer=InMemorySaver(),
+    )
+
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="summarize art_deadbeef", id="human-1", additional_kwargs={"run_id": "run-1"})]},
+        {"configurable": {"thread_id": THREAD_ID}},
+        context={"run_id": "run-1", "thread_id": THREAD_ID},
+    )
+
+    assert executed == []
+    tool_msg = next(msg for msg in result["messages"] if isinstance(msg, ToolMessage) and msg.tool_call_id == "call_task_bad_handle")
+    metadata = read_subagent_result_metadata(tool_msg.additional_kwargs)
+    assert metadata is not None
+    assert metadata["status"] == "failed"
+    assert "art_deadbeef" in metadata.get("error", "")
+    assert tool_msg.additional_kwargs[TOOL_META_KEY]["status"] == "error"
+
+    assert len(result["delegations"]) == 1
+    entry = result["delegations"][0]
+    assert entry["id"] == "call_task_bad_handle"
+    assert entry["status"] == "failed"
+    assert "art_deadbeef" in (entry.get("result_brief") or "")
+
+    second_turn_text = "\n".join(str(msg.content) for msg in seen_prompts[1])
+    assert "[in_progress] summarize stale artifact" not in second_turn_text
+    assert "[failed] summarize stale artifact" in second_turn_text

@@ -77,13 +77,24 @@ class ArtifactResolutionMiddleware(AgentMiddleware[AgentState]):
                 missing += f" (and {len(unknown) - 10} more)"
             available = [h for h in handle_map if re.fullmatch(r"art_[0-9a-f]{8}", h)]
             current = ", ".join(available[-10:]) or "none"
+            tool_name = str(request.tool_call.get("name") or "unknown")
+            error_content = (
+                f"Error: Unknown or expired artifact handle(s): {missing}. Handles are local to this agent. Current handles (up to 10): {current}. Use a current handle or obtain a new concrete reference; do not guess a replacement."
+            )
+            additional_kwargs: dict[str, object] = {}
+            if tool_name == "task":
+                # An unresolved handle stops the delegation before task_tool runs.
+                # Stamp the subagent status contract so the delegation ledger settles
+                # it as failed instead of leaving it in_progress.
+                from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+                additional_kwargs = make_subagent_additional_kwargs("failed", error=error_content)
             message = ToolMessage(
-                content=(
-                    f"Error: Unknown or expired artifact handle(s): {missing}. Handles are local to this agent. Current handles (up to 10): {current}. Use a current handle or obtain a new concrete reference; do not guess a replacement."
-                ),
-                name=str(request.tool_call.get("name") or "unknown"),
+                content=error_content,
+                name=tool_name,
                 tool_call_id=str(request.tool_call.get("id") or "missing_tool_call_id"),
                 status="error",
+                additional_kwargs=additional_kwargs,
             )
             return normalize_tool_result(message, tool_call_id=message.tool_call_id)
 

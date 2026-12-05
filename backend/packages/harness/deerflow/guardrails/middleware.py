@@ -110,11 +110,21 @@ class GuardrailMiddleware(AgentMiddleware[AgentState]):
         tool_call_id = str(request.tool_call.get("id", "missing_id"))
         reason_text = decision.reasons[0].message if decision.reasons else "blocked by guardrail policy"
         reason_code = decision.reasons[0].code if decision.reasons else "oap.denied"
+        additional_kwargs: dict[str, object] = {}
+        if tool_name == "task":
+            # A blocked delegation never ran. Stamp the subagent status contract so
+            # the delegation ledger settles it as cancelled instead of leaving it
+            # in_progress; the ledger never infers status from result text.
+            from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+
+            error_detail = (f"{reason_code}: {reason_text}" if reason_code and reason_text else (reason_text or reason_code)) or "blocked by guardrail policy"
+            additional_kwargs = make_subagent_additional_kwargs("cancelled", error=error_detail)
         return ToolMessage(
             content=f"Guardrail denied: tool '{tool_name}' was blocked ({reason_code}). Reason: {reason_text}. Choose an alternative approach.",
             tool_call_id=tool_call_id,
             name=tool_name,
             status="error",
+            additional_kwargs=additional_kwargs,
         )
 
     def _build_authorization_outcome(self, decision: GuardrailDecision) -> AuthorizationOutcome:
