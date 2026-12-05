@@ -22,8 +22,12 @@ from deerflow.skills.projection import (
     ensure_public_skill_projection,
     ensure_skill_projections,
     ensure_thread_skill_projection,
+    projected_skill_names,
     rebuild_skill_projections,
+    recorded_thread_skill_view_signature,
+    shared_thread_skill_view,
     skill_projection_mutation,
+    thread_skill_view_signature,
 )
 from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 
@@ -346,6 +350,39 @@ def test_thread_projection_enforces_agent_allowlist_across_skill_categories(proj
     assert not (projected.custom / "custom-denied").exists()
     assert (projected.integrations / "provider" / "integration-allowed" / "SKILL.md").is_file()
     assert not (projected.integrations / "provider" / "integration-denied").exists()
+
+
+def test_thread_projection_records_the_identity_its_bytes_carry(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    _write_skill(env.skills_root / "public", "beta")
+
+    projected = ensure_thread_skill_projection(env.storage, "thread-identity", {"alpha", "beta"})
+
+    assert projected is not None
+    recorded = recorded_thread_skill_view_signature(projected)
+    assert recorded == thread_skill_view_signature(projected)
+    assert projected_skill_names(projected) == ("alpha", "beta")
+    live_names, live_signature = shared_thread_skill_view(env.storage, "thread-identity")
+    assert (live_names, live_signature) == (("alpha", "beta"), recorded)
+
+
+def test_shared_thread_skill_view_reports_a_projection_edited_after_publishing(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "public", "alpha")
+    projected = ensure_thread_skill_projection(env.storage, "thread-edited", {"alpha"})
+    assert projected is not None
+    recorded = recorded_thread_skill_view_signature(projected)
+
+    (projected.public / "alpha" / "SKILL.md").write_text(_skill_content("alpha", "sandbox-edit"), encoding="utf-8")
+
+    _, live_signature = shared_thread_skill_view(env.storage, "thread-edited")
+    assert live_signature != recorded
+
+
+def test_shared_thread_skill_view_is_empty_without_a_thread_projection(projection_env) -> None:
+    env = projection_env
+    assert shared_thread_skill_view(env.storage, "thread-none") is None
 
 
 def test_thread_projection_rejects_symlink_escape_to_omitted_skill(

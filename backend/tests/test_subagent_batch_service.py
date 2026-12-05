@@ -304,10 +304,22 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
         (_MISSING, False),
     ],
 )
+@pytest.mark.parametrize(
+    ("parent_skill_view", "expected_skills"),
+    [
+        (["safe-skill"], ("safe-skill",)),
+        ([], ()),
+        ("safe-skill", None),
+        (["safe-skill", 7], None),
+    ],
+    ids=["recorded", "recorded-empty", "malformed-scalar", "malformed-item"],
+)
 async def test_execute_item_marks_real_running_then_persists_terminal_result(
     monkeypatch,
     thread_incarnation,
     expected_present,
+    parent_skill_view,
+    expected_skills,
 ) -> None:
     result = SimpleNamespace(
         status=FakeStatus.RUNNING,
@@ -318,6 +330,13 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     )
 
     execution_spec = dict(_request().execution_spec)
+    execution_spec["parent_sandbox_skills"] = parent_skill_view
+    execution_spec["parent_sandbox_skills_signature"] = _RECORDED_VIEW_SIGNATURE
+    monkeypatch.setattr(
+        service_module,
+        "_live_shared_thread_skill_view",
+        lambda user_id, thread_id, app_config: ((), _RECORDED_VIEW_SIGNATURE),
+    )
     if thread_incarnation is not _MISSING:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = thread_incarnation
 
@@ -404,6 +423,66 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert (THREAD_INCARNATION_CONTEXT_KEY in executor_kwargs) is expected_present
     if expected_present:
         assert executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] is thread_incarnation
+    if expected_skills is None:
+        assert "parent_sandbox_skills" not in executor_kwargs
+    else:
+        assert executor_kwargs["parent_sandbox_skills"] == expected_skills
+
+
+_RECORDED_VIEW_SIGNATURE = "view-signature-recorded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live_view", "expected"),
+    [
+        (lambda: (("safe-skill", "logs"), _RECORDED_VIEW_SIGNATURE), ("safe-skill",)),
+        (lambda: (("safe-skill",), "view-signature-changed"), None),
+        (lambda: None, None),
+        (lambda: (_ for _ in ()).throw(OSError("projection unreadable")), None),
+    ],
+    ids=["matching", "changed", "missing", "unreadable"],
+)
+async def test_verified_parent_sandbox_skills_requires_a_live_matching_projection(monkeypatch, live_view, expected) -> None:
+    monkeypatch.setattr(service_module, "_live_shared_thread_skill_view", lambda user_id, thread_id, app_config: live_view())
+    service = SubagentBatchService(
+        repository=SimpleNamespace(),
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(),
+    )
+    spec = {"item_id": "item-1", "parent_sandbox_skills": ["safe-skill"], "parent_sandbox_skills_signature": _RECORDED_VIEW_SIGNATURE}
+
+    assert await service._verified_parent_sandbox_skills(spec, {"user_id": "user-1", "thread_id": "thread-1"}, None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spec_overrides",
+    [
+        {"parent_sandbox_skills_signature": None},
+        {"parent_sandbox_skills_signature": ""},
+        {"parent_sandbox_skills": ["safe-skill", 7]},
+        {"parent_sandbox_skills": "safe-skill"},
+    ],
+    ids=["no-signature", "blank-signature", "malformed-item", "malformed-scalar"],
+)
+async def test_verified_parent_sandbox_skills_keeps_items_isolated_without_a_recorded_identity(monkeypatch, spec_overrides) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        service_module,
+        "_live_shared_thread_skill_view",
+        lambda user_id, thread_id, app_config: calls.append(thread_id) or ((), _RECORDED_VIEW_SIGNATURE),
+    )
+    service = SubagentBatchService(
+        repository=SimpleNamespace(),
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(),
+    )
+    spec = {"item_id": "item-1", "parent_sandbox_skills": ["safe-skill"], "parent_sandbox_skills_signature": _RECORDED_VIEW_SIGNATURE}
+    spec.update(spec_overrides)
+
+    assert await service._verified_parent_sandbox_skills(spec, {"user_id": "user-1", "thread_id": "thread-1"}, None) is None
+    assert calls == []
 
 
 @pytest.mark.asyncio
