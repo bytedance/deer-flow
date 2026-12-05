@@ -129,6 +129,8 @@ export default function ChatPage() {
   );
   const parentThreadId = workerTask?.task.parent_thread_id;
   const workerStatus = workerTask?.task.status;
+  const workerSettled =
+    workerStatus === "succeeded" || workerStatus === "failed";
   const workerAuthorizationRequired =
     workerTask?.authorization_required === true;
   const canRenewWorkerAuthorization = hasPermission(
@@ -391,7 +393,9 @@ export default function ChatPage() {
     async (message: PromptInputMessage, options?: InputBoxSubmitOptions) => {
       const submissionEpoch = submissionEpochRef.current;
       setModelChoiceSummary("");
-      const choice = await prepareModelControl(message.text);
+      const choice = isManagedWorkerThread
+        ? null
+        : await prepareModelControl(message.text);
       const modelInput = modelTaskInput(message.text, choice);
       if (submissionEpochRef.current !== submissionEpoch)
         throw new Error("thread-submission-stale");
@@ -459,15 +463,16 @@ export default function ChatPage() {
             } as const);
         setModelChoiceSummary(`${scopeLabel[choice.scope!]} · ${label}`);
       } else setModelChoiceSummary("");
-      const scopedOptions = currentKnowledgeScopeSnapshot
-        ? {
-            ...options,
-            additionalKwargs: {
-              ...options?.additionalKwargs,
-              [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot,
-            },
-          }
-        : options;
+      const scopedOptions =
+        !isManagedWorkerThread && currentKnowledgeScopeSnapshot
+          ? {
+              ...options,
+              additionalKwargs: {
+                ...options?.additionalKwargs,
+                [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot,
+              },
+            }
+          : options;
       if (
         choice?.scope === "turn" &&
         !modelInput.text &&
@@ -529,6 +534,7 @@ export default function ChatPage() {
     },
     [
       currentKnowledgeScopeSnapshot,
+      isManagedWorkerThread,
       sendMessage,
       threadId,
       ensureProjectThread,
@@ -766,6 +772,7 @@ export default function ChatPage() {
                   thread={thread}
                   scheduledTaskEvents={scheduledTaskEvents.data}
                   enableConversationOutline
+                  enableConversationQuotes={!isManagedWorkerThread}
                   paddingBottom={MESSAGE_LIST_DEFAULT_PADDING_BOTTOM}
                   hasMoreHistory={hasMoreHistory}
                   loadMoreHistory={loadMoreHistory}
@@ -874,7 +881,7 @@ export default function ChatPage() {
                       </div>
                     </div>
                   )}
-                  {modelControl.request && (
+                  {!isManagedWorkerThread && modelControl.request && (
                     <div className="mb-3" data-testid="model-selection-card">
                       <HumanInputCard
                         request={modelControl.request}
@@ -910,6 +917,14 @@ export default function ChatPage() {
                         canCreate={canCreateRuns}
                         canCancel={canStopStreaming}
                       />
+                      {workerSettled &&
+                        canCreateRuns &&
+                        !thread.isLoading &&
+                        !hasPendingApproval && (
+                          <p className="text-muted-foreground mb-2 px-3 text-xs">
+                            {t.coordinationTasks.sendingReopensWorker}
+                          </p>
+                        )}
                       <InputBox
                         className={cn(
                           "bg-background/5 w-full",
@@ -917,10 +932,17 @@ export default function ChatPage() {
                         )}
                         isWelcomeMode={isWelcomeMode}
                         threadId={threadId}
-                        projectId={projectParam ?? affiliatedProjectId}
+                        managedWorkerMode={isManagedWorkerThread}
+                        projectId={
+                          isManagedWorkerThread
+                            ? undefined
+                            : (projectParam ?? affiliatedProjectId)
+                        }
                         draftThreadId={isNewThread ? "new" : threadId}
                         knowledgeScopeControl={
-                          selectorVisible && knowledgeScope ? (
+                          !isManagedWorkerThread &&
+                          selectorVisible &&
+                          knowledgeScope ? (
                             <KnowledgeScopeSelector
                               agentName="lead_agent"
                               disabled={
@@ -951,7 +973,7 @@ export default function ChatPage() {
                           isMock ||
                           env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
                           isUploading ||
-                          modelControl.busy ||
+                          (!isManagedWorkerThread && modelControl.busy) ||
                           (!isNewThread && isHistoryLoading) ||
                           hasPendingApproval
                         }
