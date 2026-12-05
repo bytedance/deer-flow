@@ -102,6 +102,8 @@ def package(standalone: Path, output: Path) -> int:
                     resolved = (path.parent / target).resolve()
                     if os.path.isabs(target) or not resolved.is_relative_to(standalone):
                         raise DeployError(f"{arcname} links outside the build ({target}) and would dangle on veFaaS")
+                    if not resolved.exists():
+                        raise DeployError(f"{arcname} links to {target}, which is not in the build")
                     info = zipfile.ZipInfo(arcname, date_time=time.localtime(path.lstat().st_mtime)[:6])
                     info.create_system = 3
                     info.external_attr = (stat.S_IFLNK | 0o777) << 16
@@ -327,11 +329,15 @@ def release(client: VefaasClient, settings: ReleaseSettings, log: Callable[[str]
         return revision
     if previous is None:
         raise DeployError(f"revision {revision} failed the smoke check and there is no earlier revision to restore")
+    smoke_failure = f"revision {revision} failed the smoke check ({'; '.join(failures)})"
     log(f"{function_id}: restoring revision {previous}")
-    client.call("Release", {"FunctionId": function_id, "RevisionNumber": previous, "Description": f"Rollback: revision {revision} failed the smoke check"})
-    restored = wait_for_release(client, function_id, settings.release_timeout, settings.poll_interval, log, sleep)
+    try:
+        client.call("Release", {"FunctionId": function_id, "RevisionNumber": previous, "Description": f"Rollback: revision {revision} failed the smoke check"})
+        restored = wait_for_release(client, function_id, settings.release_timeout, settings.poll_interval, log, sleep)
+    except DeployError as error:
+        raise DeployError(f"{smoke_failure}; restoring revision {previous} failed: {error}") from None
     outcome = "restored" if restored.get("Status") == "done" else f"could not be restored ({restored.get('Status')}: {restored.get('StatusMessage')})"
-    raise DeployError(f"revision {revision} failed the smoke check ({'; '.join(failures)}); revision {previous} {outcome}")
+    raise DeployError(f"{smoke_failure}; revision {previous} {outcome}")
 
 
 # --- CLI ---------------------------------------------------------------------

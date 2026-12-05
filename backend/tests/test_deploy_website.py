@@ -75,12 +75,19 @@ def test_package_puts_the_build_under_standalone_and_keeps_links(tmp_path: Path)
     assert deploy.read_package(output) == deploy.PackageFacts(build_id=BUILD_ID, demo_thread=THREAD)
 
 
-def test_package_rejects_a_link_that_leaves_the_build(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        pytest.param(Path("..") / ".." / "outside.js", "links outside the build", id="outside the build"),
+        pytest.param(Path(".pnpm") / "missing.js", "is not in the build", id="dangling inside the build"),
+    ],
+)
+def test_package_rejects_a_link_that_would_dangle_on_vefaas(tmp_path: Path, target: Path, message: str) -> None:
     build = _standalone(tmp_path)
     (tmp_path / "outside.js").write_text("x", encoding="utf-8")
-    (build / "node_modules" / "escape.js").symlink_to(Path("..") / ".." / "outside.js")
+    (build / "node_modules" / "broken.js").symlink_to(target)
 
-    with pytest.raises(deploy.DeployError, match="links outside the build"):
+    with pytest.raises(deploy.DeployError, match=message):
         deploy.package(build, tmp_path / "site.zip")
 
 
@@ -100,8 +107,9 @@ def test_package_rejects_a_build_without_the_copied_assets(tmp_path: Path, missi
 class FakeClient:
     """Records veFaaS calls; each GetReleaseStatus pops the next scripted status."""
 
-    def __init__(self, statuses: list[dict]) -> None:
+    def __init__(self, statuses: list[dict], failing_release: int | None = None) -> None:
         self.statuses = statuses
+        self.failing_release = failing_release
         self.calls: list[tuple[str, dict, str]] = []
         self.uploads: list[tuple[str, int]] = []
 
@@ -112,6 +120,8 @@ class FakeClient:
         if action == "GetCodeUploadAddress":
             return {"UploadAddress": "https://upload.example/presigned"}
         if action == "Release":
+            if body["RevisionNumber"] == self.failing_release:
+                raise deploy.DeployError("Release failed: InternalError: busy")
             return {"NewRevisionNumber": body["RevisionNumber"] or 8}
         return {}
 
@@ -200,6 +210,24 @@ def test_release_restores_the_previous_revision_when_the_smoke_check_fails(tmp_p
     with pytest.raises(deploy.DeployError, match="revision 7 restored"):
         deploy.release(client, _settings(tmp_path), log=lambda _: None, urlopen=site, sleep=lambda _: None)
     assert client.releases() == [0, 7]
+
+
+@pytest.mark.parametrize(
+    ("client", "cause"),
+    [
+        pytest.param(FakeClient([STABLE_7, DONE_8], failing_release=7), "InternalError: busy", id="the rollback call fails"),
+        pytest.param(FakeClient([STABLE_7, DONE_8, {"Status": "inprogress"}]), "did not finish within", id="the rollback outlives the timeout"),
+    ],
+)
+def test_a_failed_rollback_still_reports_the_smoke_failure(tmp_path: Path, client: FakeClient, cause: str) -> None:
+    settings = _settings(tmp_path)
+    settings.release_timeout = 0
+
+    with pytest.raises(deploy.DeployError) as raised:
+        deploy.release(client, settings, log=lambda _: None, urlopen=_site(serving_build="old-build"), sleep=lambda _: None)
+    message = str(raised.value)
+    assert message.startswith("revision 8 failed the smoke check (GET /_next/static/build-123/_buildManifest.js returned 404)")
+    assert "restoring revision 7 failed" in message and cause in message
 
 
 def test_release_refuses_to_start_while_another_release_runs(tmp_path: Path) -> None:
