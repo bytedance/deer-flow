@@ -662,8 +662,24 @@ class DeerFlowTUI(App):
             self._dispatch(SystemMessage("Could not read memory.", tone="error"))
             return
         facts = data.get("facts", []) if isinstance(data, dict) else []
-        top = (data.get("topOfMind") if isinstance(data, dict) else "") or "—"
-        self._dispatch(SystemMessage(f"Memory: {len(facts)} facts · top of mind: {top}"))
+        top = ""
+        if isinstance(data, dict):
+            user = data.get("user")
+            if isinstance(user, dict):
+                section = user.get("topOfMind")
+                if isinstance(section, dict):
+                    summary = section.get("summary")
+                    if isinstance(summary, str):
+                        top = summary.strip()
+            if not top:
+                legacy = data.get("topOfMind")
+                if isinstance(legacy, str):
+                    top = legacy.strip()
+        self._dispatch(
+            SystemMessage(
+                f"Memory: {len(facts)} facts · top of mind: {top or '—'}"
+            )
+        )
 
     def _show_usage(self) -> None:
         usage = self.state.usage or {}
