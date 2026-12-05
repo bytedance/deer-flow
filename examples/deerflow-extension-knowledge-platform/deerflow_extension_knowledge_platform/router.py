@@ -5,7 +5,7 @@ import sqlite3
 from typing import Literal
 
 from deerflow_extension_api.auth import arequire_plugin_management
-from deerflow_extension_knowledge_management.contracts import IngestRequest, ManagementCredentialUnavailable, ProcessingOptions
+from deerflow_extension_knowledge_management.contracts import DocumentQuery, IngestRequest, ManagementCredentialUnavailable, ProcessingOptions
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import ValidationError
 
@@ -16,23 +16,29 @@ NAMESPACE = "knowledge-platform"
 logger = logging.getLogger(__name__)
 
 
-async def principal(request: Request):
-    try:
-        result = await arequire_plugin_management(request, NAMESPACE, scope="read" if request.method == "GET" else "write")
-        if result.is_internal or not result.user_id:
-            raise PermissionError
-        return result
-    except PermissionError:
-        raise HTTPException(403, "Knowledge platform access denied") from None
+def principal(scope):
+    async def check(request: Request):
+        try:
+            result = await arequire_plugin_management(request, NAMESPACE, scope=scope)
+            if result.is_internal or not result.user_id:
+                raise PermissionError
+            return result
+        except PermissionError:
+            raise HTTPException(403, "Knowledge platform access denied") from None
+
+    return check
 
 
-async def manager(request: Request, caller=Depends(principal)):
-    try:
-        administrator(caller)
-        await arequire_plugin_management(request, "knowledge-management", scope="read" if request.method == "GET" else "write")
-        return caller
-    except PermissionError:
-        raise HTTPException(403, "Knowledge management access denied") from None
+def manager(scope):
+    async def check(request: Request, caller=Depends(principal(scope))):
+        try:
+            administrator(caller)
+            await arequire_plugin_management(request, "knowledge-management", scope=scope)
+            return caller
+        except PermissionError:
+            raise HTTPException(403, "Knowledge management access denied") from None
+
+    return check
 
 
 async def invoke(awaitable):
@@ -81,37 +87,42 @@ def build_router(platform):
     router = APIRouter(prefix="/api/extensions/knowledge-platform", tags=[NAMESPACE])
 
     @router.get("/policy")
-    async def policy(caller=Depends(principal)):
+    async def policy(caller=Depends(principal("read"))):
         return await invoke(platform.policy(caller))
 
     @router.put("/policy")
-    async def replace(request: Request, caller=Depends(principal)):
+    async def replace(request: Request, caller=Depends(principal("write"))):
         if not caller.is_admin:
             raise HTTPException(403, "Policy changes require an administrator")
         update = await body(request, Update)
         return await invoke(platform.replace(caller, update.policy, update.revision))
 
     @router.get("/spaces")
-    async def spaces(caller=Depends(principal)):
+    async def spaces(caller=Depends(principal("read"))):
         return await invoke(platform.spaces(caller))
 
     @router.get("/spaces/{space}")
-    async def effective(space: str, caller=Depends(principal)):
+    async def effective(space: str, caller=Depends(principal("read"))):
         return await invoke(platform.effective(caller, space))
 
     prefix = "/spaces/{space}/resources/{resource}"
 
     @router.get(prefix + "/capabilities")
-    async def capabilities(space: str, resource: str, caller=Depends(manager)):
+    async def capabilities(space: str, resource: str, caller=Depends(manager("read"))):
         return await invoke(platform.invoke(caller, space, resource, "capabilities"))
 
+    @router.post(prefix + "/documents/search")
+    async def list_documents(request: Request, space: str, resource: str, caller=Depends(manager("read"))):
+        query = await body(request, DocumentQuery)
+        return await invoke(platform.invoke(caller, space, resource, "list_documents", query))
+
     @router.post(prefix + "/documents", status_code=202)
-    async def ingest(request: Request, space: str, resource: str, caller=Depends(manager)):
+    async def ingest(request: Request, space: str, resource: str, caller=Depends(manager("write"))):
         data = await body(request, IngestRequest)
         return await invoke(platform.invoke(caller, space, resource, data.kind, data))
 
     @router.post(prefix + "/files", status_code=202)
-    async def upload(request: Request, space: str, resource: str, filename: str, caller=Depends(manager)):
+    async def upload(request: Request, space: str, resource: str, filename: str, caller=Depends(manager("write"))):
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
             raise HTTPException(415, "Use application/octet-stream")
         try:
@@ -122,11 +133,11 @@ def build_router(platform):
         return await invoke(platform.invoke(caller, space, resource, "upload", options, filename=filename, content=data))
 
     @router.get(prefix + "/documents/{document}")
-    async def status(space: str, resource: str, document: str, caller=Depends(manager)):
+    async def status(space: str, resource: str, document: str, caller=Depends(manager("read"))):
         return await invoke(platform.invoke(caller, space, resource, "status", document))
 
     @router.post(prefix + "/documents/{document}/{action}", status_code=202)
-    async def process(request: Request, space: str, resource: str, document: str, action: Literal["reprocess", "cancel"], caller=Depends(manager)):
+    async def process(request: Request, space: str, resource: str, document: str, action: Literal["reprocess", "cancel"], caller=Depends(manager("write"))):
         options = await body(request, ProcessingOptions)
         return await invoke(platform.invoke(caller, space, resource, action, options, document=document))
 

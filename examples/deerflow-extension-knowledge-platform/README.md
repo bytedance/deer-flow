@@ -37,13 +37,13 @@ plugins:
                 grants:
                   - user_id: exact-deerflow-admin-user-id
                     knowledge_base_ids: [native-base-id]
-                    operations: [capabilities, status, manual, url, upload, reprocess, cancel]
+                    operations: [capabilities, status, list_documents, manual, url, upload, reprocess, cancel]
           resources:
             - base_id: native-base-id
               # Obtain the exact ID from the existing retrieval catalog or a
               # management snapshot for this endpoint/tenant/native base.
               dataset_id: wk1_replace_with_the_existing_dataset_id
-              operations: [capabilities, status, manual, url, upload, reprocess, cancel]
+              operations: [capabilities, status, list_documents, manual, url, upload, reprocess, cancel]
               tools: [knowledge_search, knowledge_entries_search]
 ```
 
@@ -62,10 +62,16 @@ All routes are under `/api/extensions/knowledge-platform`. Gateway authenticatio
 | `GET /spaces` | Current member's accessible space IDs, titles and roles; no other members' identities |
 | `GET /spaces/{space}` | Current member's effective resources, operation/tool policy and processing defaults |
 | `GET /spaces/{space}/resources/{resource}/capabilities` | Space policy intersected with actual management Provider capabilities |
+| `POST /spaces/{space}/resources/{resource}/documents/search` | Send `{"search":"guide","page":1,"page_size":20}` in the JSON body. Both plugin namespaces require read access. Grant `list_documents` on the provider and allow it in effective space policy. Listing uses its own grant. Direct list requests do not require `capabilities` or `status`. The page uses `capabilities` for discovery and `status` to read a single document. |
 | `POST /spaces/{space}/resources/{resource}/documents` | Existing URL/manual `IngestRequest`; `202` is a processing snapshot |
 | `POST /spaces/{space}/resources/{resource}/files?filename=guide.txt` | Raw octet-stream, at most 16 MiB; optional `X-Processing-Options` |
 | `GET /spaces/{space}/resources/{resource}/documents/{document}` | Existing `ProcessingResult`, including unknown states |
 | `POST /spaces/{space}/resources/{resource}/documents/{document}/{reprocess\|cancel}` | Existing processing options and uncertainty semantics |
+
+The WeKnora adapter requests a full page first. If it exceeds the response size limit,
+it reads smaller batches. A changed total, an inconsistent batch length or a repeated
+document ID produces HTTP 409; repeat the search to read the current directory.
+WeKnora offset pagination does not provide a snapshot token.
 
 First read `/policy` to discover the `kp1_...` resource ID derived from `(provider, connection_id, native_base_id)`. This local mapping identity is separate from the retrieval `dataset_id`. Two connections with the same native base name do not alias. The server checks management response provider, connection, dataset and requested document identities; it never rewrites an unrelated response into the selected resource.
 
@@ -84,7 +90,7 @@ Submit the whole policy with the last observed revision. The initial revision is
         "members": {"exact-deerflow-admin-user-id": "manager", "another-host-user-id": "viewer"}
       },
       "division": {"title": "Division", "parent_id": "organization"},
-      "team": {"title": "Team", "parent_id": "division", "operations": ["capabilities", "status", "manual"]},
+      "team": {"title": "Team", "parent_id": "division", "operations": ["capabilities", "status", "list_documents", "manual"]},
       "project": {"title": "Project", "parent_id": "team", "processing": {"summary_enabled": false}}
     }
   }

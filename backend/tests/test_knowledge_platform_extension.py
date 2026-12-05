@@ -470,7 +470,10 @@ async def test_real_management_adapter_composition(platform, monkeypatch):
 
     settings = Settings.model_validate(updated)
     store = Store(settings)
-    store.replace(ADMIN, document(resource), 0)
+    policy = document(resource)
+    policy["spaces"]["org"]["members"]["catalog-admin"] = "manager"
+    policy["spaces"]["team"]["operations"].append("list_documents")
+    store.replace(ADMIN, policy, 0)
     monkeypatch.setenv("PLATFORM_SYNTHETIC_KEY", "synthetic-secret")
     calls, code = [], [200]
 
@@ -481,6 +484,9 @@ async def test_real_management_adapter_composition(platform, monkeypatch):
             return httpx.Response(code[0], text="synthetic-secret")
         if request.url.path == "/api/v1/knowledge-bases/kb":
             data = {"id": "kb", "capabilities": {"wiki": True}, "chunking_config": {"chunk_size": 1024, "chunk_overlap": 128}}
+        elif request.url.path == "/api/v1/knowledge-bases/kb/knowledge":
+            assert dict(request.url.params) == {"keyword": "操作手册", "page": "2", "page_size": "1"}
+            return httpx.Response(200, json={"success": True, "data": [{"id": "doc", "file_name": "操作手册.pdf", "knowledge_base_id": "kb"}], "total": 2})
         else:
             data = {"id": "doc", "knowledge_base_id": "kb", "parse_status": "pending", "enable_status": "enabled"}
         return httpx.Response(200, json={"success": True, "data": data})
@@ -493,7 +499,10 @@ async def test_real_management_adapter_composition(platform, monkeypatch):
                     "base_url": "https://weknora.invalid",
                     "tenant_id": "1",
                     "api_key_env": "PLATFORM_SYNTHETIC_KEY",
-                    "grants": [{"user_id": "alice", "knowledge_base_ids": ["kb"], "operations": ["capabilities", "manual", "status"]}],
+                    "grants": [
+                        {"user_id": "alice", "knowledge_base_ids": ["kb"], "operations": ["capabilities", "manual", "status"]},
+                        {"user_id": "catalog-admin", "knowledge_base_ids": ["kb"], "operations": ["list_documents"]},
+                    ],
                 }
             ]
         },
@@ -506,6 +515,29 @@ async def test_real_management_adapter_composition(platform, monkeypatch):
     assert json.loads(calls[-1].content)["process_config"]["summary_enabled"] is False
     status = await service.invoke(ADMIN, "project", resource, "status", "doc")
     assert status.document_id == "doc"
+    from deerflow_extension_knowledge_platform.router import build_router
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(build_router(service))
+    app.state.deerflow_extension_principal_resolver = lambda request: ExtensionPrincipal("catalog-admin", is_admin=True)
+
+    async def authorize(request, namespace, scope):
+        return scope == "read"
+
+    app.state.deerflow_extension_plugin_authz_resolver_async = authorize
+    path = f"/api/extensions/knowledge-platform/spaces/project/resources/{resource}/documents/search"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(path, json={"search": "操作手册", "page": 2, "page_size": 1})
+        assert response.status_code == 200
+        assert response.json() == {"version": 1, "provider": "weknora", "dataset_id": dataset, "connection_id": "local", "items": [{"document_id": "doc", "title": "操作手册.pdf"}], "total": 2}
+        before = len(calls)
+        assert (await client.post(path, json={"page_size": 101})).status_code == 422
+        policy["spaces"]["team"]["operations"].remove("list_documents")
+        store.replace(ADMIN, policy, 1)
+        assert (await client.post(path, json={})).status_code == 403
+        assert len(calls) == before
+
     code[0] = 403
     before = len(calls)
     with pytest.raises(PermissionError):
@@ -514,7 +546,7 @@ async def test_real_management_adapter_composition(platform, monkeypatch):
     # Correct space policy still cannot bypass the existing provider's exact-user grant.
     data = document(resource)
     data["spaces"]["org"]["members"]["unbound"] = "manager"
-    store.replace(ADMIN, data, 1)
+    store.replace(ADMIN, data, 2)
     before = len(calls)
     with pytest.raises(PermissionError):
         await service.invoke(ExtensionPrincipal("unbound", is_admin=True), "project", resource, "manual", body)

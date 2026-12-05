@@ -7,7 +7,7 @@ from typing import Any, Literal
 from deerflow_extension_knowledge_management.contracts import Model, Operation, ProcessingOptions
 from pydantic import Field, field_validator, model_validator
 
-OPERATIONS = frozenset({"capabilities", "status", "upload", "url", "manual", "reprocess", "cancel"})
+OPERATIONS = frozenset({"capabilities", "status", "list_documents", "upload", "url", "manual", "reprocess", "cancel"})
 TOOLS = frozenset({"knowledge_search", "knowledge_entries_search", "entity_relations_search"})
 Role = Literal["blocked", "viewer", "editor", "manager"]
 RANK = {"blocked": 0, "viewer": 1, "editor": 2, "manager": 3}

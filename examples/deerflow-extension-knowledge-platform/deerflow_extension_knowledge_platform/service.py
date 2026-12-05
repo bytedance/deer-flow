@@ -2,7 +2,7 @@
 
 import asyncio
 
-from deerflow_extension_knowledge_management.contracts import ManagementContext, ProcessingOptions, ProcessingResult
+from deerflow_extension_knowledge_management.contracts import DocumentListingProvider, DocumentPage, ManagementContext, ProcessingOptions, ProcessingResult
 
 from .store import RevisionConflict, administrator
 
@@ -33,9 +33,9 @@ class Platform:
         raise PermissionError("Space resource operation denied")
 
     @staticmethod
-    def _result(result, item, document=None):
+    def _result(result, item, document=None, model=ProcessingResult):
         try:
-            result = ProcessingResult.model_validate(result)
+            result = model.model_validate(result)
         except ValueError:
             raise RuntimeError("Invalid management result") from None
         if (result.provider, result.connection_id, result.dataset_id) != (item["provider"], item["connection_id"], item["dataset_id"]) or (document is not None and result.document_id != document):
@@ -49,6 +49,11 @@ class Platform:
         connection, base = item["connection_id"], item["native_base_id"]
         if operation == "status":
             return self._result(await provider.status(context, connection, base, payload), item, payload)
+        if operation == "list_documents":
+            if not isinstance(provider, DocumentListingProvider):
+                raise NotImplementedError("Provider does not support document listing")
+            page = await provider.list_documents(context, connection, base, payload)
+            return self._result(page, item, model=DocumentPage)
         capabilities = await provider.capabilities(context, connection, base)
         if operation == "capabilities":
             return capabilities.model_copy(update={"operations": capabilities.operations & set(item["operations"])})

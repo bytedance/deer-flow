@@ -15,11 +15,15 @@ from typing import Literal
 import httpx
 from pydantic import AnyHttpUrl, Field, field_validator, model_validator
 
-from .contracts import Capabilities, IngestRequest, ManagementContext, ManagementCredentialUnavailable, Model, Operation, ProcessingOptions, ProcessingResult
+from .contracts import Capabilities, DocumentPage, DocumentQuery, DocumentSummary, IngestRequest, ManagementContext, ManagementCredentialUnavailable, Model, Operation, ProcessingOptions, ProcessingResult
 
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+
+
+class ResponseTooLarge(RuntimeError):
+    """The upstream response exceeded the per-request byte budget."""
 
 
 def resource_id(value: object) -> str:
@@ -84,7 +88,7 @@ class WeKnoraManagement:
                     return conn
         raise PermissionError("Management operation is not granted for this resource")
 
-    async def _request(self, conn: Connection, method: str, path: str, **kwargs):
+    async def _envelope(self, conn: Connection, method: str, path: str, **kwargs):
         key = os.environ.get(conn.api_key_env, "").strip()
         if not key or not key.isascii() or any(ord(c) < 33 or ord(c) == 127 for c in key):
             raise ManagementCredentialUnavailable("Management credential is unavailable")
@@ -111,14 +115,21 @@ class WeKnoraManagement:
                     async for part in response.aiter_bytes():
                         if len(raw) + len(part) > 4 * 1024 * 1024:
                             logger.warning("Knowledge management provider request failed: response_too_large")
-                            raise RuntimeError("Provider response exceeds limit")
+                            raise ResponseTooLarge("Provider response exceeds limit")
                         raw.extend(part)
                     payload = json.loads(raw)
         except (httpx.HTTPError, ValueError) as exc:
             # Never log exception text, request URLs, response bodies or chains.
             logger.warning("Knowledge management provider request failed: %s", type(exc).__name__)
             raise RuntimeError("Provider response unavailable; reconcile state before retrying a write") from None
-        if not isinstance(payload, dict) or payload.get("success") is not True or not isinstance(payload.get("data"), dict):
+        if not isinstance(payload, dict) or payload.get("success") is not True or "data" not in payload:
+            logger.warning("Knowledge management provider request failed: invalid_envelope")
+            raise RuntimeError("Invalid provider response")
+        return payload
+
+    async def _request(self, conn: Connection, method: str, path: str, **kwargs):
+        payload = await self._envelope(conn, method, path, **kwargs)
+        if not isinstance(payload["data"], dict):
             logger.warning("Knowledge management provider request failed: invalid_envelope")
             raise RuntimeError("Invalid provider response")
         return payload["data"]
@@ -143,11 +154,82 @@ class WeKnoraManagement:
         if key and (key in doc_id or key in raw):
             raise RuntimeError("Invalid provider document metadata")
         states = {"pending": "queued", "unprocessed": "queued", "processing": "running", "parsing": "running", "finalizing": "running", "completed": "completed", "failed": "failed", "cancelled": "cancelled"}
-        identity = [str(conn.base_url).rstrip("/"), conn.tenant_id, base]
-        dataset = "wk1_" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
         return ProcessingResult(
-            provider="weknora", connection_id=conn.id, dataset_id=dataset, document_id=doc_id, state=states.get(raw, "unknown"), provider_state=raw, searchable=raw in {"completed", "finalizing"} and data.get("enable_status") == "enabled"
+            provider="weknora",
+            connection_id=conn.id,
+            dataset_id=self._dataset_id(conn, base),
+            document_id=doc_id,
+            state=states.get(raw, "unknown"),
+            provider_state=raw,
+            searchable=raw in {"completed", "finalizing"} and data.get("enable_status") == "enabled",
         )
+
+    @staticmethod
+    def _dataset_id(conn: Connection, base: str) -> str:
+        identity = [str(conn.base_url).rstrip("/"), conn.tenant_id, base]
+        return "wk1_" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+    async def list_documents(self, context: ManagementContext, connection: str, base: str, query: DocumentQuery) -> DocumentPage:
+        conn = self._authorize(context, connection, base, "list_documents")
+        # WeKnora pages contain full records (including manual content). Project
+        # a single response when possible and split only at the 4 MiB HTTP cap.
+        offset = (query.page - 1) * query.page_size
+        end = offset + query.page_size
+        batch_size = query.page_size
+        expected_total = None
+        seen = set()
+        items = []
+        while offset < end:
+            index, skip = divmod(offset, batch_size)
+            try:
+                payload = await self._envelope(conn, "GET", f"/api/v1/knowledge-bases/{base}/knowledge", params={"keyword": query.search, "page": index + 1, "page_size": batch_size})
+            except ResponseTooLarge:
+                if batch_size == 1:
+                    raise
+                batch_size //= 2
+                continue
+            batch, total = self._document_summaries(conn, base, payload, batch_size)
+            if expected_total is not None and total != expected_total:
+                raise FileExistsError("Document directory changed during pagination")
+            expected_total = total
+            if len(batch) != min(batch_size, max(0, total - index * batch_size)):
+                raise FileExistsError("Document count changed during pagination")
+            for doc in batch[skip : skip + end - offset]:
+                if doc.document_id in seen:
+                    raise FileExistsError("Document ordering changed during pagination")
+                seen.add(doc.document_id)
+                items.append(doc)
+            offset = (index + 1) * batch_size
+            if len(batch) < batch_size or offset >= total:
+                break
+        return DocumentPage(provider="weknora", connection_id=connection, dataset_id=self._dataset_id(conn, base), items=items, total=total)
+
+    @staticmethod
+    def _document_summaries(conn: Connection, base: str, payload: dict, batch_size: int) -> tuple[list[DocumentSummary], int]:
+        docs = payload["data"]
+        if docs is None:  # WeKnora encodes empty Go slices as null.
+            docs = []
+        if not isinstance(docs, list) or len(docs) > batch_size:
+            raise RuntimeError("Invalid provider document list")
+        key = os.environ[conn.api_key_env].strip()
+        items = []
+        try:
+            for doc in docs:
+                if not isinstance(doc, dict):
+                    raise ValueError("Invalid document")
+                if doc.get("knowledge_base_id") != base:
+                    raise PermissionError("Provider returned a document outside the requested resource")
+                doc_id = resource_id(doc.get("id"))
+                title = doc.get("title") or doc.get("file_name") or doc_id
+                if not isinstance(title, str) or key in title or key in doc_id:
+                    raise ValueError("Invalid document metadata")
+                items.append(DocumentSummary(document_id=doc_id, title=title[:500]))
+            total = payload.get("total")
+            if type(total) is not int or total < 0:
+                raise ValueError("Invalid total")
+            return items, total
+        except ValueError:
+            raise RuntimeError("Invalid provider document list") from None
 
     async def _document(self, conn: Connection, base: str, document: str) -> ProcessingResult:
         data = await self._request(conn, "GET", f"/api/v1/knowledge/{resource_id(document)}")
