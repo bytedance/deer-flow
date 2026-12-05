@@ -116,6 +116,30 @@ def test_cli_exports_basename_from_real_read_only_cache(tmp_path, extension):
     assert_export(tmp_path / output, extension)
 
 
+@pytest.mark.parametrize("parent_is_file", [False, True], ids=["missing", "file"])
+def test_cli_query_failure_leaves_export_parent_untouched(
+    input_sources, tmp_path, parent_is_file
+):
+    parent = tmp_path / "reports"
+    if parent_is_file:
+        parent.write_text("existing file\n", encoding="utf-8")
+    output = parent / "result.csv"
+
+    completed = run_cached_export(
+        tmp_path, input_sources, "SELECT missing_column FROM first", output
+    )
+
+    assert "SQL Error:" in completed.stdout
+    assert "Available tables:" in completed.stdout
+    assert "Results exported" not in completed.stdout
+    assert "Traceback" not in completed.stderr
+    assert not output.exists()
+    if parent_is_file:
+        assert parent.read_text(encoding="utf-8") == "existing file\n"
+    else:
+        assert not parent.exists()
+
+
 @pytest.fixture
 def input_sources(tmp_path):
     sources = [tmp_path / "first.csv", tmp_path / "second.csv"]
@@ -191,15 +215,22 @@ def test_cli_rechecks_export_target_after_directory_preparation(
     analysis = runpy.run_path(str(SCRIPT))
     scope = analysis["main"].__globals__
     exists = os.path.exists
-    checks = []
+    makedirs = os.makedirs
+    parent_prepared = False
 
     def delayed_exists(path):
         if str(path) == str(output):
-            checks.append(path)
-            return len(checks) > 1
+            return parent_prepared
         return exists(path)
 
+    def prepare_parent(path, mode=0o777, exist_ok=False):
+        nonlocal parent_prepared
+        makedirs(path, mode=mode, exist_ok=exist_ok)
+        if Path(path) == output.parent:
+            parent_prepared = True
+
     monkeypatch.setattr(os.path, "exists", delayed_exists)
+    monkeypatch.setattr(os, "makedirs", prepare_parent)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -215,11 +246,11 @@ def test_cli_rechecks_export_target_after_directory_preparation(
             str(output),
         ],
     )
-    scope["open_analysis_cache"] = lambda files: nullcontext((None, {}))
-    with pytest.raises(SystemExit) as exc:
+    with duckdb.connect() as con, pytest.raises(SystemExit) as exc:
+        scope["open_analysis_cache"] = lambda files: nullcontext((con, {}))
         analysis["main"]()
     assert exc.value.code == 2
-    assert len(checks) >= 2
+    assert parent_prepared
     assert source.read_bytes() == original
 
 
