@@ -101,6 +101,12 @@ _REASON_RETRY_BUDGETS: dict[str, int] = {
 # streamed response (HTTP 200) yields no generation chunk at all.
 _EMPTY_STREAM_MARKER = "no generations found in stream."
 
+# Structured provider error types that name a server-side failure when no HTTP
+# error status exists, e.g. an ``error`` event inside an HTTP-200 stream.
+# OpenAI sends ``server_error``; Anthropic documents ``api_error`` (500) and
+# ``overloaded_error`` (529) for its stream ``error`` events.
+_IN_BAND_ERROR_TYPE_STATUS = {"server_error": 500, "api_error": 500, "overloaded_error": 529}
+
 # Process-global LLM call concurrency cap. ONE limiter is shared across every
 # ``LLMErrorHandlingMiddleware`` instance and every call path: the lead agent
 # (main event loop), subagents (the isolated persistent loop in
@@ -969,17 +975,21 @@ def _extract_error_code(exc: BaseException) -> Any:
 
 
 def _extract_status_code(exc: BaseException) -> int | None:
-    for attr in ("status_code", "status"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
+    """Return the HTTP error status, skipping a non-error one.
+
+    A stream that fails after the provider answered ``200`` (Anthropic raises
+    ``APIStatusError`` with ``status_code == 200``) carries the status of the
+    stream opening, not of the failure; the in-band fields describe the failure.
+    """
     response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None)
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
+    for value in (getattr(exc, "status_code", None), getattr(exc, "status", None), getattr(response, "status_code", None)):
+        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+            return value
+    return None
 
 
 def _extract_in_band_status(exc: BaseException, *, include_type: bool = True) -> int | None:
-    """Read only explicit numeric fields or the provider's server_error type."""
+    """Read only explicit numeric fields or a provider's server-side error type."""
     body = getattr(exc, "body", None)
     body = body if isinstance(body, dict) else {}
     error = body.get("error")
@@ -998,8 +1008,9 @@ def _extract_in_band_status(exc: BaseException, *, include_type: bool = True) ->
             return status
     if include_type:
         for value in (getattr(exc, "type", None), body.get("type"), error.get("type")):
-            if isinstance(value, str) and value.strip().lower() == "server_error":
-                return 500
+            status = _IN_BAND_ERROR_TYPE_STATUS.get(value.strip().lower()) if isinstance(value, str) else None
+            if status is not None:
+                return status
     return None
 
 

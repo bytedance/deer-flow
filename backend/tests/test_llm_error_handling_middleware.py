@@ -11,11 +11,14 @@ from email.utils import format_datetime
 from types import SimpleNamespace
 from typing import Any
 
+import anthropic
 import httpx
 import openai
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ModelResponse
+from langchain_anthropic import ChatAnthropic
+from langchain_anthropic import chat_models as anthropic_chat_models
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
@@ -3493,3 +3496,87 @@ async def test_in_stream_error_after_partial_output_is_retried_from_the_start() 
     assert result.content == "recovered"
     assert "deerflow_error_fallback" not in result.additional_kwargs
     assert "".join(streamed) == "partial answrecovered"
+
+
+def _anthropic_sse(*events: dict[str, Any]) -> str:
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+_ANTHROPIC_MESSAGE_START = {
+    "type": "message_start",
+    "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "model": "claude-test", "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}},
+}
+
+
+def _anthropic_stream_error(error_type: str) -> anthropic.APIStatusError:
+    """Anthropic answers ``200`` and then sends ``event: error``; the SDK keeps ``status_code == 200``."""
+    body = _anthropic_sse(_ANTHROPIC_MESSAGE_START, {"type": "error", "error": {"type": error_type, "message": "upstream failed"}})
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body))
+    client = anthropic.Anthropic(api_key="offline-test-key", base_url="https://anthropic.invalid", http_client=httpx.Client(transport=transport), max_retries=0)
+    with pytest.raises(anthropic.APIStatusError) as raised:
+        for _event in client.messages.create(model="claude-test", max_tokens=8, messages=[{"role": "user", "content": "hello"}], stream=True):
+            pass
+
+    assert raised.value.status_code == 200
+    return raised.value
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected"),
+    [
+        pytest.param("overloaded_error", (True, "transient"), id="overloaded"),
+        pytest.param("api_error", (True, "transient"), id="api-error"),
+        pytest.param("invalid_request_error", (False, "generic"), id="invalid-request-stays-generic"),
+    ],
+)
+def test_anthropic_in_stream_error_is_classified_by_its_error_type(error_type: str, expected: tuple[bool, str]) -> None:
+    assert _build_middleware()._classify_error(_anthropic_stream_error(error_type)) == expected
+
+
+@pytest.mark.anyio
+async def test_exhausted_anthropic_in_stream_overload_is_reported_as_an_outage() -> None:
+    middleware = _build_middleware(retry_max_attempts=2, retry_base_delay_ms=1, retry_cap_delay_ms=1)
+    exc = _anthropic_stream_error("overloaded_error")
+
+    async def handler(_request) -> AIMessage:
+        raise exc
+
+    result = await middleware.awrap_model_call(SimpleNamespace(), handler)
+
+    # The subagent batch outage streak reads these fields. 200 is the status
+    # the stream opened with, not the status of the failure.
+    assert result.additional_kwargs["error_reason"] == "transient"
+    assert "error_status_code" not in result.additional_kwargs
+
+
+@pytest.mark.anyio
+async def test_anthropic_overloaded_stream_from_a_real_chat_model_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1)
+    requests: list[httpx.Request] = []
+    recovered = (
+        _ANTHROPIC_MESSAGE_START,
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "recovered"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        events = (_ANTHROPIC_MESSAGE_START, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}) if len(requests) == 1 else recovered
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=_anthropic_sse(*events))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(anthropic_chat_models, "_get_default_async_httpx_client", lambda **_kwargs: client)
+        model = ChatAnthropic(model="claude-test", api_key="offline-test-key", base_url="https://anthropic.invalid", streaming=True, max_retries=0)
+
+        async def handler(_request) -> AIMessage:
+            return await model.ainvoke([HumanMessage(content="hello")])
+
+        result = await middleware.awrap_model_call(SimpleNamespace(), handler)
+
+    assert len(requests) == 2
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    assert "deerflow_error_fallback" not in result.additional_kwargs
