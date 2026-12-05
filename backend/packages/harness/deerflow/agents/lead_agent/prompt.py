@@ -1030,9 +1030,13 @@ def _format_agent_soul(soul: str | None) -> str:
     return ""
 
 
-def _build_self_update_section(agent_name: str | None) -> str:
+def _build_self_update_section(
+    agent_name: str | None,
+    *,
+    enabled: bool = True,
+) -> str:
     """Prompt block that teaches the custom agent to persist self-updates via update_agent."""
-    if not agent_name:
+    if not agent_name or not enabled:
         return ""
     return f"""<self_update>
 You are running as the custom agent **{agent_name}** with a persisted SOUL.md and config.yaml.
@@ -1263,7 +1267,14 @@ def apply_prompt_template(
         clarification_reminder=interaction_policy.clarification_reminder,
         agent_name=agent_name or "DeerFlow 2.0",
         soul=get_agent_soul(agent_name, user_id=user_id) if agent_soul is None else _format_agent_soul(agent_soul),
-        self_update_section=_build_self_update_section(agent_name),
+        self_update_section=_build_self_update_section(
+            agent_name,
+            enabled=getattr(
+                getattr(app_config, "agents_api", None),
+                "self_update_enabled",
+                True,
+            ),
+        ),
         skills_section=skills_section,
         deferred_tools_section=deferred_tools_section,
         mcp_routing_hints_section=mcp_routing_hints_section,

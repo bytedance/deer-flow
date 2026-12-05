@@ -654,3 +654,28 @@ def test_make_lead_agent_keeps_lead_skill_policy_empty_when_delegating(monkeypat
     sandbox_mw = next(m for m in agent_kwargs["middleware"] if isinstance(m, SandboxMiddleware))
     assert sandbox_mw._available_skills == set()
     assert "task" in [tool.name for tool in agent_kwargs["tools"]]
+
+
+def test_make_lead_agent_drops_update_agent_when_self_update_disabled(monkeypatch):
+    """The operator switch removes both the tool and its prompt guidance."""
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+
+    monkeypatch.setattr(lead_agent_module, "_resolve_model_name", lambda x=None, **kwargs: "default-model")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: "model")
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "mock_prompt")
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda x, *, user_id=None: AgentConfig(name="test", skills=None))
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, *, app_config, user_id=None, skill_storage=None: [_make_skill("legacy", None)])
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [NamedTool("bash")])
+
+    mock_app_config = MagicMock()
+    mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.agents_api.self_update_enabled = False
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
+
+    kwargs = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "test"}})
+    assert "update_agent" not in [t.name for t in kwargs["tools"]]

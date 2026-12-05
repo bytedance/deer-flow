@@ -2909,6 +2909,9 @@ blob_storage:
 # Keep this disabled unless the gateway is behind a trusted authenticated admin boundary.
 agents_api:
   enabled: false
+  # Whether a custom agent may update its own SOUL.md/config via the
+  # update_agent tool. Set to false to remove the tool and its prompt guidance.
+  self_update_enabled: true
 
 # ============================================================================
 # Skill Self-Evolution Configuration
