@@ -2384,8 +2384,9 @@ def test_file_operation_lock_normalizes_equivalent_paths() -> None:
         "/mnt/user-data/workspace/./report.txt",
         "/mnt//user-data//workspace//report.txt",
         "//mnt/user-data/workspace/report.txt",
-        r"\mnt\user-data\workspace\report.txt",
     ]
+    if os.name == "nt":
+        variants.append(r"\mnt\user-data\workspace\report.txt")
     base_lock = get_file_operation_lock(sbx_a, canonical)
     base_key = get_file_operation_lock_key(sbx_a, canonical)
     assert base_key == ("sandbox-norm-a", canonical)
@@ -2393,6 +2394,12 @@ def test_file_operation_lock_normalizes_equivalent_paths() -> None:
     for variant in variants[1:]:
         assert get_file_operation_lock_key(sbx_a, variant) == base_key
         assert get_file_operation_lock(sbx_a, variant) is base_lock
+
+    # On POSIX, a literal backslash filename is distinct from a nested path.
+    if os.name != "nt":
+        literal_lock = get_file_operation_lock(sbx_a, r"/data/a\b.txt")
+        assert get_file_operation_lock(sbx_a, r"/data/./a\b.txt") is literal_lock
+        assert get_file_operation_lock(sbx_a, "/data/a/b.txt") is not literal_lock
 
     # Isolated sandboxes keep independent locks for the same normalized path.
     assert get_file_operation_lock(sbx_b, canonical) is not base_lock
@@ -2408,7 +2415,6 @@ def test_file_operation_lock_normalizes_equivalent_paths() -> None:
         "/data/./protected/secret.txt",
         "//data/protected/secret.txt",
         "/data/protected/./nested//secret.txt",
-        r"\data\protected\secret.txt",
     ],
 )
 def test_nested_readonly_custom_mount_blocks_non_canonical_write_paths(tmp_path: Path, monkeypatch, bad_path: str) -> None:
@@ -2516,3 +2522,46 @@ def test_non_canonical_virtual_paths_classified_and_replaced_consistently(tmp_pa
         validate_local_tool_path("/mnt/user-data/workspace/../outside.txt", _THREAD_DATA, read_only=True)
     with pytest.raises(PermissionError, match="traversal"):
         _resolve_and_validate_user_data_path("/mnt//user-data/workspace/../outside.txt", _THREAD_DATA)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX literal backslash filenames")
+def test_posix_literal_backslash_filenames_stay_distinct_at_gate_and_resolver(tmp_path: Path, monkeypatch) -> None:
+    """On POSIX, a literal backslash filename and a nested path under a mount must stay distinct."""
+    from deerflow.config.sandbox_config import VolumeMountConfig
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    ws = tmp_path / "workspace"
+    up = tmp_path / "uploads"
+    out = tmp_path / "outputs"
+    host_rw = tmp_path / "host_rw"
+    for directory in (ws, up, out, host_rw):
+        directory.mkdir()
+    (host_rw / "a").mkdir()
+    literal_file = host_rw / r"a\b.txt"
+    nested_file = host_rw / "a" / "b.txt"
+    literal_file.write_text("literal-content", encoding="utf-8")
+    nested_file.write_text("nested-content", encoding="utf-8")
+
+    mounts = [VolumeMountConfig(host_path=str(host_rw), container_path="/data", read_only=False)]
+    thread_data = {"workspace_path": str(ws), "uploads_path": str(up), "outputs_path": str(out)}
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+
+    sandbox = LocalSandbox(id="local:posix-bs", path_mappings=[PathMapping("/data", str(host_rw), read_only=False)])
+    runtime = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": "local:posix-bs"}, "thread_data": thread_data},
+        context={"thread_id": "t-posix-bs"},
+        config={},
+    )
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _rt: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _rt: None)
+
+    # Gate and resolver both keep the literal backslash filename intact.
+    validate_local_tool_path(r"/data/a\b.txt", thread_data, read_only=False)
+    assert sandbox.read_file(r"/data/a\b.txt") == "literal-content"
+    assert sandbox.read_file(r"/data//a\b.txt") == "literal-content"
+    assert sandbox.read_file("/data/a/b.txt") == "nested-content"
+
+    # Writing to /data/a\b.txt updates only the literal file, leaving /data/a/b.txt untouched.
+    assert write_file_tool.func(runtime=runtime, description="update literal", path=r"/data/a\b.txt", content="updated-literal") == "OK"
+    assert literal_file.read_text(encoding="utf-8") == "updated-literal"
+    assert nested_file.read_text(encoding="utf-8") == "nested-content"

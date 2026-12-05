@@ -4,6 +4,7 @@ import locale
 import logging
 import ntpath
 import os
+import posixpath
 import re
 import shutil
 import signal
@@ -689,9 +690,12 @@ class LocalSandbox(Sandbox):
         # lexically normalized virtual path can still land inside a more
         # specific nested mount (e.g. ``/data/sub/../protected/file.txt``).
         # Re-resolve against that nested mount so its root and read_only flag
-        # stay authoritative.
+        # stay authoritative, while preserving POSIX literal backslashes.
         if relative and ".." in relative.split("/"):
-            normalized_match = self._find_path_mapping(normalize_sandbox_path(path_str))
+            lexical = posixpath.normpath(collapse_sandbox_path_segments(path_str))
+            if lexical.startswith("//"):
+                lexical = "/" + lexical.lstrip("/")
+            normalized_match = self._find_path_mapping(lexical)
             if normalized_match is not None and normalized_match[0] != mapping:
                 return self._resolve_mapping_target(normalized_match[0], normalized_match[1], path_str)
 
@@ -769,7 +773,10 @@ class LocalSandbox(Sandbox):
                 # portion (native-separated on Windows) is normalized to
                 # forward slashes before being spliced in.
                 relative = local_path[len(local_path_resolved) :].lstrip(os.sep).replace(os.sep, "/")
-                return f"{mapping.container_path}/{relative}" if relative else mapping.container_path
+                container_path = normalize_sandbox_path(mapping.container_path)
+                if relative:
+                    return f"/{relative}" if container_path == "/" else f"{container_path}/{relative}"
+                return container_path
         return None
 
     def _reverse_resolve_paths_in_output(self, output: str) -> str:
@@ -1570,7 +1577,12 @@ class LocalSandbox(Sandbox):
         (``cache -> data``) would name a different file (``data:old.txt``).
         """
         for mapping in self._mappings_by_local_specificity:
-            line = replace_output_path_matches(line, self._resolved_local_paths[mapping], mapping.container_path, separator_agnostic=True)
+            line = replace_output_path_matches(
+                line,
+                self._resolved_local_paths[mapping],
+                normalize_sandbox_path(mapping.container_path),
+                separator_agnostic=True,
+            )
         return line
 
     def grep(

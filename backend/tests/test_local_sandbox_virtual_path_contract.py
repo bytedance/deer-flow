@@ -690,3 +690,26 @@ def test_local_sandbox_trailing_slash_in_mount_config_matches_consistently(tmp_p
     with pytest.raises(OSError) as exc_info:
         sbx.write_file("/data/protected/new.txt", "nope")
     assert exc_info.value.errno == errno.EROFS
+
+
+def test_local_sandbox_list_dir_deduplicates_non_canonical_mount_spelling(tmp_path: Path):
+    """A real subdirectory mounted with redundant slashes must be listed once, canonically."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    reports_dir = tmp_path / "reports"
+    daily_dir = reports_dir / "daily"
+    daily_dir.mkdir(parents=True)
+    (daily_dir / "summary.txt").write_text("ok", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:dedup-mount",
+        path_mappings=[
+            PathMapping("/reports", str(reports_dir), read_only=False),
+            PathMapping("/reports//daily", str(daily_dir), read_only=False),
+        ],
+    )
+
+    entries = sbx.list_dir("/reports", max_depth=2)
+    assert entries.count("/reports/daily/") == 1
+    assert "/reports//daily/" not in entries
+    assert "/reports/daily/summary.txt" in entries

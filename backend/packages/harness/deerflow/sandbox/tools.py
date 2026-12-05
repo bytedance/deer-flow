@@ -824,7 +824,7 @@ def replace_virtual_path(path: str, thread_data: ThreadDataState | None) -> str:
 
     # Longest-prefix-first replacement with segment-boundary checks.
     collapsed = collapse_sandbox_path_segments(path)
-    has_trailing_sep = path.endswith(("/", "\\"))
+    has_trailing_sep = path.endswith(("/", "\\")) if os.name == "nt" else path.endswith("/")
     for virtual_base, actual_base in sorted(mappings.items(), key=lambda item: len(item[0]), reverse=True):
         if collapsed == virtual_base:
             if has_trailing_sep and not actual_base.endswith(("/", "\\")):

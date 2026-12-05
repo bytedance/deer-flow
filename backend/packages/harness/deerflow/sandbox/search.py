@@ -173,14 +173,20 @@ def normalize_sandbox_path(path: str) -> str:
     return normalized
 
 
-def collapse_sandbox_path_segments(path: str) -> str:
+def collapse_sandbox_path_segments(path: str, *, treat_backslash_as_sep: bool | None = None) -> str:
     """Collapse redundant separators and ``.`` segments without resolving ``..``.
 
     Unlike :func:`normalize_sandbox_path`, this keeps ``..`` segments intact so
     mount-resolution and validation gates still see and reject traversal
     attempts instead of lexically collapsing them into another mount.
+
+    By default, ``\\`` is treated as a separator only on Windows
+    (``os.name == "nt"``). On POSIX, backslashes are valid literal filename
+    characters and are preserved in path segments.
     """
-    replaced = path.replace("\\", "/")
+    if treat_backslash_as_sep is None:
+        treat_backslash_as_sep = os.name == "nt"
+    replaced = path.replace("\\", "/") if treat_backslash_as_sep else path
     if not replaced:
         return replaced
     is_absolute = replaced.startswith("/")
