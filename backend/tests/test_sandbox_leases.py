@@ -101,6 +101,24 @@ class _InstanceProvider(_LeaseProvider):
         self.released_refs.append(ref)
 
 
+def test_tool_result_keeps_the_producing_instance_when_its_id_is_reused() -> None:
+    from deerflow.sandbox.lease import instance_lease_owner, sandbox_for_tool_result, sandbox_tool_lease_scope
+
+    runtime = SimpleNamespace(context=None)
+    provider = _InstanceProvider()
+    manager = get_sandbox_lease_manager(provider)
+    try:
+        with sandbox_tool_lease_scope(runtime):
+            owner = instance_lease_owner(runtime, provider)
+            produced = manager.acquire_ref(owner, "thread", user_id="alice")
+            provider.sandbox = _LeaseSandbox(produced.sandbox_id)
+            assert sandbox_for_tool_result(runtime, provider, produced.sandbox_id) is produced.sandbox
+        assert provider.released_refs == [produced]
+        assert provider.get(produced.sandbox_id) is not produced.sandbox
+    finally:
+        discard_sandbox_lease_manager(provider)
+
+
 @dataclass
 class _UnhashableLeaseProvider(SandboxProvider):
     """Valid value-comparable provider whose instances are not hashable."""
