@@ -31,6 +31,8 @@ sandbox:
     cpu_milli: 1000
     memory_mb: 2048
     timeout_minutes: 60
+    # Optional container startup command override (forwarded as InstanceImageInfo.Command)
+    # command: 'sh -c "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'
     # Optional fast-resume, snapshot & image precache settings (all disabled by default)
     # snapshot_id: snap-base-123
     # pause_on_idle: false
@@ -51,6 +53,10 @@ sandbox:
   ownership:
     type: redis   # required for multi-worker gateways
 ```
+
+### Non-Root `all-in-one-sandbox` Images (`command`)
+
+Newer `all-in-one-sandbox` images (such as `1.11.0`) run `/v1/shell/exec` as non-root `uid=1000` (`gem`). Set `sandbox.vefaas.command` (forwarded to `CreateSandbox` as `InstanceImageInfo.Command`) to prepare and `chown` `/mnt/user-data` and `/mnt/skills` before `exec /opt/gem/run.sh` so bootstrap, uploads, and skill sync succeed.
 
 ## Snapshot Retention & Cleanup
 
