@@ -28,6 +28,7 @@ from deerflow.runtime.runs.store.base import (
     normalize_run_created_at_iso,
 )
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
+from deerflow.scheduler.runtime import ScheduledLaunchClaim
 from deerflow.utils.time import coerce_iso
 
 
@@ -75,11 +76,21 @@ class RunRepository(RunStore):
             await session.commit()
             return copy.deepcopy(state)
 
-    async def list_input_runs(self, thread_id, *, user_id=None, limit=10):
+    async def list_input_runs(self, thread_id, *, user_id=None, limit=10, ignore_scope_case=False):
         async with self._sf() as session:
-            query = select(RunRow).where(RunRow.thread_id == thread_id, RunRow.run_inputs_json["items"][0]["id"].as_string().is_not(None))
+
+            def scope_filter(column, value):
+                if not ignore_scope_case:
+                    return column == value
+                # Filesystem IDs are ASCII. PostgreSQL's configured locale
+                # can lowercase ASCII I differently from the filesystem.
+                if session.get_bind().dialect.name == "postgresql":
+                    column = column.collate("C")
+                return func.lower(column) == value.lower()
+
+            query = select(RunRow).where(scope_filter(RunRow.thread_id, thread_id), RunRow.run_inputs_json["items"][0]["id"].as_string().is_not(None))
             if user_id is not None:
-                query = query.where(RunRow.user_id == user_id)
+                query = query.where(scope_filter(RunRow.user_id, user_id))
             rows = await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(limit))
             return [self._row_to_dict(row) for row in rows.scalars()]
 
@@ -1143,6 +1154,7 @@ class RunRepository(RunStore):
         evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Atomically create a run with cross-process thread-uniqueness.
 
@@ -1191,6 +1203,13 @@ class RunRepository(RunStore):
         }
 
         async with self._sf() as session:
+            if scheduled_launch_claim is not None:
+                from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
+
+                # Recovery locks the occurrence before inspecting its durable run.
+                # Serialize with that decision through the run INSERT and commit.
+                if session.get_bind().dialect.name == "postgresql":
+                    await session.execute(select(ScheduledTaskRunRow.id).where(ScheduledTaskRunRow.id == scheduled_launch_claim.occurrence_id).with_for_update())
             # Keep the global clock -> run-row lock order used by every other
             # mutator. One position covers this atomic set of changes; run_id
             # provides deterministic ordering within the position.
@@ -1205,6 +1224,22 @@ class RunRepository(RunStore):
                 existing = (await session.execute(select(RunRow).where(RunRow.idempotency_key == idempotency_key).with_for_update())).scalar_one_or_none()
                 if existing is not None:
                     raise RunIdempotencyConflict(self._row_to_dict(existing))
+
+            if scheduled_launch_claim is not None:
+                # The clock write above also reserves the SQLite writer. Check the
+                # lease against database time after waiting for either lock.
+                current = await session.scalar(
+                    select(ScheduledTaskRunRow.id).where(
+                        ScheduledTaskRunRow.id == scheduled_launch_claim.occurrence_id,
+                        ScheduledTaskRunRow.thread_id == thread_id,
+                        ScheduledTaskRunRow.status == "launching",
+                        ScheduledTaskRunRow.lease_owner == scheduled_launch_claim.lease_owner,
+                        ScheduledTaskRunRow.attempt_count == scheduled_launch_claim.attempt_count,
+                        self._live_lease_predicate(session, ScheduledTaskRunRow.lease_expires_at),
+                    )
+                )
+                if current is None:
+                    raise ConflictError("Scheduled launch claim is no longer current")
 
             from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
 

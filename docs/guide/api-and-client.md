@@ -45,6 +45,10 @@ An empty or removed saved model falls back to the global default, matching the G
 The agent's `model_settings` sampling overrides apply to the selected model,
 as they do through the Gateway. Call `client.reset_agent()` after editing the
 saved model configuration.
+The saved `reasoning_effort` is also honored. Pass `reasoning_effort="low"`,
+`"medium"`, or `"high"` to `chat()` or `stream()` to override it for one call;
+an explicit `None` uses the model profile's default effort instead. Concurrent
+calls on different threads keep their own effective reasoning effort.
 The [`write_file` budget hint](sandbox.md#sandbox--file-system) reflects the
 effective model's output token limit after agent and thinking-mode overrides.
 
@@ -80,6 +84,27 @@ The HTTP Gateway exposes `DELETE /api/threads/{thread_id}` to remove a thread's
 files, checkpoints, and metadata. If checkpoint deletion fails, the Gateway
 returns 500 and retains the owner record for retry.
 [Thread cleanup API](../../backend/docs/API.md#thread-cleanup)
+
+User-scoped attachment directories distinguish thread ID casing on every filesystem.
+Lowercase IDs keep their directory name. IDs containing uppercase letters use
+`~` followed by the hex-encoded ID. Clients use the original ID in requests and links.
+
+Stop Gateway workers and sandboxes before upgrading. On startup with a persistent database, the Gateway moves
+directories whose spelling and owner match the thread records. It logs and preserves
+unmatched or shared files under `users/<owner>/threads/.attachment-recovery/` for
+manual recovery. The check uses the source filesystem’s case behavior, so perform
+the upgrade before transferring old data to a volume with different case behavior.
+Restart sandboxes after migration to refresh their mounts.
+
+With `database.backend: memory`, the Gateway skips the upgrade because it has no
+persisted ownership records. To migrate these files offline, or for standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
+with writers stopped. Use `upgrade_user_thread_root(data_root, rows)` with all original
+`(thread_id, owner)` pairs for a user data volume. For a provisioner hostPath, including
+`THREADS_HOST_PATH`, use `upgrade_thread_bucket(host_path, thread_ids, user_data_only=True)`
+with all thread IDs on the volume. It moves the sandbox’s `user-data` subtree and records completion
+on that volume so later runs leave new attachments in place. If the hostPath also serves
+as the legacy thread root, run the hostPath upgrade before running
+`migrate_user_isolation.py`. The importer skips that tree once the hostPath upgrade begins.
 
 An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits

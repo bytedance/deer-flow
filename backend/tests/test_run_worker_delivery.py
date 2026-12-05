@@ -21,6 +21,7 @@ from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.runs.worker import RunContext, _delivery_content_with_outputs, run_agent
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxCommandError
 from deerflow.workspace_changes import WorkspaceChangeLimits, capture_workspace_snapshot
 from deerflow.workspace_changes.api import get_workspace_changes_response
 
@@ -433,6 +434,48 @@ async def test_unpresented_outputs_publish_an_error_frame_before_end(monkeypatch
             "name": "RunError",
         }
     ]
+    assert bridge.events[-1][0] == "end"
+
+
+_CAPACITY_ERROR = SandboxCapacityExceededError(active=4, replicas=4, retry_after_seconds=30.0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc", "extra"),
+    [
+        # A run that acquires its sandbox before the model runs fails with the
+        # provider's capacity error; clients get its code and retry hint (#8586).
+        (_CAPACITY_ERROR, {"code": "SANDBOX_CAPACITY_EXCEEDED", "retryable": True, "retry_after_seconds": 30.0}),
+        # A non-finite hint is dropped; the code and retryable flag still arrive.
+        (SandboxCapacityExceededError(active=4, replicas=4, retry_after_seconds=float("nan")), {"code": "SANDBOX_CAPACITY_EXCEEDED", "retryable": True}),
+        (SandboxCapacityExceededError(active=4, replicas=4, retry_after_seconds=float("inf")), {"code": "SANDBOX_CAPACITY_EXCEEDED", "retryable": True}),
+        (SandboxCommandError("bash failed", exit_code=2), {}),
+        (RuntimeError("boom"), {}),
+    ],
+)
+async def test_run_error_frame_keeps_a_structured_errors_retry_fields(exc, extra):
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = _RecordingBridge()
+
+    class FailingAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            raise exc
+            yield  # pragma: no cover - make this an async generator
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=MemoryRunEventStore()),
+        agent_factory=lambda *, config: FailingAgent(),
+        graph_input={},
+        config={},
+    )
+
+    assert record.status == RunStatus.error
+    assert [payload for event, payload in bridge.events if event == "error"] == [{"message": str(exc), "name": type(exc).__name__, **extra}]
     assert bridge.events[-1][0] == "end"
 
 
@@ -1405,6 +1448,64 @@ async def test_paused_metadata_is_not_written_after_ownership_loss():
     assert row["status"] == "error"
     assert row["error"] == "peer takeover"
     assert row["metadata"] == {"owner": "peer"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stop_reason", ["token_capped", "loop_capped"])
+@pytest.mark.parametrize("failure", ["sandbox_cleanup", "stream", "recursion_limit", "provider_fallback", "provider_fallback_cleanup"])
+async def test_run_worker_preserves_hard_stop_when_finishing_fails(monkeypatch, caplog, stop_reason, failure):
+    from langgraph.errors import GraphRecursionError
+
+    from deerflow.sandbox.exceptions import SandboxNotFoundError
+
+    run_store = MemoryRunStore()
+    run_manager = RunManager(store=run_store)
+    record = await run_manager.create("thread-hard-stop-failure")
+    event_store = MemoryRunEventStore()
+    cleanup_attempts = []
+    completion_outcomes = []
+    provider_fallback = failure in {"provider_fallback", "provider_fallback_cleanup"}
+
+    async def stop_sandbox(_context):
+        cleanup_attempts.append(True)
+        if failure in {"sandbox_cleanup", "provider_fallback_cleanup"} and len(cleanup_attempts) == 1:
+            raise SandboxNotFoundError("sandbox disappeared during cleanup")
+
+    async def on_run_completed(completed):
+        completion_outcomes.append((completed.status, completed.stop_reason))
+
+    class GuardedAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            config["configurable"]["__pregel_runtime"].context["stop_reason"] = stop_reason
+            if provider_fallback:
+                yield {"messages": [AIMessage(content="Provider unavailable.", additional_kwargs={"deerflow_error_fallback": True})]}
+                return
+            yield {"messages": [AIMessage(content="The guard stopped the run.")]}
+            if failure == "stream":
+                raise RuntimeError("stream failed after the guard stopped the run")
+            if failure == "recursion_limit":
+                raise GraphRecursionError("step limit reached after the guard stopped the run")
+
+    monkeypatch.setattr("deerflow.sandbox.lease.cancel_sandbox_execution_lease_async", stop_sandbox)
+    await run_agent(
+        _make_bridge(),
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None, event_store=event_store, on_run_completed=on_run_completed),
+        agent_factory=lambda *, config: GuardedAgent(),
+        graph_input={},
+        config={},
+    )
+
+    row = await run_store.get(record.run_id)
+    assert row["status"] == "error"
+    assert row["stop_reason"] == stop_reason
+    if provider_fallback:
+        assert row["error"] == "Provider unavailable."
+    if failure == "provider_fallback_cleanup":
+        assert "Failed to stop commands after provider fallback" in caplog.text
+    assert len(cleanup_attempts) == (2 if failure == "sandbox_cleanup" else 1)
+    assert completion_outcomes == [(RunStatus.error, stop_reason)]
 
 
 @pytest.mark.anyio

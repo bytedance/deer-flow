@@ -29,6 +29,7 @@ from deerflow.persistence.user.model import UserPreferenceRow
 from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
+from deerflow.scheduler.runtime import ScheduledLaunchClaim
 from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
@@ -788,11 +789,13 @@ class ScheduledTaskService:
             result = await self._launch_run(
                 thread_id=execution_thread_id,
                 assistant_id=task.get("assistant_id"),
+                subagent_enabled=task.get("subagent_enabled", False),
                 prompt=prompt,
                 owner_user_id=task.get("user_id"),
                 metadata=metadata,
                 origin=origin,
                 title=title,
+                **({"scheduled_launch_claim": ScheduledLaunchClaim(task_run_id, self._lease_owner, claim_attempt)} if claim_attempt is not None else {}),
             )
             launch_succeeded = True
             launched_run_id = result["run_id"]

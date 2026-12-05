@@ -2,12 +2,12 @@
 
 from datetime import UTC, datetime
 from hashlib import sha256
-from time import time
 from uuid import uuid4
 
 from sqlalchemy import case, or_, select
 from sqlalchemy.orm import aliased
 
+from deerflow.persistence.clock import db_now
 from deerflow.persistence.coordination.model import CoordinationArtifactRow as Artifact
 from deerflow.persistence.coordination.model import CoordinationAssignmentRow as Assignment
 from deerflow.persistence.coordination.model import CoordinationExecutionRow as Execution
@@ -66,7 +66,20 @@ async def _grant_task_id(session, task):
 
 
 async def _grant_matches(session, owner, grant, grant_id):
-    return grant is not None and grant.id == grant_id and grant.expires_at > time() and await grant_owner_matches(session, owner, grant.authority) and await channel_binding_matches(session, owner, grant.channel, lock=True)
+    if grant is None or grant.id != grant_id:
+        return False
+    if grant.expires_at <= await _database_now(session):
+        return False
+    return await grant_owner_matches(session, owner, grant.authority) and await channel_binding_matches(session, owner, grant.channel, lock=True)
+
+
+async def _database_now(session):
+    """Epoch seconds from the database, the clock every Gateway instance shares.
+
+    Grants are written by whichever Gateway dispatches the task and read by any
+    instance during recovery, so host clock drift must not decide expiry.
+    """
+    return (await session.execute(select(db_now(session.get_bind().dialect.name)))).scalar_one()
 
 
 async def grant_owner_matches(session, owner, authority):
@@ -96,9 +109,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
         async with self._sessions() as session:
             task = await self._lookup(session, owner, task_id)
             row = await session.get(Grant, await _grant_task_id(session, task))
-            if row is None or row.expires_at <= time() or not await channel_binding_matches(session, owner, row.channel):
+            if row is None or row.expires_at <= await _database_now(session) or not await channel_binding_matches(session, owner, row.channel):
                 return None
             return row.to_dict()
+
+    async def now(self):
+        """Current database time in epoch seconds, for callers that mint deadlines."""
+        async with self._sessions() as session:
+            return await _database_now(session)
 
     async def set_grant(self, owner, task_id, grant):
         async with self._write() as session:
@@ -133,7 +151,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                         CoordinationTaskRow.status.in_((TaskStatus.RUNNING, TaskStatus.CANCELLING)),
                         root.coordinator.is_(True) & (root.status == TaskStatus.RUNNING) & (CoordinationTaskRow.parent_id == root.id) & (CoordinationTaskRow.status == TaskStatus.QUEUED),
                     ),
-                    Grant.expires_at > time(),
+                    Grant.expires_at > db_now(session.get_bind().dialect.name),
                 )
                 .order_by(CoordinationTaskRow.id)
                 .limit(limit)
@@ -202,7 +220,8 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch or task.status != TaskStatus.RUNNING:
                 raise TaskConflict("Task no longer accepts this execution")
             worker = await session.get(Assignment, (task_id, execution.epoch))
-            return worker.to_dict(), execution.frozen_input, task.project_id, task.run_settings
+            root = task if task.root_id == task.id else await self._lookup(session, owner, task.root_id)
+            return worker.to_dict(), execution.frozen_input, task.project_id, task.run_settings, root.channel_origin
 
     async def submit_task_decision(self, owner, task_id, execution_id, run_id, grant_id, tasks):
         if not 1 <= len(tasks) <= 8:
@@ -414,6 +433,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             if task.status != TaskStatus.RUNNING or task.execution_epoch != execution.epoch:
                 return True
             child_statuses = None
+            child_ids = []
             if task.coordinator:
                 child_ids = list(execution.decision["task_ids"].values()) if execution.decision is not None else []
                 child_statuses = await self._child_statuses(session, task, child_ids=child_ids)
@@ -434,7 +454,24 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             await self._finish_locked(session, task, outcome, result_ref or f"/api/coordination/tasks/{task_id}", child_statuses=child_statuses)
             execution.status = status
             execution.result_text = result_text
+            if task.channel_origin is not None:
+                results, attachments = await self._completion_outputs(session, child_ids) if outcome == TaskStatus.SUCCEEDED else ([], [])
+                await self._enqueue_completion(session, task, results=results, artifacts=attachments)
             return True
+
+    async def _completion_outputs(self, session, child_ids):
+        results, attachments = [], []
+        # Only the final execution of each child in this accepted decision.
+        # Select IDs separately from bytes so settlement keeps the tree lock briefly.
+        for child_id in child_ids:
+            execution = await session.scalar(self._latest(child_id))
+            if execution is None or execution.status != "success":
+                continue
+            if execution.result_text:
+                results.append(execution.result_text)
+            artifact_ids = await session.scalars(select(Artifact.id).filter_by(execution_id=execution.id).order_by(Artifact.path, Artifact.id))
+            attachments.extend((child_id, artifact_id) for artifact_id in artifact_ids)
+        return results, attachments
 
     @staticmethod
     def _admitted_run(task_id, sequence):

@@ -453,6 +453,7 @@ class QQChannel(Channel):
                     upsert_kwargs["workspace_name"] = notification_group_display_name(state.get("metadata")) or group_name[:256] or None
                 await self._connection_repo.upsert_connection(
                     owner_user_id=state["owner_user_id"],
+                    binding_attempt_id=state.get("attempt_id"),
                     provider="qq",
                     external_account_id=sender,
                     workspace_id=workspace,

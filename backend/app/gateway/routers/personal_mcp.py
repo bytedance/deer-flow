@@ -47,6 +47,8 @@ def _read_personal_config(user_id: str) -> dict:
 def _validate_personal_server(server: mcp.McpServerConfigResponse, *, admin: bool) -> None:
     if server.agent_auth:
         raise HTTPException(422, "agent_auth is available only for deployment MCP servers")
+    if server.type == "stdio" and server.user_auth is not None and server.user_auth.env_var:
+        raise HTTPException(422, "stdio user_auth.env_var is available only for deployment MCP servers")
     delegated = (server.model_extra or {}).get("user_oauth")
     if delegated is not None:
         raise HTTPException(422, "user_oauth is available only for deployment MCP servers")
@@ -112,7 +114,21 @@ def _mutate(user_id: str, operation: Literal["create", "update", "delete", "stat
         # A removed or edited connection's runtime name never comes back
         # (toggles do; see personal_server_name_variants), nor does its token row.
         forget_unconfigured_mcp_oauth_tokens(user_id, {runtime_name for name, definition in servers.items() for runtime_name in personal_server_name_variants(user_id, name, definition)})
-        return candidate
+        if operation == "create":
+            affected_names = [name for name in body.mcp_servers if name in servers]
+        elif operation == "update":
+            affected_names = [body.server_name]
+        elif operation == "state" and body.enabled:
+            affected_names = [body.server_name]
+        else:
+            affected_names = []
+        affected = {name: mcp._mcp_server_response_from_raw(name, servers[name]) for name in affected_names if name in servers}
+
+    if affected:
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp(affected, source="personal_api")
+    return candidate
 
 
 @router.get("", response_model=mcp.McpConfigResponse)

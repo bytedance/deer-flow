@@ -133,10 +133,39 @@ export interface Translations {
       noPageHint: string;
       guideHint: string;
       technicalDetails: string;
+      category: string;
       package: string;
       namespace: string;
       refresh: string;
       refreshHint: string;
+    };
+    directory: {
+      allCategories: string;
+      installed: string;
+      installedTitle: string;
+      installedHint: string;
+      installedEmpty: string;
+      installedFilteredEmpty: string;
+      catalogTitle: string;
+      catalogHint: string;
+      examplesTitle: string;
+      examplesHint: string;
+      openAction: string;
+      categories: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        examples: string;
+        other: string;
+      };
+      hints: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        other: string;
+      };
     };
     catalog: Record<
       | "officePreview"
@@ -654,6 +683,7 @@ export interface Translations {
         }
     )[];
     pleaseWaitStreaming: string;
+    send: string;
     runInputMode: string;
     queueMode: string;
     steerMode: string;
@@ -661,6 +691,7 @@ export interface Translations {
     steerModeHelp: string;
     runInputSend: string;
     runInputTextOnly: string;
+    runInputUnsupported: string;
     runInputUnavailable: string;
     stopRun: string;
     runInputQueued: string;
@@ -726,6 +757,11 @@ export interface Translations {
     instructionsTooLong: (max: number) => string;
     instructionsSaved: string;
     instructionsSaveFailed: string;
+    instructionsConflict: string;
+    instructionsReloadRequired: string;
+    instructionsReload: string;
+    instructionsEmpty: string;
+    instructionsReviewed: string;
     // Project page — Documents tab shelf (Phase 2 Slice E)
     documentsShelf: string;
     documentsShelfHint: string;
@@ -768,6 +804,31 @@ export interface Translations {
     memorySaveFirst: string;
     memoryLoadFailed: string;
     memoryActionFailed: string;
+    ruleTracking: {
+      track: string;
+      tracked: string;
+      history: string;
+      pending: string;
+      pendingHint: string;
+      current: string;
+      quote: string;
+      effectiveDate: string;
+      retirementDate: string;
+      replacement: string;
+      replacementHint: string;
+      replace: string;
+      withdraw: string;
+      ignore: string;
+      more: string;
+      unavailable: string;
+      active: string;
+      superseded: string;
+      withdrawn: string;
+      delete: string;
+      deleteLabel: (content: string | null) => string;
+      deleteTitle: string;
+      deleteDescription: string;
+    };
   };
 
   // Trash view (Projects Phase 2)
@@ -1445,6 +1506,7 @@ export interface Translations {
     branchCreated: string;
     branchFailed: string;
     streamReplayGap: string;
+    sandboxBusy: string;
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;
@@ -1543,7 +1605,18 @@ export interface Translations {
     connect: string;
     modify: string;
     reconnect: string;
-    disconnect: string;
+    addConnection: string;
+    reconnectForNotifications: string;
+    unlinkMyAccount: string;
+    accountUnlinked: string;
+    channelAdministration: string;
+    disableChannel: string;
+    disableTitle: (name: string) => string;
+    disableDescription: (name: string) => string;
+    adminSetupRequired: string;
+    providerListUnavailable: string;
+    connectionListUnavailable: string;
+    runtimeSaved: string;
     connected: string;
     notConnected: string;
     pending: string;
@@ -1617,6 +1690,7 @@ export interface Translations {
       copyFailed: string;
       expiresAt: (time: string) => string;
       waiting: (provider: string) => string;
+      checkConnections: string;
       connected: (provider: string) => string;
       done: string;
       expired: string;
@@ -1628,7 +1702,6 @@ export interface Translations {
     saveAndConnect: string;
     saveChanges: string;
     descriptions: Record<string, string>;
-    connectedAs: (name: string) => string;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       supported: string;

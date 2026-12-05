@@ -60,6 +60,7 @@ from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
 from deerflow.config.agents_config import load_agent_config, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
     effective_subagent_concurrency,
@@ -168,14 +169,10 @@ def _subagent_release_policy(
 
 
 def _resolve_runtime_option(cfg: dict, key: str, agent_value, default):
-    """Resolve a runtime option with ``request > agent config > default`` precedence.
-
-    ``key in cfg`` (not ``cfg.get(key)``) distinguishes "request omitted the
-    field" from "request set it to a falsy value", so a request-supplied
-    ``thinking_enabled: false`` is honored instead of falling through to the
-    agent default. ``agent_value`` is used only when it is not ``None`` (a
-    custom agent's unset field means "do not override" — issue #4336).
-    """
+    """Resolve lead reasoning: explicit request, agent setting, mode preset, runtime default."""
+    mode_fields = cfg.get("mode_default_fields")
+    if agent_value is not None and isinstance(mode_fields, list) and key in mode_fields:
+        return agent_value
     if key in cfg:
         return cfg[key]
     if agent_value is not None:
@@ -502,6 +499,7 @@ def build_middlewares(
     skill_authorization=None,
     extensions=None,
     subagent_execution_capacity: int | None = None,
+    computer_takeover_registered: bool = False,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -693,6 +691,19 @@ def build_middlewares(
     if model_config is not None and model_config.supports_vision:
         middlewares.append(ViewImageMiddleware())
 
+    computer_cfg = getattr(resolved_app_config, "computer_use", None)
+    computer_use_enabled = isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerObservationMiddleware
+
+        middlewares.append(
+            ComputerObservationMiddleware(
+                supports_vision=bool(model_config is not None and model_config.supports_vision),
+                max_frames=computer_cfg.observation.max_frames,
+                pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+            )
+        )
+
     # Auto-promote deferred MCP schemas from PR1 routing metadata before the
     # deferred filter decides which schemas to hide for this model call.
     if mcp_routing_middleware is not None:
@@ -785,6 +796,11 @@ def build_middlewares(
     safety_config = resolved_app_config.safety_finish_reason
     if safety_config.enabled:
         middlewares.append(SafetyFinishReasonMiddleware.from_config(safety_config))
+
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerTakeoverMiddleware
+
+        middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
@@ -1018,12 +1034,16 @@ def _assemble_lead_agent(
     skill_storage: SkillStorage | None = None,
 ) -> LeadAgentAssembly:
     # Lazy import to avoid circular dependency
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
+    from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
     from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
     from deerflow.tools.conversation import CONVERSATION_READER_CONTEXT_KEY
 
     cfg = _get_runtime_config(config)
+    batch_continuation_available = cfg.get(AGENT_RUNS_CONTEXT_KEY) is not None
     resolved_app_config = app_config
     mode = (config.get("configurable", {}) or {}).get(
         INTERNAL_CHECKPOINT_MODE_KEY,
@@ -1128,14 +1148,6 @@ def _assemble_lead_agent(
     # Custom agent model from agent config (if any), or None to let _resolve_model_name pick the default
     agent_model_name = agent_config.model if agent_config and agent_config.model else None
 
-    # thinking / reasoning precedence: request > custom agent default > runtime
-    # default (issue #4336). See ``_resolve_runtime_option`` for the falsy-vs-unset
-    # handling.
-    agent_thinking = getattr(agent_config, "thinking_enabled", None) if agent_config else None
-    agent_reasoning = getattr(agent_config, "reasoning_effort", None) if agent_config else None
-    thinking_enabled = bool(_resolve_runtime_option(cfg, "thinking_enabled", agent_thinking, True))
-    reasoning_effort = _resolve_runtime_option(cfg, "reasoning_effort", agent_reasoning, None)
-
     # Per-agent sampling overrides (temperature / max_tokens) layered on top of
     # the resolved model profile (issue #4336). None when the agent set none.
     agent_model_settings = getattr(agent_config, "model_settings", None) if agent_config else None
@@ -1168,6 +1180,10 @@ def _assemble_lead_agent(
     # unsupported model turns it off, and a restricted effort vocabulary maps
     # the generic value onto the provider's own.
     reasoning_contract = resolve_reasoning_contract(model_config)
+    # Only an explicit request to disable thinking should reach a required model's rejection policy.
+    inherited_thinking = True if reasoning_contract.thinking_required else getattr(agent_config, "thinking_enabled", None)
+    thinking_enabled = bool(_resolve_runtime_option(cfg, "thinking_enabled", inherited_thinking, True))
+    reasoning_effort = _resolve_runtime_option(cfg, "reasoning_effort", getattr(agent_config, "reasoning_effort", None), None)
     resolved_reasoning = resolve_reasoning_request(reasoning_contract, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort)
     if "thinking_unsupported" in resolved_reasoning.adjustments:
         logger.warning(f"Thinking mode is enabled but model '{model_name}' does not support it; fallback to non-thinking mode.")
@@ -1251,8 +1267,8 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model) + [setup_agent]
-        configured_tools = raw_tools
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id) + [setup_agent]
+        configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
         if skill_setup.describe_skill_tool:
@@ -1405,6 +1421,7 @@ def _assemble_lead_agent(
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
+        mcp_user_id=resolved_user_id,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
@@ -1414,6 +1431,7 @@ def _assemble_lead_agent(
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
         chat_model=chat_model,
+        include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
     )
     selected_child_model = cfg.get("subagent_model_name")
     if selected_child_model is not None:
@@ -1423,7 +1441,7 @@ def _assemble_lead_agent(
             raise ValueError("A child model selection requires enabled subagents and a configured model name.")
         authorize_selected_model(selected_child_model, context=cfg, app_config=resolved_app_config)
         raw_tools = bind_selected_task_model(raw_tools, selected_child_model)
-    configured_tools = raw_tools + extra_tools
+    configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available) + extra_tools
     configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
     authorization_candidates = [*configured_tools]
     if skill_setup.describe_skill_tool:
@@ -1449,6 +1467,11 @@ def _assemble_lead_agent(
         top_k=resolved_app_config.tool_search.auto_promote_top_k,
     )
     mcp_routing_hints_section = get_mcp_routing_hints_prompt_section(authorized_tools, deferred_names=setup.deferred_names)
+    from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+
+    has_computer_takeover_tool = any(
+        getattr(tool, "name", None) == "computer_request_takeover" and isinstance(getattr(tool, "metadata", None), Mapping) and tool.metadata.get(COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY) is True for tool in final_tools
+    )
     middlewares = build_middlewares(
         config,
         model_name=model_name,
@@ -1463,6 +1486,7 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
+        computer_takeover_registered=has_computer_takeover_tool,
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,

@@ -425,6 +425,26 @@ aliases before reopening legacy routing.
 
 ## Connect Flow
 
+In **Settings → Channels**, **Add connection** starts a new binding even if
+another workspace is already connected. Each account or workspace has its own
+row. **Unlink my account** revokes the selected connection for its owner,
+including when the owner is an administrator. **Disable channel** is a separate
+administrator action that stops the deployment's bot and revokes all its
+connections after confirmation. In auth-disabled local mode, a configured bot
+can run without any personal binding.
+
+If the account list fails to load, Settings shows an error and keeps the last
+known list. Until the first list is available, the badge and connect button
+use the channel's reported status.
+
+The connect response includes an opaque `attempt_id`. While the user confirms
+in the IM, the browser polls `GET /api/channels/{provider}/connect/{attempt_id}`
+for the connection produced by that attempt. An existing binding to another
+workspace does not complete the dialog. The one-time code is used only for
+the platform confirmation and stays out of polling URLs. During a rolling
+upgrade, a worker that predates binding receipts can still bind an account.
+The user can close the dialog or return to Settings to see the actual list.
+
 Every worker answers the bind message in the chat: `<Provider> connected to DeerFlow.` on success, otherwise that the code (Telegram: the link) is invalid or expired, or that the bind could not be completed from that message. Replies use the code owner's web UI language once the code is consumed, else `channel_connections.notification_locale` ([reply language](#goal-status-goal)).
 
 Telegram:
@@ -591,6 +611,28 @@ prevents later sends. API acceptance is not a read receipt. The shared outbox
 can retry an ambiguously acknowledged send; it does not promise exactly-once
 messages at the provider. Record whether domestic Feishu or international Lark
 was actually exercised.
+
+### Start a coordination task in Feishu
+
+On a deployment with coordination and the notification outbox available, bind
+a Feishu bot in a private chat and send `/task start <objective>`. For example,
+`/task start Write a short release
+summary and save it as a Markdown file`. DeerFlow replies with a Task ID.
+The Coordinator dispatches the work in the background, so you can keep
+chatting with the bot while it runs. Keep the Task ID to look up the task
+through the coordination API.
+
+When the task ends, DeerFlow pushes a status card and, on success, visible
+worker results and saved attachments to the original private chat. It
+delivers the artifacts from the accepted plan, including separate versions
+that share a filename. Each file has its own delivery retry. The bot needs
+Feishu's file upload permission for that step. Empty files and files over
+Feishu's file limit remain available through the coordination artifact API.
+
+This uses the same SQL database and channel connections as the notification
+outbox. The Feishu notification preference applies. Disconnecting or
+replacing the chat binding prevents future delivery from that task to the
+old binding, even if a user reauthorizes its execution in DeerFlow.
 
 ### Group notifications
 
@@ -873,6 +915,10 @@ legacy group binding covers every group of the bot, so its earlier thread is
 not continued in any of them; each group starts a new one.
 
 ### WeChat private notifications
+
+In auth-disabled local mode, unlinking your last WeChat account leaves the bot
+online. In **Settings → Channels**, choose **Reconnect for notifications** and
+send the new command in a private chat with the bot to restore delivery.
 
 Use the existing iLink QR/bot setup and bind in a private chat. Send one private
 message so the worker can securely save the current conversation context. New

@@ -1,5 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import {
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 
 import {
   configureChannelProvider,
@@ -9,11 +14,16 @@ import {
   listChannelConnections,
   listChannelProviders,
 } from "./api";
-import { startConnectionPoll, type ConnectPollHandle } from "./connect-poll";
+import { connectExpiresAt, startConnectionPoll } from "./connect-poll";
 import type { ChannelProviderId, ChannelRuntimeConfigValues } from "./types";
 
 export const channelProviderQueryKey = ["channelProviders"] as const;
 export const channelConnectionsQueryKey = ["channelConnections"] as const;
+
+export function refreshChannelConnections(client: QueryClient) {
+  void client.invalidateQueries({ queryKey: channelProviderQueryKey });
+  void client.invalidateQueries({ queryKey: channelConnectionsQueryKey });
+}
 
 export function useChannelProviders() {
   const { data, isLoading, error } = useQuery({
@@ -33,56 +43,72 @@ export function useChannelConnections() {
     queryKey: channelConnectionsQueryKey,
     queryFn: () => listChannelConnections(),
   });
-  return { connections: data ?? [], isLoading, error };
+  return {
+    connections: data ?? [],
+    hasConnectionList: data !== undefined,
+    isLoading,
+    error,
+  };
 }
 
 export function useConnectChannelProvider() {
   const queryClient = useQueryClient();
-  const pollersRef = useRef<Map<ChannelProviderId, ConnectPollHandle>>(
-    new Map(),
-  );
+  const active = useRef<Map<ChannelProviderId, AbortController> | null>(null);
+  const [pending, setPending] = useState<ChannelProviderId[]>([]);
 
-  // Cancel any in-flight polls when the component using this hook unmounts.
   useEffect(() => {
-    const pollers = pollersRef.current;
+    const attempts = new Map<ChannelProviderId, AbortController>();
+    active.current = attempts;
     return () => {
-      pollers.forEach((handle) => handle.cancel());
-      pollers.clear();
+      active.current = null;
+      attempts.forEach((controller) => controller.abort());
     };
   }, []);
 
-  return useMutation({
-    mutationFn: (provider: ChannelProviderId) =>
-      connectChannelProvider(provider),
-    onSuccess: (result, provider) => {
-      void queryClient.invalidateQueries({ queryKey: channelProviderQueryKey });
-      void queryClient.invalidateQueries({
-        queryKey: channelConnectionsQueryKey,
+  // The one-time code and deep link go directly to the caller.
+  async function connect(provider: ChannelProviderId) {
+    const attempts = active.current;
+    if (!attempts) throw new DOMException("Connection cancelled", "AbortError");
+    attempts.get(provider)?.abort();
+    const controller = new AbortController();
+    attempts.set(provider, controller);
+    setPending((current) =>
+      current.includes(provider) ? current : [...current, provider],
+    );
+    try {
+      const result = await connectChannelProvider(provider, {
+        signal: controller.signal,
       });
-
-      // Replace any existing poll for this provider so repeated Connect clicks
-      // don't spawn parallel polling chains racing on the same query keys.
-      pollersRef.current.get(provider)?.cancel();
-      pollersRef.current.set(
+      controller.signal.throwIfAborted();
+      const refresh = () => refreshChannelConnections(queryClient);
+      // A returning Telegram user can see actual accounts even if the
+      // Gateway or the binding worker cannot confirm this individual receipt.
+      window.addEventListener("focus", refresh);
+      startConnectionPoll({
         provider,
-        startConnectionPoll({
-          provider,
-          expiresInSeconds: result.expires_in,
-          fetchConnections: () =>
-            queryClient.fetchQuery({
-              queryKey: channelConnectionsQueryKey,
-              queryFn: () => listChannelConnections(),
-            }),
-          onConnected: () => {
-            // Refresh derived provider state exactly once when the bind lands.
-            void queryClient.invalidateQueries({
-              queryKey: channelProviderQueryKey,
-            });
-          },
-        }),
-      );
-    },
-  });
+        attemptId: result.attempt_id,
+        expiresAt: connectExpiresAt(result.expires_in),
+        signal: controller.signal,
+        onFinish: () => {
+          window.removeEventListener("focus", refresh);
+          attempts.delete(provider);
+          refresh();
+        },
+      });
+      return result;
+    } catch (error) {
+      controller.signal.throwIfAborted();
+      attempts.delete(provider);
+      throw error;
+    } finally {
+      if (!controller.signal.aborted)
+        setPending((current) => current.filter((id) => id !== provider));
+    }
+  }
+  return {
+    connect,
+    isPending: (provider: ChannelProviderId) => pending.includes(provider),
+  };
 }
 
 export function useConfigureChannelProvider() {
@@ -95,12 +121,7 @@ export function useConfigureChannelProvider() {
       provider: ChannelProviderId;
       values: ChannelRuntimeConfigValues;
     }) => configureChannelProvider(provider, values),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: channelProviderQueryKey });
-      void queryClient.invalidateQueries({
-        queryKey: channelConnectionsQueryKey,
-      });
-    },
+    onSuccess: () => refreshChannelConnections(queryClient),
   });
 }
 
@@ -109,12 +130,7 @@ export function useDisconnectChannelConnection() {
   return useMutation({
     mutationFn: (connectionId: string) =>
       disconnectChannelConnection(connectionId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: channelProviderQueryKey });
-      void queryClient.invalidateQueries({
-        queryKey: channelConnectionsQueryKey,
-      });
-    },
+    onSuccess: () => refreshChannelConnections(queryClient),
   });
 }
 
@@ -123,11 +139,6 @@ export function useDisconnectChannelProvider() {
   return useMutation({
     mutationFn: (provider: ChannelProviderId) =>
       disconnectChannelProvider(provider),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: channelProviderQueryKey });
-      void queryClient.invalidateQueries({
-        queryKey: channelConnectionsQueryKey,
-      });
-    },
+    onSuccess: () => refreshChannelConnections(queryClient),
   });
 }
