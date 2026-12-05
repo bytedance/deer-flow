@@ -40,6 +40,21 @@ _executor_mock.get_background_task_result = MagicMock()
 sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
+@pytest.fixture
+def set_launch_db_time(monkeypatch):
+    """Advance the database clock for launch leases independently of the poll timestamp."""
+    from datetime import timedelta
+
+    from sqlalchemy import literal
+
+    from deerflow.persistence.scheduled_task_runs import sql
+
+    def set_time(now):
+        monkeypatch.setattr(sql, "_launch_lease_time", lambda session, *, seconds_from_now=0: literal(now + timedelta(seconds=seconds_from_now)))
+
+    return set_time
+
+
 @pytest.fixture()
 def provisioner_module():
     """Load docker/provisioner/app.py as an importable test module.

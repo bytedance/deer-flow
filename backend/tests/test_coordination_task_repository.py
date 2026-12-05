@@ -337,8 +337,8 @@ def test_task_list_index_offline_sql(url):
     config = Config(output_buffer=output)
     config.set_main_option("script_location", str(bootstrap._MIGRATIONS_DIR))
     config.set_main_option("sqlalchemy.url", url)
-    previous = "0064_coordination_channel_origin"
-    revision = "0065_coord_task_list_index"
+    previous = "0065_batch_item_retry_generation"
+    revision = "0066_coord_task_list_index"
     command.upgrade(config, f"{previous}:{revision}", sql=True)
     assert "CREATE INDEX IF NOT EXISTS ix_coord_tasks_owner_created ON coord_tasks (owner_id, created_at, id) WHERE parent_id IS NULL" in output.getvalue()
     command.downgrade(config, f"{revision}:{previous}", sql=True)
@@ -349,7 +349,7 @@ def test_task_list_index_offline_sql(url):
 async def test_sqlite_task_list_upgrade_during_peer_commit(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'coord.db'}")
     config = bootstrap._get_alembic_config(engine)
-    revision = "0065_coord_task_list_index"
+    revision = "0066_coord_task_list_index"
     writer_started = Event()
 
     def observe_write(_conn, _cursor, statement, _params, _ctx, _many):
@@ -357,7 +357,7 @@ async def test_sqlite_task_list_upgrade_during_peer_commit(tmp_path):
             writer_started.set()
 
     try:
-        await asyncio.to_thread(command.upgrade, config, "0064_coordination_channel_origin")
+        await asyncio.to_thread(command.upgrade, config, "0065_batch_item_retry_generation")
         async with engine.begin() as peer:
             await peer.exec_driver_sql("BEGIN IMMEDIATE")
             index = next(index for index in Base.metadata.tables["coord_tasks"].indexes if index.name == "ix_coord_tasks_owner_created")
@@ -386,8 +386,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     previous = "0059_coordination_grants"
     run_settings_revision = "0060_coordination_run_settings"
     scheduled_task_subagents_revision = "0063_scheduled_task_subagents"
-    channel_origin_revision = "0064_coordination_channel_origin"
-    revision = "0065_coord_task_list_index"
+    batch_item_retry_revision = "0065_batch_item_retry_generation"
+    revision = "0066_coord_task_list_index"
     await asyncio.to_thread(command.upgrade, config, "0055_thread_shares")
     await asyncio.to_thread(command.upgrade, config, previous)
     async with engine.begin() as conn:
@@ -431,7 +431,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     assert "mcp_agent_grants" in tables_before
     assert task_list_index.name in indexes_before
 
-    await asyncio.to_thread(command.downgrade, config, channel_origin_revision)
+    await asyncio.to_thread(command.downgrade, config, batch_item_retry_revision)
     async with engine.begin() as conn:
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
@@ -440,6 +440,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         assert columns_after == columns_before
         assert indexes_after == indexes_before - {task_list_index.name}
         assert "channel_origin" in columns_after
+        batch_item_columns = await conn.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("subagent_batch_items")})
+        assert "retry_generation" in batch_item_columns
         scheduled_columns = await conn.run_sync(lambda sync: {column["name"] for column in inspect(sync).get_columns("scheduled_tasks")})
         assert "subagent_enabled" in scheduled_columns
         # Retry an upgrade interrupted after creating the index, before stamping.
@@ -449,7 +451,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     async with engine.begin() as conn:
         # Likewise, a downgrade can be interrupted after dropping the index.
         await conn.run_sync(task_list_index.drop)
-    await asyncio.to_thread(command.downgrade, config, channel_origin_revision)
+    await asyncio.to_thread(command.downgrade, config, batch_item_retry_revision)
     await asyncio.to_thread(command.upgrade, config, revision)
     await _assert_task_list_index(engine)
 
@@ -724,3 +726,53 @@ async def test_worker_admission_rechecks_grant_generation_and_session_version(da
     assert followup["turn"] == 2 and followup["run_id"] is None
     assert await workers.prepare("alice", task["id"], "lead_agent") is None
     assert (await workers.prepare("alice", task["id"]))[1] == followup
+
+
+@pytest.mark.asyncio
+async def test_worker_grant_expiry_follows_the_database_clock(database, monkeypatch):
+    """One Gateway mints a grant and any instance may revalidate it later.
+
+    The deadline is judged against the database clock the instances share, so a
+    Gateway whose host clock runs behind must not revive a grant that already
+    passed, and one running ahead must not hide a live task from recovery. The
+    patched ``time`` is what the pre-fix code read; this module no longer
+    imports it, so the assertions hold from the stored deadline alone.
+    """
+    from deerflow.persistence.clock import db_now
+    from deerflow.persistence.coordination import workers as coordination_workers
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX, CoordinationWorkerRepository
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.user.model import UserRow
+    from deerflow.runtime.runs.manager import ConflictError
+
+    engine, dialect, schema = database
+    await bootstrap.bootstrap_schema(engine, backend=dialect, postgres_schema=schema)
+    sessions = async_sessionmaker(engine)
+    workers, runs = CoordinationWorkerRepository(sessions), RunRepository(sessions)
+    async with sessions.begin() as session:
+        session.add(UserRow(id="alice", email="alice@example.com"))
+    async with sessions() as session:
+        now = (await session.execute(select(db_now(session.get_bind().dialect.name)))).scalar_one()
+    authority = {"token_version": 0, "source": "session", "permissions": ["runs:create"]}
+    expired = await workers.create("alice", request_id="expired", objective="Review")
+    expired_worker, expired_execution, _ = await workers.prepare("alice", expired["id"], "lead_agent", initial_grant={"id": "expired", "authority": authority, "channel": None, "expires_at": now - 60})
+    live = await workers.create("alice", request_id="live", objective="Review")
+    await workers.prepare("alice", live["id"], "lead_agent", initial_grant={"id": "live", "authority": authority, "channel": None, "expires_at": now + 3600})
+
+    # Behind by an hour: the old comparison would hand back the expired grant.
+    monkeypatch.setattr(coordination_workers, "time", lambda: now - 3600, raising=False)
+    assert await workers.grant("alice", expired["id"]) is None
+    # Ahead by an hour: the old comparison would drop the live grant.
+    monkeypatch.setattr(coordination_workers, "time", lambda: now + 3600, raising=False)
+    assert (await workers.grant("alice", live["id"]))["id"] == "live"
+    assert [row.id for row in await workers.recovery_page("")] == [live["id"]]
+    with pytest.raises(ConflictError, match="authorization"):
+        await runs.create_thread_operation_atomic(
+            "late",
+            thread_id=expired_worker["thread_id"],
+            user_id="alice",
+            owner_worker_id="worker",
+            lease_expires_at=None,
+            idempotency_key=RUN_KEY_PREFIX + expired_execution["id"],
+            metadata={RUN_GRANT_METADATA: "expired"},
+        )

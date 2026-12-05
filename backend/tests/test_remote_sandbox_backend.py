@@ -4,16 +4,21 @@ import logging
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from unittest.mock import Mock
 
 import pytest
 import requests
+import yaml
 
 import deerflow.skills.storage as storage_mod
 from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
 from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+from deerflow.config.app_config import AppConfig
+from deerflow.config.paths import SkillSandboxScope
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.skills.types import SkillCategory
 
 
@@ -232,6 +237,28 @@ def test_provisioner_list_sends_auth_header_when_api_key_set(monkeypatch):
 
     backend._provisioner_list()
     assert captured[0]["headers"] == {"X-API-Key": "secret"}
+
+
+def test_shipped_provisioner_example_sends_the_key(monkeypatch):
+    # The provisioner answers 401 to every /api/* request without the key, so
+    # uncommenting the example must also configure it.
+    example = (Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8")
+    block = example.split("# Option 4: Provisioner-managed AIO Sandbox", 1)[1].split("\n\n", 1)[0]
+    lines = block[block.index("# sandbox:") :].splitlines()
+    uncommented = yaml.safe_load("\n".join(line.removeprefix("# ") for line in lines))
+    monkeypatch.setenv("PROVISIONER_API_KEY", "example-key")
+    sandbox = SandboxConfig(**AppConfig.resolve_env_variables(uncommented)["sandbox"])
+    backend = RemoteSandboxBackend(sandbox.provisioner_url, api_key=sandbox.provisioner_api_key or "")
+    captured: list[dict] = []
+
+    def mock_get(url: str, timeout: int, headers=None):
+        captured.append({"url": url, "headers": headers})
+        return _StubResponse(payload={"sandboxes": []})
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    backend._provisioner_list()
+    assert captured == [{"url": "http://provisioner:8002/api/sandboxes", "headers": {"X-API-Key": "example-key"}}]
 
 
 def test_provisioner_list_sends_stripped_key_when_configured_key_has_whitespace(monkeypatch):
@@ -688,9 +715,8 @@ def test_provisioner_create_forwards_supported_extra_mounts(monkeypatch):
     )
 
 
-def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
-    monkeypatch,
-):
+@pytest.mark.parametrize("subagent_scope", [False, True])
+def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(monkeypatch, subagent_scope):
     backend = RemoteSandboxBackend("http://provisioner:8002")
     monkeypatch.setattr(
         remote_backend_mod,
@@ -710,13 +736,16 @@ def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
 
     monkeypatch.setattr(requests, "post", mock_post)
     categories = ("public", "custom", "legacy", "integrations")
+    thread_id = "thread-1"
+    scope = SkillSandboxScope(thread_id, {"specialist"}) if subagent_scope else thread_id
+    projection_root = f"subagent_skills_views/{scope}" if subagent_scope else "skills_view"
 
     backend._provisioner_create(
-        "thread-1",
+        scope,
         "abc123",
         extra_mounts=[
             (
-                f"/state/users/alice/threads/thread-1/skills_view/{category}",
+                f"/state/users/alice/threads/thread-1/{projection_root}/{category}",
                 f"/custom-skills/{category}",
                 True,
             )
@@ -726,8 +755,9 @@ def test_provisioner_create_forwards_custom_skills_root_and_all_policy_mounts(
         skills_container_path="/custom-skills",
     )
 
+    assert captured["thread_id"] == thread_id
     assert captured["skills_container_path"] == "/custom-skills"
-    assert {mount["container_path"] for mount in captured["extra_mounts"]} == {f"/custom-skills/{category}" for category in categories}
+    assert {mount["container_path"]: mount["host_path"] for mount in captured["extra_mounts"]} == {f"/custom-skills/{category}": f"/state/users/alice/threads/thread-1/{projection_root}/{category}" for category in categories}
 
 
 def test_provisioner_create_strips_runtime_mount_when_init_container_enabled(monkeypatch):
@@ -879,7 +909,7 @@ def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
     assert alive is True
 
 
-def test_provisioner_is_alive_true_only_when_status_running(monkeypatch):
+def test_provisioner_is_alive_distinguishes_running_from_transitional_phase(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get_running(url: str, timeout: int, headers=None):
@@ -892,17 +922,48 @@ def test_provisioner_is_alive_true_only_when_status_running(monkeypatch):
         return _StubResponse(payload={"status": "Pending"})
 
     monkeypatch.setattr(requests, "get", mock_get_pending)
-    assert backend._provisioner_is_alive("abc123") is False
+    with pytest.raises(RuntimeError, match="cannot confirm"):
+        backend._provisioner_is_alive("abc123")
 
 
-def test_provisioner_is_alive_returns_false_on_404(monkeypatch):
+def test_provisioner_is_alive_confirms_absence_after_service_404(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "abc123", "exists": False})
         return _StubResponse(status_code=404)
 
     monkeypatch.setattr(requests, "get", mock_get)
     assert backend._provisioner_is_alive("abc123") is False
+
+
+@pytest.mark.parametrize(
+    ("phase", "generation", "expected"),
+    [("Running", "uid", "ready"), ("Failed", "uid", "stopped"), ("Succeeded", "uid", "stopped"), ("Unknown", "uid", "unknown"), ("Terminating", "uid", "unknown"), ("Running", None, "unknown"), ("Failed", "successor", "replaced")],
+)
+def test_probe_compares_pod_generation_and_phase_before_contacting_endpoint(monkeypatch, phase, generation, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload={"status": phase, "container_id": generation, "sandbox_url": info.sandbox_url, "sandbox_id": "box"}))
+    endpoint = Mock(return_value="ready")
+    monkeypatch.setattr(remote_backend_mod, "probe_endpoint", endpoint)
+    assert backend.probe_instance(info) == expected
+    assert endpoint.call_count == (1 if expected == "ready" else 0)
+
+
+@pytest.mark.parametrize(("pod", "expected"), [(None, "gone"), ("uid", "unknown"), ("successor", "replaced")])
+def test_service_404_recovery_inspects_pod_presence(monkeypatch, pod, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+
+    def get(url, **kwargs):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "box", "exists": pod is not None, "container_id": pod})
+        return _StubResponse(status_code=404)
+
+    monkeypatch.setattr(requests, "get", get)
+    assert backend.probe_instance(info) == expected
 
 
 def test_provisioner_is_alive_raises_on_request_exception(monkeypatch):

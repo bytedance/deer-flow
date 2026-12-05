@@ -7,6 +7,7 @@ loop: keypress -> submit -> worker thread -> stream_actions -> reducer -> state.
 import asyncio
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 from textual import events
@@ -16,6 +17,7 @@ from textual.css.query import NoMatches
 from deerflow.client import StreamEvent
 from deerflow.tui.app import DeerFlowTUI
 from deerflow.tui.cli import LaunchPlan
+from deerflow.tui.persistence import ThreadMetaWriter
 from deerflow.tui.view_state import SystemMessage
 
 
@@ -65,9 +67,32 @@ async def _fill_scrollable_transcript(app: DeerFlowTUI, pilot) -> VerticalScroll
     return scroll
 
 
+def test_tui_launch_reports_an_unverified_resume_and_closes_session(monkeypatch, capsys):
+    from deerflow.tui.app import run_tui
+
+    closed = []
+
+    class UnavailableSession(_FakeSession):
+        def resolve_thread(self, plan):
+            raise ValueError("Could not verify saved thread ID 'planning'.")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("deerflow.tui.session.open_session", UnavailableSession)
+    run = DeerFlowTUI.run
+    monkeypatch.setattr(DeerFlowTUI, "run", lambda app: run(app, headless=True))
+
+    assert run_tui(LaunchPlan(mode="tui", thread_id="planning")) == 1
+    assert closed == [True]
+    assert "Could not verify saved thread ID" in capsys.readouterr().err
+
+
 @pytest.mark.asyncio
 async def test_app_runs_a_turn_and_renders_streamed_assistant():
-    app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
+    session = _FakeSession()
+    session.writer = Mock(spec=ThreadMetaWriter)
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
     async with app.run_test() as pilot:
         await pilot.pause()
         await pilot.press("h", "i")
@@ -83,6 +108,7 @@ async def test_app_runs_a_turn_and_renders_streamed_assistant():
     assistant = [r for r in app.state.rows if r.kind == "assistant"][-1]
     assert assistant.text == "Hello world"
     assert app.state.usage == {"total_tokens": 3}
+    session.writer.ensure_created.assert_called_once_with(session.client.stream_calls[0][1], assistant_id="lead_agent", metadata={"source": "tui"})
 
 
 @pytest.mark.asyncio

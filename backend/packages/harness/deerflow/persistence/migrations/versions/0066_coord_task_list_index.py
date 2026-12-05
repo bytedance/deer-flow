@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0065_coord_task_list_index"
-down_revision = "0064_coordination_channel_origin"
+revision = "0066_coord_task_list_index"
+down_revision = "0065_batch_item_retry_generation"
 branch_labels = None
 depends_on = None
 

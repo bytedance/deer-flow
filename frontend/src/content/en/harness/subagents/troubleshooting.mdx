@@ -39,6 +39,12 @@ Expected. A failed subagent is an ordinary tool result; the parent run does not 
 
 **Fix**: raise the output limit (`max_tokens`) of the model the subagent uses, or ask for shorter output, for example by splitting the task or writing long content to a file in several steps.
 
+### The result is marked `model_stream_interrupted`
+
+**Cause**: the model's streamed reply ended with no finish signal while it carried a tool call, so the answer is incomplete and the tool call was dropped.
+
+**Fix**: check the connection to the provider, including any proxy or gateway timeout in between, then run the task again. Raising `max_tokens` is unlikely to help.
+
 ### Status `failed` with the error `Reached max_turns=N`
 
 The turns ran out and the last assistant message had no usable text; the result reads `Task failed (capped: turn budget). Error: Reached max_turns=N`. Same fix as above.

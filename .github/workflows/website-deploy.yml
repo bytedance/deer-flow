@@ -1,0 +1,132 @@
+name: Website Deploy
+
+# Builds the static website (deerflow.tech) and releases it to BytePlus veFaaS:
+# the staging function first, then production. The build job holds no secrets.
+# The deploy job belongs to the `website-production` environment, which only
+# `main` may use and which waits for a required reviewer before GitHub gives the
+# job its BytePlus key, so code merged into `main` cannot reach the key unless a
+# reviewer approves the run. The deploy job runs only scripts/deploy_website.py,
+# which uses the Python standard library. See docs/guide/deployment.md.
+
+on:
+  push:
+    branches: [main]
+    # Everything the frontend build reads, as listed in FRONTEND_PREFIXES in
+    # scripts/ci_changed_scopes.py, plus the deployment itself.
+    paths:
+      - "frontend/**"
+      - "!frontend/tests/**"
+      - "scripts/pnpm.py"
+      - "contracts/**"
+      - "examples/**"
+      - "skills/public/**"
+      - "backend/packages/harness/deerflow/capabilities/builtin.json"
+      - "backend/packages/harness/deerflow/extensions/documentation.py"
+      - "scripts/deploy_website.py"
+      - ".github/workflows/website-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Where to release the build
+        type: choice
+        default: staging-and-production
+        options:
+          - staging-and-production
+          - staging-only
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'bytedance/deer-flow'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # The docs read each page's last-modified time from git history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Use pinned pnpm version
+        run: corepack prepare pnpm@10.26.2 --activate
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the static website
+        working-directory: frontend
+        run: make build-static
+
+      - name: Package for veFaaS
+        run: python3 scripts/deploy_website.py package --standalone frontend/.next/standalone --output website.zip
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: website-package
+          path: website.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: website-production
+      url: ${{ vars.WEBSITE_PRODUCTION_URL }}
+    # A newer approved run waits for the current release instead of racing it;
+    # GitHub replaces an older run that is still waiting.
+    concurrency:
+      group: website-deploy
+      cancel-in-progress: false
+    env:
+      BYTEPLUS_ACCESS_KEY: ${{ secrets.BYTEPLUS_ACCESS_KEY }}
+      BYTEPLUS_SECRET_KEY: ${{ secrets.BYTEPLUS_SECRET_KEY }}
+      VEFAAS_REGION: ${{ vars.VEFAAS_REGION }}
+      STAGING_FUNCTION_ID: ${{ vars.VEFAAS_STAGING_FUNCTION_ID }}
+      STAGING_URL: ${{ vars.WEBSITE_STAGING_URL }}
+      PRODUCTION_FUNCTION_ID: ${{ vars.VEFAAS_PRODUCTION_FUNCTION_ID }}
+      PRODUCTION_URL: ${{ vars.WEBSITE_PRODUCTION_URL }}
+      DESCRIPTION: "${{ github.sha }} via ${{ github.event_name }} (run ${{ github.run_id }})"
+    steps:
+      - name: Checkout the deploy script
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/deploy_website.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@v4
+        with:
+          name: website-package
+
+      - name: Release to staging
+        run: >-
+          python3 scripts/deploy_website.py release
+          --package website.zip
+          --function-id "$STAGING_FUNCTION_ID"
+          --site-url "$STAGING_URL"
+          --description "$DESCRIPTION"
+
+      - name: Release to production
+        if: github.event_name == 'push' || inputs.target == 'staging-and-production'
+        run: >-
+          python3 scripts/deploy_website.py release
+          --package website.zip
+          --function-id "$PRODUCTION_FUNCTION_ID"
+          --site-url "$PRODUCTION_URL"
+          --description "$DESCRIPTION"

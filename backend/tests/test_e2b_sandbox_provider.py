@@ -127,7 +127,8 @@ class FakeFilesAPI:
             raise FileNotFoundError(path)
         data = self.store[path]
         if format == "bytes":
-            return data
+            # e2b returns bytearray(r.content) for format="bytes".
+            return bytearray(data)
         if format == "stream":
             stream = _FakeFileStream(data, chunk_size=self._stream_chunk_size)
             self.streams.append(stream)
@@ -139,10 +140,16 @@ class FakeFilesAPI:
 
     def write(self, path: str, content: Any) -> None:
         is_stream = hasattr(content, "read")
+        if not is_stream and not isinstance(content, (str, bytes)):
+            # e2b rejects bytearray and other non-str/bytes payloads; keep the
+            # fake strict so a caller must normalise the pre-image to bytes.
+            raise TypeError(f"Unsupported data type for file: {type(content).__name__}")
         data = content.read() if is_stream else content
         self.write_streamed.append(is_stream)
         self.write_calls.append((path, data))
-        self.store[path] = data
+        # A real sandbox stores UTF-8 bytes; encode str payloads so reads
+        # return what the actual filesystem would hold.
+        self.store[path] = data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
 
 class FakeClient:
@@ -4483,7 +4490,9 @@ def test_sync_outputs_to_host_skips_oversize_files(monkeypatch, tmp_path):
 # intended one) and assert ``E2BSandbox.grep`` narrows it down to the
 # caller's real directory scope via ``path_matches`` -- the same helper
 # ``glob()`` already uses -- exactly as verified empirically against a real
-# GNU grep binary during development of this fix.
+# GNU grep binary during development of this fix. Results are reported under
+# the virtual prefix, not the backing home dir, so callers can feed them
+# straight back into the file APIs.
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -4502,8 +4511,8 @@ def test_grep_scoped_glob_excludes_unrelated_directory_matches():
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle", glob="src/*.js")
 
     paths = [m.path for m in matches]
-    assert paths == ["/home/user/workspace/src/app.js"]
-    assert "/home/user/workspace/other_dir/unrelated.js" not in paths
+    assert paths == ["/mnt/user-data/workspace/src/app.js"]
+    assert "/mnt/user-data/workspace/other_dir/unrelated.js" not in paths
     assert truncated is False
 
 
@@ -4519,8 +4528,8 @@ def test_grep_plain_glob_matches_files_in_any_directory():
 
     paths = {m.path for m in matches}
     assert paths == {
-        "/home/user/workspace/other_dir/deep/mod.py",
-        "/home/user/workspace/src/app.py",
+        "/mnt/user-data/workspace/other_dir/deep/mod.py",
+        "/mnt/user-data/workspace/src/app.py",
     }
     assert truncated is False
 
@@ -4547,7 +4556,7 @@ def test_grep_without_glob_is_unaffected():
 
     matches, truncated = sb.grep("/mnt/user-data/workspace", "needle")
 
-    assert [m.path for m in matches] == ["/home/user/workspace/anywhere/file.txt"]
+    assert [m.path for m in matches] == ["/mnt/user-data/workspace/anywhere/file.txt"]
     assert truncated is False
 
 
@@ -4559,7 +4568,7 @@ def test_grep_single_file_path_with_matching_glob():
 
     matches, truncated = sb.grep("/mnt/user-data/uploads/report.md", "needle", glob="*.md")
 
-    assert [m.path for m in matches] == ["/home/user/uploads/report.md"]
+    assert [m.path for m in matches] == ["/mnt/user-data/uploads/report.md"]
     assert truncated is False
 
 
@@ -6213,7 +6222,7 @@ def test_list_dir_preserves_trailing_space_in_filename():
     client = FakeClient(commands=FakeCommandsAPI([listing]))
     sb = _make_sandbox(client)
 
-    assert sb.list_dir("/home/user") == ["/home/user/notes.txt ", "/home/user/sub"]
+    assert sb.list_dir("/home/user") == ["/mnt/user-data/notes.txt ", "/mnt/user-data/sub"]
 
 
 def test_list_dir_raises_when_command_fails():
@@ -6252,7 +6261,7 @@ def test_list_dir_returns_entries_when_head_truncation_exits_141():
     client = FakeClient(commands=FakeCommandsAPI([_raise_exit(stdout, "", 141)]))
     sb = _make_sandbox(client)
 
-    assert sb.list_dir("/home/user") == ["/home/user", "/home/user/a", "/home/user/b"]
+    assert sb.list_dir("/home/user") == ["/mnt/user-data", "/mnt/user-data/a", "/mnt/user-data/b"]
 
 
 def test_list_dir_raises_oserror_when_find_exit_is_not_missing_path():
@@ -6281,8 +6290,39 @@ def test_glob_preserves_trailing_space_in_filename():
 
     matches, truncated = sb.glob("/home/user", "notes*")
 
-    assert matches == ["/home/user/notes.txt "]
+    assert matches == ["/mnt/user-data/notes.txt "]
     assert truncated is False
+
+
+def test_resolve_access_control_path_maps_virtual_paths_back_to_the_home():
+    """The disabled-skill filter compares against skills.container_path, which
+    uses the sandbox-internal home spelling, not the virtual prefix."""
+    sb = _make_sandbox(FakeClient())
+
+    assert sb.resolve_access_control_path("/mnt/user-data/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/home/user/skills/public/demo/SKILL.md") == "/home/user/skills/public/demo/SKILL.md"
+    assert sb.resolve_access_control_path("/mnt/skills/public/demo/SKILL.md") == "/mnt/skills/public/demo/SKILL.md"
+
+
+def test_disabled_skill_filter_resolves_the_e2b_virtual_alias(monkeypatch):
+    """The provider mapping and the tools filter must agree on the spelling:
+    a result reported under the virtual prefix is checked against the backing
+    home path the configured skills root uses."""
+    from deerflow.sandbox import tools as sandbox_tools
+
+    sb = _make_sandbox(FakeClient())
+    monkeypatch.setattr(sandbox_tools, "_get_skills_container_path", lambda: "/home/user/skills")
+    monkeypatch.setattr(sandbox_tools, "_is_disabled_skill_path", lambda path, user_id=None: "secret-skill" in path)
+
+    kept = sandbox_tools._drop_disabled_skill_paths(
+        [
+            "/mnt/user-data/skills/public/secret-skill/SKILL.md",
+            "/mnt/user-data/skills/public/open-skill/SKILL.md",
+        ],
+        sandbox=sb,
+    )
+
+    assert kept == ["/mnt/user-data/skills/public/open-skill/SKILL.md"]
 
 
 @pytest.mark.parametrize("missing_exc", [FileNotFoundError, FileNotFoundException])
@@ -6300,7 +6340,7 @@ def test_append_creates_file_when_file_does_not_exist(missing_exc):
 
     sb.write_file("/mnt/user-data/outputs/report.txt", "conclusion", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "conclusion")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"conclusion")]
 
 
 def test_append_does_not_overwrite_when_read_fails(caplog):
@@ -6335,23 +6375,75 @@ def test_append_accumulates_existing_content():
 
     sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.write_calls == [("/home/user/outputs/report.txt", b"hello world")]
 
 
-def test_append_decodes_bytes_preimage():
-    # FakeFilesAPI.read() returns str for valid utf-8. A bytes pre-image is
-    # what hits the decode branch before concatenation.
-    class BytesFilesAPI(FakeFilesAPI):
-        def read(self, path: str, *, format: str | None = None):
-            self.read_calls.append((path, format))
-            return self.store[path]
-
-    files = BytesFilesAPI(store={"/home/user/outputs/report.txt": b"hello"})
+def test_append_preserves_non_utf8_preimage_bytes():
+    # A text pre-read returns httpx's r.text, which decodes with
+    # errors="replace", and the write re-encodes the str, so appending to a
+    # file that holds non-UTF-8 bytes used to rewrite the original bytes as
+    # U+FFFD. The pre-image must be read and written as bytes instead.
+    original = b"binary\xff\xfepayload"
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": original})
     sb = _make_sandbox(FakeClient(files=files))
 
-    sb.write_file("/mnt/user-data/outputs/report.txt", " world", append=True)
+    sb.write_file("/mnt/user-data/outputs/report.bin", " tail", append=True)
 
-    assert files.write_calls == [("/home/user/outputs/report.txt", "hello world")]
+    assert files.read_calls == [("/home/user/outputs/report.bin", "bytes")]
+    assert files.write_calls == [("/home/user/outputs/report.bin", original + b" tail")]
+
+
+def test_append_binary_preimage_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK: drive the real E2B Filesystem over an
+    # in-memory transport so a change in the SDK's GET decoding or multipart
+    # encoding fails here, not only in production. The fake client above pins
+    # the adapter's arguments; this pins the bytes that reach the wire.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    original = b"binary\xff\xfepayload"
+    # A non-ASCII tail also pins the UTF-8 encoding of the appended chunk.
+    tail = " é"
+    uploads: list[tuple[httpx.Request, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/files"
+        if request.method == "GET":
+            assert request.url.params["path"] == "/home/user/outputs/report.bin"
+            return httpx.Response(200, content=original)
+        assert request.method == "POST", request.method
+        uploads.append((request, request.read()))
+        return httpx.Response(
+            200,
+            json=[{"name": "report.bin", "type": "file", "path": "/home/user/outputs/report.bin"}],
+        )
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    # e2b >= 2.64 takes one envd client in the constructor and reads through a
+    # second one it builds itself; earlier releases create the client lazily.
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        sb = _make_sandbox(FakeClient(files=files))  # type: ignore[arg-type]
+
+        sb.write_file("/mnt/user-data/outputs/report.bin", tail, append=True)
+
+    assert len(uploads) == 1
+    request, body = uploads[0]
+    assert request.url.params["path"] == "/home/user/outputs/report.bin"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'filename="/home/user/outputs/report.bin"' in body
+    assert original + tail.encode("utf-8") in body
+    assert b"\xef\xbf\xbd" not in body
 
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────

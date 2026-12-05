@@ -1,6 +1,6 @@
 """Regression anchors: route-scoped authorization must read the config off the loop.
 
-The model, skill, suggestion and sandbox gates re-read the hot-reloaded
+The model, skill, suggestion, input-polish and sandbox gates re-read the hot-reloaded
 ``authorization`` section through ``get_app_config()``, which stats and hashes
 ``config.yaml`` and ``extensions_config.json`` on every call and reparses them
 after an edit. Async routes therefore call those synchronous helpers in a
@@ -27,7 +27,7 @@ from blockbuster import BlockingError
 from fastapi import FastAPI, Request
 
 from app.gateway import authz
-from app.gateway.routers import models, skills, suggestions
+from app.gateway.routers import input_polish, models, skills, suggestions
 from deerflow.config.app_config import get_app_config, reset_app_config
 from deerflow.config.extensions_config import reset_extensions_config
 
@@ -97,13 +97,14 @@ async def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
     async def authenticate(request: Request, call_next):
         request.state.user = _USER
         request.state.auth_source = "session"
-        request.state.auth = authz.AuthContext(_USER, ["threads:read"])
+        request.state.auth = authz.AuthContext(_USER, ["threads:read", "runs:create"])
         return await call_next(request)
 
     application.state.thread_store = SimpleNamespace(check_access=AsyncMock(return_value=True))
     application.include_router(models.router)
     application.include_router(skills.router)
     application.include_router(suggestions.router)
+    application.include_router(input_polish.router)
     try:
         yield application
     finally:
@@ -144,6 +145,20 @@ async def test_suggestions_read_model_authorization_off_the_loop(client: httpx.A
     )
 
     assert response.status_code == 403
+
+
+async def test_input_polish_reads_model_authorization_off_the_loop(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_llm = AsyncMock(return_value="Polished draft")
+    monkeypatch.setattr(input_polish, "run_oneshot_llm", mock_llm)
+
+    response = await client.post("/api/input-polish", json={"text": "rough draft"})
+
+    assert response.status_code == 200
+    assert response.json() == {"rewritten_text": "Polished draft", "changed": True}
+    mock_llm.assert_awaited_once()
 
 
 async def test_sandbox_gate_reads_authorization_off_the_loop(app: FastAPI) -> None:

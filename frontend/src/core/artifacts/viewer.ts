@@ -1,5 +1,9 @@
 import { resolveStaticDemoArtifact } from "@/core/threads/static-demo";
-import { checkCodeFile, getFileName } from "@/core/utils/files";
+import {
+  checkCodeFile,
+  getFileExtension,
+  getFileName,
+} from "@/core/utils/files";
 
 import { getTabularDelimiter } from "./preview";
 import { urlOfArtifact } from "./utils";
@@ -28,17 +32,18 @@ export function resolveStoredArtifactLanguage(filepath: string) {
   return checkCodeFile(filepath).language;
 }
 
-/**
- * Target for the artifacts panel's "open in new window" action.
- *
- * Markdown, tabular files and installed binary previews go to the in-app viewer route,
- * which renders them with the same
- * components as the panel instead of handing the browser a `text/markdown`
- * response it can only show as raw source. Everything else keeps the raw
- * Gateway URL — notably HTML, SVG, and other XML documents, which the Gateway
- * deliberately serves as a download so active content never executes in the
- * application origin.
- */
+/** The standalone reader also renders SVG as an image. */
+export function resolveArtifactViewerLanguage(filepath: string) {
+  return getFileExtension(filepath) === "svg"
+    ? "svg"
+    : resolveStoredArtifactLanguage(filepath);
+}
+
+/** HTML and SVG must stay inside their isolated renderers in the viewer. */
+export function needsIsolatedPreview(language: string | null) {
+  return language === "html" || language === "svg";
+}
+
 export function resolveArtifactOpenURL({
   filepath,
   threadId,
@@ -50,15 +55,16 @@ export function resolveArtifactOpenURL({
   isMock?: boolean;
   hasPluginPreview?: boolean;
 }) {
-  const language = resolveStoredArtifactLanguage(filepath);
+  const language = resolveArtifactViewerLanguage(filepath);
   if (
-    !hasPluginPreview &&
-    language !== "markdown" &&
-    getTabularDelimiter(language) === null
+    hasPluginPreview ||
+    language === "markdown" ||
+    needsIsolatedPreview(language) ||
+    getTabularDelimiter(language) !== null
   ) {
-    return urlOfArtifact({ filepath, threadId, isMock });
+    return buildArtifactViewerURL({ filepath, threadId, isMock });
   }
-  return buildArtifactViewerURL({ filepath, threadId, isMock });
+  return urlOfArtifact({ filepath, threadId, isMock });
 }
 
 /**

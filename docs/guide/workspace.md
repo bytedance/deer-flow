@@ -35,6 +35,10 @@ message and **Stop current task** while a response is streaming, in the
 workspace language. Use the separate **Send update** button to queue or steer
 a running task when those controls are available.
 
+If a chat cannot reconnect to a running task's live output, it keeps checking
+the task's status. When the task ends, the chat stops showing it as running and
+loads its final messages without a page reload.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and
@@ -45,6 +49,18 @@ to latest messages** button. Type `>` for new chat, settings and keyboard comman
 Title search is built in. Enable message search with the packaged
 [workspace search extension](../../examples/deerflow-extension-workspace-search/README.md).
 Its first search backfills existing history and shows progress while indexing.
+
+### PostgreSQL upgrade
+
+When upgrading from a version that predates serialized index refreshes, stop
+every Gateway process sharing the workspace search index and wait for them all
+to exit. Then start the upgraded processes. Use the same sequence when rolling
+back across this change. Mixed versions can deadlock refreshes and repeatedly
+rebuild the same index.
+
+After upgrading the workspace search extension, each user's first message search
+rebuilds any PostgreSQL thread indexes created before concurrent refreshes were
+serialized. This clears duplicate hits even for conversations that have not changed.
 
 ## Chat Archive
 

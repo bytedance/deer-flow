@@ -26,6 +26,7 @@ from pathlib import PurePosixPath
 import requests
 
 from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret
+from deerflow.config.paths import sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import (
     PROVISIONER_CAPABILITY_REFRESH_HEADER,
@@ -35,7 +36,7 @@ from deerflow.integrations.lark_cli import (
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills.storage import user_should_see_legacy_skills
 
-from .backend import SandboxBackend, SandboxCreationError
+from .backend import InstanceProbe, SandboxBackend, SandboxCreationError, compare_generation, probe_endpoint
 from .sandbox_info import SandboxInfo
 
 logger = logging.getLogger(__name__)
@@ -321,6 +322,23 @@ class RemoteSandboxBackend(SandboxBackend):
         """Require a Pod-presence attestation independent of Service readiness."""
         return self.inspect_runtime(sandbox_id) is None
 
+    def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
+        data = self._read_provisioner_status(info.sandbox_id)
+        if data is None:
+            # The Service may have vanished while the Pod is still running.
+            pod = self.inspect_runtime(info.sandbox_id)
+            return "gone" if pod is None else compare_generation(info, pod.container_id) or "unknown"
+        if data.get("sandbox_id") != info.sandbox_id:
+            return "unknown"
+        identity = compare_generation(info, data.get("container_id"))
+        if identity is not None:
+            return identity
+        if data.get("status") in ("Failed", "Succeeded"):
+            return "stopped"
+        if data.get("status") != "Running" or data.get("sandbox_url") != info.sandbox_url:
+            return "unknown"
+        return probe_endpoint(info)
+
     def inspect_runtime(self, sandbox_id: str) -> SandboxInfo | None:
         """Inspect Pod identity even when its Service is missing or unready."""
         try:
@@ -417,7 +435,7 @@ class RemoteSandboxBackend(SandboxBackend):
         normalized_skills_container_path = _normalize_skills_container_path(skills_container_path)
         payload = {
             "sandbox_id": sandbox_id,
-            "thread_id": thread_id,
+            "thread_id": sandbox_data_thread_id(thread_id) if thread_id is not None else None,
             "user_id": effective_user_id,
             "include_legacy_skills": include_legacy_skills,
             "skills_container_path": normalized_skills_container_path,
@@ -508,7 +526,17 @@ class RemoteSandboxBackend(SandboxBackend):
             raise RuntimeError(f"Provisioner destroy failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
     def _provisioner_is_alive(self, sandbox_id: str) -> bool:
-        """GET /api/sandboxes/{sandbox_id} → check Pod phase."""
+        data = self._read_provisioner_status(sandbox_id)
+        if data is None:
+            if self.is_absent(sandbox_id):
+                return False
+        elif data.get("status") == "Running":
+            return True
+        elif data.get("status") in ("Failed", "Succeeded"):
+            return False
+        raise RuntimeError(f"Provisioner cannot confirm sandbox {sandbox_id} readiness")
+
+    def _read_provisioner_status(self, sandbox_id: str) -> dict | None:
         try:
             resp = requests.get(
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
@@ -519,7 +547,7 @@ class RemoteSandboxBackend(SandboxBackend):
             raise RuntimeError(f"Provisioner health check failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
         if resp.status_code == 404:
-            return False
+            return None
         if not resp.ok:
             # The upstream body can echo request headers or proxy diagnostics,
             # and this error is logged by _check_tracked_sandbox_alive; report
@@ -527,7 +555,9 @@ class RemoteSandboxBackend(SandboxBackend):
             raise RuntimeError(f"Provisioner health check failed for {sandbox_id}: HTTP {resp.status_code}")
 
         data = resp.json()
-        return data.get("status") == "Running"
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Invalid provisioner status for sandbox {sandbox_id}")
+        return data
 
     def _provisioner_discover(self, sandbox_id: str) -> SandboxInfo | None:
         """GET /api/sandboxes/{sandbox_id} → discover existing sandbox."""

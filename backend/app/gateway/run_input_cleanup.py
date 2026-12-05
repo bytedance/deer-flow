@@ -10,7 +10,7 @@ from pathlib import Path
 from time import time
 
 from app.gateway.run_input_files import QUEUED_UPLOADS_DIR, is_staging_id
-from deerflow.config.paths import Paths
+from deerflow.config.paths import Paths, thread_id_from_directory
 from deerflow.runtime.runs.store.base import RunStore
 from deerflow.uploads.manager import UPLOAD_STAGING_MIN_AGE
 from deerflow.utils.file_io import await_drained, run_file_io
@@ -44,9 +44,10 @@ def _find_stale_stages(paths: Paths, cutoff: float) -> dict[tuple[str, str], lis
     candidates = {}
     for owner_dir, _ in _directories(extended_length_path(paths.base_dir / "users")):
         for thread_dir, _ in _directories(owner_dir / "threads"):
-            scope = owner_dir.name, thread_dir.name
             try:
-                paths.thread_dir(scope[1], user_id=scope[0])
+                scope = owner_dir.name, thread_id_from_directory(thread_dir.name)
+                if paths.thread_dir(scope[1], user_id=scope[0]).name != thread_dir.name:
+                    continue
             except ValueError:
                 continue  # A queued attachment cannot have been staged here.
             stages = [(path, info) for path, info in _directories(thread_dir / QUEUED_UPLOADS_DIR) if is_staging_id(path.name) and info.st_mtime < cutoff]

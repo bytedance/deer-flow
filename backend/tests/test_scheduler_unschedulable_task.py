@@ -95,7 +95,7 @@ async def _assert_paused(tasks, task_id):
 
 
 @pytest.mark.parametrize("context_mode", ["reuse_thread", "fresh_thread_per_run"])
-async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode):
+async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(repos, context_mode, set_launch_db_time):
     tasks, runs, run_store, factory = repos
     now = datetime.now(UTC)
     await _create_task(tasks, "broken", next_run_at=now - timedelta(seconds=30), context_mode=context_mode)
@@ -107,7 +107,9 @@ async def test_unschedulable_task_is_paused_and_every_other_task_keeps_running(r
 
     # Past the 120 s launch lease, so lease recovery sees every claim.
     for poll in range(8):
-        await service.run_once(now=now + timedelta(seconds=70 * poll))
+        poll_time = now + timedelta(seconds=70 * poll)
+        set_launch_db_time(poll_time)
+        await service.run_once(now=poll_time)
 
     assert launched.count("broken") == (1 if context_mode == "reuse_thread" else 0)
     assert launched.count("healthy") == 1
@@ -126,12 +128,14 @@ async def _launching_occurrence(tasks, runs, factory, *, now, run_status=None, r
 
 
 @pytest.mark.parametrize("run_status", ["running", "success"])
-async def test_lease_recovery_pauses_an_unschedulable_task_instead_of_raising(repos, run_status):
+async def test_lease_recovery_pauses_an_unschedulable_task_instead_of_raising(repos, run_status, set_launch_db_time):
     """``running`` repairs the launch; ``success`` finalizes the occurrence."""
     tasks, runs, run_store, factory = repos
     now = datetime.now(UTC)
+    set_launch_db_time(now)
     await _launching_occurrence(tasks, runs, factory, now=now, run_status=run_status, run_store=run_store)
 
+    set_launch_db_time(now + timedelta(seconds=6))
     assert await runs.recover_expired_launch_claims(error="expired", now=now + timedelta(seconds=6)) == 1
 
     await _assert_paused(tasks, "broken")

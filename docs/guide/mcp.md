@@ -1,5 +1,18 @@
 # MCP Server
 
+When pasting a wrapped `mcpServers` definition, every server entry must be an
+object. An invalid entry rejects the definition and identifies the server.
+A bare server named `mcpServers` is supported when it identifies its transport
+with a nonempty command for stdio, or a supported remote transport and nonempty
+URL. Configured sibling servers keep the definition in the wrapped-map error
+path even when an invalid entry is named `command`, `url`, or `type`.
+Display-only `presentation` metadata is preserved and does not participate in
+that decision, even when it contains a URL or a command-like display field.
+Recognized `oauth` settings are also preserved as configuration. Empty `type`
+values fall back to `transport`, then to stdio, as in the Gateway. `env` and
+`headers` are treated as credential maps only when all their values are strings;
+a nested server definition under either name still participates in map validation.
+
 Tool steps mark explicit execution failures. Scheduled-task steps show completed
 operations only after a valid response, rather than when the request is issued.
 MCP and other unrecognized tool steps, and the `ls`, `read_file`, `write_file`,
@@ -33,13 +46,15 @@ For HTTP/SSE MCP servers, administrators can configure the `client_credentials` 
 For operator-configured Streamable HTTP servers that opt in to [browser authorization](../../backend/docs/MCP_SERVER.md#browser-authorization-for-deployment-mcp), sign in and go to **Capability Center → Tools & integrations → My MCP connections** to connect your account.
 Durable HTTP/SSE task status and cancellation calls select configured `user_auth` credentials using the persisted task owner, including after restart; per-request secrets are not retained for background calls. If a request-scoped credential overrides submit authentication, both credentials must authorize access to the same remote task.
 For stdio MCP servers, per-tool call timeouts can be configured with `tool_call_timeout`; durable background-task calls honor the same setting for HTTP/SSE servers as well.
+
+A zero-byte embedded binary resource from a stdio tool is shown as an empty-resource text notice, preserving the rest of the successful result. When those notices are the only content, structured JSON output remains visible to the model alongside them. Non-empty resources keep their normal file/image content blocks, and server-reported errors remain errors.
 Durable background-task status and cancellation calls renew their claims while they run, so a slow response can still be saved after the original lease duration. If ownership is lost or renewal cannot be confirmed, the worker stops its local call and leaves recovery to the durable state. See [control-call leases](../../backend/docs/mcp-control-leases.md) for recovery and shutdown behavior.
 The persistent stdio session pool evicts only idle sessions at capacity. If every pooled session is executing a tool, a new session request fails with a capacity error and can be retried after a call finishes.
 For stdio file outputs, a bare filename is linked to a uniquely matching file created or changed by that call. Filenames embedded in unrelated paths, including Windows backslash paths, are left intact. Explicit remote URLs (`scheme://...`) retain their original query parameters and fragments even when these contain a generated file's name or path, including URLs with backslash-escaped quotes or markup delimiters; local references outside the URL still translate normally.
 For HTTP/SSE background-task calls, `session_init_timeout` separately bounds connection setup (including the SSE endpoint event) and MCP initialization together; it stops applying once the tool call begins. Initialization deadline errors identify the server and configured time limit.
 Ordinary `task` subagents retain the parent run's captured thread incarnation for MCP calls, including legacy threads, so delegation preserves the same lifecycle scope.
 MCP tool names are prefixed with `<server_name>_` by default to prevent collisions across servers. If a server already namespaces its own tools, set `tool_name_prefix: false` on that server in `extensions_config.json` to keep the original names. Disable the prefix only when the resulting names remain unique across all enabled servers.
-Signed-in users' notification toggle, default model, conversation mode, and reasoning effort are saved to their account and restored on other browsers or after clearing browser storage. Browser notification permission still needs to be granted on each device. Changes retry after network failures; unsent changes survive a reload in the same tab. Concurrent edits to different fields are preserved; for the same field, the last server write wins. Existing unscoped browser preferences are not uploaded automatically because they have no account owner; reselect those settings once after upgrading. Static demos and auth-disabled development keep browser-local settings. Thread-specific model overrides and other display preferences remain local.
+Signed-in users' notification toggle, default model, conversation mode, and reasoning effort are saved to their account and restored on other browsers or after clearing browser storage. Browser notification permission still needs to be granted on each device. When a run finishes while the chat is in the background, the browser notification is skipped if the browser refuses to create it. Chrome for Android, for example, creates notifications only from a service worker, and DeerFlow does not register one. The finished run is unaffected. Changes retry after network failures; unsent changes survive a reload in the same tab. Concurrent edits to different fields are preserved; for the same field, the last server write wins. Existing unscoped browser preferences are not uploaded automatically because they have no account owner; reselect those settings once after upgrading. Static demos and auth-disabled development keep browser-local settings. Thread-specific model overrides and other display preferences remain local.
 
 In a new chat, the submitted question stays above its streamed reasoning and
 tool steps while the server creates the conversation and confirms the message.

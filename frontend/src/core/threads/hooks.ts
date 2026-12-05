@@ -128,6 +128,13 @@ export type ThreadStreamOptions = {
   assistantId?: string;
   context: LocalSettings["context"];
   isMock?: boolean;
+  /**
+   * The thread never shows in thread lists, as with a side chat. Its runs then
+   * do not write the run-created "New chat" row into the cached lists. Those
+   * caches drop hidden threads only when they fetch, so a written row would
+   * offer the thread in the conversation pickers until the next refetch.
+   */
+  hiddenFromThreadLists?: boolean;
   onSend?: (threadId: string) => void;
   onStart?: (threadId: string, runId: string) => void;
   onFinish?: (state: AgentThreadState) => void;
@@ -476,6 +483,7 @@ const ACTIVE_RUN_STATUSES = new Set(["pending", "running"]);
 const ACTIVE_RUN_REJOIN_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const MAX_ACTIVE_RUN_REJOIN_ATTEMPTS =
   ACTIVE_RUN_REJOIN_RETRY_DELAYS_MS.length + 1;
+const UNFOLLOWED_ACTIVE_RUN_POLL_MS = 2_000;
 
 type ActiveRunRejoinState = {
   attempts: number;
@@ -1867,6 +1875,18 @@ export function useCoalescedStreamMessages(
   return isStreaming && snapshot !== null ? snapshot : messages;
 }
 
+function mergeRunCreatedThread(
+  snapshot: AgentThread,
+  cached: AgentThread,
+): AgentThread {
+  return {
+    ...snapshot,
+    ...cached,
+    metadata: { ...snapshot.metadata, ...cached.metadata },
+    values: { ...snapshot.values, ...cached.values },
+  };
+}
+
 export function upsertThreadInSearchCache(
   queryClient: QueryClient,
   thread: AgentThread,
@@ -1892,18 +1912,7 @@ export function upsertThreadInSearchCache(
         if (index !== existingIndex) {
           return t;
         }
-        return {
-          ...thread,
-          ...t,
-          metadata: {
-            ...(thread.metadata ?? {}),
-            ...(t.metadata ?? {}),
-          },
-          values: {
-            ...thread.values,
-            ...t.values,
-          },
-        };
+        return mergeRunCreatedThread(thread, t);
       });
     },
   );
@@ -1937,18 +1946,7 @@ export function upsertThreadInInfiniteCache(
         ...page,
         threads: page.threads.map((t) =>
           t.thread_id === thread.thread_id
-            ? {
-                ...thread,
-                ...t,
-                metadata: {
-                  ...(thread.metadata ?? {}),
-                  ...(t.metadata ?? {}),
-                },
-                values: {
-                  ...thread.values,
-                  ...t.values,
-                },
-              }
+            ? mergeRunCreatedThread(thread, t)
             : t,
         ),
       }));
@@ -2148,6 +2146,7 @@ export function useThreadStream({
   assistantId = "lead_agent",
   context,
   isMock,
+  hiddenFromThreadLists = false,
   onSend,
   onStart,
   onFinish,
@@ -2221,8 +2220,12 @@ export function useThreadStream({
     enabled: !isMock,
     pendingSupersededRunIds,
   });
+  const [pollUnfollowedActiveRun, setPollUnfollowedActiveRun] = useState(false);
   const runsQuery = useThreadRuns(onStreamThreadId ?? undefined, {
     enabled: !isMock,
+    refetchInterval: pollUnfollowedActiveRun
+      ? UNFOLLOWED_ACTIVE_RUN_POLL_MS
+      : false,
   });
   const activeRunId = useMemo(
     () =>
@@ -2436,33 +2439,26 @@ export function useThreadStream({
       }
       submittedRunIdRef.current = meta.run_id;
       handleStreamStart(meta.thread_id, meta.run_id);
-      const now = new Date().toISOString();
-      upsertThreadInSearchCache(queryClient, {
-        thread_id: meta.thread_id,
-        created_at: now,
-        updated_at: now,
-        metadata: context.agent_name ? { agent_name: context.agent_name } : {},
-        status: "busy",
-        values: {
-          title: t.pages.newChat,
-          messages: [],
-          artifacts: [],
-        },
-        interrupts: {},
-      });
-      upsertThreadInInfiniteCache(queryClient, {
-        thread_id: meta.thread_id,
-        created_at: now,
-        updated_at: now,
-        metadata: context.agent_name ? { agent_name: context.agent_name } : {},
-        status: "busy",
-        values: {
-          title: t.pages.newChat,
-          messages: [],
-          artifacts: [],
-        },
-        interrupts: {},
-      });
+      if (!hiddenFromThreadLists) {
+        const now = new Date().toISOString();
+        const snapshot: AgentThread = {
+          thread_id: meta.thread_id,
+          created_at: now,
+          updated_at: now,
+          metadata: context.agent_name
+            ? { agent_name: context.agent_name }
+            : {},
+          status: "busy",
+          values: {
+            title: t.pages.newChat,
+            messages: [],
+            artifacts: [],
+          },
+          interrupts: {},
+        };
+        upsertThreadInSearchCache(queryClient, snapshot);
+        upsertThreadInInfiniteCache(queryClient, snapshot);
+      }
       if (context.agent_name && !isMock) {
         void getAPIClient()
           .threads.update(meta.thread_id, {
@@ -2635,7 +2631,14 @@ export function useThreadStream({
         completedRunIdsRef.current.add(run.run_id);
       }
       settleActiveRunRejoin();
-      listeners.current.onFinish?.(state.values);
+      // The SDK calls this inside its stream `try`: a throw from the page's
+      // listener would report the finished run as a stream error and skip
+      // the bookkeeping below.
+      try {
+        listeners.current.onFinish?.(state.values);
+      } catch (error) {
+        console.error("Thread onFinish listener failed:", error);
+      }
       pendingPreparedReplayRef.current = null;
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current
@@ -2879,6 +2882,66 @@ export function useThreadStream({
     },
     [onStreamThreadId],
   );
+
+  // A run that no stream follows gets no onFinish: recovery gave up on it, or
+  // the Gateway cannot stream it. Either source may be the one that knows the
+  // run (the inputs read covers a failed runs read), so watch the known run:
+  // poll the runs read, and refresh the thread as a finish would once the run
+  // leaves the active set or the runs read reports it ended.
+  const unfollowedActiveRunId =
+    !isThreadLoading &&
+    knownActiveRunId &&
+    !completedRunIdsRef.current.has(knownActiveRunId)
+      ? knownActiveRunId
+      : null;
+  const runs = runsQuery.data;
+  const unfollowedActiveRunRef = useRef<{
+    threadId: string;
+    runId: string;
+  } | null>(null);
+  useEffect(() => {
+    const previous = unfollowedActiveRunRef.current;
+    const previousRunId =
+      previous && previous.threadId === onStreamThreadId
+        ? previous.runId
+        : null;
+    // A later runs read can lag and report an ended run as running again, and
+    // the inputs read can still name it. Remember an end the runs read
+    // confirms, so neither can rejoin the run or make the chat busy again.
+    const endedRunIds = [previousRunId, unfollowedActiveRunId].filter(
+      (runId): runId is string =>
+        !!runId &&
+        !!runs?.some(
+          (run) =>
+            run.run_id === runId &&
+            !ACTIVE_RUN_STATUSES.has(String(run.status)),
+        ),
+    );
+    for (const runId of endedRunIds) {
+      completedRunIdsRef.current.add(runId);
+    }
+    unfollowedActiveRunRef.current =
+      onStreamThreadId &&
+      unfollowedActiveRunId &&
+      !endedRunIds.includes(unfollowedActiveRunId)
+        ? { threadId: onStreamThreadId, runId: unfollowedActiveRunId }
+        : null;
+    setPollUnfollowedActiveRun(unfollowedActiveRunRef.current !== null);
+    if (
+      onStreamThreadId &&
+      (endedRunIds.length > 0 ||
+        (previousRunId !== null && previousRunId !== knownActiveRunId))
+    ) {
+      invalidateStoppedThreadCaches(queryClient, onStreamThreadId, isMock);
+    }
+  }, [
+    isMock,
+    knownActiveRunId,
+    onStreamThreadId,
+    queryClient,
+    runs,
+    unfollowedActiveRunId,
+  ]);
 
   const stopThread = useCallback(async () => {
     settlePendingApproval(false);
@@ -4373,7 +4436,10 @@ export function useInfiniteThreads(
 
 export function useThreadRuns(
   threadId?: string,
-  { enabled = true }: { enabled?: boolean } = {},
+  {
+    enabled = true,
+    refetchInterval = false,
+  }: { enabled?: boolean; refetchInterval?: number | false } = {},
 ) {
   const apiClient = getAPIClient();
   return useQuery<AppRun[]>({
@@ -4386,6 +4452,7 @@ export function useThreadRuns(
       return response as AppRun[];
     },
     enabled: enabled && Boolean(threadId),
+    refetchInterval,
     refetchOnWindowFocus: false,
     retry: false,
   });
