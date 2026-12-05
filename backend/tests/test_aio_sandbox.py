@@ -2974,6 +2974,23 @@ class TestOversizedFileGate:
         routes.files["/mnt/user-data/workspace/huge.log"] = b"read me\n" * 512
         return routes
 
+    def test_gated_ranged_read_downloads_an_oversized_file_once(self, huge_file):
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.sandbox.tools import read_file_tool
+
+        runtime = _tool_runtime()
+        runtime.tool_call_id = "read"
+        args = {"path": "/mnt/user-data/workspace/huge.log", "start_line": 1, "end_line": 1}
+        request = ToolCallRequest(tool_call={"name": "read_file", "args": args, "id": "read"}, tool=None, state=runtime.state, runtime=runtime)
+
+        result = ReadBeforeWriteMiddleware().wrap_tool_call(request, lambda req: read_file_tool.func(runtime=req.runtime, **req.tool_call["args"]))
+
+        assert result.status == "error"
+        assert READ_MARK_KEY not in result.additional_kwargs
+        assert huge_file.routes == ["/v1/file/download"]
+
     @staticmethod
     def _gated_call(name: str, args: dict):
         from langchain_core.messages import ToolMessage
@@ -3390,6 +3407,22 @@ def test_read_file_success_returns_content(aio_files):
 
     assert sandbox.read_file("/workspace/a.txt") == "hello\n"
     assert routes.routes == ["/v1/file/download"]
+
+
+def test_read_file_distinguishes_error_prefixed_content_from_download_failure(aio_files):
+    from deerflow.sandbox.read_file_contract import is_read_error_text
+
+    sandbox, routes = aio_files
+    path = "/workspace/log.txt"
+    routes.files[path] = b"Error: first entry\r\nError: second entry\r\n"
+    full = sandbox.read_file(path)
+    ranged = sandbox.read_file(path, start_line=2, end_line=2)
+
+    assert full == "Error: first entry\r\nError: second entry\r\n"
+    assert ranged == "Error: second entry"
+    assert not is_read_error_text(full)
+    assert not is_read_error_text(ranged)
+    assert is_read_error_text(sandbox.read_file("/workspace/absent.txt"))
 
 
 def test_read_file_unexpected_error_still_logged(aio_files, caplog):

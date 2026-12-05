@@ -470,6 +470,12 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
+Read marks identify the source version returned by `read_file`, including ranged and truncated views. An external change requires a new read before writing. Custom tools without snapshot evidence must return the exact complete file to authorize writes. Source line labels affect only the displayed view, never the original-source hash.
+
+The `read_file` tool derives the displayed range and version hash from one complete read and records that snapshot at the tool boundary. If the complete read exceeds a provider size limit (`EFBIG`) or cannot be decoded, a range request can still return the provider's bounded view without granting a read mark. Providers whose size limit also applies to ranged reads, such as AIO, raise `SandboxSharedReadLimitError` with `EFBIG` to skip the redundant retry.
+
+Providers return file text and honor the line bounds in `Sandbox.read_file`. Providers that report failures as text use `confirmed_file_text` for successful reads so logs beginning with `Error:` remain file content. See `test_read_snapshot_capture.py` and `test_read_mark_snapshot.py` for the contract.
+
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.

@@ -25,8 +25,8 @@ from deerflow.sandbox.command_scope import (
 )
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
-from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
-from deerflow.sandbox.read_file_contract import slice_file_lines
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError, SandboxSharedReadLimitError
+from deerflow.sandbox.read_file_contract import confirmed_file_text, slice_file_lines
 from deerflow.sandbox.recovery import SandboxFailureEvidence
 from deerflow.sandbox.remote_list_dir import (
     parse_remote_find_output,
@@ -1479,16 +1479,16 @@ class AioSandbox(Sandbox):
                 # Raise instead of returning an error string: str_replace
                 # would replace text inside the string and write it over the
                 # file whenever old_str happens to occur in it.
-                raise OSError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
+                raise SandboxSharedReadLimitError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
         except Exception as e:
             self._report_client_failure(e)
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
-        if start_line is None and end_line is None:
-            return content
-        return slice_file_lines(content, start_line, end_line)
+        if start_line is not None or end_line is not None:
+            content = slice_file_lines(content, start_line, end_line)
+        return confirmed_file_text(content)
 
     @_sdk_operation
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
