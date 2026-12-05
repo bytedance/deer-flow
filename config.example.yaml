@@ -762,6 +762,40 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.7
 
+  # Example: TrustedRouter (OpenAI-compatible)
+  # Use namespaced model ids (anthropic/claude-opus-4.7). OpenAI ids also work
+  # bare: gpt-5.4-mini maps to openai/gpt-5.4-mini.
+  # Ids under trustedrouter/ are routing aliases rather than single models: each
+  # picks an upstream per request and fails over. trustedrouter/zdr prefers
+  # zero-data-retention routes; set extra_body.provider.min_privacy: zdr to
+  # enforce zero retention fail-closed (also configured automatically by the
+  # setup wizard when selecting trustedrouter/zdr).
+  # - name: trustedrouter-auto
+  #   display_name: TrustedRouter Auto
+  #   use: langchain_openai:ChatOpenAI
+  #   model: trustedrouter/auto
+  #   api_key: $TRUSTEDROUTER_API_KEY
+  #   base_url: https://api.trustedrouter.com/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+  #
+  # Zero-data-retention (fail-closed) variant:
+  # - name: trustedrouter-zdr
+  #   display_name: TrustedRouter ZDR
+  #   use: langchain_openai:ChatOpenAI
+  #   model: trustedrouter/zdr
+  #   api_key: $TRUSTEDROUTER_API_KEY
+  #   base_url: https://api.trustedrouter.com/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+  #   extra_body:
+  #     provider:
+  #       min_privacy: zdr
+
   # Example: Atlas Cloud (OpenAI-compatible)
   # Atlas Cloud exposes a single OpenAI-compatible endpoint in front of many open
   # models (DeepSeek, Qwen, Kimi, GLM, MiniMax, Llama, ...), so it uses the same

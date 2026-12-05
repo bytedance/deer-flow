@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+
+
+def _merge_extra_config(base: dict, override: dict) -> dict:
+    """Deep-merge per-model config overrides onto provider-level extra_config."""
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_extra_config(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
 
 
 @dataclass
@@ -19,6 +31,9 @@ class LLMProvider:
     api_key_field: str = "api_key"
     # Extra config fields beyond the common ones (merged into YAML)
     extra_config: dict = field(default_factory=dict)
+    # Per-model extra_config overrides merged on top of extra_config (e.g.
+    # TrustedRouter's ZDR preset sets fail-closed extra_body.provider.min_privacy).
+    model_extra_config: dict[str, dict] = field(default_factory=dict)
     # Per-model supports_vision overrides for providers whose models differ in
     # capability (e.g. MiniMax M3 supports vision but M2.7 is text-only). The
     # provider-level extra_config holds the default (default_model) capability.
@@ -41,7 +56,7 @@ class LLMProvider:
 
         Does not mutate the shared provider-level ``extra_config``.
         """
-        config = dict(self.extra_config)
+        config = _merge_extra_config(self.extra_config, self.model_extra_config.get(model_name, {}))
         if model_name in self.model_vision_overrides:
             config["supports_vision"] = self.model_vision_overrides[model_name]
         for key in self.model_omitted_config.get(model_name, ()):
@@ -520,6 +535,37 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "max_retries": 2,
             "max_tokens": 8192,
             "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
+        name="trustedrouter",
+        display_name="TrustedRouter",
+        description="OpenAI-compatible router with per-request failover and privacy-constrained routes",
+        use="langchain_openai:ChatOpenAI",
+        models=[
+            "trustedrouter/auto",
+            "trustedrouter/zdr",
+            "anthropic/claude-opus-4.7",
+            "openai/gpt-5.4-mini",
+        ],
+        default_model="trustedrouter/auto",
+        env_var="TRUSTEDROUTER_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://api.trustedrouter.com/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+        model_extra_config={
+            "trustedrouter/zdr": {
+                "extra_body": {
+                    "provider": {
+                        "min_privacy": "zdr",
+                    },
+                },
+            },
         },
     ),
     LLMProvider(

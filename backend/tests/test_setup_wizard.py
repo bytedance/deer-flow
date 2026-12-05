@@ -226,6 +226,35 @@ class TestProviders:
             assert p.models
             assert p.default_model in p.models
 
+    def test_trustedrouter_zdr_preset_enforces_fail_closed_privacy(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "trustedrouter")
+        assert "anthropic/claude-opus-4.7" in provider.models
+        assert "anthropic/claude-opus-4-7" not in provider.models
+
+        zdr_config = provider.extra_config_for("trustedrouter/zdr")
+        assert zdr_config["extra_body"] == {"provider": {"min_privacy": "zdr"}}
+        assert "extra_body" not in provider.extra_config_for("trustedrouter/auto")
+        assert "extra_body" not in provider.extra_config_for("anthropic/claude-opus-4.7")
+
+        # Mutating the returned nested dict must not pollute the provider definition.
+        zdr_config["extra_body"]["provider"]["min_privacy"] = "other"
+        assert provider.extra_config_for("trustedrouter/zdr")["extra_body"] == {"provider": {"min_privacy": "zdr"}}
+        assert "extra_body" not in provider.extra_config
+
+        content = build_minimal_config(
+            provider_use=provider.use,
+            model_name="trustedrouter/zdr",
+            display_name=f"{provider.display_name} / trustedrouter/zdr",
+            api_key_field=provider.api_key_field,
+            env_var=provider.env_var,
+            extra_model_config=provider.extra_config_for("trustedrouter/zdr"),
+        )
+        model = yaml.safe_load(content)["models"][0]
+        assert model["model"] == "trustedrouter/zdr"
+        assert model["base_url"] == "https://api.trustedrouter.com/v1"
+        assert model["api_key"] == "$TRUSTEDROUTER_API_KEY"
+        assert model["extra_body"] == {"provider": {"min_privacy": "zdr"}}
+
     def test_search_providers_have_required_fields(self):
         for sp in SEARCH_PROVIDERS:
             assert sp.name
