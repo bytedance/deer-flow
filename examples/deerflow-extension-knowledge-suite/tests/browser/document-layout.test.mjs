@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createDocuments } from "../../deerflow_extension_knowledge_suite/browser/static/workbench/documents/documents.mjs";
-import { createLibraries } from "../../deerflow_extension_knowledge_suite/browser/static/workbench/libraries/libraries.mjs";
 import { ui } from "../../deerflow_extension_knowledge_suite/browser/static/workbench/shared/ui.mjs";
 
 class Node {
@@ -170,27 +169,6 @@ test("selecting a preset swatch submits its valid hex for a new tag",async()=>{
     const created=calls.find(row=>row.method==="POST");
     assert.deepEqual(JSON.parse(created.body),{name:"Review",color:"#2563eb"});
   },({method})=>method==="POST" ? Response.json({id:"new-tag"}) : undefined);
-});
-
-test("catalog remains cards-only with one count and native search and sort controls",()=>{
-  const prior=globalThis.document;
-  globalThis.document={createElement:tag=>new Node(tag)};
-  const panel=new Node("root");
-  const scope=new AbortController();
-  const context={locale:"en",signal:scope.signal};
-  try {
-    const library=createLibraries({u:ui(panel,context),panel,context,state:{manager:false,listing:[{resource_id:"1",title:"Operations",document_count:4}]},
-      name:row=>row.title,start:()=>scope.signal,markOverview:()=>{}});
-    library.showOverview();
-    const toolbar=panel.find(n=>cls(n,"kb-library-tools"));
-    assert.ok(toolbar.find(n=>n.attrs.name==="library_search"));
-    assert.ok(panel.find(n=>cls(n,"kb-library-header")).find(n=>n.attrs.name==="library_sort"));
-    assert.equal(panel.all(n=>cls(n,"kb-library-result-count")).length,1);
-    assert.equal(panel.all(n=>cls(n,"kb-library-scope-count")).length,0);
-    const entry=panel.find(n=>cls(n,"kb-card-entry"));
-    assert.equal(entry.tag,"button");
-    assert.equal(entry.all(n=>n.tag==="button").length,1);
-  } finally { scope.abort(); globalThis.document=prior; }
 });
 
 test("document rows keep metadata and expose an icon-only direct trace for managers only",async()=>{

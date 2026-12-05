@@ -322,9 +322,19 @@ test("tag deletion sends safe admitted ID with no force/content flags",async()=>
   });
 });
 
-test("knowledge base overview has cards only and each card is one complete navigation target",async()=>{
+test("knowledge base overview has search, sort and one count, and each card is one navigation target",async()=>{
   await fixture("viewer",async({root,button,click})=>{
+    const hasClass=(node,name)=>node.attrs.class?.split(" ").includes(name);
+    const count=(node,match)=>Number(!!match(node))+node.children.reduce((total,child)=>total+count(child,match),0);
+    const toolbar=root.find(node=>hasClass(node,"kb-library-tools"));
+    const header=root.find(node=>hasClass(node,"kb-library-header"));
+    assert.ok(toolbar?.find(node=>node.attrs.name==="library_search"));
+    assert.ok(header?.find(node=>node.attrs.name==="library_sort"));
+    assert.equal(count(root,node=>hasClass(node,"kb-library-result-count")),1);
+    assert.equal(count(root,node=>hasClass(node,"kb-library-scope-count")),0);
     const first=button("Operations");
+    assert.ok(first && hasClass(first,"kb-card-entry"));
+    assert.equal(count(first,node=>node.tag==="button"),1);
     assert.equal(first.attrs.type,"button");
     assert.match(first.textContent,/Operations.*Runbooks.*Documents: 2/);
     const grid=root.find(node=>node.attrs.class==="kb-library-grid");
