@@ -766,10 +766,10 @@ def test_factory_attaches_memory_flush_hook_by_default(monkeypatch):
 
 
 def test_factory_skip_memory_flush_omits_hook(monkeypatch):
-    """``skip_memory_flush=True`` (the subagent path) must omit
-    ``memory_flush_hook``: subagents share the parent's ``thread_id``, so
-    without skipping the hook a subagent's internal turns would flush into the
-    PARENT thread's durable memory (#3875 Phase 3 review)."""
+    """``skip_memory_flush=True`` omits ``memory_flush_hook`` while keeping
+    ``message_archive_hook`` unless ``archive_messages=False`` (subagent path)."""
+    from deerflow.agents.middlewares.message_archive_hook import message_archive_hook
+
     fake_model = MagicMock()
     fake_model.with_config.return_value = fake_model
     monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: fake_model)
@@ -781,9 +781,17 @@ def test_factory_skip_memory_flush_omits_hook(monkeypatch):
     middleware = create_summarization_middleware(app_config=app_config, skip_memory_flush=True)
 
     assert middleware is not None
-    # memory.enabled is True but the hook is skipped — the whole point.
-    assert memory_flush_hook not in middleware._before_summarization_hooks
-    assert middleware._before_summarization_hooks == []
+    assert not any(getattr(h, "func", h) is memory_flush_hook for h in middleware._before_summarization_hooks)
+    assert message_archive_hook in middleware._before_summarization_hooks
+
+    subagent_middleware = create_summarization_middleware(
+        app_config=app_config,
+        skip_memory_flush=True,
+        archive_messages=False,
+    )
+    assert subagent_middleware is not None
+    assert subagent_middleware._before_summarization_hooks == []
+    assert subagent_middleware._emit_archived_messages_event_enabled is False
 
 
 def test_memory_opt_out_compaction_never_queues_durable_memory(monkeypatch):
@@ -2188,3 +2196,73 @@ def test_first_turn_long_analysis_preserves_current_request() -> None:
     summarized_ids = [m.id for m in ev.messages_to_summarize]
     assert len(summarized_ids) > 0
     assert "ai1" in summarized_ids
+
+
+def test_emit_archived_messages_event_calls_stream_writer() -> None:
+    middleware = _middleware()
+    emitted: list = []
+
+    with mock.patch("deerflow.agents.middlewares.summarization_middleware.get_stream_writer", return_value=emitted.append):
+        middleware.before_model({"messages": _messages()}, _runtime())
+
+    assert len(emitted) == 1
+    event = emitted[0]
+    assert event["type"] == "messages_archived"
+    assert [m.content for m in event["messages"]] == ["user-1", "assistant-1"]
+
+
+@pytest.mark.anyio
+async def test_aemit_archived_messages_event_runs_after_hooks_before_return() -> None:
+    call_order: list[str] = []
+    emitted: list = []
+
+    def tracking_hook(_event: SummarizationEvent) -> None:
+        call_order.append("hooks")
+
+    def fake_writer(event: dict) -> None:
+        call_order.append("emit")
+        emitted.append(event)
+
+    middleware = _middleware(before_summarization=[tracking_hook])
+
+    with mock.patch("deerflow.agents.middlewares.summarization_middleware.get_stream_writer", return_value=fake_writer):
+        result = await middleware.abefore_model({"messages": _messages()}, _runtime())
+
+    assert call_order == ["hooks", "emit"]
+    assert len(emitted) == 1
+    assert [m.content for m in emitted[0]["messages"]] == ["user-1", "assistant-1"]
+    assert result is not None
+    assert isinstance(result["messages"][0], RemoveMessage)
+
+
+def test_emit_failure_does_not_abort_summarization() -> None:
+    middleware = _middleware()
+
+    with mock.patch(
+        "deerflow.agents.middlewares.summarization_middleware.get_stream_writer",
+        side_effect=RuntimeError("no stream context"),
+    ):
+        result = middleware.before_model({"messages": _messages()}, _runtime())
+
+    assert result is not None
+    assert isinstance(result["messages"][0], RemoveMessage)
+
+
+def test_subagent_summarization_does_not_emit_archived_messages_event() -> None:
+    model = MagicMock()
+    model.invoke.return_value = SimpleNamespace(text="summary")
+    model.with_config.return_value = model
+    middleware = DeerFlowSummarizationMiddleware(
+        model=model,
+        trigger=("messages", 4),
+        keep=("messages", 2),
+        token_counter=len,
+        emit_archived_messages_event=False,
+    )
+    emitted: list = []
+
+    with mock.patch("deerflow.agents.middlewares.summarization_middleware.get_stream_writer", return_value=emitted.append):
+        result = middleware.before_model({"messages": _messages()}, _runtime())
+
+    assert result is not None
+    assert emitted == []

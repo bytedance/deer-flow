@@ -1109,6 +1109,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
         keep=None,
         skip_memory_flush=False,
         archive_task_history=True,
+        archive_messages=True,
         run_model_name=None,
         extensions=None,
     ):
@@ -1116,6 +1117,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
         captured["keep"] = keep
         captured["skip_memory_flush"] = skip_memory_flush
         captured["archive_task_history"] = archive_task_history
+        captured["archive_messages"] = archive_messages
         captured["run_model_name"] = run_model_name
         captured["extensions"] = extensions
         return sentinel
@@ -1137,6 +1139,7 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     # PARENT thread's durable memory (#3875 Phase 3 review).
     assert captured["skip_memory_flush"] is True
     assert captured["archive_task_history"] is False
+    assert captured["archive_messages"] is False
     # Model ownership: the subagent's own resolved model is threaded into the factory
     # so a distinct-model subagent summarizes with its model, not the parent's — the
     # subagent context/configurable never carries the child model.
@@ -1525,6 +1528,7 @@ def test_subagent_summarization_fires_mid_run_and_produces_usable_result(monkeyp
     middleware = create_summarization_middleware(
         app_config=app_config,
         skip_memory_flush=True,
+        archive_messages=False,
     )
     assert isinstance(middleware, DeerFlowSummarizationMiddleware), "the real middleware must be built"
     # Subagent invariant: skip_memory_flush means no durable-memory hook.
