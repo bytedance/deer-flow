@@ -1,6 +1,9 @@
 import { describe, expect, test } from "@rstest/core";
 
-import { findSuggestionTemplatePlaceholder } from "@/core/suggestions/placeholders";
+import {
+  findSuggestionTemplatePlaceholder,
+  moveSuggestionTemplatePlaceholder,
+} from "@/core/suggestions/placeholders";
 
 describe("findSuggestionTemplatePlaceholder", () => {
   test("finds Chinese [主题] and returns correct range", () => {
@@ -53,5 +56,32 @@ describe("findSuggestionTemplatePlaceholder", () => {
     expect(
       findSuggestionTemplatePlaceholder("Research [TOPIC] deeply"),
     ).not.toBeNull();
+  });
+});
+
+describe("moveSuggestionTemplatePlaceholder", () => {
+  test("keeps track of the original when identical text is inserted beside it", () => {
+    const before = "Research [topic].";
+    const after = "Research [topic][topic].";
+    const placeholder = { start: 9, end: 16, text: "[topic]" };
+
+    expect(
+      moveSuggestionTemplatePlaceholder(placeholder, before, after, {
+        start: 9,
+        end: 9,
+      }),
+    ).toEqual({ ...placeholder, start: 16, end: 23 });
+    expect(
+      moveSuggestionTemplatePlaceholder(placeholder, before, after, {
+        start: 16,
+        end: 16,
+      }),
+    ).toEqual(placeholder);
+    expect(
+      moveSuggestionTemplatePlaceholder(placeholder, after, before, {
+        start: 9,
+        end: 16,
+      }),
+    ).toBeUndefined();
   });
 });
