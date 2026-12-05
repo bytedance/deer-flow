@@ -192,16 +192,31 @@ class TestProviders:
             # Override must not mutate the shared provider-level config.
             assert provider.extra_config["supports_vision"] is True
 
-    @pytest.mark.parametrize("provider_name", ["minimax", "minimax_cn"])
-    def test_minimax_wizard_generated_config_uses_patched_minimax_wire_contract(self, provider_name: str):
-        """Wizard-generated MiniMax configs must route through PatchedChatMiniMax end-to-end."""
+    @pytest.mark.parametrize(
+        ("provider_name", "expected_host"),
+        [
+            ("minimax", "api.minimax.io"),
+            ("minimax_cn", "api.minimaxi.com"),
+        ],
+    )
+    def test_minimax_wizard_generated_config_uses_patched_minimax_wire_contract(
+        self,
+        provider_name: str,
+        expected_host: str,
+        tmp_path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Wizard-generated MiniMax configs must route through PatchedChatMiniMax via AppConfig and create_chat_model."""
         import json
 
         import httpx
         from langchain_core.messages import HumanMessage
 
+        from deerflow.config.app_config import AppConfig
+        from deerflow.models.factory import create_chat_model
         from deerflow.models.patched_minimax import PatchedChatMiniMax
-        from deerflow.reflection import resolve_class
+
+        monkeypatch.setenv("MINIMAX_API_KEY", "test-minimax-key")
 
         provider = next(p for p in LLM_PROVIDERS if p.name == provider_name)
         content = build_minimal_config(
@@ -212,13 +227,15 @@ class TestProviders:
             env_var=provider.env_var,
             extra_model_config=provider.extra_config_for(provider.default_model),
         )
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(content, encoding="utf-8")
         model_cfg = yaml.safe_load(content)["models"][0]
         assert model_cfg["use"] == "deerflow.models.patched_minimax:PatchedChatMiniMax"
 
-        captured: list[dict] = []
+        captured: list[tuple[httpx.Request, dict]] = []
 
         def _handler(request: httpx.Request) -> httpx.Response:
-            captured.append(json.loads(request.content.decode("utf-8")))
+            captured.append((request, json.loads(request.content.decode("utf-8"))))
             return httpx.Response(
                 200,
                 json={
@@ -240,18 +257,15 @@ class TestProviders:
                 },
             )
 
-        model_cls = resolve_class(model_cfg["use"])
-        assert issubclass(model_cls, PatchedChatMiniMax)
+        app_config = AppConfig.from_file(str(config_path))
         http_client = httpx.Client(transport=httpx.MockTransport(_handler))
         try:
-            chat_model = model_cls(
-                model=model_cfg["model"],
-                api_key="test-minimax-key",
-                base_url=model_cfg["base_url"],
-                max_tokens=model_cfg["max_tokens"],
-                temperature=model_cfg["temperature"],
+            chat_model = create_chat_model(
+                app_config=app_config,
+                attach_tracing=False,
                 http_client=http_client,
             )
+            assert isinstance(chat_model, PatchedChatMiniMax)
             result = chat_model.invoke(
                 [
                     HumanMessage(content="hello", name="user-input"),
@@ -262,7 +276,9 @@ class TestProviders:
             http_client.close()
 
         assert len(captured) == 1
-        wire = captured[0]
+        request, wire = captured[0]
+        assert request.url.host == expected_host
+        assert request.headers.get("authorization") == "Bearer test-minimax-key"
         assert all("name" not in msg for msg in wire["messages"] if msg.get("role") == "user")
         assert wire.get("max_tokens") == 4096
         assert "max_completion_tokens" not in wire
