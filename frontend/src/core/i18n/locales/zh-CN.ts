@@ -223,6 +223,7 @@ export const zhCN: Translations = {
         "deerflow-extension-skill-evolution",
         "zh-CN",
       ),
+      skillReview: bundledCopy("deerflow-extension-skill-review", "zh-CN"),
       lightrag: bundledCopy("deerflow-extension-lightrag", "zh-CN"),
       runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "zh-CN"),
       weknora: bundledCopy("deerflow-extension-weknora", "zh-CN"),
