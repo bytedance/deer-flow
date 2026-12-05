@@ -3125,6 +3125,9 @@ run_events:
 # Where custom agent DEFINITIONS (config.yaml + SOUL.md) and deployment-level
 # managed subagent definitions are stored. This is separate from `database`
 # (run/thread/event data) and from agent memory.
+# In a custom agent's config.yaml, optional context_window_tokens and
+# summarization.keep (including type: turns) override its compaction budget.
+# See backend/docs/summarization.md for the per-agent example.
 # Restart-required (the backend is captured at Gateway lifespan startup).
 #
 # backend: file  -- Custom Agents use per-user files; managed subagents use one
