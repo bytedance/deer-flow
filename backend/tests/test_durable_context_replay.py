@@ -176,13 +176,13 @@ def test_updates_stream_filters_internal_channels_only_at_the_node_boundary(node
     assert raw == original
 
 
-@pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
-def test_artifact_injection_switch_filters_replayed_history_without_rewriting_state(history_blocks):
-    config = {"configurable": {"thread_id": f"artifact-switch-{history_blocks}"}}
+@pytest.mark.parametrize("history_format", ["text", "text-blocks", "string-blocks"])
+def test_artifact_injection_switch_filters_replayed_history_without_rewriting_state(history_format):
+    config = {"configurable": {"thread_id": f"artifact-switch-{history_format}"}}
     saver = InMemorySaver()
     first = {
         "handle": "artifact-handle-1",
-        "display_name": "first-private-artifact",
+        "display_name": "first-artifact\n\n## Details",
         "artifact_type": "file",
         "tool_name": "write_file",
         "mime_type": "text/plain",
@@ -190,7 +190,7 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
     }
     second = {
         "handle": "artifact-handle-2",
-        "display_name": "second-private-artifact",
+        "display_name": "second-artifact\n## Results",
         "artifact_type": "file",
         "tool_name": "write_file",
         "mime_type": "text/plain",
@@ -200,9 +200,14 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
     old_agent = create_agent(model=old_model, tools=[], middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
     old_agent.invoke({"messages": [HumanMessage(content="first")], "tool_artifacts": [first]}, config)
     old_agent.invoke({"messages": [HumanMessage(content="second")], "tool_artifacts": [first, second]}, config)
-    if history_blocks:
+    if history_format != "text":
         history = old_agent.get_state(config).values["messages"]
-        old_agent.update_state(config, {"messages": [message.model_copy(update={"content": [{"type": "text", "text": message.content}]}) for message in history if message.additional_kwargs.get("durable_context_data")]})
+        updates = []
+        for message in history:
+            if message.additional_kwargs.get("durable_context_data"):
+                block = {"type": "text", "text": message.content} if history_format == "text-blocks" else message.content
+                updates.append(message.model_copy(update={"content": [block]}))
+        old_agent.update_state(config, {"messages": updates})
     saved = old_agent.get_state(config).values
     snapshot = deepcopy(saved["durable_context_snapshot"])
     old_updates = {message.id: message.content for message in saved["messages"] if message.additional_kwargs.get("durable_context_data")}
@@ -218,8 +223,8 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
         visible = "\n".join(str(message.content) for message in received)
         assert "artifact-handle-1" not in visible
         assert "artifact-handle-2" not in visible
-        assert "first-private-artifact" not in visible
-        assert "second-private-artifact" not in visible
+        assert "first-artifact" not in visible
+        assert "second-artifact" not in visible
         assert "## Available artifact handles" not in visible
     assert result["durable_context_snapshot"] == snapshot
     assert result["tool_artifacts"] == saved["tool_artifacts"]
@@ -271,3 +276,31 @@ def test_task_continuity_switch_filters_replayed_notes_without_rewriting_state(h
     assert result["durable_context_snapshot"] == snapshot
     assert result["task_notes"] == saved["task_notes"]
     assert {message.id: message.content for message in result["messages"] if message.id in old_updates} == old_updates
+
+
+@pytest.mark.parametrize(
+    ("setting", "heading"),
+    [("inject_tool_artifacts", "## Available artifact handles"), ("task_continuity_enabled", "## Task working notes")],
+)
+def test_disabled_projection_preserves_summary_headings_without_a_section_digest(setting, heading):
+    config = {"configurable": {"thread_id": setting}}
+    saver = InMemorySaver()
+    model = RecordingModel(responses=[AIMessage(content="recorded reply")] * 3)
+    agent = create_agent(
+        model=model,
+        tools=[],
+        middleware=[DurableContextMiddleware(**{setting: False})],
+        state_schema=ThreadState,
+        checkpointer=saver,
+    )
+    first = f"Planning summary\n\n{heading}\nFirst summary paragraph."
+    second = f"Updated summary\n\n{heading}\nSecond summary paragraph."
+    agent.invoke({"messages": [HumanMessage(content="first")], "summary_text": first}, config)
+    agent.invoke({"messages": [HumanMessage(content="second")], "summary_text": second}, config)
+    result = agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+
+    visible = "\n".join(str(message.content) for message in model.received[-1])
+    assert first in visible
+    assert second in visible
+    assert result["summary_text"] == second
+    assert set(result["durable_context_snapshot"]["sections"]) == {"summary"}

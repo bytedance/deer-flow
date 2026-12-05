@@ -33,9 +33,11 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from html import escape, unescape
+from itertools import chain
 from typing import override
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
@@ -49,7 +51,7 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
-from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context
+from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context, render_skill_context_entry
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
 from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINAL_STATUSES, delegation_key, find_delegation_key
@@ -75,9 +77,7 @@ _DATA_BLOCK_OPEN = "<durable_context_data>"
 _DATA_BLOCK_CLOSE = "</durable_context_data>"
 _UPDATE_BLOCK_OPEN = "<durable_context_update>"
 _UPDATE_BLOCK_CLOSE = "</durable_context_update>"
-_SKILL_SECTION_HEADER = "## Active skills (loaded earlier - re-read the file before applying its instructions)"
-_ARTIFACT_SECTION_HEADER = "## Available artifact handles"
-_TASK_NOTES_SECTION_HEADER = "## Task working notes"
+_SECTION_BOUNDARY = re.compile(r"(?=\n\n)")
 _SUMMARY_RENDER_CHAR_BUDGET = 6000
 # Same cap as ``runtime.goal.MAX_GOAL_OBJECTIVE_CHARS``. The goal routes enforce
 # it, but ``POST /threads/{id}/state`` can write the channel without them.
@@ -203,163 +203,90 @@ def _section_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _rendered_skill_path(line: str) -> str | None:
-    """Read the path from one renderer-owned skill entry, fail closed otherwise."""
-    if not line.startswith("- "):
-        return None
-    candidate = None
-    offset = 0
-    while (separator := line.find(" -> ", offset)) >= 0:
-        raw_path = line[separator + 4 :]
-        if raw_path.endswith("/SKILL.md"):
-            candidate = unescape(raw_path)
-        offset = separator + 4
-    return posixpath.normpath(candidate) if candidate else None
+def _read_rendered_sections(body: str, digests: dict[str, str]) -> dict[str, str] | None:
+    """Identify complete sections from the renderer's digests and separators.
 
-
-def _project_skill_visibility(text: str, visible_paths: frozenset[str], skills_digest: str | None) -> str:
-    """Filter only the recorded skills section, leaving every other byte stable.
-
-    The section digest prevents summary prose that happens to contain the same
-    Markdown heading from being mistaken for framework-owned skill history.
-    Legacy blocks without digests still recognize the exact renderer heading.
+    Values can contain Markdown headings and blank lines. A separator ends a
+    section only when the preceding bytes match the digest of a recorded
+    field. Updates may contain a subset of the fields in the digest map.
     """
-    if _SKILL_SECTION_HEADER not in text:
-        return text
-    lines = text.split("\n")
-    projected: list[str] = []
-    index = 0
-    while index < len(lines):
-        if lines[index] != _SKILL_SECTION_HEADER:
-            projected.append(lines[index])
-            index += 1
+    names_by_digest = {digest: name for name, digest in digests.items()}
+    sections: dict[str, str] = {}
+    start = hashed_until = 0
+    fingerprint = hashlib.sha256()
+    boundaries = (match.start() for match in _SECTION_BOUNDARY.finditer(body))
+    for end in chain(boundaries, (len(body),)):
+        if end < start:
             continue
-        end = index + 1
-        while end < len(lines) and not lines[end].startswith("## ") and lines[end] not in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE}:
-            end += 1
-        section_lines = lines[index:end]
-        digest_source = section_lines[:]
-        while digest_source and not digest_source[-1]:
-            digest_source.pop()
-        if skills_digest is not None and _section_digest("\n".join(digest_source)) != skills_digest:
-            projected.extend(section_lines)
-            index = end
+        fingerprint.update(body[hashed_until:end].encode("utf-8"))
+        hashed_until = end
+        name = names_by_digest.get(fingerprint.hexdigest()[:16])
+        if name is None:
             continue
+        sections[name] = body[start:end]
+        start = hashed_until = end + 2
+        fingerprint = hashlib.sha256()
+    return sections if start >= len(body) else None
+
+
+def _filter_rendered_skills(section: str, visible_entries: dict[str, str]) -> str:
+    """Filter complete skill entries under the current path decisions."""
+    header, _, body = section.partition("\n")
+    if body.startswith("\n"):
+        # Single-line rendering escapes field newlines and all field '>'
+        # characters. Only the renderer can emit the literal path delimiter.
         kept = []
-        visible_entries = 0
-        for line in section_lines[1:]:
-            if line.startswith("- "):
-                if _rendered_skill_path(line) in visible_paths:
-                    kept.append(line)
-                    visible_entries += 1
-            else:
-                kept.append(line)
-        if visible_entries:
-            projected.append(_SKILL_SECTION_HEADER)
-            projected.extend(kept)
-        elif end < len(lines) and lines[end] in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE} and projected and not projected[-1]:
-            # Removing a trailing section must not leave an extra blank line
-            # before the durable block's closing tag.
-            projected.pop()
-        index = end
-    return "\n".join(projected)
+        for entry in body[1:].split("\n"):
+            _, separator, encoded_path = entry.partition(" -> ")
+            if entry.startswith("- ") and separator and posixpath.normpath(unescape(encoded_path)) in visible_entries:
+                kept.append(entry)
+        return "\n".join([header, "", *kept]) if kept else ""
+
+    # Legacy entries can span lines. Use only exact renditions of currently
+    # allowed entries so Markdown inside an old value cannot define a row.
+    padded = f"\n{body}\n"
+    matches = sorted((offset, entry) for entry in visible_entries.values() if (offset := padded.find(f"\n{entry}\n")) >= 0)
+    return "\n".join([header, *(entry for _, entry in matches)]) if matches else ""
 
 
-def _project_skill_visibility_in_content(content: object, visible_paths: frozenset[str], skills_digest: str | None) -> object:
-    if isinstance(content, str):
-        return _project_skill_visibility(content, visible_paths, skills_digest)
-    if not isinstance(content, list):
-        return content
-    projected = []
-    for block in content:
-        if isinstance(block, dict) and isinstance(block.get("text"), str):
-            text = _project_skill_visibility(block["text"], visible_paths, skills_digest)
-            projected.append({**block, "text": text} if text != block["text"] else block)
-        else:
-            projected.append(block)
-    return projected
-
-
-def _project_artifact_injection(text: str, artifacts_digest: str | None) -> str:
-    """Remove only the renderer-owned artifact section from a model projection."""
-    if _ARTIFACT_SECTION_HEADER not in text:
+def _project_rendered_text(
+    text: str,
+    digests: dict[str, str],
+    hidden_sections: frozenset[str],
+    visible_skill_entries: dict[str, str] | None,
+) -> str:
+    if not hidden_sections.intersection(digests) and (visible_skill_entries is None or "skills" not in digests):
         return text
-    lines = text.split("\n")
-    projected: list[str] = []
-    index = 0
-    while index < len(lines):
-        if lines[index] != _ARTIFACT_SECTION_HEADER:
-            projected.append(lines[index])
-            index += 1
-            continue
-        end = index + 1
-        while end < len(lines) and not lines[end].startswith("## ") and lines[end] not in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE}:
-            end += 1
-        section_lines = lines[index:end]
-        digest_source = section_lines[:]
-        while digest_source and not digest_source[-1]:
-            digest_source.pop()
-        if artifacts_digest is not None and _section_digest("\n".join(digest_source)) != artifacts_digest:
-            projected.extend(section_lines)
-        elif end < len(lines) and lines[end] in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE} and projected and not projected[-1]:
-            projected.pop()
-        index = end
-    return "\n".join(projected)
-
-
-def _project_artifact_injection_in_content(content: object, artifacts_digest: str | None) -> object:
-    if isinstance(content, str):
-        return _project_artifact_injection(content, artifacts_digest)
-    if not isinstance(content, list):
-        return content
-    projected = []
-    for block in content:
-        if isinstance(block, dict) and isinstance(block.get("text"), str):
-            text = _project_artifact_injection(block["text"], artifacts_digest)
-            projected.append({**block, "text": text} if text != block["text"] else block)
-        else:
-            projected.append(block)
-    return projected
-
-
-def _project_task_continuity(text: str, task_notes_digest: str | None) -> str:
-    """Remove only the renderer-owned task-notes section from a model projection."""
-    if task_notes_digest is None or _TASK_NOTES_SECTION_HEADER not in text:
+    opening, _, content = text.partition("\n")
+    close = {_DATA_BLOCK_OPEN: _DATA_BLOCK_CLOSE, _UPDATE_BLOCK_OPEN: _UPDATE_BLOCK_CLOSE}.get(opening)
+    body, _, closing = content.rpartition("\n")
+    if not body or closing != close:
         return text
-    lines = text.split("\n")
-    projected: list[str] = []
-    index = 0
-    while index < len(lines):
-        if lines[index] != _TASK_NOTES_SECTION_HEADER:
-            projected.append(lines[index])
-            index += 1
-            continue
-        end = index + 1
-        while end < len(lines) and not lines[end].startswith("## ") and lines[end] not in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE}:
-            end += 1
-        section_lines = lines[index:end]
-        digest_source = section_lines[:]
-        while digest_source and not digest_source[-1]:
-            digest_source.pop()
-        if task_notes_digest is not None and _section_digest("\n".join(digest_source)) != task_notes_digest:
-            projected.extend(section_lines)
-        elif end < len(lines) and lines[end] in {_DATA_BLOCK_CLOSE, _UPDATE_BLOCK_CLOSE} and projected and not projected[-1]:
-            projected.pop()
-        index = end
-    return "\n".join(projected)
+    sections = _read_rendered_sections(body, digests)
+    if sections is None:
+        return text
+    for name in hidden_sections:
+        sections.pop(name, None)
+    if visible_skill_entries is not None and "skills" in sections:
+        visible = _filter_rendered_skills(sections["skills"], visible_skill_entries)
+        if visible:
+            sections["skills"] = visible
+        else:
+            del sections["skills"]
+    return _render_data_block(sections, replace=opening == _DATA_BLOCK_OPEN)
 
 
-def _project_task_continuity_in_content(content: object, task_notes_digest: str | None) -> object:
+def _project_content_text(content: object, project: Callable[[str], str]) -> object:
     if isinstance(content, str):
-        return _project_task_continuity(content, task_notes_digest)
+        return project(content)
     if not isinstance(content, list):
         return content
     projected = []
     for block in content:
         if isinstance(block, str):
-            projected.append(_project_task_continuity(block, task_notes_digest))
+            projected.append(project(block))
         elif isinstance(block, dict) and isinstance(block.get("text"), str):
-            text = _project_task_continuity(block["text"], task_notes_digest)
+            text = project(block["text"])
             projected.append({**block, "text": text} if text != block["text"] else block)
         else:
             projected.append(block)
@@ -392,7 +319,11 @@ def _durable_message_text(message: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return next((block["text"] for block in content if isinstance(block, dict) and isinstance(block.get("text"), str)), "")
+        for block in content:
+            if isinstance(block, str):
+                return block
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                return block["text"]
     return ""
 
 
@@ -747,8 +678,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         ``describe_skill`` applies to the catalog. Decisions come from the
         skill-activation middleware's per-step publication (path-keyed, owner
         token authenticated); this middleware performs no provider or storage
-        work of its own. Nothing published (authorization disabled, no
-        entries, or a foreign carrier) renders unchanged — absent is
+        work of its own. Nothing published (authorization disabled or a
+        foreign carrier) renders unchanged — absent is
         permissive, matching the other run-context carriers. A published
         ``False`` hides the entry from the reminder only; state is untouched.
         """
@@ -758,18 +689,6 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         if decisions is None:
             return entries
         return [entry for entry in entries if isinstance(entry, dict) and decisions.get(posixpath.normpath(entry.get("path") or ""), False)]
-
-    def _project_outgoing_content(self, content: object, runtime: Runtime | None, skills_digest: str | None, artifacts_digest: str | None, task_notes_digest: str | None) -> object:
-        """Apply current visibility before PII projection, without changing state."""
-        if not self._task_continuity_enabled:
-            content = _project_task_continuity_in_content(content, task_notes_digest)
-        if not self._inject_tool_artifacts:
-            content = _project_artifact_injection_in_content(content, artifacts_digest)
-        decisions = self._skill_entry_decisions(runtime)
-        if decisions is not None:
-            visible_paths = frozenset(posixpath.normpath(path) for path, allowed in decisions.items() if allowed)
-            content = _project_skill_visibility_in_content(content, visible_paths, skills_digest)
-        return redact_content(content, self._pii_redaction_config)
 
     @override
     def before_model(self, state: AgentState, runtime: Runtime) -> dict | None:
@@ -865,13 +784,7 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         anchor_message = None
         if snapshot.get("content"):
             anchor_message = HumanMessage(
-                content=self._project_outgoing_content(
-                    snapshot["content"],
-                    runtime,
-                    (snapshot.get("sections") or {}).get("skills"),
-                    (snapshot.get("sections") or {}).get("artifacts"),
-                    (snapshot.get("sections") or {}).get("task_notes"),
-                ),
+                content=snapshot["content"],
                 additional_kwargs={
                     "hide_from_ui": True,
                     _DURABLE_CONTEXT_DATA_KEY: True,
@@ -951,20 +864,22 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         state = request.state or {}
         history = list(request.messages)
         anchor, anchor_write, pending = self._plan_emission(state, history, request.runtime)
-        placed = _apply_to_history(history, pending)
-        # A checkpoint can predate the current visibility or redaction policy.
-        # Project old and newly emitted blocks without rewriting stored contents.
-        for index, message in enumerate(placed):
-            if is_durable_context_data(message):
-                content = self._project_outgoing_content(
-                    message.content,
-                    request.runtime,
-                    _recorded_section_digests(message).get("skills"),
-                    _recorded_section_digests(message).get("artifacts"),
-                    _recorded_section_digests(message).get("task_notes"),
-                )
-                if content != message.content:
-                    placed[index] = message.model_copy(update={"content": content})
+        # Project the anchor and the history under the current policy. Only the
+        # model-facing copies change; the persisted snapshot and updates remain raw.
+        hidden_sections = frozenset(name for name, enabled in (("artifacts", self._inject_tool_artifacts), ("task_notes", self._task_continuity_enabled)) if not enabled)
+        visible_skill_entries = None
+        if self._skill_entry_decisions(request.runtime) is not None:
+            visible_skill_entries = {posixpath.normpath(entry["path"]): render_skill_context_entry(entry, single_line=False) for entry in self._renderable_skills(request.runtime, state.get("skill_context") or [])}
+
+        def project(message: HumanMessage) -> HumanMessage:
+            digests = _recorded_section_digests(message)
+            content = _project_content_text(message.content, lambda text: _project_rendered_text(text, digests, hidden_sections, visible_skill_entries))
+            content = redact_content(content, self._pii_redaction_config)
+            return message.model_copy(update={"content": content}) if content != message.content else message
+
+        if anchor is not None:
+            anchor = project(anchor)
+        placed = [project(message) if is_durable_context_data(message) else message for message in _apply_to_history(history, pending)]
         # The authority contract rides only when durable content exists on the
         # wire (a frozen anchor, a pending update, or an earlier data message):
         # sending it on every request would change the effective system prompt
