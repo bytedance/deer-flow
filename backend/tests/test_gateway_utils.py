@@ -2,7 +2,17 @@
 
 import pytest
 
-from app.gateway.utils import constant_time_equals
+from app.gateway.utils import constant_time_equals, sanitize_log_param
+
+
+@pytest.mark.parametrize("control", [chr(value) for value in (*range(0x20), *range(0x7F, 0xA0))])
+def test_sanitize_log_param_removes_c0_c1_and_delete_controls(control):
+    assert sanitize_log_param(f"before{control}after") == "beforeafter"
+
+
+def test_sanitize_log_param_preserves_printable_unicode():
+    value = "Résumé 中文 👩\u200d💻 / report.txt"
+    assert sanitize_log_param(value) == value
 
 
 @pytest.mark.parametrize(

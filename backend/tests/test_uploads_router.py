@@ -2488,3 +2488,171 @@ def test_upload_files_failed_conversion_does_not_push_the_next_companion_to_suff
     assert result.files[1].markdown_file == "notes.md"
     assert (thread_uploads_dir / "notes.md").read_text(encoding="utf-8") == "FROM:notes.pdf"
     assert not (thread_uploads_dir / "notes_1.md").exists()
+
+
+def test_upload_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir()
+    forged = "invoice\n2026-11-19 INFO forged entry.txt"
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=False),
+        patch.object(uploads.ThreadUploadIngestionService, "open", new=AsyncMock()),
+        patch.object(uploads.ThreadUploadIngestionService, "ingest_chunks", new=AsyncMock(side_effect=RuntimeError("disk full"))),
+        patch.object(uploads.ThreadUploadIngestionService, "cleanup_written", new=AsyncMock()),
+    ):
+        file = UploadFile(filename=forged, file=BytesIO(b"payload"))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(call_unwrapped(uploads.upload_files, "thread-log-forgery", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert exc.value.status_code == 500
+    assert any("forged entry.txt" in record.getMessage() for record in caplog.records), "the offending upload must still be named in the log"
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
+def test_unsafe_destination_skip_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir()
+    forged = "report\n2026-11-19 INFO forged skip.txt"
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=False),
+        patch.object(uploads.ThreadUploadIngestionService, "open", new=AsyncMock()),
+        patch.object(uploads.ThreadUploadIngestionService, "ingest_chunks", new=AsyncMock(side_effect=uploads.UnsafeUploadDestinationError(forged))),
+    ):
+        file = UploadFile(filename=forged, file=BytesIO(b"payload"))
+        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-log-forgery-skip", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert result.skipped_files == [forged]
+    assert any("forged skip.txt" in record.getMessage() for record in caplog.records), "the skipped name must still reach the log"
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
+def test_successful_upload_info_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir()
+    forged = "summary\n2026-11-19 INFO forged saved.txt"
+    caplog.set_level("INFO", logger="app.gateway.upload_ingestion")
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=False),
+    ):
+        file = UploadFile(filename=forged, file=BytesIO(b"saved bytes"))
+        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-info-log-forgery", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert [info.filename for info in result.files] == [forged]
+    assert any("Saved file:" in record.getMessage() for record in caplog.records), "the ingestion success log must still fire"
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
+def test_companion_cleanup_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog, monkeypatch):
+    service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-companion-forgery", user_id="user", app_config=SimpleNamespace())
+    forged = tmp_path / "summary\n2026-11-19 INFO forged companion.txt"
+    service._written_paths = [forged]
+    service._companion_pairs = [(forged, tmp_path / "summary.md")]
+    caplog.set_level("WARNING", logger="deerflow.uploads.companions")
+    failed_records = []
+    real_unlink = Path.unlink
+
+    def fail_record_unlink(path, *args, **kwargs):
+        if path.suffix == ".json" and path.parent.name == "upload-companions":
+            failed_records.append(path)
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_record_unlink)
+    with (
+        patch.object(upload_ingestion, "_uploads", return_value=MagicMock()),
+    ):
+        asyncio.run(service.cleanup_written())
+
+    assert len(failed_records) == 1, "the real helper must attempt to unlink the ownership record"
+    assert any(record.name == "deerflow.uploads.companions" and record.exc_info for record in caplog.records)
+    assert service._companion_pairs == []
+    assert service._written_paths == []
+    assert any("companion record for" in record.getMessage() for record in caplog.records), "the failed companion row must still be named"
+    assert all("\n" not in record.getMessage() for record in caplog.records)
+
+
+def test_outer_companion_cleanup_warning_cannot_be_forged_by_client_filename(tmp_path, caplog, monkeypatch):
+    """The outer handler must sanitize too, not just the helper's own warning.
+
+    ``unregister_companion`` swallows ``OSError`` and reports it through
+    ``_warn_record_removal_failed``, so the sanitized warning in
+    ``_cleanup_written``'s ``except Exception`` only runs for other exception
+    types. A name whose ``utf-8`` encoding fails (a lone surrogate) makes
+    ``sha256(name.encode())`` raise ``UnicodeEncodeError`` — exactly that path,
+    which the ``PermissionError`` regression above never reaches.
+    """
+    service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-outer-companion-forgery", user_id="user", app_config=SimpleNamespace())
+    forged = tmp_path / "summary\n2026-11-19 INFO forged outer companion.txt"
+    service._written_paths = [forged]
+    service._companion_pairs = [(forged, tmp_path / "summary.md")]
+    caplog.set_level("WARNING", logger="app.gateway.upload_ingestion")
+    attempted = []
+
+    def fail_unregister(original):
+        attempted.append(original)
+        raise UnicodeEncodeError("utf-8", str(original), 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr(upload_ingestion, "unregister_companion", fail_unregister)
+    with (
+        patch.object(upload_ingestion, "_uploads", return_value=MagicMock()),
+    ):
+        asyncio.run(service.cleanup_written())
+
+    assert attempted == [forged], "the real call site must reach the outer handler"
+    warnings = [record for record in caplog.records if "companion record for" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert "forged outer companion.txt" in warnings[0].getMessage(), "the failed row must still be named"
+    assert all(not (ord(character) < 0x20 or 0x7F <= ord(character) < 0xA0) for character in warnings[0].getMessage())
+    assert service._companion_pairs == []
+
+
+@pytest.mark.parametrize("control", ["\n", "\t", "\x1b", "\x85"])
+def test_rejected_upload_file_cleanup_warning_escapes_client_filename(tmp_path, caplog, monkeypatch, control):
+    service = upload_ingestion.ThreadUploadIngestionService(request=None, thread_id="thread-rejected-file-forgery", user_id="user", app_config=SimpleNamespace())
+    forged = tmp_path / f"summary{control}forged upload.txt"
+    service._written_paths = [forged]
+    failed_paths = []
+    real_unlink = uploads.os.unlink
+
+    def fail_uploaded_file_unlink(path, *args, **kwargs):
+        if Path(path) == forged:
+            failed_paths.append(path)
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(uploads.os, "unlink", fail_uploaded_file_unlink)
+    caplog.set_level("WARNING", logger="app.gateway.routers.uploads")
+    asyncio.run(service.cleanup_written())
+
+    assert failed_paths == [forged], "the real file cleanup helper must attempt the failing unlink"
+    warnings = [record for record in caplog.records if "after rejected request" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert "forged upload.txt" in warnings[0].getMessage()
+    assert all(not (ord(character) < 0x20 or 0x7F <= ord(character) < 0xA0) for character in warnings[0].getMessage())
+    assert service._written_paths == []
+
+
+def test_delete_failure_log_cannot_be_forged_by_client_filename(tmp_path, caplog):
+    forged = "notes\n2026-11-19 INFO forged delete.txt"
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=tmp_path),
+        patch.object(uploads, "delete_file_safe", side_effect=OSError("device busy")) as delete_file,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-delete-forgery", filename=forged, request=MagicMock()))
+
+    delete_file.assert_called_once_with(tmp_path, forged)
+    assert exc.value.status_code == 500
+    assert any("forged delete.txt" in record.getMessage() for record in caplog.records), "the refused deletion must still name the file"
+    assert all("\n" not in record.getMessage() for record in caplog.records)

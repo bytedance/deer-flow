@@ -1,11 +1,14 @@
 """Shared utility helpers for the Gateway layer."""
 
 import hmac
+import re
+
+_LOG_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def sanitize_log_param(value: str) -> str:
-    """Strip control characters to prevent log injection."""
-    return value.replace("\n", "").replace("\r", "").replace("\x00", "")
+    """Strip C0/C1 controls and DEL while preserving printable Unicode."""
+    return _LOG_CONTROL_CHARACTERS.sub("", value)
 
 
 def constant_time_equals(a: str, b: str) -> bool:
