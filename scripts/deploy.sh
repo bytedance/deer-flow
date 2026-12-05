@@ -89,13 +89,12 @@ load_uv_extras_from_dotenv() {
 load_uv_extras_from_dotenv
 
 # Read one key from $ENV_FILE the way compose --env-file interpolates it, so the
-# final summary reports the values the stack actually came up with. The shell
-# does not source $ENV_FILE, so reading these from the environment alone would
-# report "loopback only" for a stack that .env exposed to the network.
+# socket preflight and the final summary use the values the stack actually came
+# up with. The shell does not source $ENV_FILE, so reading these from the
+# environment alone would report "loopback only" for a stack that .env exposed
+# to the network. Compose does the parsing (inline comments, quotes, ${VAR}).
 read_dotenv_value() {
     local key="$1"
-    local line=""
-    local value=""
 
     # An exported shell variable wins, matching compose precedence.
     if [ -n "${!key+x}" ]; then
@@ -103,20 +102,12 @@ read_dotenv_value() {
         return 0
     fi
 
-    [ -f "$ENV_FILE" ] || return 0
+    # A dotenv entry spells out its key, so a file that never names the key
+    # cannot set it, and the common case needs no Compose call.
+    [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE" || return 0
 
-    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$ENV_FILE" | tail -n 1 || true)"
-    [ -n "$line" ] || return 0
-
-    value="${line#*=}"
-    value="${value%$'\r'}"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    case "$value" in
-        \"*\") value="${value#\"}"; value="${value%\"}" ;;
-        \'*\') value="${value#\'}"; value="${value%\'}" ;;
-    esac
-    printf '%s' "$value"
+    compose_dotenv_path "$key"
+    printf '%s' "$_DOTENV_PATH"
 }
 
 # ── Colors ────────────────────────────────────────────────────────────────────

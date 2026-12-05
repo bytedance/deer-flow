@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 from uuid import uuid4
@@ -265,8 +266,8 @@ def _operator_locations(root: Path) -> dict[str, Path]:
     return {"DEER_FLOW_HOME": root / "home", "DEER_FLOW_CONFIG_PATH": root / "config.yaml", "DEER_FLOW_EXTENSIONS_CONFIG_PATH": root / "extensions_config.json"}
 
 
-def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
-    """Run a production entry point and return its rendered project, arguments and Docker calls."""
+def _run_rendering_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Run a production entry point against the rendering stub; return the process and its capture files."""
     docker = _real_docker()
     bin_dir = tmp_path / "rendering-bin"
     bin_dir.mkdir(exist_ok=True)
@@ -289,6 +290,12 @@ def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", sh
     env.update(shell_env or {})
     entry = [str(worktree / "scripts" / "docker.sh"), "logs", "--prod"] if command == "logs" else [str(worktree / "scripts" / "deploy.sh"), command]
     result = subprocess.run([BASH, *entry], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    return result, rendered, action_args, calls
+
+
+def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Run a production entry point and return its rendered project, arguments and Docker calls."""
+    result, rendered, action_args, calls = _run_rendering_deploy(tmp_path, worktree, command=command, shell_env=shell_env, cwd=cwd)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(rendered.read_text(encoding="utf-8")), action_args.read_text(encoding="utf-8").splitlines(), calls.read_text(encoding="utf-8").splitlines()
 
@@ -425,6 +432,40 @@ def test_deploy_falls_back_to_the_checkout_defaults(tmp_path, dotenv):
     # The secret probes still run; a path probe runs only for a file that names the key.
     probes = [call for call in calls if " config" in call and " up" not in call]
     assert len(probes) == len(deploy_secret_tests.SECRETS) + (1 if "DEER_FLOW_HOME" in dotenv else 0), calls
+
+
+def test_deploy_summary_reads_port_and_bind_host_like_compose(tmp_path):
+    """The summary reports what Compose resolved, not the raw dotenv text."""
+    worktree = _worktree(tmp_path)
+    (worktree / ".env").write_text('PORT="3026" # public port\nBIND_HOST=${DEPLOY_TEST_BIND_HOST}\n', encoding="utf-8")
+
+    result, rendered, _, _ = _run_rendering_deploy(tmp_path, worktree, shell_env={"DEPLOY_TEST_BIND_HOST": "0.0.0.0"})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    published = json.loads(rendered.read_text(encoding="utf-8"))["services"]["nginx"]["ports"]
+    assert [(port["host_ip"], port["published"]) for port in published] == [("0.0.0.0", "3026")]
+    assert "Application: http://localhost:3026\n" in result.stdout
+    assert "Bound to 0.0.0.0 — reachable from the network." in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Docker socket preflight checks a Unix socket file")
+def test_deploy_aio_socket_preflight_reads_the_env_file_like_compose(tmp_path):
+    """A rootless or Colima socket written with ${VAR} and a comment passes the preflight Compose would mount."""
+    worktree = _worktree(tmp_path)
+    (worktree / "config.yaml").write_text("sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n", encoding="utf-8")
+    socket_dir = tmp_path / "run"
+    socket_dir.mkdir()
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(socket_dir / "docker.sock"))
+    (worktree / ".env").write_text("DEER_FLOW_DOCKER_SOCKET=${DEPLOY_TEST_SOCKET_DIR}/docker.sock # rootless Docker\n", encoding="utf-8")
+
+    try:
+        project, _, _ = _render_deploy(tmp_path, worktree, shell_env={"DEPLOY_TEST_SOCKET_DIR": str(socket_dir)})
+    finally:
+        listener.close()
+
+    mounts = project["services"]["gateway"]["volumes"]
+    assert any(mount["source"] == str(socket_dir / "docker.sock") and mount["target"] == "/var/run/docker.sock" for mount in mounts), mounts
 
 
 def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_path):
