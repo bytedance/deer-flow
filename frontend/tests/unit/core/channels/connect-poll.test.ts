@@ -7,102 +7,91 @@ import {
   rs,
 } from "@rstest/core";
 
-import { startConnectionPoll } from "@/core/channels/connect-poll";
-import type { ChannelConnection } from "@/core/channels/types";
+rs.mock("@/core/channels/api", () => ({ getChannelConnectStatus: rs.fn() }));
 
-function connection(provider: string, status: string): ChannelConnection {
-  return {
-    id: `${provider}-1`,
-    provider,
-    status,
-    scopes: [],
-    metadata: {},
-  };
-}
+import { getChannelConnectStatus } from "@/core/channels/api";
+import {
+  connectExpiresAt,
+  startConnectionPoll,
+  CONNECT_POLL_INTERVAL_MS,
+} from "@/core/channels/connect-poll";
 
 beforeEach(() => {
   rs.useFakeTimers();
+  rs.mocked(getChannelConnectStatus).mockResolvedValue({ connection_id: null });
 });
 
 afterEach(() => {
   rs.useRealTimers();
+  rs.resetAllMocks();
 });
 
+function watch(expiresIn = 600) {
+  const controller = new AbortController();
+  const onConnected = rs.fn();
+  const onExpired = rs.fn();
+  startConnectionPoll({
+    provider: "telegram",
+    attemptId: "receipt-b",
+    expiresAt: connectExpiresAt(expiresIn),
+    signal: controller.signal,
+    onConnected,
+    onExpired,
+  });
+  return { controller, onConnected, onExpired };
+}
+
 describe("startConnectionPoll", () => {
-  test("polls connections until the provider is connected, then resolves once", async () => {
-    const responses: ChannelConnection[][] = [
-      [connection("telegram", "pending")],
-      [connection("telegram", "connected")],
-    ];
-    const fetchConnections = rs.fn(async () => responses.shift() ?? []);
-    const onConnected = rs.fn();
+  test("retries a failed or pending read and resolves once for this receipt", async () => {
+    rs.mocked(getChannelConnectStatus)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ connection_id: null })
+      .mockResolvedValueOnce({ connection_id: "binding-b" });
+    const { onConnected, onExpired } = watch();
 
-    startConnectionPoll({
-      provider: "telegram",
-      expiresInSeconds: 600,
-      fetchConnections,
-      onConnected,
-      intervalMs: 1000,
-    });
-
-    await rs.advanceTimersByTimeAsync(1000);
-    expect(fetchConnections).toHaveBeenCalledTimes(1);
+    await rs.advanceTimersByTimeAsync(2 * CONNECT_POLL_INTERVAL_MS);
+    expect(getChannelConnectStatus).toHaveBeenLastCalledWith(
+      "telegram",
+      "receipt-b",
+      expect.any(AbortSignal),
+    );
     expect(onConnected).not.toHaveBeenCalled();
-
-    await rs.advanceTimersByTimeAsync(1000);
-    expect(fetchConnections).toHaveBeenCalledTimes(2);
+    await rs.advanceTimersByTimeAsync(CONNECT_POLL_INTERVAL_MS);
     expect(onConnected).toHaveBeenCalledTimes(1);
-
-    // No further polling after the connection resolves.
-    await rs.advanceTimersByTimeAsync(5000);
-    expect(fetchConnections).toHaveBeenCalledTimes(2);
+    await rs.advanceTimersByTimeAsync(600_000);
+    expect(getChannelConnectStatus).toHaveBeenCalledTimes(3);
+    expect(onExpired).not.toHaveBeenCalled();
   });
 
-  test("cancel() stops scheduled polling and fires no further fetches", async () => {
-    const fetchConnections = rs.fn(async () => [
-      connection("telegram", "pending"),
-    ]);
-    const handle = startConnectionPoll({
-      provider: "telegram",
-      expiresInSeconds: 600,
-      fetchConnections,
-      onConnected: rs.fn(),
-      intervalMs: 1000,
-    });
-
-    await rs.advanceTimersByTimeAsync(1000);
-    expect(fetchConnections).toHaveBeenCalledTimes(1);
-
-    handle.cancel();
-    await rs.advanceTimersByTimeAsync(10000);
-    expect(fetchConnections).toHaveBeenCalledTimes(1);
+  test("cancelling stops pending reads and timers", async () => {
+    let finish!: (result: { connection_id: string }) => void;
+    rs.mocked(getChannelConnectStatus).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { controller, onConnected, onExpired } = watch();
+    await rs.advanceTimersByTimeAsync(CONNECT_POLL_INTERVAL_MS);
+    const signal = rs.mocked(getChannelConnectStatus).mock.calls[0]![2];
+    controller.abort();
+    expect(signal.aborted).toBe(true);
+    finish({ connection_id: "late-binding" });
+    await rs.advanceTimersByTimeAsync(600_000);
+    expect(getChannelConnectStatus).toHaveBeenCalledTimes(1);
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(onExpired).not.toHaveBeenCalled();
   });
 
-  test("a non-finite expires_in falls back to a finite deadline and terminates", async () => {
-    const fetchConnections = rs.fn(async () => [
-      connection("telegram", "pending"),
-    ]);
-    let nowValue = 0;
-    startConnectionPoll({
-      provider: "telegram",
-      expiresInSeconds: Number.NaN,
-      fetchConnections,
-      onConnected: rs.fn(),
-      intervalMs: 1000,
-      now: () => nowValue,
-    });
-
-    nowValue = 1;
-    await rs.advanceTimersByTimeAsync(1000);
-    expect(fetchConnections).toHaveBeenCalledTimes(1);
-
-    // Jump past the fallback expiry window: the loop must stop instead of
-    // running forever (Date.now() >= NaN would otherwise never be true).
-    nowValue = 10_000_000;
-    await rs.advanceTimersByTimeAsync(1000);
-    expect(fetchConnections).toHaveBeenCalledTimes(2);
-
-    await rs.advanceTimersByTimeAsync(10000);
-    expect(fetchConnections).toHaveBeenCalledTimes(2);
+  test("a non-finite lifetime uses a finite deadline even if a read is still pending", async () => {
+    rs.mocked(getChannelConnectStatus).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
+    const { onConnected, onExpired } = watch(Number.NaN);
+    await rs.advanceTimersByTimeAsync(600_000);
+    expect(onExpired).toHaveBeenCalledTimes(1);
+    expect(rs.mocked(getChannelConnectStatus).mock.calls[0]![2].aborted).toBe(
+      true,
+    );
+    expect(onConnected).not.toHaveBeenCalled();
   });
 });
