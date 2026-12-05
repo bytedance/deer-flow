@@ -1829,6 +1829,12 @@ class SubagentExecutor:
                         # Durable work can wait behind ordinary subagents after
                         # its worker-side check. Revalidate before marking it
                         # running or entering any task lifecycle hooks.
+                        from deerflow.models.selection import (
+                            ModelAuthorizationUnavailableError,
+                            authorize_resolved_subagent_model_async,
+                            authorize_subagent_model_async,
+                        )
+
                         try:
                             principal = await self._principal_resolver()
                             if not isinstance(principal, Principal) or principal.user_id != self.user_id:
@@ -1840,6 +1846,32 @@ class SubagentExecutor:
                             self.is_internal = principal.is_internal
                             self.authz_attributes = normalize_authz_attributes(principal.attributes)
                             self._skill_authorization = None
+                            admitted_context = {
+                                "user_id": principal.user_id,
+                                "user_role": principal.role,
+                                "oauth_provider": principal.oauth_provider,
+                                "oauth_id": principal.oauth_id,
+                                "channel_user_id": principal.channel_user_id,
+                                "is_internal": principal.is_internal,
+                                "authz_attributes": self.authz_attributes,
+                            }
+                            authz_app_config = self._resolved_app_config or self.app_config
+                            if self.model_name is not None:
+                                await authorize_subagent_model_async(
+                                    self.model_name,
+                                    context=admitted_context,
+                                    app_config=authz_app_config,
+                                )
+                            else:
+                                await authorize_resolved_subagent_model_async(
+                                    self.config,
+                                    self.parent_model,
+                                    context=admitted_context,
+                                    app_config=authz_app_config,
+                                )
+                        except ModelAuthorizationUnavailableError as exc:
+                            result.try_set_terminal(SubagentStatus.FAILED, error=str(exc), admission_failure=True)
+                            return result
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                             return result

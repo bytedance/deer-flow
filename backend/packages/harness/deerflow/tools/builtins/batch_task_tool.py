@@ -27,6 +27,7 @@ from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     runtime_thread_incarnation,
 )
+from deerflow.models.selection import authorize_resolved_subagent_model_async
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
@@ -245,6 +246,18 @@ async def batch_task(
     resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
     if resolved_skills != config.skills:
         config = replace(config, skills=resolved_skills)
+
+    parent_model = metadata.get("model_name")
+    if config.model != "inherit" or parent_model is None:
+        try:
+            await authorize_resolved_subagent_model_async(
+                config,
+                parent_model,
+                context=context,
+                app_config=app_config,
+            )
+        except ValueError as exc:
+            return _result(tool_call_id, content=str(exc), error=True)
 
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
