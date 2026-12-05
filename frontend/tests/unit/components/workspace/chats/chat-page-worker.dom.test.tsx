@@ -35,6 +35,7 @@ const mocks = rs.hoisted(() => ({
   threadId: "",
   permissions: ["runs:read", "runs:create"],
   search: new URLSearchParams(),
+  tasks: [] as TaskSummary[],
 }));
 
 rs.mock("next/navigation", () => ({
@@ -119,7 +120,7 @@ rs.mock("@/components/workspace/chats/chat-box", () => ({
     children: ReactNode;
   }) => (
     <WorkerPanelProvider
-      tasks={[]}
+      tasks={mocks.tasks}
       onOpen={() => undefined}
       allowWorkerReferences={allowWorkerReferences}
     >
@@ -132,6 +133,8 @@ rs.mock("@/components/workspace/artifacts", () => ({
 }));
 rs.mock("@/components/workspace/coordination/session-relations-card", () => ({
   ThreadWorkersTrigger: () => null,
+  workerStatus: (item: TaskSummary) => item.task.status,
+  WorkerStatusDot: () => null,
 }));
 rs.mock("@/components/workspace/sidecar", () => ({
   SidecarProvider: ({ children }: { children: ReactNode }) => children,
@@ -186,6 +189,7 @@ afterEach(() => {
   mocks.prepareModel.mockClear();
   mocks.streaming = false;
   mocks.permissions = ["runs:read", "runs:create"];
+  mocks.tasks = [];
 });
 
 function showChat(threadId: string) {
@@ -392,13 +396,9 @@ it("queues only text from the active managed worker composer", async () => {
 it("restores attachments, mentions, and Steer and Queue after a worker lookup returns 404", async () => {
   const threadId = "coord-worker-meeting";
   mocks.streaming = true;
-  mocks.fetch
-    .mockResolvedValueOnce(
-      Response.json({ detail: "Task not found" }, { status: 404 }),
-    )
-    .mockResolvedValueOnce(
-      Response.json({ tasks: [], total: 0, limit: 100, offset: 0 }),
-    );
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({ detail: "Task not found" }, { status: 404 }),
+  );
   showChat(threadId);
   expect(
     await screen.findByRole("button", { name: enUS.inputBox.addAttachments }),
@@ -434,13 +434,10 @@ it("restores ordinary replay actions and worker mentions after a worker-prefixed
   const threadId = "coord-worker-meeting";
   const childWorker = task("coord-worker-child");
   childWorker.task.parent_thread_id = threadId;
-  mocks.fetch
-    .mockResolvedValueOnce(
-      Response.json({ detail: "Task not found" }, { status: 404 }),
-    )
-    .mockResolvedValueOnce(
-      Response.json({ tasks: [childWorker], total: 1, limit: 100, offset: 0 }),
-    );
+  mocks.tasks = [childWorker];
+  mocks.fetch.mockResolvedValueOnce(
+    Response.json({ detail: "Task not found" }, { status: 404 }),
+  );
   showChat(threadId);
   expectReplayHidden();
   for (const name of [enUS.common.editAndRerun, enUS.common.regenerate]) {
@@ -452,9 +449,7 @@ it("restores ordinary replay actions and worker mentions after a worker-prefixed
   fireEvent.click(
     await screen.findByRole("button", { name: enUS.inputBox.mentionPicker }),
   );
-  expect(
-    await screen.findByRole("option", { name: /Review/ }),
-  ).toBeDefined();
+  expect(await screen.findByRole("option", { name: /Review/ })).toBeDefined();
   expect(mocks.fetch).toHaveBeenCalledWith(
     `/api/coordination/tasks/by-thread/${threadId}`,
     expect.anything(),

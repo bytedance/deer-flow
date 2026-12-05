@@ -341,8 +341,10 @@ describe("MessageListItem edit lock while a goal is set", () => {
 });
 
 describe("MessageListItem worker references during edit replay", () => {
-  function editWorkers(secondTitle: string) {
-    const text = `Compare @Build with @${secondTitle}`;
+  function editWorkers(secondTitle?: string) {
+    const text = secondTitle
+      ? `Compare @Build with @${secondTitle}`
+      : "Review @Build";
     const onEditAndRegenerate = rs.fn(async () => true);
     render(
       withI18n(
@@ -355,13 +357,19 @@ describe("MessageListItem worker references during edit replay", () => {
                 {
                   task_id: "task-1",
                   title: "Build",
-                  mention_spans: [{ start: 8, end: 14 }],
+                  mention_spans: [
+                    secondTitle ? { start: 8, end: 14 } : { start: 7, end: 13 },
+                  ],
                 },
-                {
-                  task_id: "task-2",
-                  title: secondTitle,
-                  mention_spans: [{ start: 20, end: text.length }],
-                },
+                ...(secondTitle
+                  ? [
+                      {
+                        task_id: "task-2",
+                        title: secondTitle,
+                        mention_spans: [{ start: 20, end: text.length }],
+                      },
+                    ]
+                  : []),
               ],
             },
           }}
@@ -430,6 +438,71 @@ describe("MessageListItem worker references during edit replay", () => {
         mention_spans: [{ start: 15, end: 21 }],
       },
     ]);
+  });
+
+  it("restores the worker and submits it when undo restores the original draft", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers();
+    fireEvent.change(editor, { target: { value: "Review" } });
+    expect(
+      screen.queryByRole("button", { name: "Remove reference to Build" }),
+    ).toBeNull();
+    expect(submit.disabled).toBe(false);
+    fireEvent.input(editor, {
+      target: { value: "Review @Build" },
+      inputType: "historyUndo",
+    });
+    expect(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    ).toBeTruthy();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Review @Build",
+      [
+        {
+          task_id: "task-1",
+          title: "Build",
+          mention_spans: [{ start: 7, end: 13 }],
+        },
+      ],
+    );
+  });
+
+  it("keeps explicit removal on undo and restores future undo only after reselecting", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers();
+    const editAndUndo = () => {
+      fireEvent.change(editor, { target: { value: "Review" } });
+      fireEvent.input(editor, {
+        target: { value: "Review @Build" },
+        inputType: "historyUndo",
+      });
+    };
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    );
+    editAndUndo();
+    expect(
+      screen.queryByRole("button", { name: "Remove reference to Build" }),
+    ).toBeNull();
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Reference Build" }));
+    editAndUndo();
+    expect(
+      screen.getByRole("button", { name: "Remove reference to Build" }),
+    ).toBeTruthy();
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(editor, { target: { value: "Please review @Build" } });
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+      "Please review @Build",
+      [
+        {
+          task_id: "task-1",
+          title: "Build",
+          mention_spans: [{ start: 14, end: 20 }],
+        },
+      ],
+    );
   });
 
   it("can remove both chips and submit an explicit empty list without changing the text", async () => {

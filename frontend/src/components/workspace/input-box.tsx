@@ -188,6 +188,7 @@ import {
   reconcileConversationReferences,
   MAX_EXPLICIT_SKILLS,
   referenceToken,
+  polishTextWithReferences,
   readableReferences,
   restoreReferenceLabels,
   readReferenceEditor,
@@ -489,6 +490,7 @@ export function InputBox({
   const sidecar = useMaybeSidecar();
   const workerPanel = useMaybeWorkerPanel();
   const allowWorkerReferences =
+    !managedWorkerMode &&
     workerPanel?.allowWorkerReferences === true &&
     !(status === "streaming" && onBusySubmit);
   const workers = allowWorkerReferences ? workerPanel?.tasks : undefined;
@@ -1754,7 +1756,7 @@ export function InputBox({
           if (
             projectAttachments.length ||
             conversationReferences.length ||
-            inlineRefs.some((ref) => ref.kind !== "worker") ||
+            inlineReferences(message.text).length ||
             (sidecar?.conversationQuotes.length ?? 0) ||
             (!managedWorkerMode && message.text.trimStart().startsWith("/"))
           ) {
@@ -1787,11 +1789,7 @@ export function InputBox({
           runInputInFlight.current = true;
           setRunInputSending(true);
           try {
-            await onBusySubmit(
-              readableReferences(message.text),
-              runInputMode,
-              files,
-            );
+            await onBusySubmit(message.text, runInputMode, files);
             return;
           } finally {
             runInputInFlight.current = false;
@@ -2614,7 +2612,7 @@ export function InputBox({
     try {
       const result = await polishInputDraft(
         {
-          text: readableReferences(originalText),
+          text: polishTextWithReferences(originalText),
           locale,
           thread_id: threadId,
         },
@@ -2629,11 +2627,19 @@ export function InputBox({
         return;
       }
 
+      if (!result.changed) {
+        toast.info(t.inputBox.inputPolishNoChanges);
+        return;
+      }
       const rewrittenText = restoreReferenceLabels(
         originalText,
         result.rewritten_text.trim(),
       );
-      if (!rewrittenText || !result.changed) {
+      if (rewrittenText === null) {
+        toast.error(t.inputBox.inputPolishReferenceMismatch);
+        return;
+      }
+      if (!rewrittenText || rewrittenText === originalText) {
         toast.info(t.inputBox.inputPolishNoChanges);
         return;
       }
@@ -2673,6 +2679,7 @@ export function InputBox({
     setPromptHistoryValue,
     t.inputBox.inputPolishFailed,
     t.inputBox.inputPolishNoChanges,
+    t.inputBox.inputPolishReferenceMismatch,
     textInput,
     threadId,
   ]);

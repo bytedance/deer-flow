@@ -8,6 +8,7 @@ from unicodedata import category
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from deerflow.coordination_references import extract_worker_reference_ids
+from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH
 
 Span = tuple[int, int]
 
@@ -29,9 +30,9 @@ class EditWorkerReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_id: str = Field(min_length=1, max_length=128)
-    title: str | None = None
-    worker_thread_id: str | None = None
-    mention_spans: list[WorkerMentionSpan] | None = None
+    title: str | None = Field(default=None, max_length=MAX_WORKER_TITLE_LENGTH)
+    worker_thread_id: str | None = Field(default=None, max_length=128)
+    mention_spans: list[WorkerMentionSpan] | None = Field(default=None, max_length=32)
 
 
 class AmbiguousWorkerMentions(ValueError):
@@ -87,10 +88,6 @@ def _with_spans(ref: dict, spans: list[Span], offsets: list[int]) -> dict:
     return result
 
 
-def _overlaps(span: Span, other: Span) -> bool:
-    return span[0] < other[1] and other[0] < span[1]
-
-
 def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     matches: dict[str, list[Span]] = {title: [] for title in titles}
     labels = [(title, f"@{title}") for title in sorted(titles, key=len, reverse=True) if title]
@@ -109,54 +106,10 @@ def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     return matches
 
 
-def _unchanged_edges(before: str, after: str) -> tuple[int, int]:
-    prefix = 0
-    for left, right in zip(before, after):
-        if left != right:
-            break
-        prefix += 1
-    suffix = 0
-    for left, right in zip(reversed(before), reversed(after)):
-        if left != right:
-            break
-        suffix += 1
-    return prefix, suffix
-
-
-def _shift_span(span: Span, before: str, after: str, edges: tuple[int, int], *, require_anchor: bool) -> Span | None:
-    start, end = span
-    prefix, suffix = edges
-    if require_anchor:
-        # Two deletions can yield the same text when the shared ends overlap.
-        limit = min(len(before), len(after))
-        prefix, suffix = min(prefix, limit - suffix), min(suffix, limit - prefix)
-    if end <= prefix and (not require_anchor or any(char.isalnum() for char in before[:start] + before[end:prefix])):
-        return span
-    suffix_start = len(before) - suffix
-    if start >= suffix_start and (not require_anchor or any(char.isalnum() for char in before[suffix_start:start] + before[end:])):
-        shift = len(after) - len(before)
-        return start + shift, end + shift
-    return None
-
-
-def _shifted_mentions(spans: list[Span], title: str, before: str, after: str, edges: tuple[int, int], old_matches: list[Span], new_matches: list[Span], *, require_anchor: bool) -> list[Span]:
-    result = []
-    for span in spans:
-        shifted = _shift_span(span, before, after, edges, require_anchor=require_anchor)
-        if shifted is None:
-            continue
-        if shifted in new_matches or (
-            # Authored tokens may sit next to plain text that looks like part of their label.
-            span not in old_matches and after[shifted[0] : shifted[1]] == f"@{title}" and before[span[1] : span[1] + 1] == after[shifted[1] : shifted[1] + 1]
-        ):
-            result.append(shifted)
-    return sorted(set(result))
-
-
 def resolve_edit_worker_references(raw: Any, original_text: str, replacement_text: str, explicit: list[EditWorkerReference] | None) -> list[dict[str, Any]]:
     normalized = replacement_text.strip()
     refs = _payloads(raw if explicit is None else [ref.model_dump(exclude_none=True) for ref in explicit])
-    if not refs or (explicit is None and original_text == normalized):
+    if not refs:
         return refs
     offsets = _utf16_offsets(normalized)
     if explicit is not None:
@@ -170,38 +123,21 @@ def resolve_edit_worker_references(raw: Any, original_text: str, replacement_tex
         groups.setdefault(ref.get("title", ""), []).append(ref)
     old_matches = _scan_mentions(original_text, list(groups))
     new_matches = _scan_mentions(normalized, list(groups))
-    old_indices = {offset: index for index, offset in enumerate(_utf16_offsets(original_text))}
-    stored = {ref["task_id"]: _read_spans(ref, original_text, old_indices) for ref in refs}
-    claims = sorted(span for spans in stored.values() for span in spans)
-    exclusive = set()
-    max_end = 0
-    for index, (start, end) in enumerate(claims):
-        if start >= max_end and (index + 1 == len(claims) or end <= claims[index + 1][0]):
-            exclusive.add((start, end))
-        max_end = max(max_end, end)
-    edges = _unchanged_edges(original_text, normalized)
+    unchanged = original_text == normalized
+    indices = {offset: index for index, offset in enumerate(offsets)} if unchanged else {}
     resolved = {}
     for title, group in groups.items():
-        exact = {ref["task_id"]: [span for span in stored[ref["task_id"]] if span in exclusive] for ref in group}
-        if not old_matches[title] and not any(exact.values()):
-            resolved.update((ref["task_id"], _with_spans(ref, [], offsets)) for ref in group)
-            continue
-        tracked = {}
-        for ref in group:
-            task_id = ref["task_id"]
-            spans = exact[task_id]
-            if spans:
-                shifted = _shifted_mentions(spans, title, original_text, normalized, edges, old_matches[title], new_matches[title], require_anchor=len(group) > 1)
-                if shifted:
-                    tracked[task_id] = shifted
-        remaining = [span for span in new_matches[title] if not any(_overlaps(span, kept) for spans in tracked.values() for kept in spans)]
-        missing = [ref for ref in group if ref["task_id"] not in tracked]
-        if remaining and missing:
-            if len(group) == 1 and not any(exact.values()):
-                tracked[missing[0]["task_id"]] = remaining
-            elif len(group) > 1:
-                if any(exact.values()) or len(remaining) < len(missing):
-                    raise AmbiguousWorkerMentions
-                tracked.update((ref["task_id"], []) for ref in missing)
-        resolved.update((ref["task_id"], _with_spans(ref, tracked[ref["task_id"]], offsets)) for ref in group if ref["task_id"] in tracked)
+        remaining = new_matches[title]
+        if len(group) == 1:
+            ref = group[0]
+            was_inline = bool(old_matches[title] or ref.get("mention_spans"))
+            if not was_inline or remaining:
+                resolved[ref["task_id"]] = _with_spans(ref, remaining if was_inline else [], offsets)
+        elif remaining:
+            if len(remaining) < len(group):
+                raise AmbiguousWorkerMentions
+            for ref in group:
+                # Rewritten text cannot identify which same-title worker owns a span.
+                spans = _read_spans(ref, normalized, indices) if unchanged else []
+                resolved[ref["task_id"]] = _with_spans(ref, spans, offsets)
     return [resolved[ref["task_id"]] for ref in refs if ref["task_id"] in resolved]

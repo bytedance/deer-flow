@@ -9,6 +9,9 @@ import {
 import {
   buildWorkerReferenceMetadata,
   readWorkerReferences,
+  removeEditedWorkerReference,
+  selectableWorkerReferences,
+  selectEditedWorkerReference,
   startWorkerReferenceEdit,
   updateWorkerReferenceEdit,
   workerDisplayTitle,
@@ -175,6 +178,102 @@ describe("worker references", () => {
     expect(
       updateWorkerReferenceEdit(edited, "Compare workers", refs).ambiguous,
     ).toEqual([]);
+  });
+
+  it("restores an exact worker span when undo returns to an earlier draft", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 7, end: 13 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit("Review @Build", original);
+    const shifted = updateWorkerReferenceEdit(
+      initial,
+      "Please review @Build",
+      original,
+    );
+    const deleted = updateWorkerReferenceEdit(
+      shifted,
+      "Please review",
+      original,
+    );
+    expect(deleted.references).toEqual([]);
+    const undone = updateWorkerReferenceEdit(
+      deleted,
+      "Please review @Build",
+      original,
+    );
+    expect(undone.references).toEqual([
+      { ...original[0], mentionSpans: [{ start: 14, end: 20 }] },
+    ]);
+    expect(
+      updateWorkerReferenceEdit(undone, "Review @Build", original).references,
+    ).toEqual(original);
+  });
+
+  it("filters a manually removed worker when undo restores an older selection", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 7, end: 13 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit("Review @Build", original);
+    const shifted = updateWorkerReferenceEdit(
+      initial,
+      "Please review @Build",
+      original,
+    );
+    const removed = removeEditedWorkerReference(shifted, "build");
+    const undone = updateWorkerReferenceEdit(
+      removed,
+      "Review @Build",
+      original,
+    );
+    expect(undone.references).toEqual([]);
+  });
+
+  it("can restore the original selection after the user re-adds a removed worker in another draft", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 7, end: 13 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit("Review @Build", original);
+    const removed = removeEditedWorkerReference(initial, "build");
+    const shifted = updateWorkerReferenceEdit(
+      removed,
+      "Please review @Build",
+      original,
+    );
+    const { reference, span } = selectableWorkerReferences(
+      shifted,
+      original,
+    )[0]!;
+    const reselected = selectEditedWorkerReference(
+      shifted,
+      reference,
+      span,
+      original,
+    );
+    expect(
+      updateWorkerReferenceEdit(reselected, "Review @Build", original)
+        .references,
+    ).toEqual(original);
+  });
+
+  it("bounds serialized spans to the edit prepare limit without losing the worker ID", () => {
+    const text = Array.from({ length: 33 }, () =>
+      referenceToken("worker", "build", "Build"),
+    ).join(" ");
+    const [worker] = workerReferenceMetadata(text).worker_references!;
+    expect(worker?.task_id).toBe("build");
+    expect(worker?.mention_spans).toHaveLength(32);
   });
 
   it("rejects invalid IDs and keeps the first eight distinct references in order", () => {

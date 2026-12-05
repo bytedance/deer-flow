@@ -1015,16 +1015,45 @@ def _worker_mention_source():
     )
 
 
-def test_edit_prepare_preserves_surviving_authored_worker_span_in_utf16():
+@pytest.mark.parametrize(
+    ("source", "replacement", "start"),
+    [("Ask @Build to add tests", "Please ask @Build to add unit tests", 11), ("🦌 Ask @Build to add tests", "🦌 Please ask @Build to add unit tests", 14)],
+)
+def test_edit_prepare_rescans_unique_worker_after_a_rewrite(source, replacement, start):
     from app.gateway.routers.thread_runs import _clean_human_message_for_edit
 
-    edited = _clean_human_message_for_edit(_worker_mention_source(), replacement_id="edit", replacement_text="🦌 Compare with @Build")
+    original_start = 7 if source.startswith("🦌") else 4
+    human = HumanMessage(
+        content=source,
+        additional_kwargs={"worker_references": [{"task_id": "task-1", "title": "Build", "mention_spans": [{"start": original_start, "end": original_start + 6}]}]},
+    )
+    edited = _clean_human_message_for_edit(human, replacement_id="edit", replacement_text=replacement)
     assert edited["additional_kwargs"]["worker_references"] == [
-        {"task_id": "task-2", "title": "Build", "mention_spans": [{"start": 16, "end": 22}]},
+        {"task_id": "task-1", "title": "Build", "mention_spans": [{"start": start, "end": start + 6}]},
     ]
 
 
-@pytest.mark.parametrize("text", ["Only summarize @Build", "🦌 Compare @Build", "Only summarize @Build."])
+def test_edit_prepare_matches_the_longer_title_and_preserves_detached_worker():
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    human = HumanMessage(
+        content="Compare @Build with @Build report",
+        additional_kwargs={
+            "worker_references": [
+                {"task_id": "build", "title": "Build", "mention_spans": [{"start": 8, "end": 14}]},
+                {"task_id": "report", "title": "Build report", "mention_spans": [{"start": 20, "end": 33}]},
+                {"task_id": "review", "title": "Review"},
+            ],
+        },
+    )
+    edited = _clean_human_message_for_edit(human, replacement_id="edit", replacement_text="Only summarize @Build report")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "report", "title": "Build report", "mention_spans": [{"start": 15, "end": 28}]},
+        {"task_id": "review", "title": "Review"},
+    ]
+
+
+@pytest.mark.parametrize("text", ["Only summarize @Build", "🦌 Compare with @Build", "🦌 Compare @Build", "Only summarize @Build."])
 def test_edit_prepare_refuses_indistinguishable_same_title_edits(text):
     from app.gateway.routers.thread_runs import _clean_human_message_for_edit
 
@@ -1034,6 +1063,16 @@ def test_edit_prepare_refuses_indistinguishable_same_title_edits(text):
     with pytest.raises(HTTPException, match="Edited worker mentions are ambiguous") as error:
         _clean_human_message_for_edit(human, replacement_id="edit", replacement_text=text)
     assert error.value.status_code == 409
+
+
+def test_edit_prepare_keeps_both_same_title_workers_without_reusing_stale_spans():
+    from app.gateway.routers.thread_runs import _clean_human_message_for_edit
+
+    edited = _clean_human_message_for_edit(_worker_mention_source(), replacement_id="edit", replacement_text="First summarize @Build, then review @Build.")
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "task-1", "title": "Build"},
+        {"task_id": "task-2", "title": "Build"},
+    ]
 
 
 @pytest.mark.parametrize("text", ["Review @Builder", "Review @Build-123", "Review @Build_2"])

@@ -76,24 +76,78 @@ export function readableReferences(text: string) {
   return value + text.slice(cursor);
 }
 
-/** Restore display labels in one pass so replacement tokens cannot match again. */
+function polishReferenceParts(text: string) {
+  const references = inlineReferences(text);
+  const identities = new Map<string, string>();
+  const collisions = new Set<string>();
+  for (const { kind, id, label } of references) {
+    const identity = `${kind}:${id}`;
+    const first = identities.get(label);
+    if (first === undefined) identities.set(label, identity);
+    else if (first !== identity) collisions.add(label);
+  }
+  let prefix = "DEERFLOW_REF_";
+  if (collisions.size) {
+    const readable = readableReferences(text);
+    while (readable.includes(prefix)) prefix += "_";
+  }
+  let index = 0;
+  return references.map((reference) => ({
+    reference,
+    placeholder: collisions.has(reference.label)
+      ? `[[${prefix}${++index}]]`
+      : null,
+  }));
+}
+
+export function polishTextWithReferences(original: string) {
+  let value = "";
+  let cursor = 0;
+  for (const { reference, placeholder } of polishReferenceParts(original)) {
+    value += original.slice(cursor, reference.start);
+    value += placeholder ?? `@${reference.label}`;
+    cursor = reference.end;
+  }
+  return value + original.slice(cursor);
+}
+
+/** Restore exact placeholders and readable labels without guessing between IDs. */
 export function restoreReferenceLabels(original: string, rewritten: string) {
-  const remaining = inlineReferences(original);
-  if (!remaining.length) return rewritten;
+  if (inlineReferences(rewritten).length) return null;
+  const remaining: InlineReference[] = [];
+  const placeholders = new Map<string, InlineReference>();
+  for (const { reference, placeholder } of polishReferenceParts(original)) {
+    if (placeholder === null) remaining.push(reference);
+    else {
+      if (rewritten.split(placeholder).length !== 2) return null;
+      placeholders.set(placeholder, reference);
+    }
+  }
+  const escape = (label: string) =>
+    label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const labels = [...new Set(remaining.map((ref) => ref.label))]
     .sort((a, b) => b.length - a.length)
-    .map((label) => label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  // Longest labels win; a short label cannot consume a longer word or slug.
-  const pattern = new RegExp(
-    `@(?:${labels.join("|")})(?![\\p{L}\\p{M}\\p{N}_-])`,
-    "gu",
+    .map(escape);
+  const alternatives = [...placeholders.keys()].map(escape);
+  if (labels.length)
+    alternatives.push(`@(?:${labels.join("|")})(?![\\p{L}\\p{M}\\p{N}_-])`);
+  if (!alternatives.length) return rewritten;
+
+  const restored = rewritten.replace(
+    new RegExp(alternatives.join("|"), "gu"),
+    (label) => {
+      const exact = placeholders.get(label);
+      if (exact) {
+        placeholders.delete(label);
+        return referenceToken(exact.kind, exact.id, exact.label);
+      }
+      const index = remaining.findIndex((ref) => `@${ref.label}` === label);
+      if (index < 0) return label;
+      const [ref] = remaining.splice(index, 1);
+      return referenceToken(ref!.kind, ref!.id, ref!.label);
+    },
   );
-  const restored = rewritten.replace(pattern, (label) => {
-    const index = remaining.findIndex((ref) => `@${ref.label}` === label);
-    if (index < 0) return label;
-    const [ref] = remaining.splice(index, 1);
-    return referenceToken(ref!.kind, ref!.id, ref!.label);
-  });
+  if (placeholders.size) return null;
   // A rewrite may omit a label; retain that explicit selection in draft order.
   return [
     ...remaining.map((ref) => referenceToken(ref.kind, ref.id, ref.label)),

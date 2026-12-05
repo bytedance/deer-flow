@@ -43,8 +43,10 @@ import { readConversationReferences } from "@/core/conversation-references";
 import {
   buildWorkerReferenceMetadata,
   readWorkerReferences,
+  removeEditedWorkerReference,
   selectableWorkerReferences,
   selectEditedWorkerReference,
+  shiftWorkerReferenceSpans,
   type WorkerReference,
   startWorkerReferenceEdit,
   updateWorkerReferenceEdit,
@@ -200,12 +202,7 @@ function EditWorkerReferences({
               disabled={disabled}
               aria-label={t.inputBox.removeEditedWorker(label(ref))}
               onClick={() =>
-                onChange({
-                  ...edit,
-                  references: edit.references.filter(
-                    (other) => other.taskId !== ref.taskId,
-                  ),
-                })
+                onChange(removeEditedWorkerReference(edit, ref.taskId))
               }
             >
               {label(ref)}
@@ -329,9 +326,14 @@ export function MessageListItem({
     editDisabled || !trimmedDraft || Boolean(edit?.workers.ambiguous.length);
 
   const startEditing = useCallback(() => {
+    const text = editableText.trim();
+    const leading = editableText.length - editableText.trimStart().length;
     setEdit({
       draft: editableText,
-      workers: startWorkerReferenceEdit(editableText, originalWorkers),
+      workers: startWorkerReferenceEdit(
+        text,
+        shiftWorkerReferenceSpans(originalWorkers, text, -leading),
+      ),
     });
   }, [editableText, originalWorkers]);
   const cancelEditing = useCallback(() => setEdit(null), []);
