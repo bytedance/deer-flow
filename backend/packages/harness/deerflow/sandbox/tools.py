@@ -40,6 +40,7 @@ from deerflow.sandbox.exceptions import (
     SandboxNotFoundError,
     SandboxPermissionError,
     SandboxRuntimeError,
+    SandboxSharedReadLimitError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
@@ -3563,6 +3564,8 @@ def read_file_tool(
             sandbox = ensure_sandbox_initialized(runtime)
             try:
                 source = _read_file_from_sandbox(runtime, path, sandbox=sandbox)
+            except SandboxSharedReadLimitError:
+                raise
             except (UnicodeDecodeError, OSError) as exc:
                 if not use_line_range or (isinstance(exc, OSError) and exc.errno != errno.EFBIG):
                     raise

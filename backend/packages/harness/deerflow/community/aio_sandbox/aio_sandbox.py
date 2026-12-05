@@ -25,7 +25,7 @@ from deerflow.sandbox.command_scope import (
 )
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
-from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError, SandboxSharedReadLimitError
 from deerflow.sandbox.read_file_contract import confirmed_file_text, slice_file_lines
 from deerflow.sandbox.recovery import SandboxFailureEvidence
 from deerflow.sandbox.remote_list_dir import (
@@ -1479,7 +1479,7 @@ class AioSandbox(Sandbox):
                 # Raise instead of returning an error string: str_replace
                 # would replace text inside the string and write it over the
                 # file whenever old_str happens to occur in it.
-                raise OSError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
+                raise SandboxSharedReadLimitError(errno.EFBIG, f"File is larger than {_MAX_DOWNLOAD_SIZE // (1024 * 1024)} MB; read part of it with bash (head, tail or sed -n)", path) from None
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
         except Exception as e:

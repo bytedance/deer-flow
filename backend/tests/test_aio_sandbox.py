@@ -2974,6 +2974,23 @@ class TestOversizedFileGate:
         routes.files["/mnt/user-data/workspace/huge.log"] = b"read me\n" * 512
         return routes
 
+    def test_gated_ranged_read_downloads_an_oversized_file_once(self, huge_file):
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.sandbox.tools import read_file_tool
+
+        runtime = _tool_runtime()
+        runtime.tool_call_id = "read"
+        args = {"path": "/mnt/user-data/workspace/huge.log", "start_line": 1, "end_line": 1}
+        request = ToolCallRequest(tool_call={"name": "read_file", "args": args, "id": "read"}, tool=None, state=runtime.state, runtime=runtime)
+
+        result = ReadBeforeWriteMiddleware().wrap_tool_call(request, lambda req: read_file_tool.func(runtime=req.runtime, **req.tool_call["args"]))
+
+        assert result.status == "error"
+        assert READ_MARK_KEY not in result.additional_kwargs
+        assert huge_file.routes == ["/v1/file/download"]
+
     @staticmethod
     def _gated_call(name: str, args: dict):
         from langchain_core.messages import ToolMessage

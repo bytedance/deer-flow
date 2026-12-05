@@ -457,7 +457,7 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 Read marks identify the source version returned by `read_file`, including ranged and truncated views. An external change requires a new read before writing. Custom tools without snapshot evidence must return the exact complete file to authorize writes. Source line labels affect only the displayed view, never the original-source hash.
 
-The `read_file` tool derives the displayed range and version hash from one complete read and records that snapshot at the tool boundary. If the complete read exceeds a provider size limit (`EFBIG`) or cannot be decoded, a range request can still return the provider's bounded view without granting a read mark.
+The `read_file` tool derives the displayed range and version hash from one complete read and records that snapshot at the tool boundary. If the complete read exceeds a provider size limit (`EFBIG`) or cannot be decoded, a range request can still return the provider's bounded view without granting a read mark. Providers whose size limit also applies to ranged reads, such as AIO, raise `SandboxSharedReadLimitError` with `EFBIG` to skip the redundant retry.
 
 Providers return file text and honor the line bounds in `Sandbox.read_file`. Providers that report failures as text use `confirmed_file_text` for successful reads so logs beginning with `Error:` remain file content. See `test_read_snapshot_capture.py` and `test_read_mark_snapshot.py` for the contract.
 
