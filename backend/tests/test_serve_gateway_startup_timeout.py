@@ -156,6 +156,51 @@ def test_gateway_timeout_can_be_loaded_from_dotenv(tmp_path: Path, force_compat:
     assert elapsed < limit, f"spent {elapsed:.0f}s"
 
 
+@pytest.mark.parametrize("force_compat", [False, True])
+def test_dotenv_timeout_with_leading_zero_still_probes(tmp_path: Path, force_compat: bool) -> None:
+    """08 in .env is eight seconds, so a listener already up is accepted.
+
+    Bash arithmetic rejects 08 as octal and the wait exits before its first
+    probe. force_compat is the watchdog path; the default is the bash 4 path.
+    Both read the same decimal TIMEOUT.
+    """
+    limit = 60 if force_compat else 30
+    result = _run_launcher(
+        tmp_path,
+        timeout="08",
+        dotenv=True,
+        ready_at=0,
+        force_compat=force_compat,
+        subprocess_timeout=limit,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Gateway started on localhost:8001" in result.stdout
+    assert "value too great for base" not in result.stderr
+
+
+@pytest.mark.parametrize("force_compat", [False, True])
+def test_dotenv_timeout_030_counts_as_thirty_seconds(tmp_path: Path, force_compat: bool) -> None:
+    """030 in .env is thirty seconds, so a listener at 25s still fits.
+
+    As octal that budget is 24s and the wait times out without seeing second 25.
+    """
+    limit = 120 if force_compat else 45
+    started = time.monotonic()
+    result = _run_launcher(
+        tmp_path,
+        timeout="030",
+        dotenv=True,
+        ready_at=25,
+        force_compat=force_compat,
+        subprocess_timeout=limit,
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Gateway started on localhost:8001" in result.stdout
+    assert "after 24s" not in result.stdout
+    assert elapsed < limit, f"spent {elapsed:.0f}s"
+
+
 def test_default_gateway_timeout_accepts_a_fast_startup(tmp_path: Path) -> None:
     result = _run_launcher(tmp_path, timeout=None, ready_at=5)
     assert result.returncode == 0, result.stdout + result.stderr

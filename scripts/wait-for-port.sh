@@ -15,6 +15,9 @@
 
 PORT="${1:?Usage: wait-for-port.sh <port> [timeout] [service_name]}"
 TIMEOUT="${2:-60}"
+# Leading zeros are octal in $(( )). 08 aborts before the first probe and 030
+# is 24 seconds. serve.sh accepts both; the compat and bash 4 paths share this.
+TIMEOUT=$((10#$TIMEOUT))
 SERVICE="${3:-Service}"
 
 case "$PORT" in
