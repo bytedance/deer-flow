@@ -26,6 +26,10 @@ from langchain_openai.chat_models.base import (
     _create_usage_metadata,
 )
 
+from deerflow.models.assistant_payload_replay import (
+    restore_assistant_payloads,
+    restore_reasoning_content,
+)
 from deerflow.models.openai_response import GuardedChatOpenAI
 
 _THINK_TAG_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
@@ -70,9 +74,11 @@ def _strip_inline_think_tags(content: str) -> tuple[str, str | None]:
             reasoning_parts.append(reasoning)
         return ""
 
-    cleaned = _THINK_TAG_RE.sub(_replace, content).strip()
+    cleaned, count = _THINK_TAG_RE.subn(_replace, content)
+    if count == 0:
+        return content, None
     reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
-    return cleaned, reasoning
+    return cleaned.strip(), reasoning
 
 
 def _merge_reasoning(*values: str | None) -> str | None:
@@ -117,6 +123,7 @@ class PatchedChatMiniMax(GuardedChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict:
+        original_messages = self._convert_input(input_).to_messages()
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         # MiniMax's documented OpenAI-compatible API takes max_tokens. Stock
         # ChatOpenAI renames it to OpenAI's newer max_completion_tokens, which
@@ -132,6 +139,11 @@ class PatchedChatMiniMax(GuardedChatOpenAI):
         else:
             payload["extra_body"] = {"reasoning_split": True}
         self._strip_user_message_names(payload)
+        restore_assistant_payloads(
+            payload.get("messages", []),
+            original_messages,
+            restore_reasoning_content,
+        )
         return payload
 
     @staticmethod
