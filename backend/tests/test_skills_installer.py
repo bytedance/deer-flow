@@ -1438,7 +1438,7 @@ def test_safe_extract_translates_optional_zstd_error(monkeypatch, tmp_path):
     import sys
     import types
 
-    from deerflow.skills import installer
+    from deerflow.skills import archive_errors, installer
 
     class FakeZstdError(Exception):
         pass
@@ -1450,7 +1450,7 @@ def test_safe_extract_translates_optional_zstd_error(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "compression", fake_compression)
     monkeypatch.setitem(sys.modules, "compression.zstd", fake_zstd)
 
-    errors = installer._load_archive_extract_errors()
+    errors = archive_errors.load_archive_extract_errors()
     assert FakeZstdError in errors
     monkeypatch.setattr(installer, "_ARCHIVE_EXTRACT_ERRORS", errors)
 

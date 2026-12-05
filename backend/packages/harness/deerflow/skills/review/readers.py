@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from deerflow.skills.archive_errors import ARCHIVE_EXTRACT_ERRORS
 from deerflow.skills.review.models import (
     DEFAULT_PACKAGE_LIMITS,
     PACKAGE_SNAPSHOT_SCHEMA_VERSION,
@@ -309,7 +310,7 @@ class ArchivePackageReader:
                     member_budget = min(self.limits.max_file_bytes, remaining_total_bytes)
                     try:
                         data, actual_size, limit_exceeded = _read_zip_member_bounded(zf, info, max_bytes=member_budget)
-                    except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                    except (OSError, *ARCHIVE_EXTRACT_ERRORS) as exc:
                         snapshot["reader_errors"].append({"code": "archive_member_read_failed", "path": rel_path, "message": str(exc)})
                         continue
 
@@ -328,7 +329,7 @@ class ArchivePackageReader:
                         snapshot["files"].append({"path": rel_path, "kind": "symlink", "size": 0, "sha256": _sha256(data), "target": target})
                         continue
                     snapshot["files"].append(_file_entry(rel_path, data))
-        except (OSError, zipfile.BadZipFile) as exc:
+        except (OSError, *ARCHIVE_EXTRACT_ERRORS) as exc:
             snapshot["reader_errors"].append({"code": "archive_read_failed", "path": None, "message": str(exc)})
 
         snapshot["files"] = sorted(snapshot["files"], key=lambda item: item["path"])
