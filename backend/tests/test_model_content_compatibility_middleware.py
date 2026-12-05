@@ -681,10 +681,18 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
         if len(payloads) == 1:
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_capture", "type": "function", "function": {"name": "capture", "arguments": "{}"}}]}
         else:
+            for index, sent in enumerate(payload["messages"]):
+                if sent["role"] == "tool" and isinstance(sent["content"], list) and any(part.get("type") != "text" for part in sent["content"]):
+                    # Chat Completions: "For tool messages, only type `text` is supported."
+                    error = f"Invalid 'messages[{index}]'. Image URLs are only allowed for messages with role 'user', but this message with role 'tool' contains an image URL."
+                    return httpx.Response(400, json={"error": {"message": error, "type": "invalid_request_error"}})
             images = [block for message in payload["messages"] if isinstance(message.get("content"), list) for block in message["content"] if block.get("type") == "image_url"]
             if images and not supports_vision:
                 return httpx.Response(400, json={"error": {"message": "This model does not support image inputs", "type": "invalid_request_error"}})
             assert bool(images) is supports_vision
+            if supports_vision:
+                assert [sent["role"] for sent in payload["messages"]][-2:] == ["tool", "user"]
+                assert images == [part for part in payload["messages"][-1]["content"] if part["type"] == "image_url"]
             assert "Screenshot captured" in str(payload["messages"])
             message = {"role": "assistant", "content": "Image result handled"}
         return httpx.Response(
@@ -700,6 +708,65 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
         stored = graph.get_state(config).values["messages"]
         assert next(message for message in stored if isinstance(message, ToolMessage)).content == content
     assert len(payloads) == 2
+
+
+def _chat_model(kind: str):
+    from langchain_openai import ChatOpenAI
+
+    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+
+    if kind == "deepseek-family":
+        return PatchedChatDeepSeek(model="doubao-seed-1-8", api_key="synthetic-test-key")
+    settings = {"chat-completions": {}, "responses": {"use_responses_api": True}, "responses-output-version": {"output_version": "responses/v1"}}[kind]
+    return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", **settings)
+
+
+@pytest.mark.parametrize("kind", ["chat-completions", "deepseek-family", "responses", "responses-output-version"])
+def test_chat_completions_tool_images_move_after_each_run_of_tool_results(kind):
+    first = {"type": "image", "base64": "iVBORw0KGgo=", "mime_type": "image/png"}
+    second = {"type": "image_url", "image_url": {"url": "https://example.com/second.png"}}
+    third = {"type": "image", "url": "https://example.com/third.png", "mime_type": "image/png"}
+    shot = _tool_message([{"type": "text", "text": "Screenshot captured"}, first], tool_call_id="call_1")
+    title = _tool_message("Example Domain", tool_call_id="call_2")
+    pages = _tool_message([second, {"type": "text", "text": "Two pages captured"}, third], tool_call_id="call_3")
+    followup = HumanMessage(content="Compare them")
+    messages = [
+        HumanMessage(content="Capture the pages"),
+        AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": "call_1"}, {"name": "some_tool", "args": {}, "id": "call_2"}]),
+        shot,
+        title,
+        AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": "call_3"}]),
+        pages,
+        followup,
+    ]
+    request = _model_request(messages, model=_chat_model(kind))
+    middleware = ModelContentCompatibilityMiddleware(supports_vision=True)
+
+    prepared = _run_sync(middleware, request)
+
+    if kind.startswith("responses"):
+        # function_call_output carries images, so the request stays as it is.
+        assert prepared is request
+        return
+    roles = [type(message).__name__ for message in prepared.messages]
+    assert roles == ["HumanMessage", "AIMessage", "ToolMessage", "ToolMessage", "HumanMessage", "AIMessage", "ToolMessage", "HumanMessage", "HumanMessage"]
+    assert prepared.messages[2].content == [{"type": "text", "text": "Screenshot captured"}, {"type": "text", "text": "[Image 1: attached in the next user message]"}]
+    assert prepared.messages[3] is title
+    assert prepared.messages[6].content == [
+        {"type": "text", "text": "[Image 1: attached in the next user message]"},
+        {"type": "text", "text": "Two pages captured"},
+        {"type": "text", "text": "[Image 2: attached in the next user message]"},
+    ]
+    for carrier, call_ids, images in [(prepared.messages[4], ["call_1"], [first]), (prepared.messages[7], ["call_3"], [second, third])]:
+        assert carrier.additional_kwargs["hide_from_ui"] is True
+        assert carrier.content[0]["text"].startswith("Images returned by the tool calls above.")
+        assert carrier.content[2::2] == images
+        assert all(call_id in label["text"] for call_id, label in zip(call_ids * len(images), carrier.content[1::2], strict=True))
+    assert prepared.messages[8] is followup
+    assert shot.content[1] == first
+    assert pages.content[0] == second
+    assert request.messages == messages
+    assert _run_sync(middleware, prepared) is prepared
 
 
 _EMPTY_RESULT_NOTE = [{"type": "text", "text": "[The tool completed without returning any text content.]"}]

@@ -21,8 +21,14 @@ MCP tools become text placeholders in the model request. This covers standard
 `image` blocks, legacy `image_url` blocks, and native OpenAI Responses
 `input_image` blocks. Other result text remains available, and the original
 images stay in tool messages and checkpoints. Models configured with
-`supports_vision: true` continue to receive images. Direct SDK factories without
-a model capability profile retain their existing image handling.
+`supports_vision: true` continue to receive images. OpenAI Chat Completions
+accepts only text in a tool message, so for an OpenAI-compatible model that uses
+it, the images go in a user message right after the tool results, marked as tool
+output, and the tool message refers to them by number. The stored tool message
+keeps the images, and a thread that already holds an image result recovers on
+its next turn. The Responses API, Anthropic and native Gemini receive the images
+in the tool result. Direct SDK factories without a model capability profile
+get no placeholders; their images are handled as for a vision model.
 
 When the compatibility middleware rewrites history, the OpenAI Responses API
 request replays the projected messages. After a switch to a text-only model,
