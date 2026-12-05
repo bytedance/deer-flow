@@ -533,7 +533,7 @@ class RunRepository(RunStore):
 
     async def start_run(self, run_id: str) -> bool:
         """Start only a still-pending run; cancelled rows must not be resurrected."""
-        from deerflow.persistence.coordination.workers import acknowledge_started_wakeup
+        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, acknowledge_started_wakeup
 
         async with self._sf() as session:
             change_seq = await self._next_change_seq(session)
@@ -544,11 +544,15 @@ class RunRepository(RunStore):
                     RunRow.status == "pending",
                 )
                 .values(status="running", updated_at=datetime.now(UTC), change_seq=change_seq)
-                .returning(RunRow.origin_kind, RunRow.user_id, RunRow.idempotency_key)
+                .returning(RunRow.user_id, RunRow.idempotency_key)
             )
             run = result.one_or_none()
-            if run is not None and run.origin_kind == "coordination_wakeup":
-                await acknowledge_started_wakeup(session, run.user_id, run.idempotency_key, run_id)
+            # Avoid selecting newer columns (e.g. origin_kind) on ordinary starts
+            # so historical pre-0032 schema downgrade checks remain compatible.
+            if run is not None and (run.idempotency_key or "").startswith(WAKEUP_KEY_PREFIX):
+                origin_kind = await session.scalar(select(RunRow.origin_kind).where(RunRow.run_id == run_id))
+                if origin_kind == "coordination_wakeup":
+                    await acknowledge_started_wakeup(session, run.user_id, run.idempotency_key, run_id)
             await session.commit()
             return run is not None
 
