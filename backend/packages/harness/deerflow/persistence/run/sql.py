@@ -491,7 +491,7 @@ class RunRepository(RunStore):
                 conditions.extend([RunRow.owner_worker_id == owner_worker_id, self._live_lease_predicate(session)])
                 if status != "error":
                     conditions.append(RunRow.status.in_(("pending", "running")))
-                if status == "success":
+                if status in ("success", "waiting_for_input"):
                     conditions.append(RunRow.cancel_action.is_(None))
             result = await session.execute(update(RunRow).where(*conditions).values(**values))
             await session.commit()

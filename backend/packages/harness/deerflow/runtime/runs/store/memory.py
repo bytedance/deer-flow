@@ -254,7 +254,7 @@ class MemoryRunStore(RunStore):
             return False
         if owner_worker_id is not None and run["status"] == "interrupted" and status != "error":
             return False
-        if owner_worker_id is not None and status == "success" and (run["status"] not in ("pending", "running") or run.get("cancel_action") is not None):
+        if owner_worker_id is not None and status in ("success", "waiting_for_input") and (run["status"] not in ("pending", "running") or run.get("cancel_action") is not None):
             return False
         # Guard: only transition rows that are still active. ``interrupted``
         # is included for the rollback path (``interrupted → error`` finalize).
