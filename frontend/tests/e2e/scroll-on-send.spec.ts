@@ -45,8 +45,12 @@ function fillerMessages(turns: number) {
  * paragraph per 200ms tick (real streaming shape); otherwise the whole tall
  * answer arrives in one `values` frame.
  */
-async function startHeldRunStream(options?: { progressive?: boolean }) {
+async function startHeldRunStream(options?: {
+  progressive?: boolean;
+  holdBeforeAnswer?: boolean;
+}) {
   const progressive = options?.progressive ?? false;
+  const holdBeforeAnswer = options?.holdBeforeAnswer ?? false;
   const paragraphs = TALL_ANSWER.split("\n\n");
   const timers: NodeJS.Timeout[] = [];
   const server = createServer((request, response) => {
@@ -88,6 +92,11 @@ async function startHeldRunStream(options?: { progressive?: boolean }) {
         run_id: "run-scroll-send",
         thread_id: MOCK_THREAD_ID,
       });
+      if (holdBeforeAnswer) {
+        // Keep the run active before any assistant text arrives so RunActivity
+        // stays mounted below the pinned human message.
+        return;
+      }
       if (progressive) {
         paragraphs.forEach((paragraph, index) => {
           timers.push(
@@ -244,6 +253,76 @@ test.describe("Scroll on send", () => {
     page,
   }) => {
     await expectSendPinned(page, 12, { progressive: true });
+  });
+
+  test("keeps the working indicator directly below the sent message while pinned", async ({
+    page,
+  }) => {
+    const streamServer = await startHeldRunStream({ holdBeforeAnswer: true });
+    mockLangGraphAPI(page, {
+      threads: [
+        {
+          thread_id: MOCK_THREAD_ID,
+          title: "Scroll on send",
+          updated_at: "2026-11-14T12:00:00Z",
+          messages: fillerMessages(12),
+        },
+      ],
+      runStreamHandler: (route) => route.continue({ url: streamServer.url }),
+    });
+
+    try {
+      await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+      await expect(
+        page.getByText("Filler question 11", { exact: false }).first(),
+      ).toBeVisible({ timeout: 15_000 });
+
+      const scroller = page.getByRole("log").locator("> div");
+      await expect
+        .poll(() =>
+          scroller.evaluate(
+            (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+          ),
+        )
+        .toBeLessThanOrEqual(1);
+
+      const textarea = page.getByPlaceholder(/how can i assist you/i);
+      await expect(textarea).toBeVisible({ timeout: 15_000 });
+      await textarea.fill(SENT_TEXT);
+      await textarea.press("Enter");
+
+      const sentMessage = page.getByText(SENT_TEXT, { exact: true });
+      const runActivity = page.getByTestId("run-activity");
+      await expect(sentMessage).toBeVisible({ timeout: 15_000 });
+      await expect(runActivity).toBeVisible({ timeout: 15_000 });
+
+      const scrollerHandle = await scroller.elementHandle();
+      await expect
+        .poll(() =>
+          sentMessage.evaluate(
+            (el, scrollerEl) =>
+              el.getBoundingClientRect().top -
+              scrollerEl.getBoundingClientRect().top,
+            scrollerHandle,
+          ),
+        )
+        .toBeLessThanOrEqual(64);
+
+      // The end spacer sits after RunActivity, so the working indicator stays
+      // directly beneath the pinned message instead of being pushed down by
+      // hundreds of pixels of spacer height.
+      const [sentBox, activityBox] = await Promise.all([
+        sentMessage.boundingBox(),
+        runActivity.boundingBox(),
+      ]);
+      expect(sentBox).not.toBeNull();
+      expect(activityBox).not.toBeNull();
+      const gap = activityBox!.y - (sentBox!.y + sentBox!.height);
+      expect(gap).toBeGreaterThanOrEqual(0);
+      expect(gap).toBeLessThanOrEqual(100);
+    } finally {
+      await streamServer.close();
+    }
   });
 
   // The send-pin chain (escape + re-align ticks for ~2s after a send) must
