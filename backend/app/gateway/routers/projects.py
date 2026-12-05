@@ -485,6 +485,7 @@ async def list_project_threads(project_id: str, request: Request, limit: int = Q
     rows = await get_thread_store(request).search(
         project_id=project_id,
         archived=False,
+        exclude_managed_workers=True,
         limit=limit,
         offset=offset,
     )
