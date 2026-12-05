@@ -134,35 +134,78 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
     source_support.parent.mkdir(parents=True)
     source_support.write_text("projected through a long thread path\n", encoding="utf-8")
 
+    probe_root = env.paths.thread_skills_view_dir("thread", user_id="u")
+    probe_manifest_temp = probe_root / ".projection-manifest-xxxxxxxx.tmp"
+    projection_user_id = "u" * (1 + max(0, 260 - len(str(probe_manifest_temp))))
+    projection_storage = UserScopedSkillStorage(
+        projection_user_id,
+        host_path=str(env.skills_root),
+        app_config=env.config,
+    )
     thread_id = "thread-" + "c" * 57
-    expected_root = env.paths.thread_skills_view_dir(thread_id, user_id="alice")
+    expected_root = env.paths.thread_skills_view_dir(
+        thread_id,
+        user_id=projection_user_id,
+    )
     target = expected_root / "public" / "lesson" / support
+    manifest_temp = expected_root / ".projection-manifest-xxxxxxxx.tmp"
+    assert len(str(manifest_temp)) >= 260
     assert len(str(target)) >= 300
 
     real_open = projection.os.open
+    real_rmtree = projection.shutil.rmtree
+    real_mkstemp = projection.tempfile.mkstemp
 
-    def reject_legacy_length(path):
+    def legacy_path_error(path) -> OSError | None:
         value = os.fspath(path)
         if str(value).startswith("\\\\?\\"):
-            return
+            return None
         ordinary = Path(value)
         if len(str(ordinary.absolute())) >= 260 and ordinary.is_relative_to(expected_root):
             error = OSError(206, "The filename or extension is too long")
             error.winerror = 206
-            raise error
+            return error
+        return None
 
     def strict_open(path, *args, **kwargs):
-        reject_legacy_length(path)
+        error = legacy_path_error(path)
+        if error is not None:
+            raise error
         return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(projection.os, "open", strict_open)
+    def strict_rmtree(path, *args, **kwargs):
+        value = os.fspath(path)
+        if not str(value).startswith("\\\\?\\") and target.is_relative_to(Path(value).absolute()) and len(str(target)) >= 260:
+            error = OSError(206, "The filename or extension is too long")
+            error.winerror = 206
+            raise error
+        return real_rmtree(path, *args, **kwargs)
 
-    projected = ensure_thread_skill_projection(env.storage, thread_id, {"lesson"})
+    def strict_mkstemp(*args, **kwargs):
+        directory = kwargs.get("dir")
+        if directory is not None:
+            candidate = Path(directory) / (str(kwargs.get("prefix", "")) + "x" * 8 + str(kwargs.get("suffix", "")))
+            error = legacy_path_error(candidate)
+            if error is not None:
+                raise error
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(projection.os, "open", strict_open)
+    monkeypatch.setattr(projection.shutil, "rmtree", strict_rmtree)
+    monkeypatch.setattr(projection.tempfile, "mkstemp", strict_mkstemp)
+
+    projected = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
 
     assert projected is not None
     assert projected.public == expected_root / "public"
     assert not str(projected.public).startswith("\\\\?\\")
     assert extended_length_path(target).read_text(encoding="utf-8") == "projected through a long thread path\n"
+
+    source_support.write_text("rebuilt through the same long thread path\n", encoding="utf-8")
+    rebuilt = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
+
+    assert rebuilt is not None
+    assert extended_length_path(target).read_text(encoding="utf-8") == "rebuilt through the same long thread path\n"
 
 
 def test_view_tampering_triggers_automatic_repair_on_ensure(projection_env) -> None:

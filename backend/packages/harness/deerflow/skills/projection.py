@@ -338,6 +338,7 @@ def _replace_category(
 
 
 def _clear_category(root: Path) -> None:
+    root = extended_length_path(root)
     root.mkdir(parents=True, exist_ok=True)
     for path in root.iterdir():
         if path.is_dir() and not path.is_symlink():
@@ -349,7 +350,7 @@ def _clear_category(root: Path) -> None:
 def _clear_projection_scope(scope_root: Path, *category_roots: Path) -> None:
     for category_root in category_roots:
         _clear_category(category_root)
-    _manifest_path(scope_root).unlink(missing_ok=True)
+    extended_length_path(_manifest_path(scope_root)).unlink(missing_ok=True)
 
 
 def _update_tree_digest(
@@ -448,8 +449,9 @@ def _manifest_path(scope_root: Path) -> Path:
 
 
 def _read_manifest(scope_root: Path) -> dict | None:
+    target = extended_length_path(_manifest_path(scope_root))
     try:
-        value = json.loads(_manifest_path(scope_root).read_text(encoding="utf-8"))
+        value = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         # Discarding the manifest forces a full rebuild on the next ensure; log
         # once so "why did my projection rebuild" has an answer.
@@ -459,9 +461,10 @@ def _read_manifest(scope_root: Path) -> dict | None:
 
 
 def _write_manifest(scope_root: Path, source_signature: str, view_signature: str | None = None) -> None:
-    scope_root.mkdir(parents=True, exist_ok=True)
-    target = _manifest_path(scope_root)
-    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=scope_root)
+    extended_scope_root = extended_length_path(scope_root)
+    extended_scope_root.mkdir(parents=True, exist_ok=True)
+    target = extended_length_path(_manifest_path(scope_root))
+    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=extended_scope_root)
     temporary = Path(temporary_name)
     payload = {
         "version": _MANIFEST_VERSION,
