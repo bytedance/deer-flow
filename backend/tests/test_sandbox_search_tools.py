@@ -361,7 +361,8 @@ def test_aio_sandbox_glob_matches_looks_past_a_filtered_tail() -> None:
     """``_glob_matches`` counts only *eligible* matches toward the cap. A tail of
     entries the filters reject (ignored, out of root, pattern miss) after two
     matches leaves the result complete, because the scan continues past them."""
-    sandbox = AioSandbox.__new__(AioSandbox)
+    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
+        sandbox = AioSandbox(id="test-sandbox", base_url="https://sandbox.example")
     entries = [e.path for e in _filtered_tail_entries(second_eligible=False)]
 
     matches, truncated = sandbox._glob_matches(
@@ -379,7 +380,8 @@ def test_aio_sandbox_glob_matches_looks_past_a_filtered_tail() -> None:
 
 def test_aio_sandbox_glob_matches_reports_a_match_after_a_filtered_tail() -> None:
     """An eligible match beyond that filtered tail still reports truncation."""
-    sandbox = AioSandbox.__new__(AioSandbox)
+    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
+        sandbox = AioSandbox(id="test-sandbox", base_url="https://sandbox.example")
     entries = [e.path for e in _filtered_tail_entries(second_eligible=True)]
 
     matches, truncated = sandbox._glob_matches(

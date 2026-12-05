@@ -94,6 +94,63 @@ reports failure and can be retried; retries verify the runtime identity and abse
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
 
+For local Docker, explicit `destroy` and `shutdown` can clean up a container
+even when `GET /v1/sandbox` times out. The provider records the full container
+ID before issuing a stop and confirms its removal through Docker. Restricted
+sandboxes also record the physical IDs of their proxy and networks. An
+inconclusive Docker response leaves the cleanup pending. A retry uses the
+recorded IDs, and a partial shutdown retries its original targets.
+
+If a caller may repeat `destroy` after the original cleanup has already
+completed, pass `expected_container_id` with the original full Docker ID.
+Once the pending record has been cleared, a fresh `destroy(sandbox_id)`
+targets the currently tracked container, which may be a replacement.
+
+After an AIO command or file request loses its connection, new tool calls stop
+borrowing that client. The next acquisition for the same user and thread checks
+the runtime identity and its endpoint. A healthy runtime can serve the thread
+again. A confirmed exit or disappearance allows AIO to reclaim or create a
+sandbox. A late release from the old client affects only that instance, even
+when the replacement has the same sandbox ID.
+
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
+
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
+
+On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
+`deerflow.generation` label on each launch. After a connection failure, it checks
+that the same labelled instance owns the published API port before and after the
+health request. A same-name replacement gets a fresh client. Sandboxes created
+before launch labels were introduced can require operator inspection after a
+failure. Keep the label unique to each launch when recreating a sandbox manually.
+
+If verification is inconclusive, acquisition reports a retryable error and
+preserves the remote resource. Examples include an unreachable Docker daemon,
+a Pod in transition, and a missing Kubernetes Service for a Pod that still
+exists. An older provisioner or container runtime that cannot attest which
+generation is present can also require operator inspection. Recovery happens
+on demand. If the response to a submitted shell or Bash command is lost, or
+the server returns HTTP 2xx with an unreadable receipt, AIO reports the outcome
+as unknown and retires that session without resubmitting the command. Check the
+command's outputs before running it again. Files in persistent thread mounts
+remain available after a container replacement. Process memory and files held
+only inside the old container are lost.
+
+The instance recovery API is currently implemented by AIO. Other providers
+continue to use their existing acquisition, release and provider-specific
+reconnection behavior.
+
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
 Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup
@@ -412,6 +469,8 @@ DeerFlow doesn't just *talk* about doing things. It has its own computer.
 Each task gets its own execution environment with a full filesystem view — skills, workspace, uploads, outputs. The agent reads, writes, and edits files. It can view images and, when configured safely, execute shell commands.
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
+
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.

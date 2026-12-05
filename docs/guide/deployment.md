@@ -376,8 +376,10 @@ If you prefer running services locally:
 Before starting local development, follow the [configuration guide](configuration.md)
 to run `make setup` from the repository root or prepare `config.yaml` manually.
 
-`make dev` needs a valid configuration file. Set `DEER_FLOW_CONFIG_PATH` to
-point at a specific file. Otherwise, DeerFlow looks for `config.yaml` under
+`make dev` and `make start` need a valid configuration file. Set
+`DEER_FLOW_CONFIG_PATH` to select a specific file. Relative paths start in
+`backend/`, so `DEER_FLOW_CONFIG_PATH=custom.yaml` selects
+`backend/custom.yaml`. With no explicit path, DeerFlow looks for `config.yaml` under
 `DEER_FLOW_PROJECT_ROOT`, which defaults to the checkout root. It then falls back
 to the checkout's `backend/config.yaml` and `config.yaml` in that order.
 
@@ -599,3 +601,55 @@ before applying the manifests.
 # Stop
 ./scripts/deploy.sh down
 ```
+
+### Bundled PostgreSQL on one host
+
+For a new single-host installation, create the bootstrap administrator's
+password file once as the user who runs Compose. Compose mounts this secret
+only in PostgreSQL. To use another file outside the checkout and runtime home, set
+`DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE` to its absolute path.
+
+```bash
+(umask 077 && mkdir -p "$HOME/.config/deerflow" && set -C &&
+  openssl rand -hex 32 > "$HOME/.config/deerflow/postgres-bootstrap-password")
+```
+
+Generate a separate application password with `openssl rand -hex 32` and put
+it in `DEER_FLOW_POSTGRES_PASSWORD` in the deployment `.env` or the file
+selected by `DEER_FLOW_COMPOSE_ENV_FILE`.
+
+```dotenv
+DEER_FLOW_COMPOSE_POSTGRES=1
+DEER_FLOW_POSTGRES_PASSWORD=
+DATABASE_URL=postgresql://deerflow:${DEER_FLOW_POSTGRES_PASSWORD}@postgres:5432/deerflow
+```
+
+Use PostgreSQL for application data and run events in `config.yaml`.
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Run `make up`. On an empty volume, PostgreSQL creates the `deerflow` login
+as the owner of the `deerflow` database. Compose verifies this login over TCP
+before starting the Gateway. Use the same env file for `make prod-logs`
+and `make down`.
+The `postgres-data` named volume survives container removal. Back up PostgreSQL
+along with `DEER_FLOW_HOME`. An existing SQLite installation needs a separate
+data migration if you want its history in PostgreSQL.
+
+If you tested an earlier revision that created `deerflow` as a cluster
+superuser, its volume will fail the new role check. Back up the database
+with `pg_dump -Fc`, restore to a freshly initialized volume as the
+`deerflow` application owner with `pg_restore --no-owner --no-acl`, and
+verify your data before retiring the old volume. Initialization scripts run
+only on an empty data directory.
+
+For an external database, leave `DEER_FLOW_COMPOSE_POSTGRES` unset and set
+`DATABASE_URL` to the server's address as seen by the Gateway container. If you
+set `UV_EXTRAS` explicitly for an external database, include `postgres`.

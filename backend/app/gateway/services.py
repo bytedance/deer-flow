@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deerflow_extension_api import PROVENANCE_KEYS
 from fastapi import HTTPException, Request
@@ -44,18 +44,19 @@ from app.gateway.run_models import RunCreateRequest
 from app.gateway.run_origin import resolve_request_origin
 from app.gateway.utils import sanitize_log_param
 from app.mcp_tasks.errors import PermanentNotificationError
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
-from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message
+from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
@@ -110,15 +111,18 @@ from deerflow.runtime.secret_context import (
 from deerflow.runtime.stream_modes import normalize_stream_modes
 from deerflow.runtime.user_context import get_current_user, reset_current_user, set_current_user
 from deerflow.sandbox.lease import SANDBOX_SERVER_OWNED_CONTEXT_KEYS
-from deerflow.scheduler.runtime import scheduler_tools_enabled
+from deerflow.scheduler.runtime import ScheduledLaunchClaim, scheduler_tools_enabled
 from deerflow.scheduler.schedules import validate_timezone
 from deerflow.subagents.status_contract import SUBAGENT_ACCEPTANCE_VERDICT_KEY, SUBAGENT_RECEIPT_VERDICT_KEY, SUBAGENT_STATUS_VALUES, SUBAGENT_STOP_REASON_VALUES, SUBAGENT_TOOL_RECEIPTS_KEY
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_context, ensure_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
+
+if TYPE_CHECKING:
+    from app.gateway.project_rules import ProjectRuleSources
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +194,8 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
+            COMPUTER_OBSERVATION_MARKER_KEY,
+            COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
@@ -2304,8 +2310,8 @@ def _message_additional_kwargs(message: Any) -> Mapping[str, Any]:
     return {}
 
 
-def _is_scope_source_human_message(message: Any) -> bool:
-    """Return whether a checkpoint message can originate a recovered scope."""
+def _is_checkpoint_user_message(message: Any) -> bool:
+    """Return whether a checkpoint message is a user-authored turn."""
     if isinstance(message, HumanMessage):
         return is_genuine_user_message(message)
     if not isinstance(message, Mapping):
@@ -2313,6 +2319,50 @@ def _is_scope_source_human_message(message: Any) -> bool:
     if message.get("type") != "human" and message.get("role") not in {"human", "user"}:
         return False
     return not _skips_input_guardrail(dict(_message_additional_kwargs(message)), message.get("name"))
+
+
+def _clarification_reply(message: Any) -> HumanInputResponse | None:
+    reply = read_human_input_response(_message_additional_kwargs(message))
+    return reply if reply and reply["source"] == "ask_clarification" else None
+
+
+async def _checkpoint_rule_query(messages: list, reply: HumanInputResponse | None, sources: ProjectRuleSources, thread_id: str) -> list[str]:
+    """Follow linked clarifications, consulting the visible transcript only if a checkpoint lost the prefix."""
+    answers = []
+    anchor = None
+    issuing_run = None
+
+    def consume(message: Any, run_id: str | None = None) -> list[str] | None:
+        nonlocal reply, anchor, issuing_run
+        if reply is not None:
+            request = extract_unanswered_human_input_request([message])
+            if request and request["source"] == reply["source"] and request["request_id"] == reply["request_id"]:
+                answers.append(reply["value"])
+                reply = None
+                anchor = message
+                issuing_run = run_id
+        elif _is_checkpoint_user_message(message):
+            # A replay from an older checkpoint can have unrelated runs in the transcript.
+            if issuing_run is not None and run_id != issuing_run:
+                return []
+            reply = _clarification_reply(message)
+            if reply is None:
+                return [part for part in (message_to_text(message), *reversed(answers)) if part]
+            anchor = message
+        return None
+
+    for message in reversed(messages):
+        if (query := consume(message)) is not None:
+            return query
+    if anchor is not None:
+        history = sources.clarification_history(thread_id, anchor)
+        first = await anext(history, None)
+        if first and reply is None:
+            issuing_run = first[0]
+        async for run_id, message in history:
+            if (query := consume(message, run_id)) is not None:
+                return query
+    return []
 
 
 async def _recover_run_knowledge_scope(
@@ -2352,14 +2402,14 @@ async def _recover_run_knowledge_scope(
         )
         if target_index is not None:
             source = next(
-                (message for message in reversed(messages[:target_index]) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages[:target_index]) if _is_checkpoint_user_message(message)),
                 None,
             )
         else:
             # Interrupted assistant output may never reach a checkpoint. Its
             # source is still the terminal HumanMessage of the latest state.
             source = next(
-                (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+                (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
                 None,
             )
         if source is None:
@@ -2369,7 +2419,7 @@ async def _recover_run_knowledge_scope(
             )
     else:
         source = next(
-            (message for message in reversed(messages) if _is_scope_source_human_message(message)),
+            (message for message in reversed(messages) if _is_checkpoint_user_message(message)),
             None,
         )
     if source is None:
@@ -2513,6 +2563,7 @@ async def start_run(
     require_existing_thread: bool = False,
     evidence_origin: str | None = None,
     scheduled_task_runtime: Mapping[str, Any] | None = None,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     agent_factory_override: Callable | None = None,
     input_message_idempotency_key: str | None = None,
 ) -> RunRecord:
@@ -2528,6 +2579,7 @@ async def start_run(
         require_existing_thread=require_existing_thread,
         evidence_origin=evidence_origin,
         scheduled_task_runtime=scheduled_task_runtime,
+        scheduled_launch_claim=scheduled_launch_claim,
         agent_factory_override=agent_factory_override,
         input_message_idempotency_key=input_message_idempotency_key,
     )
@@ -2543,6 +2595,7 @@ async def start_run_reporting_reuse(
     require_existing_thread: bool = False,
     evidence_origin: str | None = None,
     scheduled_task_runtime: Mapping[str, Any] | None = None,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     agent_factory_override: Callable | None = None,
     input_message_idempotency_key: str | None = None,
 ) -> RunStart:
@@ -2577,7 +2630,7 @@ async def start_run_reporting_reuse(
     # multitask_strategy="reject" and are unaffected. Requests without a
     # stamped auth context (internal/test compositions) skip the gate.
     require_cancel_permission_if(request, body.multitask_strategy != "reject")
-    if scheduled_task_runtime is not None and getattr(request.state, "auth_source", None) != AUTH_SOURCE_INTERNAL:
+    if (scheduled_task_runtime is not None or scheduled_launch_claim is not None) and getattr(request.state, "auth_source", None) != AUTH_SOURCE_INTERNAL:
         raise HTTPException(status_code=403, detail="Scheduled runtime authority requires an internal launcher")
     if (agent_factory_override is not None or input_message_idempotency_key is not None) and not getattr(request.state, "coordination_execution_id", None):
         raise HTTPException(status_code=403, detail="Coordinator factory requires a managed execution")
@@ -2972,6 +3025,33 @@ async def start_run_reporting_reuse(
             getattr(request.app.state, "project_document_repo", None),
         )
         if project_context is not None:
+            from app.gateway.project_rules import pin_project_rules
+
+            present_messages = graph_input.get("messages", []) if isinstance(graph_input, dict) else []
+            clarification = _clarification_reply(latest_genuine_user_message(present_messages))
+
+            async def read_checkpoint_query(sources: ProjectRuleSources) -> list[str]:
+                configurable = config.get("configurable") or {}
+                source_accessor, source_config = await build_thread_checkpoint_state_accessor(
+                    request,
+                    thread_id=thread_id,
+                    checkpoint_id=configurable.get("checkpoint_id"),
+                    checkpoint_ns=configurable.get("checkpoint_ns") or "",
+                )
+                source = await source_accessor.aget(source_config)
+                values = getattr(source, "values", None)
+                messages = values.get("messages") if isinstance(values, Mapping) else None
+                return await _checkpoint_rule_query(messages, clarification, sources, thread_id) if isinstance(messages, list) else []
+
+            await pin_project_rules(
+                project_context,
+                present_messages,
+                request,
+                owner_user_id or (str(user.id) if user is not None else None),
+                checkpoint_query=read_checkpoint_query if graph_input is None or isinstance(graph_input, Command) or clarification else None,
+                scheduled_owner=internal_owner_user if is_internal_caller and admitted_origin == "scheduled" else None,
+                owner_input=admitted_origin == "interactive" and not is_internal_caller and origin is None and not replay_kind,
+            )
             config["context"][PROJECT_CONTEXT_KEY] = project_context
 
         async def run_after_metadata(record: RunRecord) -> None:
@@ -3258,6 +3338,7 @@ async def start_run_reporting_reuse(
                             # Bootstrap and unresolved legacy identities stay read-only.
                             evidence_agent_id=(None if scope_runtime_config.get("is_bootstrap") else (_DEFAULT_ASSISTANT_ID if scope_assistant_id == _DEFAULT_ASSISTANT_ID else getattr(agent_config, "name", None))),
                             run_id=admission_run_id,
+                            **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
                             **({"execution_fence": request.state.extension_execution_fence} if getattr(request.state, "extension_execution_fence", None) is not None else {}),
                         )
                     except RunIdempotencyUnsupported as exc:
@@ -3418,6 +3499,7 @@ async def launch_scheduled_thread_run(
     origin: dict[str, Any] | None = None,
     title: str | None = None,
     subagent_enabled: bool = False,
+    scheduled_launch_claim: ScheduledLaunchClaim | None = None,
 ) -> dict[str, Any]:
     """Start one scheduled occurrence as an internal run.
 
@@ -3504,6 +3586,7 @@ async def launch_scheduled_thread_run(
                 idempotency_key=idempotency_key,
                 evidence_origin="scheduled",
                 scheduled_task_runtime=scheduled_task_runtime,
+                **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
             )
         except HTTPException as exc:
             if isinstance(exc.detail, dict) and exc.detail.get("code") == "approval_pending":
