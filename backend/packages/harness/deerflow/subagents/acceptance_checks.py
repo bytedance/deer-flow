@@ -101,8 +101,10 @@ _PROVIDER_ERROR_PREFIX = "Error:"
 
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
 _JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
-_JSON_KEYS_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-keys:(?P<keys>.*)$", re.IGNORECASE)
-_CSV_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+csv-columns:(?P<columns>.+)$", re.IGNORECASE)
+_FILE_NAME_LIST_LEAF_RE = re.compile(
+    r"^file:(?P<path>[^\r\n]+?)\s+(?P<op>json-keys|csv-columns):(?P<payload>[\s\S]*)$",
+    re.IGNORECASE,
+)
 _FILE_WRITTEN_RE = re.compile(r"^file_written:(?P<path>.+)$", re.IGNORECASE)
 _TESTS_PASSED_RE = re.compile(r"^tests_passed:(?P<command>.+)$", re.IGNORECASE)
 
@@ -313,12 +315,13 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     json_match = _JSON_FILE_LEAF_RE.match(criterion)
     if json_match is not None:
         return "file_json_valid", json_match.group("path")
-    json_keys_match = _JSON_KEYS_FILE_LEAF_RE.match(criterion)
-    if json_keys_match is not None:
-        return "file_json_keys", json_keys_match.group("path")
-    csv_match = _CSV_FILE_LEAF_RE.match(criterion)
-    if csv_match is not None:
-        return "file_csv_columns", csv_match.group("path")
+    name_list_match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if name_list_match is not None:
+        op = name_list_match.group("op").lower()
+        if op == "json-keys":
+            return "file_json_keys", name_list_match.group("path")
+        if name_list_match.group("payload"):
+            return "file_csv_columns", name_list_match.group("path")
     written_match = _FILE_WRITTEN_RE.match(criterion)
     if written_match is not None:
         return "file_written", written_match.group("path")
@@ -684,8 +687,9 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
     if required_keys is not None:
         if not isinstance(document, dict):
             base["detail"] = "JSON root is not an object"
-        elif missing_count := sum(key not in document for key in required_keys):
-            base["detail"] = f"JSON object is missing {missing_count} required top-level key(s)"
+        elif not set(required_keys).issubset(document.keys()):
+            missing = sorted(set(required_keys) - document.keys())
+            base["detail"] = f"JSON object is missing required top-level keys: {json.dumps(missing, ensure_ascii=False)}"
         else:
             base["holds"] = True
             base["detail"] = "JSON object contains all required top-level keys"
@@ -696,13 +700,13 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
     return base
 
 
-def _parse_required_names(criterion: str, pattern: re.Pattern[str], group: str) -> list[str] | None:
+def _parse_required_names(criterion: str, expected_op: str) -> list[str] | None:
     """Require an explicit JSON array of unique, nonempty, exact names."""
-    match = pattern.match(criterion)
-    if match is None:
+    match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if match is None or match.group("op").lower() != expected_op:
         return None
     try:
-        names = json.loads(match.group(group))
+        names = json.loads(match.group("payload"))
     except (ValueError, RecursionError):
         return None
     if not isinstance(names, list) or not names or any(not isinstance(name, str) or not name for name in names):
@@ -2257,8 +2261,8 @@ def check_acceptance_criteria(
                 content_reader=content_reader,
                 size_prober=size_prober,
                 readable_prober=readable_prober,
-                csv_columns=_parse_required_names(criterion, _CSV_FILE_LEAF_RE, "columns") if family == "file_csv_columns" else None,
-                json_keys=_parse_required_names(criterion, _JSON_KEYS_FILE_LEAF_RE, "keys") if family == "file_json_keys" else None,
+                csv_columns=_parse_required_names(criterion, "csv-columns") if family == "file_csv_columns" else None,
+                json_keys=_parse_required_names(criterion, "json-keys") if family == "file_json_keys" else None,
                 admission_denied=admission_denied,
             )
         elif tests_match is not None:

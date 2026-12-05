@@ -1,6 +1,7 @@
 """Explicit JSON file criteria through the public acceptance entry point."""
 
 import base64
+import json
 import os
 import shlex
 import subprocess
@@ -151,6 +152,51 @@ def test_invalid_json_keys_criteria_are_unverified(check_file, payload):
     verdict = check_file(b'{"a":null}', criterion=criterion)
     assert verdict["leaves"][0]["family"] == "file_json_keys"
     assert verdict["unchecked"] == [criterion]
+
+
+def test_json_keys_and_csv_columns_keep_quoted_operator_tokens_literal(tmp_path):
+    (tmp_path / "report.csv").write_bytes(b'id,"options json-keys: summary"\n1,ok\n')
+    (tmp_path / "report.json").write_bytes(b'{"id": 1, "options csv-columns: summary": true}')
+    csv_criterion = 'file:report.csv csv-columns:["id","options json-keys: summary"]'
+    json_criterion = 'file:report.json json-keys:["id","options csv-columns: summary"]'
+
+    assert parse_file_criterion(csv_criterion) == ("file_csv_columns", "report.csv")
+    assert parse_file_criterion(json_criterion) == ("file_json_keys", "report.json")
+
+    verdict = check_acceptance_criteria(
+        [csv_criterion, json_criterion],
+        runtime=SimpleNamespace(state={"sandbox": {"sandbox_id": "local"}}),
+        thread_data={"workspace_path": str(tmp_path)},
+    )
+    assert verdict["all_hold"] is True
+    assert [(leaf["family"], leaf["checked"], leaf["holds"]) for leaf in verdict["leaves"]] == [
+        ("file_csv_columns", True, True),
+        ("file_json_keys", True, True),
+    ]
+
+
+def test_json_keys_accepts_line_breaks_in_key_array(check_file):
+    payload = json.dumps(["summary", "expectations"], indent=2)
+    criterion = f"file:report.json json-keys:{payload}"
+
+    assert parse_file_criterion(criterion) == ("file_json_keys", "report.json")
+    leaf = check_file(b'{"summary":"ok","expectations":[]}', criterion=criterion)["leaves"][0]
+    assert (leaf["family"], leaf["checked"], leaf["holds"]) == ("file_json_keys", True, True)
+
+
+def test_json_keys_reports_sorted_missing_key_names_and_bounds_detail(check_file):
+    criterion = 'file:report.json json-keys:["summary","expectations","present"]'
+    leaf = check_file(b'{"present":true}', criterion=criterion)["leaves"][0]
+    assert (leaf["checked"], leaf["holds"]) == (True, False)
+    assert leaf["detail"] == 'JSON object is missing required top-level keys: ["expectations", "summary"]'
+
+    long_keys = [f"required_top_level_key_{i:02d}" for i in range(10)]
+    long_criterion = f"file:report.json json-keys:{json.dumps(long_keys)}"
+    bounded_leaf = check_file(b"{}", criterion=long_criterion)["leaves"][0]
+    assert (bounded_leaf["checked"], bounded_leaf["holds"]) == (True, False)
+    assert bounded_leaf["detail"].startswith("JSON object is missing required top-level keys: [")
+    assert len(bounded_leaf["detail"]) <= 160
+    assert bounded_leaf["detail"].endswith("...")
 
 
 @pytest.mark.parametrize("content", [b"{}", b"[]", b"null", b"true", b"42", b'"text"', b'{"x":1,"x":2}', b"1e400", b"9" * 5000, ' {"城市":"深圳"}\r\n'.encode()])
