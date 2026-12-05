@@ -150,6 +150,9 @@ def test_rejected_run_keeps_existing_error_and_port_release(monkeypatch, runtime
     backend, allocator = make_backend(monkeypatch, runtime)
 
     def rejected(cmd, **kwargs):
+        if cmd[:2] == [runtime, "inspect"]:
+            name = cmd[-1]
+            return SimpleNamespace(stdout="", stderr=f"Error: No such container: {name}", returncode=1)
         assert cmd[:2] == [runtime, "run"]
         raise subprocess.CalledProcessError(1, cmd, stderr="daemon rejected start")
 
@@ -157,6 +160,135 @@ def test_rejected_run_keeps_existing_error_and_port_release(monkeypatch, runtime
     with pytest.raises(RuntimeError, match="Failed to start sandbox container: daemon rejected start"):
         backend.create("thread", "sandbox")
 
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
+
+
+def test_rejected_run_reconciles_its_own_created_leftover_before_retrying(monkeypatch):
+    """A non-zero ``docker run`` can still have created the container.
+
+    Docker creates the container before the start phase rejects a host-port
+    bind, and ``--rm`` never removes a container that did not run. The failed
+    attempt must keep its reservation until the name is proven vacant or its
+    own leftover is removed, instead of leaking a Created container that the
+    next attempt trips over as a name conflict.
+    """
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    leftover = {
+        "Id": "created-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:00.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {"Labels": {}},
+        "NetworkSettings": {"Networks": {}},
+    }
+    removed = []
+    run_ports = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            run_ports.append(published_port(cmd))
+            if len(run_ports) == 1:
+                # The daemon created this container before rejecting the bind.
+                leftover["Config"]["Labels"] = run_labels(cmd)
+                raise subprocess.CalledProcessError(1, cmd, stderr="failed to bind host port 127.0.0.1:38080/tcp: address already in use")
+            return SimpleNamespace(stdout="started-container\n", stderr="", returncode=0)
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([leftover]), stderr="", returncode=0)
+        if cmd[:2] == ["docker", "rm"]:
+            removed.append(cmd[-1])
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(local_backend.subprocess, "run", fake_run)
+    info = backend.create("thread", "sandbox")
+
+    assert removed == ["created-generation"]
+    assert run_ports == [BASE_PORT, BASE_PORT + 1]
+    assert info.sandbox_url == f"http://localhost:{BASE_PORT + 1}"
+    # The failed port is free again; the started container keeps its own.
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
+    with pytest.raises(RuntimeError, match="No available port"):
+        allocator.allocate(BASE_PORT + 1, max_range=1)
+
+
+def test_repeated_name_conflicts_do_not_leak_port_reservations(monkeypatch):
+    """Docker refusing the name proves this attempt created no container.
+
+    Without freeing that attempt's reservation, every retry would strand one
+    port until the global pool is exhausted.
+    """
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    foreign = {
+        "Id": "foreign-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:00.000000000Z",
+        "State": {"Running": False, "Status": "created"},
+        "Config": {
+            "Labels": {
+                "deerflow.role": "sandbox",
+                "deerflow.sandbox_id": "sandbox",
+                "deerflow.network_mode": "open",
+                "deerflow.start_token": "another-start",
+            }
+        },
+        "NetworkSettings": {"Networks": {}},
+    }
+    attempted_ports = []
+
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([foreign]), stderr="", returncode=0)
+        if cmd[:2] == ["docker", "rm"]:
+            raise AssertionError("another start's container must not be removed")
+        assert cmd[:2] == ["docker", "run"]
+        attempted_ports.append(published_port(cmd))
+        raise subprocess.CalledProcessError(1, cmd, stderr=f'Conflict. The container name "/{container_name}" is already in use by container "peer"')
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    monkeypatch.setattr(backend, "discover", lambda sandbox_id: None)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="already in use by container"):
+            backend.create("thread", "sandbox")
+        assert backend._unknown_cleanup_ports.get("sandbox", {}) == {}
+
+    assert attempted_ports == [BASE_PORT] * 3
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
+
+
+def test_name_conflict_adoption_releases_the_attempted_port(monkeypatch):
+    backend, allocator = make_backend(monkeypatch, "docker")
+    container_name = "offline-sandbox-sandbox"
+    running = {
+        "Id": "peer-generation",
+        "Name": f"/{container_name}",
+        "Created": "2026-12-03T00:00:10.000000000Z",
+        "State": {"Running": True, "Status": "running"},
+        "Config": {
+            "Labels": {
+                "deerflow.role": "sandbox",
+                "deerflow.sandbox_id": "sandbox",
+                "deerflow.network_mode": "open",
+                "deerflow.start_token": "peer-start",
+            }
+        },
+        "NetworkSettings": {"Networks": {}},
+    }
+    adopted = SimpleNamespace(requires_replacement=False)
+
+    def runtime_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([running]), stderr="", returncode=0)
+        assert cmd[:2] == ["docker", "run"]
+        raise subprocess.CalledProcessError(1, cmd, stderr=f'Conflict. The container name "/{container_name}" is already in use by container "peer"')
+
+    monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
+    monkeypatch.setattr(backend, "discover", lambda sandbox_id: adopted)
+    info = backend.create("thread", "sandbox")
+
+    assert info is adopted
+    assert backend._unknown_cleanup_ports.get("sandbox", {}) == {}
     assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
 
 
@@ -336,9 +468,11 @@ def test_retry_keeps_a_created_container_it_cannot_prove_it_owns(monkeypatch):
     monkeypatch.setattr(local_backend.subprocess, "run", runtime_run)
     backend._reconcile_uncertain_open_start("sandbox")
 
+    # Not ours to remove; the foreign generation holding the name also proves
+    # none of our uncertain attempts owns a container, so free the port.
     assert removed == []
-    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
-    assert_port_reserved(allocator)
+    assert backend._unknown_cleanup_ports.get("sandbox", {}) == {}
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
 
 
 @pytest.mark.parametrize(
@@ -386,11 +520,12 @@ def test_retry_never_removes_a_container_from_another_start(monkeypatch, caplog,
         backend._reconcile_uncertain_open_start("sandbox")
 
     # The same sandbox identity under the same name is not this start's
-    # leftover; only the per-start label can prove provenance.
+    # leftover; only the per-start label can prove provenance. The name cannot
+    # belong to any of our uncertain attempts, so their reservations are freed.
     assert removed == []
     assert any("was not created by a recorded start" in record.getMessage() for record in caplog.records)
-    assert backend._unknown_cleanup_ports["sandbox"].keys() == {BASE_PORT}
-    assert_port_reserved(allocator)
+    assert backend._unknown_cleanup_ports.get("sandbox", {}) == {}
+    assert allocator.allocate(BASE_PORT, max_range=1) == BASE_PORT
 
 
 def test_retry_warns_when_it_retains_a_running_leftover(monkeypatch, caplog):

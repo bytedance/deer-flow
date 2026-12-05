@@ -28,7 +28,8 @@ class DockerCLI:
     fail_network_remove: bool = False
     inspect_error: BaseException | None = None
     created_before_start_error: bool = False
-    keep_unstarted_on_stop: bool = False
+    remove_unstarted_on_stop: bool = False
+    foreign_leftover_token: str | None = None
     containers: dict = field(default_factory=dict)
     networks: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)
@@ -148,7 +149,11 @@ class DockerCLI:
                 if self.created_before_start_error:
                     # Docker can create the container and then lose the client
                     # (the CLI double times out before start returns).
-                    self.record_main_container(cmd)["State"]["Running"] = False
+                    entry = self.record_main_container(cmd)
+                    entry["State"]["Running"] = False
+                    if self.foreign_leftover_token is not None:
+                        # A different launch of the same sandbox owns the name.
+                        entry["Config"]["Labels"][local_backend._START_TOKEN_LABEL] = self.foreign_leftover_token
                 raise self.start_error
             entry = self.record_main_container(cmd)
             return self._response(cmd, kwargs, stdout=f"{entry['Id']}\n")
@@ -168,8 +173,9 @@ class DockerCLI:
                     stderr=f"Error: No such container: {name}",
                     returncode=1,
                 )
-            if self.keep_unstarted_on_stop and entry["State"]["Running"] is False:
-                # A never-started --rm container survives stop with its name.
+            if entry["State"]["Running"] is False and not self.remove_unstarted_on_stop:
+                # Like the real CLI: --rm removes a container that ran, not one
+                # left in Created state, so its name survives ``stop``.
                 return self._response(cmd, kwargs, stdout=f"{name}\n")
             self.containers.pop(name)
             return self._response(cmd, kwargs, stdout=f"{name}\n")
@@ -343,7 +349,6 @@ def test_created_leftover_from_a_timed_out_start_does_not_block_the_next_start(r
     backend, allocator, history, docker = restricted_backend(
         timeout,
         created_before_start_error=True,
-        keep_unstarted_on_stop=True,
     )
     allow_readiness_http(monkeypatch)
 
@@ -367,22 +372,55 @@ def test_created_leftover_from_a_timed_out_start_does_not_block_the_next_start(r
     assert_reserved(allocator, urlparse(info.sandbox_url).port)
 
 
+def test_rollback_never_removes_a_created_leftover_from_another_start(restricted_backend, monkeypatch, caplog):
+    timeout = subprocess.TimeoutExpired(["docker", "run"], timeout=1)
+    backend, allocator, history, docker = restricted_backend(
+        timeout,
+        created_before_start_error=True,
+        foreign_leftover_token="another-start",
+    )
+    allow_readiness_http(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger=local_backend.__name__):
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            backend.create("thread", "sandbox")
+    assert caught.value is timeout
+
+    # The shared labels cannot tell launches apart, so the rollback must keep a
+    # non-running container whose per-start label is not this attempt's. Its
+    # network endpoint also keeps the network removal from completing, which is
+    # the mismatch a fenced replacement, not this rollback, may resolve.
+    main_name = f"{backend._container_prefix}-sandbox"
+    main_id = f"generation-{main_name}"
+    assert main_name in docker.containers
+    # Proxy removal still runs; the main generation is never a removal target.
+    assert all(cmd[1] != "rm" or cmd[-1] not in {main_name, main_id} for cmd in docker.calls)
+    assert any("not created by this start attempt" in record.getMessage() for record in caplog.records)
+    assert docker.networks != {}
+    assert_released_once(allocator, history, history.allocated[0])
+
+
 @pytest.mark.parametrize(
-    "state, owned, has_generation",
+    "state, owned, has_generation, start_token_label",
     [
-        ({"Running": True}, True, True),
-        ({"Running": False}, False, True),
-        ({"Running": False}, True, False),
+        ({"Running": True}, True, True, "this-start"),
+        ({"Running": False}, False, True, "this-start"),
+        ({"Running": False}, True, True, "another-start"),
+        ({"Running": False}, True, True, None),
+        ({"Running": False}, True, False, "this-start"),
     ],
-    ids=["started", "foreign-labels", "no-generation"],
+    ids=["started", "foreign-labels", "foreign-start", "no-start-token", "no-generation"],
 )
-def test_stopped_leftover_removal_requires_ownership_evidence(restricted_backend, caplog, state, owned, has_generation):
+def test_stopped_leftover_removal_requires_ownership_evidence(restricted_backend, caplog, state, owned, has_generation, start_token_label):
     backend, allocator, history, docker = restricted_backend(None)
     name = f"{backend._container_prefix}-sandbox"
+    labels = dict(backend._restricted_labels("sandbox", "sandbox")) if owned else {"deerflow.role": "sandbox"}
+    if start_token_label is not None:
+        labels[local_backend._START_TOKEN_LABEL] = start_token_label
     entry = {
         "Name": f"/{name}",
         "State": state,
-        "Config": {"Labels": backend._restricted_labels("sandbox", "sandbox") if owned else {"deerflow.role": "sandbox"}},
+        "Config": {"Labels": labels},
         "NetworkSettings": {"Networks": {}},
     }
     if has_generation:
@@ -390,7 +428,7 @@ def test_stopped_leftover_removal_requires_ownership_evidence(restricted_backend
     docker.containers[name] = entry
 
     with caplog.at_level(logging.WARNING, logger=local_backend.__name__):
-        backend._discard_stopped_restricted_sandbox("sandbox", name)
+        backend._discard_stopped_restricted_sandbox("sandbox", name, start_token="this-start")
 
     assert all(cmd[1] != "rm" for cmd in docker.calls)
     assert name in docker.containers

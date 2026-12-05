@@ -1136,7 +1136,12 @@ class LocalContainerBackend(SandboxBackend):
                     if not released:
                         raise
                 elif isinstance(exc, RuntimeError):
-                    self._release_startup_port(sandbox_id, port, token)
+                    # A non-zero runtime exit can happen after the container was
+                    # created (for example a failed host-port bind), so release
+                    # the reservation only with the same evidence the timeout
+                    # path uses: a vacant name, or the removal of this start's
+                    # own leftover.
+                    self._reconcile_uncertain_open_start(sandbox_id)
                 if not isinstance(exc, RuntimeError):
                     raise
                 err = str(exc)
@@ -1150,6 +1155,11 @@ class LocalContainerBackend(SandboxBackend):
                 # the deterministic sandbox container for this sandbox_id. Try to
                 # discover and adopt the existing container instead of failing.
                 if "is already in use by container" in err_lower or "conflict. the container name" in err_lower:
+                    if proxy_state is None:
+                        # Docker refused at create time, so this attempt created
+                        # no container and its reservation holds nothing; keep
+                        # only the reservations a prior uncertain start owns.
+                        self._release_startup_port(sandbox_id, port, token)
                     logger.warning(f"Container name {container_name} already in use, attempting to discover existing sandbox instance")
                     try:
                         existing = self.discover(sandbox_id)
@@ -1203,17 +1213,21 @@ class LocalContainerBackend(SandboxBackend):
     def _reconcile_uncertain_open_start(self, sandbox_id: str) -> None:
         """Resolve this process's prior open-mode start before retrying it.
 
-        ``docker run --rm`` can time out after creating the container, which
-        then stays in ``Created`` state: ``--rm`` only removes a container that
-        ran, and ``discover`` only sees running containers, so both the name and
-        the reserved port would otherwise be stranded. Reconcile only entries
+        ``docker run --rm`` can time out, or exit non-zero after the daemon
+        already created the container, and that container then stays in
+        ``Created`` state: ``--rm`` only removes a container that ran, and
+        ``discover`` only sees running containers, so both the name and the
+        reserved port would otherwise be stranded. Reconcile only entries
         this process recorded as uncertain. Release their ports once the
         runtime proves the name vacant, or after removing the inspected
         generation by its immutable ID without force: a container that starts
         between inspection and removal refuses the removal, and a name reused by
         a newer generation keeps both. Removal also requires the container's
         recorded start label, so a generation this process did not start stays.
-        Any uncertainty retains both.
+        A name provably held by another generation releases the reservations
+        instead, because every attempt shares this one name and none of them
+        can own a container while another generation holds it. Any other
+        uncertainty retains both.
         """
         with self._pending_cleanup_ports_lock:
             uncertain = {port: token for port, token in self._unknown_cleanup_ports.get(sandbox_id, {}).items() if isinstance(token, _UncertainStart)}
@@ -1249,20 +1263,26 @@ class LocalContainerBackend(SandboxBackend):
             labels = (entry.get("Config") or {}).get("Labels") or {}
             if labels.get("deerflow.role") != "sandbox" or labels.get("deerflow.sandbox_id") != sandbox_id:
                 logger.warning(
-                    "Container %s from an uncertain start is not owned by sandbox %s; not removing it",
+                    "Container %s from an uncertain start is not owned by sandbox %s; not removing it and releasing ports %s",
                     container_name,
                     sandbox_id,
+                    sorted(uncertain),
                 )
+                # Every attempt uses this deterministic name, so a holder that
+                # is provably not ours means none of our uncertain attempts
+                # created a container; their reservations hold nothing.
+                self._release_uncertain_ports(sandbox_id, uncertain)
                 return
             if labels.get(_START_TOKEN_LABEL) not in {token.start_token for token in uncertain.values()}:
                 # The name holds a generation this process did not record as
                 # an uncertain start; it belongs to another attempt or an
                 # older process, and removing it could delete live work.
                 logger.warning(
-                    "Container %s from an uncertain start was not created by a recorded start; retaining ports %s and not removing it",
+                    "Container %s from an uncertain start was not created by a recorded start; not removing it and releasing ports %s",
                     container_name,
                     sorted(uncertain),
                 )
+                self._release_uncertain_ports(sandbox_id, uncertain)
                 return
             container_id = entry.get("Id")
             if not isinstance(container_id, str) or not container_id:
@@ -1324,6 +1344,10 @@ class LocalContainerBackend(SandboxBackend):
             else:
                 logger.info("Removed leftover container %s from an uncertain start", container_name)
 
+        self._release_uncertain_ports(sandbox_id, uncertain)
+
+    def _release_uncertain_ports(self, sandbox_id: str, uncertain: dict[int, _UncertainStart]) -> None:
+        """Release the given uncertain reservations that this process still owns."""
         with self._pending_cleanup_ports_lock:
             current = self._unknown_cleanup_ports.get(sandbox_id)
             for port, token in uncertain.items():
@@ -1344,6 +1368,11 @@ class LocalContainerBackend(SandboxBackend):
     ) -> str:
         proxy_name, network_name = self._resource_names(sandbox_id)
         egress_network_name = self._egress_network_name(sandbox_id)
+        # Record which start created the main container. The shared restricted
+        # labels are identical for every launch of this sandbox under one
+        # policy, so only a per-start label lets the rollback prove a leftover
+        # came from this attempt before removing it.
+        start_token = secrets.token_hex(16)
         resource_status = self._restricted_resources_status(sandbox_id)
         if resource_status == "mismatch":
             # Enumeration/provisioning is deliberately non-destructive. A
@@ -1383,7 +1412,7 @@ class LocalContainerBackend(SandboxBackend):
                     "PROXY_SERVER": f"{proxy_name}:3128",
                     "PROXY_EXCLUDE": "localhost,127.0.0.1,::1",
                 },
-                labels=self._restricted_labels(sandbox_id, "sandbox"),
+                labels={**self._restricted_labels(sandbox_id, "sandbox"), _START_TOKEN_LABEL: start_token},
             )
         except BaseException as exc:
             message = str(exc).lower()
@@ -1404,7 +1433,7 @@ class LocalContainerBackend(SandboxBackend):
                 if resource_status != "missing":
                     raise
             try:
-                self._cleanup_restricted_resources(sandbox_id, proxy_state=proxy_state)
+                self._cleanup_restricted_resources(sandbox_id, proxy_state=proxy_state, start_token=start_token)
             except Exception:
                 logger.warning("Restricted sandbox rollback failed for %s", sandbox_id, exc_info=True)
             raise
@@ -2272,13 +2301,16 @@ class LocalContainerBackend(SandboxBackend):
         remove_proxy: bool = True,
         strict: bool = False,
         proxy_state: _RestrictedProxyState | None = None,
+        start_token: str | None = None,
     ) -> None:
         """Tear down the restricted sidecar set.
 
         ``strict=True`` makes any stage failure raise so the caller retains the
         quarantine fence. Best-effort rollback logs stop/remove failures;
         network CLI exceptions can still interrupt it. ``proxy_state`` records
-        confirmed proxy removal independently of subsequent network failures.
+        confirmed proxy removal independently of subsequent network failures,
+        and ``start_token`` bounds leftover removal to the attempt that carries
+        it.
         """
         _, network_name = self._resource_names(sandbox_id)
         egress_network_name = self._egress_network_name(sandbox_id)
@@ -2295,7 +2327,7 @@ class LocalContainerBackend(SandboxBackend):
                     exc_info=True,
                 )
             try:
-                self._discard_stopped_restricted_sandbox(sandbox_id, container_name)
+                self._discard_stopped_restricted_sandbox(sandbox_id, container_name, start_token=start_token)
             except Exception:
                 if strict:
                     raise
@@ -2320,15 +2352,18 @@ class LocalContainerBackend(SandboxBackend):
         for current_network_name in (network_name, egress_network_name):
             self._remove_network(current_network_name, strict=strict)
 
-    def _discard_stopped_restricted_sandbox(self, sandbox_id: str, container_name: str) -> None:
+    def _discard_stopped_restricted_sandbox(self, sandbox_id: str, container_name: str, *, start_token: str | None = None) -> None:
         """Remove a restricted sandbox container that a failed start left unstarted.
 
         ``docker stop`` does not remove a ``--rm`` container that never ran, and
         its deterministic name then keeps the resource set at ``mismatch``: the
         next start refuses before ``docker run``, and the leftover container also
-        blocks network removal. Remove only a non-running container whose labels
-        prove this sandbox owns it, by its immutable ID and without force, so a
-        container that started or a name reused by another generation survives.
+        blocks network removal. The shared labels alone cannot prove provenance,
+        because every launch of this sandbox under one policy carries them, so
+        the caller passes the attempt's own ``start_token`` and removal requires
+        a match. Remove only a non-running container whose labels prove this
+        sandbox owns it, by its immutable ID and without force, so a container
+        that started or a name reused by another generation survives.
         """
         entry = self._inspect_container_entries([container_name], timeout=5).get(container_name)
         if entry is None:
@@ -2347,6 +2382,12 @@ class LocalContainerBackend(SandboxBackend):
                 "Sandbox container %s is not owned by sandbox %s; not removing it",
                 container_name,
                 sandbox_id,
+            )
+            return
+        if start_token is None or labels.get(_START_TOKEN_LABEL) != start_token:
+            logger.warning(
+                "Sandbox container %s was not created by this start attempt; not removing it",
+                container_name,
             )
             return
         container_id = entry.get("Id")
