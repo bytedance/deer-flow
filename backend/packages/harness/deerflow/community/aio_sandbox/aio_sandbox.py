@@ -421,13 +421,17 @@ class AioSandbox(Sandbox):
             "shell session not found",
         } or normalized.startswith(("session not found:", "shell session not found:"))
 
-    def _cleanup_bash_session_best_effort(self, client, session_id: str) -> None:
+    def _cleanup_bash_session_best_effort(self, client, session_id: str, *, may_be_running: bool = False) -> None:
         try:
-            client.bash.close_session(
+            result = client.bash.close_session(
                 session_id,
                 request_options=self._bounded_cleanup_request_options(),
             )
+            if getattr(result, "success", None) is False:
+                raise RuntimeError("AIO did not confirm bash session closure")
         except Exception as cleanup_error:
+            if may_be_running:
+                self._command_cleanup_failed = True
             logger.warning(
                 "Failed to release transient bash session %s: %s",
                 session_id,
@@ -1289,6 +1293,7 @@ class AioSandbox(Sandbox):
     def _run_owned_bash(self, command, env, timeout, scope):
         scope.check()
         session_id = self._create_bash_session(self._client)
+        completed = False
         started = time.monotonic()
         submitted = False
         stdout, stderr = [], []
@@ -1327,6 +1332,7 @@ class AioSandbox(Sandbox):
                 if scope.cancelled.is_set():
                     continue
                 if status != "running":
+                    completed = status in ("completed", "timed_out", "killed")
                     return self._render_bash_output("".join(stdout), "".join(stderr), command_info.exit_code, status, timeout)
                 if (data.stdout and data.offset is None) or (data.stderr and data.stderr_offset is None):
                     raise _UnknownCommandOutcome("AIO bash output position is unavailable")
@@ -1342,7 +1348,7 @@ class AioSandbox(Sandbox):
             notice = f"Error: {reason}; command outcome is unknown and was not retried."
             raise _UnknownCommandOutcome(f"{notice}\n{partial}" if partial else notice) from error
         finally:
-            self._cleanup_bash_session_best_effort(self._client, session_id)
+            self._cleanup_bash_session_best_effort(self._client, session_id, may_be_running=not completed)
 
     def _run_bash_exec(
         self,
@@ -1369,6 +1375,7 @@ class AioSandbox(Sandbox):
         ):
             for attempt in range(2):
                 session_id: str | None = None
+                completed = False
                 try:
                     if scope is not None:
                         return self._run_owned_bash(command, env, timeout, scope)
@@ -1389,6 +1396,9 @@ class AioSandbox(Sandbox):
                         request_options=self._command_request_options(timeout),
                     )
                     data = result.data if result else None
+                    status = getattr(data, "status", None)
+                    exit_code = getattr(data, "exit_code", None)
+                    completed = getattr(result, "success", None) is not False and (status in ("completed", "timed_out", "killed") or (status is None and exit_code is not None))
                     return self._render_bash_output(getattr(data, "stdout", None) or "", getattr(data, "stderr", None) or "", getattr(data, "exit_code", None), getattr(data, "status", None), timeout)
                 except _CommandFailure:
                     raise
@@ -1412,7 +1422,7 @@ class AioSandbox(Sandbox):
                     raise _CommandFailure(self._command_api_error(e)) from e
                 finally:
                     if session_id is not None:
-                        self._cleanup_bash_session_best_effort(self._client, session_id)
+                        self._cleanup_bash_session_best_effort(self._client, session_id, may_be_running=not completed)
             return "Error: bash.exec session disappeared after retry", None
 
     @_sdk_operation
