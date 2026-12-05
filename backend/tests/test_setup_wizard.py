@@ -6,6 +6,8 @@ Run from repo root:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import yaml
 from wizard import ui as wizard_ui
@@ -210,6 +212,19 @@ class TestProviders:
         assert anthropic.extra_config_for("claude-opus-4-5")["when_thinking_enabled"]["thinking"]["budget_tokens"] == 4096
         # Omission must not mutate the shared provider-level config.
         assert "when_thinking_enabled" in anthropic.extra_config
+
+    def test_anthropic_preset_uses_claude_chat_model(self):
+        """API-key Anthropic setup has to reach the class that writes cache marks."""
+        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
+
+        assert anthropic.use == "deerflow.models.claude_provider:ClaudeChatModel"
+
+    def test_config_example_anthropic_preset_uses_claude_chat_model(self):
+        example = (Path(__file__).resolve().parents[2] / "config.example.yaml").read_text(encoding="utf-8")
+        block = example.split("# Example: Anthropic Claude model", 1)[1].split("# Example: Google Gemini model", 1)[0]
+
+        assert "use: deerflow.models.claude_provider:ClaudeChatModel" in block
+        assert "langchain_anthropic" not in block
 
     def test_extra_config_for_returns_provider_config_without_override(self):
         """Providers without per-model overrides return their config unchanged."""

@@ -450,7 +450,7 @@ models:
   # max_tokens covers both thinking and the answer.
   # - name: claude-sonnet-5-5
   #   display_name: Claude Sonnet 5.5
-  #   use: langchain_anthropic:ChatAnthropic
+  #   use: deerflow.models.claude_provider:ClaudeChatModel
   #   model: claude-sonnet-5-5
   #   api_key: $ANTHROPIC_API_KEY
   #   default_request_timeout: 600.0
