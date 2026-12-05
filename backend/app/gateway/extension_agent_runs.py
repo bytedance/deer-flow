@@ -615,11 +615,11 @@ class _BoundAgentRuns:
                 raise AgentRunError(503, "Worker artifacts are temporarily busy") from exc
         return artifacts
 
-    async def start_coordination_wakeup(self, *, thread_id, thread_incarnation, task_id, event_key, input, context, config):
+    async def start_coordination_wakeup(self, *, thread_id, thread_incarnation, task_id, event_key, attempt, input, context, config):
         from app.gateway.run_models import RunCreateRequest
         from app.gateway.services import resolve_thread_assistant_id, start_run
         from deerflow.agents.human_input import extract_unanswered_human_input_request
-        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX
+        from deerflow.persistence.coordination.workers import wakeup_run_key
 
         if self._plugin_namespace != "native-coordination" or self._delegation_validator is None:
             raise AgentRunError(403, "Invalid background task authorization")
@@ -641,7 +641,7 @@ class _BoundAgentRuns:
             wakeup_context["subagent_enabled"] = False
             wakeup_context.pop("subagent_model_name", None)
             body = RunCreateRequest(assistant_id=assistant_id, input=_json_object(input), context=wakeup_context, config=_json_object(config), on_disconnect="continue")
-            record = await start_run(body, thread_id, request, idempotency_key=f"{WAKEUP_KEY_PREFIX}{task_id}:{event_key}", require_existing_thread=True)
+            record = await start_run(body, thread_id, request, idempotency_key=wakeup_run_key(task_id, event_key, attempt), require_existing_thread=True)
             return _view(record)
 
     async def start_batch_followup(self, *, thread_id, batch_id, input, context, config, execution_fence, goal_wakeup=None):

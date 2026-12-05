@@ -137,18 +137,29 @@ class CoordinationTaskRepository:
             raise TaskConflict("Only a Coordinator task can have a messaging origin")
         dependencies = sorted(set(depends_on))
         saved_run_settings = dict(run_settings) if run_settings else None
-        if require_active_project and project_id is not None:
+        request_query = select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id).execution_options(populate_existing=True)
+        existing = await session.scalar(request_query) if require_active_project else None
+        if existing is None and require_active_project:
             from deerflow.persistence.projects.model import ProjectRow
             from deerflow.persistence.projects.sql import ProjectNotAssignableError
 
-            project = select(ProjectRow.id).filter_by(id=project_id, user_id=owner_id, status="active").with_for_update()
-            if await session.scalar(project) is None:
-                raise ProjectNotAssignableError("Project not found")
+            # Project deletion locks the project before clearing task membership.
+            target_project = project_id
+            if target_project is None and parent_id is not None:
+                target_project = (await self._lookup(session, owner_id, parent_id)).project_id
+            if target_project is not None:
+                project = select(ProjectRow.id).filter_by(id=target_project, user_id=owner_id, status="active").with_for_update()
+                if await session.scalar(project) is None:
+                    existing = await session.scalar(request_query)
+                    if existing is None:
+                        raise ProjectNotAssignableError("Project not found")
         parent = await self._lock_tree(session, owner_id, parent_id) if parent_id is not None else None
         if parent is not None:
             if project_id is not None and project_id != parent.project_id:
                 raise TaskConflict("A child task must use its parent's project")
             project_id = parent.project_id
+        if parent is not None or not require_active_project:
+            existing = await session.scalar(request_query)
         create_fields = dict(
             objective=objective,
             project_id=project_id,
@@ -160,7 +171,6 @@ class CoordinationTaskRepository:
             parent_thread_id=parent_thread_id,
             title=title,
         )
-        existing = await session.scalar(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))
         if existing is None:
             if parent is not None and parent.status not in _OPEN:
                 raise TaskConflict("Parent task is closed")
@@ -191,7 +201,7 @@ class CoordinationTaskRepository:
                 )
                 .on_conflict_do_nothing(index_elements=["owner_id", "request_id"])
             )
-            existing = (await session.scalars(select(CoordinationTaskRow).filter_by(owner_id=owner_id, request_id=request_id))).one()
+            existing = (await session.scalars(request_query)).one()
             if existing.id == task_id and parent is not None:
                 _touch(parent)
         if any(getattr(existing, key) != value for key, value in create_fields.items()):
