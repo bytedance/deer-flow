@@ -8,8 +8,16 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_openai import ChatOpenAI
 
+from deerflow.config import paths as paths_module
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.skills import installer, security_scanner
 from deerflow.skills.installer import (
     SkillSecurityScanError,
     is_symlink_member,
@@ -22,6 +30,7 @@ from deerflow.skills.security_scanner import ScanResult
 from deerflow.skills.security_static_scanner import StaticScannerError
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 
 # ---------------------------------------------------------------------------
 # is_unsafe_zip_member
@@ -551,7 +560,7 @@ class TestInstallSkillFromArchive:
         skills_root.mkdir()
         calls = []
 
-        async def _scan(content, *, executable, location, app_config=None, static_findings=None):
+        async def _scan(content, *, executable, location, app_config=None, static_findings=None, model_review_deadline=None):
             calls.append({"content": content, "executable": executable, "location": location})
             return ScanResult(decision="allow", reason="ok")
 
@@ -580,7 +589,7 @@ class TestInstallSkillFromArchive:
         skills_root.mkdir()
         calls = []
 
-        async def _scan(content, *, executable, location, app_config=None, static_findings=None):
+        async def _scan(content, *, executable, location, app_config=None, static_findings=None, model_review_deadline=None):
             calls.append({"content": content, "executable": executable, "location": location})
             return ScanResult(decision="allow", reason="ok")
 
@@ -651,7 +660,7 @@ class TestInstallSkillFromArchive:
         skills_root.mkdir()
         calls = []
 
-        async def _scan(content, *, executable, location, app_config=None, static_findings=None):
+        async def _scan(content, *, executable, location, app_config=None, static_findings=None, model_review_deadline=None):
             calls.append({"executable": executable, "location": location})
             return ScanResult(decision="allow", reason="ok")
 
@@ -1145,6 +1154,181 @@ def test_safe_extract_rejects_members_that_normalize_to_the_root(tmp_path, name)
     with zipfile.ZipFile(zip_path) as zf:
         with pytest.raises(ValueError, match="not extractable"):
             safe_extract_skill_archive(zf, dest)
+
+
+@pytest.fixture
+def review_archive(tmp_path):
+    archive = tmp_path / "reviewed.skill"
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("reviewed/SKILL.md", "---\nname: reviewed\ndescription: A test skill\n---\n\n# Reviewed\n")
+        package.writestr("reviewed/references/guide.md", "# Guide\n")
+    return archive
+
+
+def _review_allow_response():
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-review",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "archive-review",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"decision":"allow","reason":"ok"}'}, "finish_reason": "stop"}],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("expiry", "user_scoped"), [("model-request", False), ("final-verdict", False), ("reference-read", False), ("reference-read", True)])
+async def test_archive_review_deadline_prevents_publication(tmp_path, monkeypatch, review_archive, expiry, user_scoped):
+    loop = asyncio.get_running_loop()
+    original_time = loop.time
+    elapsed = 0
+    model_calls = 0
+    request_cancelled = False
+    reference_read_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    release_reference_read = threading.Event()
+    reference_path = None
+    staging_was_removed = False
+    monkeypatch.setattr(loop, "time", lambda: original_time() + elapsed)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed, model_calls, request_cancelled
+        model_calls += 1
+        if model_calls == 1:
+            elapsed += 80
+        elif expiry == "model-request":
+            elapsed += 41
+            try:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                pytest.fail("model request continued after the archive review deadline")
+            except asyncio.CancelledError:
+                request_cancelled = True
+                raise
+        return _review_allow_response()
+
+    if expiry == "final-verdict":
+        parse_verdict = security_scanner._extract_json_object
+
+        def parse_last_verdict(text):
+            nonlocal elapsed
+            if model_calls == 2:
+                elapsed += 41
+            return parse_verdict(text)
+
+        monkeypatch.setattr(security_scanner, "_extract_json_object", parse_last_verdict)
+    elif expiry == "reference-read":
+        read_text = installer._read_required_text
+
+        def pause_reference_read(path, location):
+            nonlocal reference_path
+            if path.name != "guide.md":
+                return read_text(path, location)
+            with path.open(encoding="utf-8") as stream:
+                reference_path = path
+                loop.call_soon_threadsafe(reference_read_started.set)
+                assert release_reference_read.wait(timeout=10)
+                return stream.read()
+
+        monkeypatch.setattr(installer, "_read_required_text", pause_reference_read)
+        cleanup_install_tmp = LocalSkillStorage._cleanup_install_tmp
+
+        def observe_cleanup(path):
+            nonlocal staging_was_removed
+            cleanup_install_tmp(path)
+            staging_was_removed = not Path(path).exists()
+            loop.call_soon_threadsafe(cleanup_finished.set)
+
+        monkeypatch.setattr(LocalSkillStorage, "_cleanup_install_tmp", staticmethod(observe_cleanup))
+
+    config = SimpleNamespace(skill_evolution=SimpleNamespace(moderation_model_name=None))
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    if user_scoped:
+        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+        monkeypatch.setattr(paths_module, "_paths", None)
+        storage = UserScopedSkillStorage("test-user", host_path=str(skills_root), app_config=config)
+    else:
+        storage = LocalSkillStorage(host_path=str(skills_root), app_config=config)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="archive-review", api_key="test-key", base_url="https://review.test/v1", http_async_client=client, max_retries=0)
+        monkeypatch.setattr(security_scanner, "create_chat_model", lambda **kwargs: model)
+        installing = asyncio.create_task(storage.ainstall_skill_from_archive(review_archive))
+        observing_read = None
+        try:
+            if expiry == "reference-read":
+                observing_read = asyncio.create_task(reference_read_started.wait())
+                finished, _ = await asyncio.wait((observing_read, installing), return_when=asyncio.FIRST_COMPLETED)
+                assert observing_read in finished
+                elapsed += 41
+            with pytest.raises(SkillSecurityScanError, match="archive model review timed out"):
+                if expiry == "reference-read":
+                    await asyncio.wait_for(asyncio.shield(installing), timeout=5)
+                else:
+                    await installing
+            if expiry == "reference-read":
+                assert reference_path is not None and reference_path.exists()
+                assert not cleanup_finished.is_set()
+                release_reference_read.set()
+                await asyncio.wait_for(cleanup_finished.wait(), timeout=5)
+                assert staging_was_removed
+        finally:
+            release_reference_read.set()
+            if observing_read is not None:
+                observing_read.cancel()
+                await asyncio.gather(observing_read, return_exceptions=True)
+            await asyncio.gather(installing, return_exceptions=True)
+
+    assert model_calls == (1 if expiry == "reference-read" else 2)
+    assert request_cancelled == (expiry == "model-request")
+    assert not storage.custom_skill_exists("reviewed")
+
+
+class _SyncArchiveReviewChatOpenAI(ChatOpenAI):
+    """Exercise the LangChain executor fallback with the real sync SDK."""
+
+    _agenerate = BaseChatModel._agenerate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured_timeout", "expected_timeouts"), [(240, (120, 40)), (15, (15, 15))])
+async def test_archive_review_passes_remaining_budget_to_sync_sdk(tmp_path, monkeypatch, review_archive, configured_timeout, expected_timeouts):
+    loop = asyncio.get_running_loop()
+    clock_start = loop.time()
+    elapsed = 0
+    transport_timeouts = []
+    monkeypatch.setattr(loop, "time", lambda: clock_start + elapsed)
+
+    def respond(request):
+        nonlocal elapsed
+        transport_timeouts.append(request.extensions["timeout"]["read"])
+        if len(transport_timeouts) == 1:
+            elapsed += 80
+        return _review_allow_response()
+
+    transport = httpx.MockTransport(respond)
+    with httpx.Client(transport=transport) as client:
+        async with httpx.AsyncClient(transport=transport) as async_client:
+            model = ModelConfig(
+                name="archive-review",
+                model="archive-review",
+                use=f"{__name__}:_SyncArchiveReviewChatOpenAI",
+                api_key="test-key",
+                base_url="https://review.test/v1",
+                http_client=client,
+                http_async_client=async_client,
+                timeout=configured_timeout,
+                max_retries=0,
+            )
+            config = AppConfig(models=[model], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+            storage = LocalSkillStorage(host_path=str(tmp_path / "skills"), app_config=config)
+            installed = await storage.ainstall_skill_from_archive(review_archive)
+
+    assert installed["skill_name"] == "reviewed"
+    assert transport_timeouts == pytest.approx(expected_timeouts)
 
 
 def test_safe_extract_allows_explicit_directory_before_nested_file(tmp_path):

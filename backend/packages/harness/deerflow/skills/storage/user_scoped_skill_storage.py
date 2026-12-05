@@ -389,10 +389,7 @@ class UserScopedSkillStorage(LocalSkillStorage):
     # ------------------------------------------------------------------
 
     async def ainstall_skill_from_archive(self, archive_path: str | Path) -> dict:
-        from deerflow.skills.installer import _scan_skill_archive_contents_or_raise
-
         logger.info("Installing skill from %s for user %s", archive_path, self._user_id)
-        path = Path(archive_path)
         custom_dir = self._user_custom_root
 
         # Ensure user custom directory exists. This is filesystem work too, so
@@ -400,25 +397,7 @@ class UserScopedSkillStorage(LocalSkillStorage):
         # — the install route awaits this coroutine on the Gateway event loop.
         await asyncio.to_thread(custom_dir.mkdir, parents=True, exist_ok=True)
 
-        # The per-file security scan is an async LLM call and must stay on the
-        # event loop; every filesystem phase around it runs in a worker thread.
-        tmp = await asyncio.to_thread(tempfile.mkdtemp)
-        try:
-            skill_dir, skill_name, target = await asyncio.to_thread(self._prepare_skill_archive, path, Path(tmp), custom_dir, archive_path)
-
-            await _scan_skill_archive_contents_or_raise(skill_dir, skill_name, app_config=self._app_config)
-
-            await asyncio.to_thread(self._commit_skill_install, skill_dir, skill_name, custom_dir, target)
-            logger.info("Skill %r installed to %s for user %s", skill_name, target, self._user_id)
-        finally:
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._cleanup_install_tmp, tmp),
-                    timeout=5.0,
-                )
-            except TimeoutError:
-                logger.warning("Timed out cleaning up skill install temp dir %s", tmp)
-
+        skill_name = await self._install_archive(archive_path, custom_dir)
         return {
             "success": True,
             "skill_name": skill_name,

@@ -12,9 +12,11 @@ import os
 import posixpath
 import shutil
 import stat
+import threading
 import unicodedata
 import zipfile
 import zlib
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from deerflow.skills.package_files import MAX_MODEL_BYTES, MAX_MODEL_FILE_BYTES, MAX_MODEL_FILES, is_code_path, is_executable_binary_prefix
@@ -79,6 +81,7 @@ def _host_path_limit(root: Path, *, windows: bool | None = None) -> int:
 
 _PROMPT_INPUT_DIRS = {"references", "templates"}
 _PROMPT_INPUT_SUFFIXES = frozenset({".json", ".markdown", ".md", ".rst", ".txt", ".yaml", ".yml"})
+_ARCHIVE_MODEL_REVIEW_TIMEOUT_SECONDS = 120
 
 
 class SkillAlreadyExistsError(ValueError):
@@ -393,13 +396,56 @@ def _read_required_text(path: Path, location: str) -> str:
         raise SkillSecurityScanError(f"Security scan failed for {location}: file must be valid UTF-8") from e
 
 
-async def _scan_skill_file_or_raise(content: str, rel_path: str, skill_name: str, *, executable: bool, static_findings: list[StaticFinding], app_config=None) -> None:
+class _ArchiveReviewRead:
+    """Keep the staging directory alive until a deferred read exits."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reading = False
+        self._cleanup: Callable[[], None] | None = None
+
+    async def read(self, path: Path, location: str) -> str:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            worker = loop.run_in_executor(None, self._read, path, location)
+            self._reading = True
+        # Keep the worker queued or running even when the review times out.
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            raise
+
+    def _read(self, path: Path, location: str) -> str:
+        try:
+            return _read_required_text(path, location)
+        finally:
+            with self._lock:
+                self._reading = False
+                cleanup = self._cleanup
+            if cleanup is not None:
+                cleanup()
+
+    def defer_cleanup(self, cleanup: Callable[[], None]) -> bool:
+        with self._lock:
+            if not self._reading:
+                return False
+            self._cleanup = cleanup
+            return True
+
+
+async def _scan_skill_file_or_raise(content: str, rel_path: str, skill_name: str, *, executable: bool, static_findings: list[StaticFinding], deadline: float, app_config=None) -> None:
     location = f"{skill_name}/{rel_path}"
     try:
-        result = await scan_skill_content(content, executable=executable, location=location, app_config=app_config, static_findings=static_findings)
+        result = await scan_skill_content(content, executable=executable, location=location, app_config=app_config, static_findings=static_findings, model_review_deadline=deadline)
+    except TimeoutError:
+        raise
     except Exception as e:
         raise SkillSecurityScanError(f"Security scan failed for {location}: {e}") from e
 
+    # Synchronous verdict processing can finish before the loop delivers the timeout.
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError
     decision = getattr(result, "decision", None)
     reason = str(getattr(result, "reason", "") or "No reason provided.")
     if decision == "block":
@@ -475,13 +521,24 @@ async def _prepare_model_review(skill_dir: Path, skill_name: str) -> list[tuple[
     return review_files
 
 
-async def _scan_skill_archive_contents_or_raise(skill_dir: Path, skill_name: str, *, app_config=None) -> list[StaticFinding]:
+async def _scan_skill_archive_contents_or_raise(skill_dir: Path, skill_name: str, *, deferred_read: _ArchiveReviewRead, app_config=None) -> list[StaticFinding]:
     """Run the skill security scanner against all installable text and script files."""
     static_findings = await _scan_static_skill_archive_or_raise(skill_dir, skill_name, app_config=app_config)
-    for rel_path, executable, content in await _prepare_model_review(skill_dir, skill_name):
-        if content is None:
-            content = await asyncio.to_thread(_read_required_text, skill_dir / rel_path, f"{skill_name}/{rel_path}")
-        await _scan_skill_file_or_raise(content, rel_path, skill_name, executable=executable, static_findings=_findings_for_file(static_findings, rel_path), app_config=app_config)
+    review_files = await _prepare_model_review(skill_dir, skill_name)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ARCHIVE_MODEL_REVIEW_TIMEOUT_SECONDS
+    try:
+        async with asyncio.timeout_at(deadline):
+            for rel_path, executable, content in review_files:
+                if content is None:
+                    content = await deferred_read.read(skill_dir / rel_path, f"{skill_name}/{rel_path}")
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                await _scan_skill_file_or_raise(content, rel_path, skill_name, executable=executable, static_findings=_findings_for_file(static_findings, rel_path), deadline=deadline, app_config=app_config)
+            if loop.time() >= deadline:
+                raise TimeoutError
+    except TimeoutError as exc:
+        raise SkillSecurityScanError(f"Security scan failed for {skill_name}: archive model review timed out", skill_name=skill_name) from exc
     return static_findings
 
 

@@ -322,22 +322,17 @@ class MindIEChatModel(GuardedChatOpenAI):
     - Fixing over-escaped newline characters from gateway responses.
     """
 
-    def __init__(self, **kwargs):
-        """Normalize timeout kwargs without creating long-lived clients."""
-        connect_timeout = kwargs.pop("connect_timeout", 30.0)
-        read_timeout = kwargs.pop("read_timeout", 900.0)
-        write_timeout = kwargs.pop("write_timeout", 60.0)
-        pool_timeout = kwargs.pop("pool_timeout", 30.0)
-
-        kwargs.setdefault(
-            "timeout",
-            httpx.Timeout(
-                connect=connect_timeout,
-                read=read_timeout,
-                write=write_timeout,
-                pool=pool_timeout,
-            ),
-        )
+    def __init__(self, *, request_timeout_limit: float | None = None, **kwargs):
+        """Normalize provider timeouts and cap each phase when a limit is set."""
+        phases = {
+            "connect": kwargs.pop("connect_timeout", 30.0),
+            "read": kwargs.pop("read_timeout", 900.0),
+            "write": kwargs.pop("write_timeout", 60.0),
+            "pool": kwargs.pop("pool_timeout", 30.0),
+        }
+        if request_timeout_limit is not None:
+            phases = {phase: request_timeout_limit if value is None else min(value, request_timeout_limit) for phase, value in phases.items()}
+        kwargs.setdefault("timeout", httpx.Timeout(**phases))
         super().__init__(**kwargs)
 
     def _patch_result_with_tools(self, result: ChatResult) -> ChatResult:

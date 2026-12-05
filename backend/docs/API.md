@@ -1280,6 +1280,15 @@ or conflicting member paths, invalid frontmatter, a damaged, encrypted, or
 unsupported archive member found during extraction, or a `SKILL.md` that is
 missing or is not a file. A skill name that already exists returns `409`.
 
+Both archive install routes share a 120-second model review deadline across
+all files, starting after static review and review preparation. This deadline
+includes file reads deferred during preparation. On expiry, the installer
+stops waiting for the model and rejects the archive with `400`. Supported
+providers receive a timeout capped by the remaining review time. A synchronous
+adapter can keep a request active after the installer stops waiting. If a file
+read is still active, the installer removes the staging directory after the
+read finishes.
+
 #### Upload and Install Skill
 
 Upload a local `.skill` archive and install it for the current user. Requires an

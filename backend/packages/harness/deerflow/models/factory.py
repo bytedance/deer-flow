@@ -2,6 +2,7 @@ import copy
 import logging
 import os
 
+import httpx
 from langchain.chat_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import BaseChatOpenAI
@@ -539,7 +540,39 @@ def _apply_openai_responses_api_default(model_class: type, model_settings_from_c
     )
 
 
-def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *, app_config: AppConfig | None = None, attach_tracing: bool = True, model_overrides: dict | None = None, **kwargs) -> BaseChatModel:
+def _apply_request_timeout_limit(model_class: type[BaseChatModel], settings: dict, timeout_limit: float) -> None:
+    fields = model_class.model_fields
+    timeout_field = next((name for name in ("request_timeout", "default_request_timeout", "timeout") if name in fields), None)
+    if timeout_field is None:
+        return
+
+    timeout_option = fields[timeout_field].alias or timeout_field
+    configured = settings.pop(timeout_field, fields[timeout_field].default)
+    configured = settings.get(timeout_option, configured)
+    if configured is None and model_class.__name__ == "MindIEChatModel":
+        # MindIE supplies separate phase defaults in its constructor.
+        settings["request_timeout_limit"] = timeout_limit
+    elif isinstance(configured, httpx.Timeout | tuple):
+        phases = httpx.Timeout(configured).as_dict()
+        settings[timeout_option] = httpx.Timeout(**{phase: timeout_limit if value is None else min(value, timeout_limit) for phase, value in phases.items()})
+    else:
+        settings[timeout_option] = timeout_limit if configured is None else min(float(configured), timeout_limit)
+
+    # The asyncio deadline cannot cancel SDK retries running in LangChain's worker.
+    if model_class._agenerate is BaseChatModel._agenerate and "max_retries" in fields:
+        settings["max_retries"] = 0
+
+
+def create_chat_model(
+    name: str | None = None,
+    thinking_enabled: bool = False,
+    *,
+    app_config: AppConfig | None = None,
+    attach_tracing: bool = True,
+    model_overrides: dict | None = None,
+    request_timeout_limit: float | None = None,
+    **kwargs,
+) -> BaseChatModel:
     """Create a chat model instance from the config.
 
     Args:
@@ -552,6 +585,8 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             never clobbers a profile value. Applied before the thinking / Codex
             transforms so provider-specific normalization (e.g. Codex dropping
             ``max_tokens``) still governs an overridden value.
+        request_timeout_limit: Upper limit in seconds for supported provider timeouts.
+            LangChain's synchronous executor fallback makes one SDK attempt.
         attach_tracing: When True (default), attach tracing callbacks (Langfuse,
             LangSmith) directly to the model instance. Standalone callers — anything
             that invokes the model outside a LangGraph run that already wires tracing
@@ -740,6 +775,8 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         # The locked SDK only applies these sampling restrictions to GPT-5.
         for key in ("temperature", "top_p", "top_logprobs"):
             effective_model_settings.pop(key, None)
+    if request_timeout_limit is not None:
+        _apply_request_timeout_limit(model_class, effective_model_settings, request_timeout_limit)
     model_instance = model_class(**effective_model_settings)
 
     if translate_context_window:
