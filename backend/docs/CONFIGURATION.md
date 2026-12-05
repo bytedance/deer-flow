@@ -1040,9 +1040,31 @@ empty or omitted `include_domains`. These filters compose with `max_results`
 and the model's optional `time_range`. The model-visible arguments remain `query`
 and `time_range`; the filters do not apply to `web_fetch` or other search providers.
 
+#### WebRouter credentials
+
+The optional WebRouter provider requires `webrouter>=0.17.0`. Its default
+routing uses keyless backends and ignores process environment credentials,
+including keys configured for other tools. To use a credentialed backend,
+configure both `provider` and `api_key` on that tool:
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.webrouter.tools:web_search_tool
+    provider: exa
+    api_key: $EXA_API_KEY
+```
+
+DeerFlow resolves the explicit variable reference. The key is normalized with
+the shared credential helper and passed only to the selected backend. Omit
+`api_key` for keyless operation. `auto` and fetch's parallel `max` route accept
+no key; pin one backend when setting a key. The same settings apply independently
+to `web_fetch`.
+
 #### Hosted reader URLs
 
-GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse and the
+GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse, WebRouter and the
 official Exa API accept absolute HTTP(S) URLs for `web_fetch`. The tool checks
 the URL locally before contacting the reader.
 Malformed URLs, embedded user credentials, local hostnames such as `localhost`,
@@ -1502,8 +1524,8 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 ```
 
 **Built-in Tools**:
-- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
-- `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse)
+- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, WebRouter, You.com)
+- `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse, WebRouter)
 - `web_capture` - Capture rendered webpage screenshots as artifacts (Browserless)
 - `image_search` - Search for reference images (DuckDuckGo, InfoQuest, Serper, Brave)
 - `ls` - List directory contents
