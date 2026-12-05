@@ -262,3 +262,42 @@ def test_broken_mount_warns_with_its_virtual_category(skill_search, caplog, meth
     assert len(warnings) == 1
     assert mapping.container_path in warnings[0].getMessage()
     assert str(root) not in result
+
+
+@pytest.mark.parametrize(
+    "skill_file",
+    [
+        "/mnt/skills//public/alpha/SKILL.md",
+        "/mnt/./skills/public/./alpha/SKILL.md",
+        "//mnt/skills/public/alpha/SKILL.md",
+    ],
+)
+def test_non_canonical_skills_paths_resolve_through_category_mounts(skill_search, skill_file):
+    """Redundant separators in /mnt/skills paths must hit category mounts, never raw host paths."""
+    sandbox = skill_search.sandboxes["alice"]
+    assert "NEEDLE alpha" in sandbox.read_file(skill_file)
+
+
+@pytest.mark.parametrize(
+    "skills_root",
+    [
+        "/mnt//skills",
+        "/mnt/./skills/",
+        "//mnt/skills//",
+    ],
+)
+def test_non_canonical_skills_root_lists_and_searches_mounts_canonically(skill_search, skills_root):
+    """list_dir, glob, and grep normalize unmapped virtual parents and emit canonical virtual paths."""
+    sandbox = skill_search.sandboxes["alice"]
+
+    entries = sandbox.list_dir(skills_root)
+    assert "/mnt/skills/public/" in entries
+
+    glob_matches, truncated = sandbox.glob(skills_root, "**/SKILL.md")
+    assert not truncated
+    assert "/mnt/skills/public/alpha/SKILL.md" in glob_matches
+    assert all("//" not in path and "/./" not in path for path in glob_matches)
+
+    grep_matches, truncated = sandbox.grep(skills_root, "NEEDLE alpha")
+    assert not truncated
+    assert [match.path for match in grep_matches] == ["/mnt/skills/public/alpha/SKILL.md"]
