@@ -278,6 +278,9 @@ blockquotes, preserving escaped pipes (`\|`) within cells and empty leading or
 trailing cells so values stay under the correct column labels.
 Each delimiter cell requires hyphens with optional alignment colons and accepts
 space or tab padding. Malformed delimiter rows are left as text.
+Fenced code blocks display as blockquotes and keep their content literal:
+backticks inside a block, such as a JavaScript template literal, are not
+converted to bold.
 
 
 DingTalk token caching uses a two-hour fallback when the provider's token lifetime is invalid or no longer than the five-minute refresh margin, avoiding a refresh on every request.
