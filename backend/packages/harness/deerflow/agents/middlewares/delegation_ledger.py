@@ -178,13 +178,13 @@ def _render_acceptance_gaps(verdict: AcceptanceVerdict) -> str:
 
 def _render_entry_line(entry: DelegationEntry) -> str:
     status = _escape_context_text(entry["status"])
-    description = _escape_context_text(entry["description"])
-    subagent_type = _escape_context_text(entry["subagent_type"])
+    description = _escape_context_text(entry.get("description", "Delegated task"))
+    subagent_type = _escape_context_text(entry.get("subagent_type", "unknown sub-agent"))
     acceptance_verdict = validate_acceptance_verdict(entry.get("acceptance_verdict"))
     guidance = _status_guidance(entry["status"], entry.get("stop_reason"), acceptance_verdict)
     line = f"- [{status}] {description} (via {subagent_type}; {guidance})"
     result_brief = entry.get("result_brief")
-    if result_brief:
+    if isinstance(result_brief, str) and result_brief:
         line += f" -> {_escape_context_text(_bound_text(result_brief, _LEDGER_ENTRY_RESULT_RENDER_CAP))}"
     receipt_verdict = validate_receipt_verdict(entry.get("receipt_verdict"))
     if receipt_verdict is not None:
