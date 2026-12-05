@@ -49,6 +49,36 @@ def test_decode_json_payload_ignores_markdown_links(text: str) -> None:
     assert decode_json_payload(text) == {"satisfied": True}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '- [x] Tests passed\n{"satisfied": true}',
+        '{"satisfied": true}\n- [ ] File the test report',
+        '```json\n{"satisfied": true}\n```\n1. [ ] File the test report',
+    ],
+)
+def test_decode_json_payload_ignores_markdown_task_markers(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_preserves_standalone_empty_array() -> None:
+    assert decode_json_payload("[ ]") == []
+
+
+@pytest.mark.parametrize("language", ["text", ""])
+def test_decode_json_payload_skips_closed_non_json_fence(language: str) -> None:
+    text = f'```{language}\nTests passed\n```\n[Full report](report.txt)\n```json\n{{"satisfied": true}}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_keeps_shorter_fences_inside_code() -> None:
+    log = "````text\n```\n[Full report](report.txt)\n````"
+    text = log + '\n```json\n{"satisfied": true}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
 def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> None:
     assert decode_json_payload('["Q1"](the answer is above)') == ["Q1"]
 
@@ -58,6 +88,7 @@ def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> Non
     [
         '{"satisfied": true}\nSee ["Test output"](report.txt).\n{"satisfied": false}',
         '{"satisfied": true}\n["A second answer"](explanation follows here)',
+        '{"satisfied": true} - [ ] File the test report',
     ],
 )
 def test_decode_json_payload_rejects_an_extra_payload(text: str) -> None:

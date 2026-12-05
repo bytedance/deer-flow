@@ -13,38 +13,48 @@ _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
 
 
-# A bare destination ends at whitespace, which keeps attached prose visible.
-_JSON_OR_LINK_RE = re.compile(
-    r"\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([ \t]*+"
+# A bare link destination ends at whitespace. Task markers need a list prefix.
+_JSON_PROSE_TOKEN_RE = re.compile(
+    r"^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[[ xX]\](?=[ \t]|\r?$)"
+    r"|\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([ \t]*+"
     r"(?:<[^<>\r\n]*>|(?:[^()<>\s]|\([^()<>\s]*\))*+)"
     r"""(?:[ \t]++(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*+\)"""
-    r"|(?P<container>[\[{])"
+    r"|(?P<container>[\[{])",
+    re.MULTILINE,
 )
 _JSON_CONTAINER_START_RE = re.compile(r'\{[ \t\r\n]*(?=["}])|\[[ \t\r\n]*(?=[\[\]{"0-9tfnNI-])')
 _MAX_EXTRA_JSON_CANDIDATE_CHECKS = 32
 _NUMERIC_CITATION_RE = re.compile(r"\[[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*\]")
-_JSON_FENCE_LINE_RE = re.compile(r"^[ \t]*```(?P<language>json)?[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+_BACKTICK_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<delimiter>`{3,})(?P<info>[^`\r\n]*)\r?$", re.MULTILINE)
 _JSON_FENCE_BODY_RE = re.compile(r"\s*(?=[\[{])")
 
 
 def _split_json_fence(text: str) -> tuple[str, tuple[str, str]] | None:
     """Split out the first complete JSON fence in one pass over delimiter lines."""
-    opening: tuple[int, int] | None = None
-    for line in _JSON_FENCE_LINE_RE.finditer(text):
+    opening: re.Match[str] | None = None
+    body_start: int | None = None
+    for line in _BACKTICK_FENCE_LINE_RE.finditer(text):
+        info = line["info"].strip()
         if opening is not None:
-            if line["language"] is None:
-                fence_start, body_start = opening
-                return text[body_start : line.start()], (text[:fence_start], text[line.end() :])
-        elif line.end() < len(text):
+            closing_width = line.end("delimiter") - line.start("delimiter")
+            if info or closing_width < opening.end("delimiter") - opening.start("delimiter"):
+                continue
+            if body_start is not None:
+                return text[body_start : line.start()], (text[: opening.start()], text[line.end() :])
+            opening = None
+            continue
+
+        opening = line
+        if info.casefold() in ("", "json") and line.end() < len(text):
             body = _JSON_FENCE_BODY_RE.match(text, line.end() + 1)
             if body is not None:
-                opening = (line.start(), body.end())
+                body_start = body.end()
     return None
 
 
 def _json_container_offsets(text: str) -> Iterator[int]:
-    """Find container openers outside inline Markdown links."""
-    for token in _JSON_OR_LINK_RE.finditer(text):
+    """Find container openers outside Markdown links and task markers."""
+    for token in _JSON_PROSE_TOKEN_RE.finditer(text):
         if token["container"]:
             yield token.start()
 
@@ -74,7 +84,8 @@ def decode_json_payload(text: str) -> object:
     decoder = json.JSONDecoder()
     value, end = decoder.raw_decode(candidate)
     remaining_checks = _MAX_EXTRA_JSON_CANDIDATE_CHECKS
-    for prose in (*surrounding, candidate[end:]):
+    # Keep the closing delimiter so an inline suffix stays on the JSON line.
+    for prose in (*surrounding, candidate[end - 1 :]):
         for start in _json_container_offsets(prose):
             if _NUMERIC_CITATION_RE.match(prose, start) or not _JSON_CONTAINER_START_RE.match(prose, start):
                 continue
