@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import posixpath
 import re
+import time
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
@@ -314,13 +315,23 @@ class RemoteSandboxBackend(SandboxBackend):
         """Destroy a sandbox Pod + Service via the provisioner."""
         self._provisioner_destroy(info.sandbox_id)
 
-    def is_alive(self, info: SandboxInfo) -> bool:
-        """Check whether the sandbox Pod is running."""
+    def is_alive(self, info: SandboxInfo) -> bool | None:
+        """Check whether the sandbox Pod is running and its container is healthy."""
         return self._provisioner_is_alive(info.sandbox_id)
 
     def is_absent(self, sandbox_id: str) -> bool:
         """Require a Pod-presence attestation independent of Service readiness."""
         return self.inspect_runtime(sandbox_id) is None
+
+    def wait_for_pod_removal(self, sandbox_id: str, *, timeout: float = 35.0) -> bool:
+        """Wait for confirmed absence after the provisioner accepts deletion."""
+        deadline = time.monotonic() + timeout
+        while not self.is_absent(sandbox_id):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining))
+        return True
 
     def probe_instance(self, info: SandboxInfo) -> InstanceProbe:
         data = self._read_provisioner_status(info.sandbox_id)
@@ -333,9 +344,10 @@ class RemoteSandboxBackend(SandboxBackend):
         identity = compare_generation(info, data.get("container_id"))
         if identity is not None:
             return identity
-        if data.get("status") in ("Failed", "Succeeded"):
+        phase = data.get("status")
+        if phase in ("Failed", "Succeeded") or (phase == "Running" and data.get("sandbox_crash_looping") is True):
             return "stopped"
-        if data.get("status") != "Running" or data.get("sandbox_url") != info.sandbox_url:
+        if phase != "Running" or data.get("sandbox_url") != info.sandbox_url:
             return "unknown"
         return probe_endpoint(info)
 
@@ -525,16 +537,17 @@ class RemoteSandboxBackend(SandboxBackend):
         except requests.RequestException as exc:
             raise RuntimeError(f"Provisioner destroy failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
-    def _provisioner_is_alive(self, sandbox_id: str) -> bool:
+    def _provisioner_is_alive(self, sandbox_id: str) -> bool | None:
         data = self._read_provisioner_status(sandbox_id)
         if data is None:
-            if self.is_absent(sandbox_id):
-                return False
-        elif data.get("status") == "Running":
-            return True
-        elif data.get("status") in ("Failed", "Succeeded"):
+            # A missing Service does not attest that the Pod is gone.
+            return False if self.is_absent(sandbox_id) else None
+        phase = data.get("status")
+        if phase == "Running":
+            return data.get("sandbox_crash_looping") is not True
+        if phase in ("Failed", "Succeeded"):
             return False
-        raise RuntimeError(f"Provisioner cannot confirm sandbox {sandbox_id} readiness")
+        return None
 
     def _read_provisioner_status(self, sandbox_id: str) -> dict | None:
         try:

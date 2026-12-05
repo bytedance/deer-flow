@@ -43,6 +43,8 @@ from deerflow.sandbox.exceptions import (
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
+    can_reuse_cached_sandbox,
+    can_reuse_cached_sandbox_async,
     get_sandbox_lease_manager,
     graph_instance_lease_owner,
     instance_lease_owner,
@@ -2284,7 +2286,7 @@ def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, th
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
-        if ref is None:
+        if ref is None or not can_reuse_cached_sandbox(provider, ref):
             ref = provider.acquire_instance(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
@@ -2303,7 +2305,7 @@ async def _initialize_runtime_instance_async(runtime: Runtime, provider: Sandbox
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
-        if ref is None:
+        if ref is None or not await can_reuse_cached_sandbox_async(provider, ref):
             ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)

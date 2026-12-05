@@ -885,6 +885,7 @@ class SandboxResponse(BaseModel):
     max_bash_sessions: int | None = None
     container_id: str | None = None
     lark_cli_broker: bool | None = None
+    sandbox_crash_looping: bool = False
 
 
 class SandboxPresenceResponse(BaseModel):
@@ -1799,10 +1800,14 @@ def _sandbox_response(
     # one terminating Pod (HTTPException escapes their narrower catch clause).
     if (required_capacity is not None or required_bash_capacity is not None or required_broker is not None) and status == "Terminating":
         raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    container_statuses = getattr(pod.status, "container_statuses", None) or []
+    sandbox_status = next((item for item in container_statuses if item.name == "sandbox"), None)
+    waiting = getattr(getattr(sandbox_status, "state", None), "waiting", None)
     return SandboxResponse(
         sandbox_id=sandbox_id,
         sandbox_url=sandbox_url,
         status=status,
+        sandbox_crash_looping=getattr(waiting, "reason", None) == "CrashLoopBackOff",
         max_shell_sessions=capacity,
         max_bash_sessions=bash_capacity,
         container_id=getattr(metadata, "uid", None),
