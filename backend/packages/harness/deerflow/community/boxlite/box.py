@@ -287,7 +287,10 @@ class BoxliteBox(Sandbox):
     def _read_failure(self, resolved: str, detail: str) -> Exception:
         """Classify a failed read so the write gate can allow creation but not overwrite."""
         text = (detail or "").strip()
-        lowered = text.lower()
+        # A filename can contain a diagnostic phrase, e.g. "Permission denied.log":
+        # drop the echoed path before matching so a missing file still probes.
+        diagnostic = text.replace(resolved, "") if resolved else text
+        lowered = diagnostic.lower()
         if "permission denied" in lowered:
             return PermissionError(errno.EACCES, text or "permission denied", resolved)
         if "is a directory" in lowered:

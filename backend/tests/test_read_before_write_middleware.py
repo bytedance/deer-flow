@@ -348,6 +348,38 @@ class TestWriteGate:
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
         assert "not valid UTF-8" in result.content
 
+    def test_boxlite_missing_path_containing_permission_denied_allows_create(self, monkeypatch):
+        # A filename can contain "Permission denied"; a missing file must still
+        # be created rather than blocked as EACCES.
+        import types
+
+        from deerflow.community.boxlite.box import BoxliteBox
+
+        path = "/mnt/user-data/workspace/Permission denied.log"
+        box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
+
+        def _fake_exec(*argv: str, **_kwargs):
+            if argv[0] == "base64":
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
+            if argv[0] == "cat":
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
+            assert argv[0] == "sh" and "test -e" in argv[2]
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+        monkeypatch.setattr(box, "_exec", _fake_exec)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: False)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        request = _make_request("write_file", {"description": "d", "path": path, "content": "v2"})
+        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_called_once()
+        assert result.status != "error"
+
     def test_other_os_errors_still_fail_open(self):
         mw = _middleware({self.PATH: OSError("connection reset")})
         request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})

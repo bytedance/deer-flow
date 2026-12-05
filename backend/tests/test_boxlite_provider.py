@@ -390,6 +390,44 @@ def test_read_file_missing_file_classifies_after_cat_failure(monkeypatch: pytest
     assert [call[0] for call in calls] == ["base64", "cat", "sh"]
 
 
+def test_read_file_missing_path_containing_permission_denied_is_creatable(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/Permission denied.log"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
+        if argv[0] == "cat":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
+
+
+def test_read_file_real_permission_denied_with_path_phrase_still_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/Permission denied.log"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        assert argv[0] in ("base64", "cat"), "real permission errors need no probe"
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: '{path}': Permission denied")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(PermissionError):
+        box.read_file(path)
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
 def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/exists.csv"
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
