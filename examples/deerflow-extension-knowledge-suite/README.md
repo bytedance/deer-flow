@@ -98,12 +98,11 @@
 
 ### 1. 安装扩展
 
-从 DeerFlow 仓库根目录执行。正在从旧插件切换时，先按[兼容切换与配置](#兼容切换与配置)备份并停用旧插件。
+本扩展源码已包含在 DeerFlow 仓库的 `examples/deerflow-extension-knowledge-suite/` 目录。正在从旧插件切换时，先按[兼容切换与配置](#兼容切换与配置)备份并停用旧插件。
+
+在 DeerFlow 仓库根目录执行：
 
 ```bash
-# 将开源插件下载到 DeerFlow 的 examples/ 目录。
-git clone https://github.com/rangeegnar/deerflow-extension-knowledge-suite.git examples/deerflow-extension-knowledge-suite
-
 # 进入 backend/，用 DeerFlow 扩展管理器安装。
 cd backend
 uv run --frozen --no-group extensions deerflow extensions install \
@@ -243,7 +242,7 @@ Docker 部署沿用原来的 Compose 项目、环境文件和配置文件，将�
 ## 兼容切换与配置
 
 1. 备份目标 `config.yaml`，记录旧 `weknora` 的 `config`，再停用原 `knowledge-center`、`knowledge-platform`、`knowledge-management`、`weknora`。
-2. 执行安装脚本。对照 [插件配置示例](#插件配置) **合并**配置，不要覆盖整个配置文件。将旧 `weknora.config` 的**内容**原样移入新条目的 `config.retrieval`，包括已配置的检索数量、旧 `spaces` 模式或已有重排设置。新条目不写 `retrieval` 时默认使用 PostgreSQL 平台目录；不要把旧 `spaces` 和 `use_platform_catalog: true` 混用。
+2. 执行上文的扩展安装命令。对照 [插件配置示例](#插件配置) **合并**配置，不要覆盖整个配置文件。将旧 `weknora.config` 的**内容**原样移入新条目的 `config.retrieval`，包括已配置的检索数量、旧 `spaces` 模式或已有重排设置。新条目不写 `retrieval` 时默认使用 PostgreSQL 平台目录；不要把旧 `spaces` 和 `use_platform_catalog: true` 混用。
 3. 原先有管理授权且需要上传、模型管理或变更检索设置时，显式设置 `management_enabled: true`。这不替代宿主管理员身份、原有两个插件权限命名空间、数据库里的管理开关或管理凭据。未开启时知识中心不显示这些管理入口，相关 API 不执行上游管理调用；原平台策略 API 仍受原来的平台权限约束。
 4. 原聊天配置继续使用 `knowledge_search`、`provider: weknora` 和 `knowledge_base.scope_selection_enabled`。首次配置且没有这些项时，合并示例中的 `knowledge_base` 与 `tools` 项（不要重复定义同名工具）。配置后由操作者在自己的目标实例上重启 Gateway。
 5. 在 **扩展 → 知识中心** 验证库、文档分块和图谱；在聊天的 **知识库范围** 分别试一次全部允许库、指定库/文件以及关闭。设 `retrieval.rerank: true` 开启重排，连接和空间沿用 PostgreSQL 中已登记的配置。WeKnora 选择该空间的重排模型；没有模型时按普通检索顺序返回。省略此项或设为 `false` 即关闭。
