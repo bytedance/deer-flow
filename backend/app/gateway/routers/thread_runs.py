@@ -162,6 +162,7 @@ async def retry_run_input(thread_id: ThreadId, run_id: str, input_id: str, reque
 
 
 REGENERATE_HISTORY_SCAN_LIMIT = 200
+STOPPED_EDIT_JOURNAL_PAGE_LIMIT = 20
 REGENERATE_RUN_FALLBACK_LIMIT = 50
 # Doubled to keep ~200 effective checkpoints when duration-only checkpoints
 # (one per successful run in steady state) consume roughly half of history.
@@ -637,6 +638,8 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     additional_kwargs = _message_additional_kwargs(message)
     content = get_original_user_content_text(_message_content(message), additional_kwargs)
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
+    # Conversation attachments and their display chips belong to each send.
+    additional_kwargs.pop("conversation_references", None)
     # A validated card answer must remain hidden and keep its request
     # correlation when it re-enters the graph. Other replayed user inputs are
     # made visible just as before.
@@ -673,7 +676,7 @@ def _clean_human_message_for_edit(
     source_kwargs = _message_additional_kwargs(message)
     context_keys = ("files", "referenced_message_contexts")
     if preserve_unchanged_context:
-        context_keys += ("skill_references", "extension_mentions", "conversation_references", KNOWLEDGE_SCOPE_KEY)
+        context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
 
     clean_message: dict[str, Any] = {
@@ -782,7 +785,18 @@ async def _find_target_run_id(
     run_mgr = get_run_manager(request)
     hidden_run_ids = await _replay_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
     event_store = get_run_event_store(request)
-    rows = await event_store.list_messages(thread_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, user_id=user_id)
+    rows, _ = await _scan_visible_thread_messages(
+        thread_id,
+        limit=REGENERATE_HISTORY_SCAN_LIMIT,
+        before_seq=None,
+        after_seq=None,
+        event_store=event_store,
+        user_id=user_id,
+        hidden_run_ids=hidden_run_ids,
+        include_middleware=False,
+        include_extra=False,
+        batch_size=REGENERATE_HISTORY_SCAN_LIMIT,
+    )
     for row in reversed(rows):
         if row.get("event_type") not in {"ai_message", "llm.ai.response"}:
             continue
@@ -952,14 +966,33 @@ async def _find_interrupted_edit_response(thread_id: str, source_human: Any, req
         return None
 
     user_id = await _run_scope_user_id(request, thread_id)
-    rows = await get_run_event_store(request).list_messages(thread_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, user_id=user_id)
-    visible_rows = [row for row in rows if row.get("run_id") == run_id and not _is_thread_history_hidden_message_row(row, thread_id=thread_id)]
-    if extract_unanswered_human_input_request([row.get("content") for row in visible_rows]) is not None:
+    event_store = get_run_event_store(request)
+    before_seq = None
+    messages_newest_first = []
+    latest_visible_ai = None
+    for _ in range(STOPPED_EDIT_JOURNAL_PAGE_LIMIT):
+        rows = await event_store.list_messages_by_run(thread_id, run_id, limit=REGENERATE_HISTORY_SCAN_LIMIT, before_seq=before_seq, user_id=user_id)
+        for row in reversed(rows):
+            if _is_thread_history_hidden_message_row(row, thread_id=thread_id):
+                continue
+            message = row.get("content")
+            if _message_type(message) is None or (_is_hidden_or_control_message(message) and not _is_regenerate_human_message(message)):
+                continue
+            messages_newest_first.append(message)
+            if latest_visible_ai is None and row.get("event_type") in {"ai_message", "llm.ai.response"} and _is_visible_ai_message(message):
+                latest_visible_ai = message
+        if len(rows) < REGENERATE_HISTORY_SCAN_LIMIT:
+            break
+        next_before_seq = rows[0].get("seq")
+        if not isinstance(next_before_seq, int) or (before_seq is not None and next_before_seq >= before_seq):
+            return None
+        before_seq = next_before_seq
+    else:
+        # An incomplete journal scan cannot establish that the turn is editable.
         return None
-    latest_visible_ai = next(
-        (row.get("content") for row in reversed(visible_rows) if row.get("event_type") in {"ai_message", "llm.ai.response"} and _is_visible_ai_message(row.get("content"))),
-        None,
-    )
+
+    if extract_unanswered_human_input_request(messages_newest_first[::-1]) is not None:
+        return None
     if latest_visible_ai is not None and _is_terminal_assistant_text_message(latest_visible_ai) and (message_id := _message_id(latest_visible_ai)):
         return run_id, message_id
     return None

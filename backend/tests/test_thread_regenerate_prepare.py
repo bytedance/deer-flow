@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _router_auth_helpers import call_unwrapped
+from _router_auth_helpers import call_unwrapped, make_authed_test_app
 from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.base import empty_checkpoint, uuid6
 from langgraph.checkpoint.memory import InMemorySaver
@@ -190,7 +191,12 @@ class FakeEventStore:
         self.rows = rows
 
     async def list_messages(self, thread_id, *, limit=50, before_seq=None, after_seq=None, user_id=None):
-        return self.rows[-limit:]
+        rows = [{**row, "seq": seq} for seq, row in enumerate(self.rows, 1) if before_seq is None or seq < before_seq]
+        return rows[-limit:]
+
+    async def list_messages_by_run(self, thread_id, run_id, *, limit=50, before_seq=None, user_id=None):
+        rows = await self.list_messages(thread_id, limit=len(self.rows) or 1, before_seq=before_seq, user_id=user_id)
+        return [row for row in rows if row["run_id"] == run_id][-limit:]
 
 
 def _event_store_for_ai(
@@ -947,7 +953,6 @@ def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_t
     retry_context = {
         "skill_references": ["research"],
         "extension_mentions": [{"extension_id": "notes"}],
-        "conversation_references": [{"thread_id": "referenced-thread"}],
         KNOWLEDGE_SCOPE_KEY: {"version": 1, "mode": "disabled"},
     }
     human = HumanMessage(
@@ -956,6 +961,7 @@ def test_prepare_edit_regenerate_payload_preserves_retry_context_for_unchanged_t
         additional_kwargs={
             **always_preserved,
             **retry_context,
+            "conversation_references": [{"thread_id": "referenced-thread"}],
             ORIGINAL_USER_CONTENT_KEY: " original question ",
             KNOWLEDGE_SCOPE_RUNTIME_KEY: {"private": True},
             "slash_skill_activation": True,
@@ -1062,7 +1068,8 @@ def test_prepare_edit_regenerate_payload_skips_hidden_run_in_each_source_lookup(
     assert response.metadata["regenerate_from_run_id"] == visible.run_id
 
 
-def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_edit_rollback(monkeypatch):
+@pytest.mark.parametrize("source_kind", ["legacy-summary", "legacy-journal", "stopped-journal"])
+def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_edit_rollback(monkeypatch, source_kind):
     from app.gateway.conversation_reader import default_history_hidden_run_ids, read_visible_message_page
     from app.gateway.routers import thread_runs
 
@@ -1090,17 +1097,17 @@ def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_
 
         def build_graph(record, answer, *, fail=False):
             async def respond(state):
-                # Exercise legacy checkpoints without a source run stamp or a
-                # matching original AI journal row. Progress still has the
-                # text summary, including the failed edit's matching prefix.
-                await manager.update_run_progress(record.run_id, last_ai_message=answer.content)
-                await journal.put(
-                    thread_id=thread_id,
-                    run_id=record.run_id,
-                    event_type="llm.ai.response",
-                    category="message",
-                    content=answer.model_copy(update={"id": f"{answer.id}-journal"}).model_dump(),
-                )
+                if source_kind == "legacy-summary" or fail:
+                    await manager.update_run_progress(record.run_id, last_ai_message=answer.content)
+                for index in range(200 if fail and source_kind != "legacy-summary" else 1):
+                    message = answer.model_copy(update={"id": f"{answer.id}-journal-{index}"}) if fail or source_kind == "legacy-summary" else answer
+                    await journal.put(
+                        thread_id=thread_id,
+                        run_id=record.run_id,
+                        event_type="llm.ai.response",
+                        category="message",
+                        content=message.model_dump(),
+                    )
                 return {"messages": [answer]}
 
             async def fail_after_answer(state):
@@ -1126,8 +1133,16 @@ def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_
             return accessor, config
 
         monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", build_accessor)
-        await execute(graph, original, {"messages": [HumanMessage(id="human-original", content="question")]}, base)
-        assert original.status == RunStatus.success
+        expected_head_ids = ["human-original", "ai-original"]
+        if source_kind == "stopped-journal":
+            human = HumanMessage(id="human-original", content="question", additional_kwargs={"run_id": original.run_id})
+            await graph.aupdate_state(base, {"messages": [human]}, as_node="respond")
+            await journal.put(thread_id=thread_id, run_id=original.run_id, event_type="llm.ai.response", category="message", content=AIMessage(id="ai-original", content="answer with details").model_dump())
+            await manager.set_status(original.run_id, RunStatus.interrupted)
+            expected_head_ids = [human.id]
+        else:
+            await execute(graph, original, {"messages": [HumanMessage(id="human-original", content="question")]}, base)
+            assert original.status == RunStatus.success
 
         first = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-original", "first edit", request)
         failed = await manager.create(thread_id, user_id=user_id, metadata=first.metadata)
@@ -1138,13 +1153,32 @@ def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_
             {"configurable": {"thread_id": thread_id, "checkpoint_id": first.checkpoint["checkpoint_id"], "checkpoint_ns": ""}},
         )
         assert failed.status == RunStatus.error
-        assert [message.id for message in (await accessor.aget(config)).values["messages"]] == ["human-original", "ai-original"]
+        assert [message.id for message in (await accessor.aget(config)).values["messages"]] == expected_head_ids
         reader = request.app.state.run_manager
         assert (await reader.get(failed.run_id, user_id=user_id)).last_ai_message == "answer"
         assert await default_history_hidden_run_ids(reader, thread_id, user_id=user_id) == {failed.run_id}
 
-        second = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-original", "second edit", request)
+        if source_kind == "legacy-summary":
+            second = await thread_runs._prepare_edit_regenerate_payload(thread_id, "human-original", "second edit", request)
+        else:
+            assert len(await journal.list_messages_by_run(thread_id, failed.run_id, limit=200)) == 200
+            app = make_authed_test_app(user_factory=lambda: request.state.user, bind_current_user=True)
+            app.include_router(thread_runs.router)
+            app.state.run_manager = reader
+            app.state.run_event_store = journal
+            app.state.feedback_repo = SimpleNamespace(list_by_run_ids=AsyncMock(return_value={}))
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                history = await client.get(f"/api/threads/{thread_id}/messages/page")
+                assert history.status_code == 200, history.text
+                assert [(row["run_id"], row["content"]["id"]) for row in history.json()["data"]] == [(original.run_id, "ai-original")]
+                regenerated = await client.post(f"/api/threads/{thread_id}/runs/regenerate/prepare", json={"message_id": "ai-original"})
+                assert regenerated.status_code == 200, regenerated.text
+                assert regenerated.json()["target_run_id"] == original.run_id
+                edited = await client.post(f"/api/threads/{thread_id}/runs/edit-regenerate/prepare", json={"human_message_id": "human-original", "replacement_text": "second edit"})
+                assert edited.status_code == 200, edited.text
+                second = thread_runs.EditRegeneratePrepareResponse.model_validate(edited.json())
         assert second.target_run_id == original.run_id
+        assert second.metadata["regenerate_from_message_id"] == "ai-original"
         success = await manager.create(thread_id, user_id=user_id, metadata=second.metadata)
         await execute(
             build_graph(success, AIMessage(id="ai-success", content="new answer")),
@@ -1161,14 +1195,14 @@ def test_prepare_edit_regenerate_payload_supersedes_visible_source_after_failed_
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("checkpoint_stage", ["human", "tool", "same_ai_id"])
+@pytest.mark.parametrize("checkpoint_stage", ["human", "tool", "same_ai_id", "paged_journal"])
 def test_prepare_edit_regenerate_payload_accepts_stopped_reply_only_in_journal(checkpoint_stage):
     from app.gateway.routers import thread_runs
 
     human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-stopped"})
     checkpoint_tail = []
     checkpoint_ai_id = "ai-partial" if checkpoint_stage == "same_ai_id" else "call-ai"
-    if checkpoint_stage != "human":
+    if checkpoint_stage in {"tool", "same_ai_id"}:
         checkpoint_tail = [
             AIMessage(id=checkpoint_ai_id, content="", tool_calls=[{"name": "lookup", "args": {}, "id": "call-1"}]),
             ToolMessage(id="tool-1", content="result", tool_call_id="call-1"),
@@ -1184,6 +1218,8 @@ def test_prepare_edit_regenerate_payload_accepts_stopped_reply_only_in_journal(c
             {**event_store.rows[1], "metadata": {"caller": "middleware:title"}, "content": {"type": "ai", "id": "hidden-ai", "content": "title"}},
         ]
     )
+    if checkpoint_stage == "paged_journal":
+        event_store.rows.extend([event_store.rows[-1]] * 400)
     run_manager = FakeRunManager([SimpleNamespace(run_id="run-stopped", thread_id="thread-1", status=RunStatus.interrupted)])
 
     response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited question", _request(checkpointer, event_store, run_manager=run_manager)))
@@ -1205,6 +1241,7 @@ def test_prepare_edit_regenerate_payload_accepts_stopped_reply_only_in_journal(c
         "subagent",
         "hidden_message",
         "tool_calls",
+        "paged_tool_calls",
         "blank_text",
         "missing_id",
         "missing_stamp",
@@ -1213,6 +1250,7 @@ def test_prepare_edit_regenerate_payload_accepts_stopped_reply_only_in_journal(c
         "hidden_run",
         "checkpoint_clarification",
         "journal_clarification",
+        "paged_journal_clarification",
     ],
 )
 def test_prepare_edit_regenerate_payload_rejects_invalid_stopped_reply(invalid):
@@ -1231,6 +1269,9 @@ def test_prepare_edit_regenerate_payload_rejects_invalid_stopped_reply(invalid):
         row["content"]["additional_kwargs"] = {"hide_from_ui": True}
     elif invalid == "tool_calls":
         row["content"]["tool_calls"] = [{"name": "lookup", "id": "call-1", "args": {}}]
+    elif invalid == "paged_tool_calls":
+        tool_call = AIMessage(id="ai-tool-only", content="Looking up", tool_calls=[{"name": "lookup", "args": {}, "id": "call-1"}])
+        event_store.rows.append({**row, "content": tool_call.model_dump()})
     elif invalid == "blank_text":
         row["content"]["content"] = "  "
     elif invalid == "missing_id":
@@ -1243,7 +1284,7 @@ def test_prepare_edit_regenerate_payload_rejects_invalid_stopped_reply(invalid):
         run.status = RunStatus.success
     elif invalid == "hidden_run":
         run.metadata = {"replay_kind": "edit", "regenerate_from_run_id": "run-original"}
-    elif invalid in {"checkpoint_clarification", "journal_clarification"}:
+    elif invalid in {"checkpoint_clarification", "journal_clarification", "paged_journal_clarification"}:
         clarification = ToolMessage(
             id="clarification",
             tool_call_id="call-1",
@@ -1254,12 +1295,40 @@ def test_prepare_edit_regenerate_payload_rejects_invalid_stopped_reply(invalid):
             messages.append(clarification)
         else:
             event_store.rows.append({**row, "event_type": "llm.tool.result", "content": clarification.model_dump()})
+            if invalid == "paged_journal_clarification":
+                event_store.rows.append({**row, "content": {"type": "ai", "id": "hidden-ai", "content": "title", "additional_kwargs": {"hide_from_ui": True}}})
+    if invalid.startswith("paged_"):
+        event_store.rows.extend([{**row, "metadata": {"caller": "middleware:title"}}] * 400)
     checkpointer = FakeCheckpointer([_checkpoint("ckpt-head", messages), _checkpoint("ckpt-base", [])])
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited question", _request(checkpointer, event_store, run_manager=FakeRunManager([run]))))
     assert exc.value.status_code == 409
     assert exc.value.detail == "Only completed assistant text turns can be edited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["page-limit", "stalled-cursor"])
+async def test_stopped_edit_prepare_rejects_an_incomplete_run_journal(monkeypatch, failure):
+    from app.gateway.routers import thread_runs
+
+    human = HumanMessage(id="human-1", content="question", additional_kwargs={"run_id": "run-stopped"})
+    checkpointer = FakeCheckpointer([_checkpoint("ckpt-head", [human]), _checkpoint("ckpt-base", [])])
+    run = SimpleNamespace(run_id="run-stopped", thread_id="thread-1", status=RunStatus.interrupted)
+    event_store = _event_store_for_ai("partial response", message_id="ai-partial", run_id="run-stopped")
+    hidden = {**event_store.rows[0], "metadata": {"caller": "middleware:title"}}
+    event_store.rows[:0] = [hidden] * thread_runs.REGENERATE_HISTORY_SCAN_LIMIT
+    first_page = await event_store.list_messages_by_run("thread-1", "run-stopped", limit=thread_runs.REGENERATE_HISTORY_SCAN_LIMIT)
+    if failure == "page-limit":
+        monkeypatch.setattr(thread_runs, "STOPPED_EDIT_JOURNAL_PAGE_LIMIT", 1)
+    read = AsyncMock(side_effect=[first_page, []] if failure == "page-limit" else [first_page, first_page, []])
+    monkeypatch.setattr(event_store, "list_messages_by_run", read)
+
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", "edited", _request(checkpointer, event_store, run_manager=FakeRunManager([run])))
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Only completed assistant text turns can be edited"
+    assert [call.kwargs["before_seq"] for call in read.await_args_list] == ([None] if failure == "page-limit" else [None, first_page[0]["seq"]])
 
 
 def test_prepare_edit_regenerate_payload_preserves_a_rename_the_replay_base_predates():
@@ -1572,6 +1641,111 @@ def test_prepare_edit_regenerate_payload_allows_unchanged_text():
     assert response.source_message_ids == ["human-1", "ai-1"]
     assert response.metadata["replay_kind"] == "edit"
     assert response.metadata["regenerate_from_run_id"] == "run-old"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["edit-regenerate", "regenerate"])
+async def test_replay_submits_and_persists_message_without_old_conversation_references(monkeypatch, kind):
+    from langgraph.store.memory import InMemoryStore
+
+    from app.gateway import services
+    from app.gateway.routers import thread_runs
+    from deerflow.config.app_config import AppConfig
+    from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+
+    class ReplayState(MessagesState):
+        title: str
+
+    async def respond(state):
+        return {"messages": [AIMessage(id="ai-replay", content="new answer")]}
+
+    user = SimpleNamespace(id="user-1", system_role="user")
+    app = make_authed_test_app(user_factory=lambda: user, bind_current_user=True)
+    app.include_router(thread_runs.router)
+    store = InMemoryStore()
+    threads = MemoryThreadMetaStore(store)
+    await threads.create("thread-1", user_id=user.id)
+    checkpointer = app.state.checkpointer = InMemorySaver()
+    journal = app.state.run_event_store = MemoryRunEventStore()
+    manager = app.state.run_manager = RunManager(store=MemoryRunStore())
+    app.state.thread_store = threads
+    app.state.stream_bridge = SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock())
+
+    app_config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "knowledge_base": {"enabled": True, "scope_selection_enabled": True},
+            "tools": [{"name": "knowledge_search", "group": "knowledge", "use": "deerflow.community.ragflow.tools:knowledge_search_tool"}],
+        }
+    )
+    ctx = RunContext(checkpointer=checkpointer, store=store, thread_store=threads, event_store=journal, app_config=app_config)
+    monkeypatch.setattr(services, "get_run_context", lambda request: ctx)
+
+    builder = StateGraph(ReplayState)
+    builder.add_node("respond", respond)
+    builder.set_entry_point("respond")
+    builder.set_finish_point("respond")
+    graph = builder.compile(checkpointer=checkpointer)
+    accessor = CheckpointStateAccessor.bind(graph, checkpointer, mode="full")
+    config = {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
+
+    async def build_accessor(request, *, thread_id):
+        return accessor, config
+
+    monkeypatch.setattr(services, "build_thread_checkpoint_state_accessor", build_accessor)
+    monkeypatch.setattr(thread_runs, "build_thread_checkpoint_state_accessor", build_accessor)
+    monkeypatch.setattr(services, "resolve_agent_factory", lambda assistant_id: lambda *, config: graph)
+    worker = AsyncMock(side_effect=run_agent)
+    monkeypatch.setattr(services, "run_agent", worker)
+
+    failed = await manager.create("thread-1", user_id=user.id)
+    await manager.set_status(failed.run_id, RunStatus.error)
+    context = {
+        "skill_references": ["research"],
+        "extension_mentions": [{"extension_id": "notes"}],
+        KNOWLEDGE_SCOPE_KEY: {"version": 1, "mode": "disabled"},
+    }
+    original = HumanMessage(
+        id="human-1",
+        content="question",
+        additional_kwargs={
+            **context,
+            "run_id": failed.run_id,
+            "conversation_references": [{"thread_id": "source-thread", "title": "Source conversation"}],
+        },
+    )
+    base = await graph.aupdate_state(config, {"messages": []}, as_node="respond")
+    await graph.aupdate_state(
+        base,
+        {
+            "messages": [original, AIMessage(id="ai-1", content="partial answer")],
+            "title": "Manually renamed",
+        },
+        as_node="respond",
+    )
+
+    prepare_body = {"human_message_id": "human-1", "replacement_text": "question"} if kind == "edit-regenerate" else {"message_id": "ai-1"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        prepared = await client.post(f"/api/threads/thread-1/runs/{kind}/prepare", json=prepare_body)
+        assert prepared.status_code == 200, prepared.text
+        prepared_run = prepared.json()
+        assert prepared_run["target_run_id"] == failed.run_id
+        payload = {key: prepared_run[key] for key in ("input", "checkpoint", "metadata")}
+        submitted = await client.post("/api/threads/thread-1/runs", json=payload)
+        assert submitted.status_code == 200, submitted.text
+
+    replay = await manager.get(submitted.json()["run_id"], user_id=user.id)
+    await replay.task
+    assert replay.status == RunStatus.success, replay.error
+    worker.assert_awaited_once()
+    assert worker.await_args.kwargs["ctx"].conversation_reader is None
+    assert "conversation_references" not in replay.kwargs
+    persisted = (await accessor.aget(config)).values
+    assert persisted["title"] == "Manually renamed"
+    [replacement] = [message for message in persisted["messages"] if isinstance(message, HumanMessage)]
+    assert replacement.id == prepared_run["input"]["messages"][0]["id"]
+    assert "conversation_references" not in replacement.additional_kwargs
+    assert {key: replacement.additional_kwargs[key] for key in context} == context
 
 
 def test_prepare_edit_regenerate_payload_requires_latest_human_turn():
