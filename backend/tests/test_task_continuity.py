@@ -130,6 +130,176 @@ def test_read_by_id_deduplicates_active_and_archived_source(scoped):
     assert [row["id"] for row in result["results"]] == [source_id]
 
 
+def test_early_exact_history_read_does_not_fill_cold_or_evicted_locators(scoped, monkeypatch):
+    import json
+    import sqlite3
+
+    messages = [HumanMessage(content=f"Source {index}", id=f"source-{index}") for index in range(20)]
+    first_id, *_, last_id = [row["id"] for row in archive.records(messages)]
+    config = TaskContinuityConfig(enabled=True)
+    runtimes = [scoped, *(SimpleNamespace(context={**scoped.context, "thread_id": f"other-{index}"}) for index in range(2))]
+    for runtime in runtimes:
+        runtime.state = {"task_history": archive.capture({}, runtime, messages, config)}
+    monkeypatch.setattr(archive, "_SOURCE_LOOKUP_CACHE_BATCHES", 2)
+
+    queries = []
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(archive.sqlite3, "connect", connect)
+
+    def assert_early_read():
+        queries.clear()
+        assert json.loads(history_read.func(scoped, first_id))["text"] == messages[0].content
+        assert any("ORDER BY rowid LIMIT 1" in query for query in queries)
+        assert not any("SELECT rowid, batch, id FROM sources" in query for query in queries)
+
+    assert_early_read()
+    for runtime in runtimes:
+        assert json.loads(history_read.func(runtime, last_id))["text"] == messages[-1].content
+    assert_early_read()
+
+
+def test_exact_history_reads_reuse_reachable_batch_locators(scoped, monkeypatch):
+    import json
+    import sqlite3
+
+    messages = conversation()
+    source_ids = [row["id"] for row in archive.records(messages)]
+    scoped.state = {"task_history": archive.capture({}, scoped, messages, TaskContinuityConfig(enabled=True))}
+    missing_id = "r" + "f" * 32
+    assert json.loads(history_read.func(scoped, missing_id))["error"] == "source_unavailable"
+
+    queries = []
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(archive.sqlite3, "connect", connect)
+    assert json.loads(history_read.func(scoped, source_ids[1]))["text"] == messages[1].content
+    exact_queries = [query for query in queries if "FROM sources " in query]
+    assert exact_queries
+    assert all("WHERE rowid " in query for query in exact_queries)
+
+    queries.clear()
+    assert json.loads(history_read.func(scoped, missing_id)) == {"error": "source_unavailable", "status": "available"}
+    assert not any("FROM sources " in query for query in queries)
+
+
+def test_exact_history_reads_preserve_source_precedence_and_reachability(scoped):
+    import json
+
+    message = HumanMessage(content="needle " + "padding " * 200, id="repeated-version")
+    source_id = archive.records([message])[0]["id"]
+    old = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True, max_record_chars=1000))}
+    older_runtime = SimpleNamespace(context=scoped.context, state=old)
+    first = json.loads(history_read.func(older_runtime, source_id))
+    assert first["text"] == message.content[:1000]
+    assert first["truncated"] is True
+
+    config = TaskContinuityConfig(enabled=True, max_batches=2, max_record_chars=2000)
+    future = HumanMessage(content="later checkpoint", id="later")
+    future_id = archive.records([future])[0]["id"]
+    scoped.state = {"task_history": archive.capture(old, scoped, [message, future], config)}
+    assert json.loads(history_read.func(scoped, source_id)) == first
+    # The warm path must also pick the first archived version across batches.
+    assert json.loads(history_read.func(scoped, "r" + "f" * 32))["error"] == "source_unavailable"
+    assert json.loads(history_read.func(scoped, source_id)) == first
+    assert json.loads(history_read.func(older_runtime, future_id)) == {"error": "source_unavailable", "status": "available"}
+
+    scoped.state["messages"] = [message]
+    assert json.loads(history_read.func(scoped, source_id))["text"] == message.content
+    scoped.state = {"task_history": archive.capture(scoped.state, scoped, [HumanMessage(content="new", id="new")], config)}
+    assert json.loads(history_read.func(scoped, source_id))["text"] == message.content
+    assert json.loads(history_read.func(older_runtime, source_id)) == {"error": "source_unavailable", "status": "partially_expired"}
+
+
+def test_exact_history_read_revalidates_rowid_after_archive_restore(scoped, monkeypatch, tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    config = TaskContinuityConfig(enabled=True)
+    target = HumanMessage(content="target checkpoint", id="target")
+    source_id = archive.records([target])[0]["id"]
+    archive.capture({}, scoped, [HumanMessage(content="prior checkpoint", id="prior")], config)
+    history = archive.capture({}, scoped, [target], config)
+    scoped.state = {"task_history": history}
+    assert json.loads(history_read.func(scoped, "r" + "f" * 32))["error"] == "source_unavailable"
+    expected = json.loads(history_read.func(scoped, source_id))
+    assert expected["text"] == target.content
+    original = archive.scope(scoped)[0]
+
+    with monkeypatch.context() as replacement:
+        paths = Paths(base_dir=tmp_path / "restore")
+        replacement.setattr(archive, "get_paths", lambda: paths)
+        earlier = [HumanMessage(content=f"Different checkpoint row {i}", id=f"different-{i}") for i in range(2)]
+        archive.capture({}, scoped, earlier, config)
+        assert archive.capture({}, scoped, [target], config) == history
+        restored = archive.scope(scoped)[0]
+
+    with closing(sqlite3.connect(original)) as db, closing(sqlite3.connect(restored)) as backup:
+        rowid = db.execute("SELECT rowid FROM sources WHERE id=?", (source_id,)).fetchone()[0]
+        # A restored archive can reuse that rowid for a different source, while
+        # the target batch has the same digest and creation order as before.
+        assert backup.execute("SELECT id FROM sources WHERE rowid=?", (rowid,)).fetchone()[0] != source_id
+        backup.backup(db)
+
+    assert json.loads(history_read.func(scoped, source_id)) == expected
+
+
+def test_exact_history_reads_preserve_original_archive_capacity(scoped, monkeypatch):
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    messages = conversation()
+    config = TaskContinuityConfig(enabled=True)
+    first = archive.capture({}, scoped, messages, config)
+    assert first["status"] == "available"
+    scoped.state = {"task_history": first}
+    first_id = archive.records(messages)[0]["id"]
+    assert json.loads(history_read.func(scoped, first_id))["text"] == messages[0].content
+    path = archive.scope(scoped)[0]
+    real_connect = sqlite3.connect
+
+    def archive_schema(db):
+        return db.execute("SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND name NOT GLOB 'sources_*' ORDER BY name").fetchall()
+
+    with closing(real_connect(path)) as db:
+        assert archive_schema(db) == [("table", "batches"), ("table", "sources")]
+        page_count = db.execute("PRAGMA page_count").fetchone()[0]
+
+    class LimitedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if sql == "PRAGMA max_page_count=32768":
+                sql = f"PRAGMA max_page_count={page_count}"
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(archive.sqlite3, "connect", lambda *args, **kwargs: real_connect(*args, **kwargs, factory=LimitedConnection))
+    new_message = HumanMessage(content="New checkpoint at capacity", id="new-checkpoint")
+    result = archive.capture(scoped.state, scoped, [new_message], config)
+
+    assert result["status"] == "available"
+    assert len(result["batches"]) == 2
+    assert result["batches"][:1] == first["batches"]
+    with closing(real_connect(path)) as db:
+        assert archive_schema(db) == [("table", "batches"), ("table", "sources")]
+        assert db.execute("PRAGMA page_count").fetchone()[0] == page_count
+
+    scoped.state = {"task_history": result}
+    new_id = archive.records([new_message])[0]["id"]
+    assert json.loads(history_read.func(scoped, first_id))["text"] == messages[0].content
+    assert json.loads(history_read.func(scoped, new_id))["text"] == new_message.content
+
+
 def test_active_only_matches_deduplicate_before_result_limit(scoped):
     archived = [HumanMessage(content="needle archived", id="archived")]
     history = archive.capture({}, scoped, archived, TaskContinuityConfig(enabled=True))

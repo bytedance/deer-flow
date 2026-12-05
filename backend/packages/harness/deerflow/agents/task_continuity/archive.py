@@ -12,8 +12,10 @@ import json
 import logging
 import re
 import sqlite3
+from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
@@ -26,6 +28,11 @@ from deerflow.utils.file_io import run_file_io
 from deerflow.utils.messages import message_content_to_text
 
 logger = logging.getLogger(__name__)
+
+_SOURCE_LOOKUP_CACHE_BATCHES = 128
+_COLD_LOOKUP_ROWID_WINDOW = 16
+_source_lookup_cache: OrderedDict[tuple[Path, str, int], dict[str, int]] = OrderedDict()
+_source_lookup_lock = Lock()
 
 
 def digest(value) -> str:
@@ -195,6 +202,71 @@ async def acapture(*args) -> dict:
         raise
 
 
+def _cached_source_locators(path: Path, batch_versions: list[tuple[str, int]]) -> dict[str, dict[str, int]]:
+    locators: dict[str, dict[str, int]] = {}
+    with _source_lookup_lock:
+        for batch, created in batch_versions:
+            key = (path, batch, created)
+            if key in _source_lookup_cache:
+                locators[batch] = _source_lookup_cache[key]
+                _source_lookup_cache.move_to_end(key)
+    return locators
+
+
+def _fill_source_locators(db: sqlite3.Connection, path: Path, batch_versions: list[tuple[str, int]], locators: dict[str, dict[str, int]]) -> None:
+    missing = {batch: {} for batch, _ in batch_versions if batch not in locators}
+    placeholders = ",".join("?" for _ in missing)
+    for rowid, batch, source_id in db.execute(f"SELECT rowid, batch, id FROM sources WHERE batch IN ({placeholders}) ORDER BY rowid", tuple(missing)):
+        missing[batch].setdefault(source_id, rowid)
+
+    # A native batch ID hashes its ordered records. The creation sequence
+    # distinguishes an evicted batch from a later insertion of those records.
+    with _source_lookup_lock:
+        for batch, created in batch_versions:
+            if batch in missing:
+                key = (path, batch, created)
+                _source_lookup_cache[key] = missing[batch]
+                _source_lookup_cache.move_to_end(key)
+        while len(_source_lookup_cache) > _SOURCE_LOOKUP_CACHE_BATCHES:
+            _source_lookup_cache.popitem(last=False)
+    locators.update(missing)
+
+
+def _exact_source_row(db: sqlite3.Connection, path: Path, batches: list[str], placeholders: str, source_id: str) -> tuple[int, tuple[str] | None]:
+    db.execute("BEGIN")  # Pin batch versions, locator checks and payload to the same snapshot.
+    batch_versions = db.execute(f"SELECT id, created FROM batches WHERE id IN ({placeholders})", batches).fetchall()
+    locators = _cached_source_locators(path, batch_versions)
+    if len(locators) < len(batch_versions):
+        # Checking the oldest rowid range first preserves the first stored
+        # version and avoids populating every cold batch for an early hit.
+        early_row = db.execute(
+            f"SELECT payload FROM sources WHERE rowid <= (SELECT rowid FROM sources ORDER BY rowid LIMIT 1) + ? AND batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1",
+            [_COLD_LOOKUP_ROWID_WINDOW - 1, *batches, source_id],
+        ).fetchone()
+        if early_row is not None:
+            return len(batch_versions), early_row
+        _fill_source_locators(db, path, batch_versions, locators)
+    candidates = sorted((rows[source_id], batch) for batch, rows in locators.items() if source_id in rows)
+    if not candidates:
+        return len(batch_versions), None
+
+    rowid_placeholders = ",".join("?" for _ in candidates)
+    rows = db.execute(
+        f"SELECT rowid, batch, payload FROM sources WHERE rowid IN ({rowid_placeholders}) AND id=? ORDER BY rowid",
+        [*[rowid for rowid, _ in candidates], source_id],
+    ).fetchall()
+    # Check every duplicate before choosing the first stored version, since
+    # a restored archive may reuse rowids or change their relative order.
+    if [(rowid, batch) for rowid, batch, _ in rows] == candidates:
+        return len(batch_versions), (rows[0][2],)
+
+    with _source_lookup_lock:
+        for batch, created in batch_versions:
+            _source_lookup_cache.pop((path, batch, created), None)
+    row = db.execute(f"SELECT payload FROM sources WHERE batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1", [*batches, source_id]).fetchone()
+    return len(batch_versions), row
+
+
 def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | None = None, role: str | None = None, excerpts: bool = False, latest_first: bool = False) -> dict:
     path, owner = scope(runtime)
     batches = reachable(state, owner)
@@ -215,13 +287,15 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
         try:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
                 placeholders = ",".join("?" for _ in batches)
-                present = db.execute(f"SELECT count(*) FROM batches WHERE id IN ({placeholders})", batches).fetchone()[0]
-                if present != len(batches) and status != "unavailable":
-                    status = "partially_expired"
                 rows = ()
                 if source_id:
-                    rows = db.execute(f"SELECT payload FROM sources WHERE batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1", [*batches, source_id])
-                elif archive_limit:
+                    present, exact_row = _exact_source_row(db, path, batches, placeholders, source_id)
+                    rows = (exact_row,) if exact_row is not None else ()
+                else:
+                    present = db.execute(f"SELECT count(*) FROM batches WHERE id IN ({placeholders})", batches).fetchone()[0]
+                if present != len(batches) and status != "unavailable":
+                    status = "partially_expired"
+                if not source_id and archive_limit:
                     match = " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
                     role_filter = " AND json_extract(payload, '$.role') = ?" if role is not None else ""
                     parameters = [match, *batches, *([role] if role is not None else [])]

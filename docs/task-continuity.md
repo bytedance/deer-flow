@@ -139,6 +139,15 @@ their original task messages. Existing thread deletion removes this directory;
 there is no cross-thread search or separate global index. On multiple hosts,
 workers need the same thread filesystem to read these local archives.
 
+Exact source-ID reads cache row locations for recently accessed batches in
+the current process. When some batches are uncached, a short scan starting at
+the oldest row can return an early match without filling the cache. Later
+matches or misses fill the uncached batch locations for subsequent reads.
+The worker validates cached locations against the archive before returning source text.
+If a location has gone stale, that read falls back to a scan. The cache uses
+memory only and leaves the archive format and page ceiling unchanged, so
+workers on older DeerFlow versions can share the same archive.
+
 Checkpoint state holds batch references and the user/thread scope binding.
 Every history reader validates this metadata, including source lookup, capture
 failure recovery and durable-context rendering. Malformed history reports
