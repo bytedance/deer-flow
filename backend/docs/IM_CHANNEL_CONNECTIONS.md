@@ -792,17 +792,29 @@ imports an existing `{DEER_FLOW_HOME}/channels/runtime-config.json` (a
 provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
 bots. For a symlinked config, the import removes the plaintext destination
-and preserves the configured symlink. If the source has changed when cleanup
-rechecks it, the new revision stays on disk for a later import. If the legacy
-path cannot be resolved or
+and preserves the configured symlink. The import holds the JSON writer lock
+from the snapshot read through cleanup. If another program replaces the file
+without using that lock, the changed file stays on disk. Review its contents
+before restarting the Gateway since existing SQL rows take precedence on
+later imports. A readable legacy file that cannot be locked can seed SQL and
+stays on disk for manual cleanup. If the legacy path cannot be resolved or
 read, startup logs a warning, keeps the entry for repair, and uses the providers
 already in SQL. Startup sweeps stale credential staging
 files beside both the symlink and its destination. With `database.backend: memory` that file (mode `0600`, saves under an
 advisory sidecar lock) remains the store. Use it only where the DeerFlow data
 directory is already trusted as secret storage. If this path cannot be resolved
 or read, startup logs a warning and continues using the YAML configuration.
-Runtime credential changes return `503` while the file is inaccessible. For a symlinked
-runtime config, keep its destination directory writable. An update checks the destination
+A missing destination directory is created on the first write. With the JSON
+backend, the Gateway publishes the provider change before starting or stopping
+its transport or revoking its connections. A failed publication returns `503`
+before those operations run. If a later transport or repository step fails, the
+Gateway attempts to restore the previous provider settings while it still owns
+the published revision. A competing file update takes precedence. If recovery
+fails, check the Gateway logs, repair the storage or transport, and retry the
+intended operation. A Gateway crash between the file write and the live
+operations can leave the file ahead of the transport or connection records.
+
+For a symlinked runtime config, keep its destination directory writable. An update checks the destination
 after acquiring its sidecar lock and again before acknowledging the operation.
 If the link changed, the update reloads the live file under its own lock and
 applies the provider change there. A newly selected file that is unreadable

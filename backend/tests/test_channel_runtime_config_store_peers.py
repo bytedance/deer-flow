@@ -88,6 +88,29 @@ def test_failed_save_leaves_the_served_snapshot_and_file_unchanged(tmp_path, mon
     assert ChannelRuntimeConfigStore(_path(tmp_path)).load_all() == {"telegram": TELEGRAM}
 
 
+@pytest.mark.parametrize("change", ["peer", "rotation"])
+def test_failed_live_update_does_not_undo_a_newer_destination(tmp_path, change):
+    configured = tmp_path / "runtime-config.json"
+    target = tmp_path / "first.json"
+    symlink_or_skip(configured, target)
+    store = ChannelRuntimeConfigStore(configured)
+    store.set_provider_config("telegram", TELEGRAM)
+    undo = store.publish_for_live_update("slack", SLACK)
+
+    newer = {"enabled": True, "bot_token": "peer-update"}
+    if change == "peer":
+        ChannelRuntimeConfigStore(configured).set_provider_config("slack", newer)
+    else:
+        new_target = tmp_path / "new.json"
+        ChannelRuntimeConfigStore(new_target).set_provider_config("slack", newer)
+        configured.unlink()
+        symlink_or_skip(configured, new_target)
+
+    assert undo() is False
+    assert ChannelRuntimeConfigStore(configured).get_provider_config("slack") == newer
+    assert ChannelRuntimeConfigStore(target).get_provider_config("telegram") == TELEGRAM
+
+
 def test_peer_mutation_waits_for_the_file_lock_before_reading(tmp_path):
     """The reload must sit inside the cross-process lock, not just before the write.
 

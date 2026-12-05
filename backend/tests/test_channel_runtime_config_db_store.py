@@ -319,6 +319,52 @@ def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory,
         assert entry.readlink() == target
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX file permission enforcement")
+def test_readonly_legacy_file_can_seed_sql_without_being_removed(session_factory, tmp_path):
+    parent = tmp_path / "readonly"
+    parent.mkdir()
+    path = parent / "runtime-config.json"
+    _write_legacy(path, {"slack": SLACK})
+    original = path.read_bytes()
+    parent.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            (parent / "write-probe").touch()
+        store = _store(session_factory, cipher=_cipher(), legacy_path=path)
+        assert store.import_legacy_json() == 1
+        assert store.load_all() == {"slack": SLACK}
+        assert path.read_bytes() == original
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises actual POSIX lock ownership")
+def test_sql_migration_holds_the_legacy_writer_lock_until_cleanup(session_factory, tmp_path, monkeypatch):
+    import fcntl
+
+    from deerflow.utils.file_lock import advisory_lock_path
+
+    path = tmp_path / "runtime-config.json"
+    _write_legacy(path, {"slack": SLACK})
+    store = _store(session_factory, cipher=_cipher(), legacy_path=path)
+    insert = store._repo.insert_missing
+    checked = False
+
+    def check_migration_lock(*args, **kwargs):
+        nonlocal checked
+        with advisory_lock_path(path).open("a+b") as peer:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(peer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checked = True
+        return insert(*args, **kwargs)
+
+    monkeypatch.setattr(store._repo, "insert_missing", check_migration_lock)
+    assert store.import_legacy_json() == 1
+    assert checked
+    assert store.load_all() == {"slack": SLACK}
+    assert not path.exists()
+
+
 def test_a_corrupt_legacy_file_is_kept(session_factory, tmp_path):
     legacy = tmp_path / "runtime-config.json"
     legacy.write_text("{not json", encoding="utf-8")
@@ -467,6 +513,59 @@ def test_json_channel_preparation_keeps_an_unresolved_entry_for_repair(tmp_path,
     if loop_length == 2:
         assert configured.readlink() == target
     assert store.load_all() == json.loads(target.read_text(encoding="utf-8")) == expected
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("destination", ["missing", "readonly", "file"])
+def test_channel_preparation_defers_creating_the_runtime_config_destination(tmp_path, monkeypatch, backend, destination):
+    if destination == "readonly" and (os.name != "posix" or os.geteuid() == 0):
+        pytest.skip("requires POSIX file permission enforcement")
+
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path))
+    config = _app_config(tmp_path, backend)
+    config.channel_connections.enabled = True
+    config.channel_connections.slack.enabled = True
+    yaml_config = {"enabled": True, "bot_token": "from-yaml"}
+    config.model_extra["channels"] = {"slack": yaml_config}
+    configured = tmp_path / "channels" / "runtime-config.json"
+    configured.parent.mkdir()
+    parent = tmp_path / "destination"
+    target = parent / "missing" / "runtime-config.json"
+    symlink_or_skip(configured, target)
+    if destination == "file":
+        parent.touch()
+    else:
+        parent.mkdir()
+    if destination == "readonly":
+        parent.chmod(0o500)
+    try:
+        if destination == "readonly":
+            assert configured.resolve() == target
+            with pytest.raises(PermissionError):
+                target.parent.mkdir()
+        # No engine is initialized, so the SQL configuration falls back to JSON.
+        service = ChannelService.from_app_config(config)
+        store = service._runtime_config_store
+        assert isinstance(store, ChannelRuntimeConfigStore)
+        assert store.load_all() == {}
+        assert service._config["slack"] == yaml_config
+        assert configured.readlink() == target
+        if destination != "file":
+            assert not target.parent.exists()
+        if destination != "missing":
+            with pytest.raises(OSError):
+                store.set_provider_config("slack", SLACK)
+            assert store.load_all() == {}
+            assert configured.readlink() == target
+    finally:
+        if destination == "readonly":
+            parent.chmod(0o700)
+    if destination == "file":
+        parent.unlink()
+    store.set_provider_config("slack", SLACK)
+    assert configured.readlink() == target
+    assert json.loads(target.read_bytes()) == store.load_all() == {"slack": SLACK}
+    assert ChannelService.from_app_config(config)._config["slack"] == SLACK
 
 
 def test_json_store_can_write_after_link_is_repaired_to_new_directory(tmp_path):

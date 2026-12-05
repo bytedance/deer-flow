@@ -30,8 +30,9 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -176,7 +177,6 @@ class ChannelRuntimeConfigStore:
         except (OSError, RuntimeError):
             logger.warning("Cannot resolve channel runtime config %s; starting with no runtime overrides (entry kept)", self._path, exc_info=True)
         else:
-            target.parent.mkdir(parents=True, exist_ok=True)
             _cleanup_runtime_config_staging(self._path, target)
             try:
                 self._data = self._load(target, fallback={}, allow_malformed_providers=True)
@@ -211,13 +211,13 @@ class ChannelRuntimeConfigStore:
             raise ValueError("Channel runtime config provider entries must be JSON objects")
         return configs
 
-    def check_write_target(self) -> None:
-        """Check whether the store can read the current file before changing live provider state."""
-        target = _resolve_runtime_config_target(self._path)
-        with suppress(FileNotFoundError), target.open("rb"):
-            pass
+    def publish_for_live_update(self, provider: str, config: dict[str, Any] | None) -> Callable[[], bool]:
+        """Publish before touching a transport, with a revision-guarded undo for lifecycle failures."""
+        _, undo = self._update_provider(provider, _TOMBSTONE if config is None else config, capture_undo=True)
+        assert undo is not None
+        return undo
 
-    def _update_provider(self, provider: str, config: dict[str, Any] | None) -> bool:
+    def _update_provider(self, provider: str, config: dict[str, Any] | None, *, capture_undo: bool = False) -> tuple[bool, Callable[[], bool] | None]:
         """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
             while True:
@@ -230,23 +230,46 @@ class ChannelRuntimeConfigStore:
                         continue
                     fallback = self._data if self._data_path is not None and os.fspath(target) == os.fspath(self._data_path) else None
                     data = self._load(target, fallback=fallback)
+                    previous = data.get(provider)
                     if config is None:
                         changed = data.pop(provider, None) is not None
                     else:
                         data[provider] = dict(config)
                         changed = True
+                    undo = None
                     if changed:
-                        self._save(target, data)
+                        revision = self._save(target, data)
+                        if capture_undo:
+                            undo = partial(self._restore_provider, target, revision, data, provider, previous)
                     # If an operator switched the link during publication, apply
                     # only this provider change to the newly selected snapshot.
                     if os.fspath(_resolve_runtime_config_target(self._path)) != os.fspath(target):
                         continue
                     self._data = data
                     self._data_path = target
-                    return changed
+                    return changed, undo
+
+    def _restore_provider(self, target: Path, revision: os.stat_result, published: dict[str, dict[str, Any]], provider: str, previous: dict[str, Any] | None) -> bool:
+        """Restore only our own publication. A peer write or link rotation wins."""
+        with self._lock, _runtime_config_file_lock(target):
+            live_target = _resolve_runtime_config_target(self._path)
+            if os.fspath(live_target) != os.fspath(target):
+                return False
+            current = target.stat()
+            data = self._load(target, fallback=None)
+            if not os.path.samestat(current, revision) or current.st_mtime_ns != revision.st_mtime_ns or data != published:
+                self._data, self._data_path = data, target
+                return False
+            if previous is None:
+                data.pop(provider, None)
+            else:
+                data[provider] = previous
+            self._save(target, data)
+            self._data, self._data_path = data, target
+            return True
 
     @staticmethod
-    def _save(path: Path, data: dict[str, dict[str, Any]]) -> None:
+    def _save(path: Path, data: dict[str, dict[str, Any]]) -> os.stat_result:
         fd = tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -263,6 +286,7 @@ class ChannelRuntimeConfigStore:
                 logger.debug("Unable to chmod temporary channel runtime config store at %s", fd.name, exc_info=True)
             json.dump(data, fd, indent=2, ensure_ascii=False)
             fd.close()
+            revision = Path(fd.name).stat()
             Path(fd.name).replace(path)
             try:
                 path.chmod(0o600)
@@ -283,6 +307,7 @@ class ChannelRuntimeConfigStore:
                 with suppress(Exception):
                     logger.warning("Failed to remove temporary channel runtime config file %s", fd.name, exc_info=True)
             raise
+        return revision
 
     def load_all(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -300,7 +325,8 @@ class ChannelRuntimeConfigStore:
         self._update_provider(provider, _TOMBSTONE)
 
     def remove_provider_config(self, provider: str) -> bool:
-        return self._update_provider(provider, None)
+        changed, _ = self._update_provider(provider, None)
+        return changed
 
     def versions(self) -> dict[str, int]:
         # One process owns the file (a ``memory`` database cannot be shared), so
@@ -371,8 +397,6 @@ class SqlChannelRuntimeConfigStore:
         encrypts. No file is a no-op; a corrupt file is kept and reported, and
         so is a file with credentials while there is no key to encrypt them.
         """
-        from deerflow.persistence.channel_runtime_configs import CHANNEL_RUNTIME_CONFIG_PROVIDER_LENGTH, StoredChannelRuntimeConfig
-
         if self._legacy_path is None:
             return 0
         # Import and remove the same file the JSON store wrote. Keep the
@@ -385,6 +409,28 @@ class SqlChannelRuntimeConfigStore:
             return 0
         # Sweep orphaned credential copies even after the JSON was imported.
         _cleanup_runtime_config_staging(self._legacy_path, path)
+        try:
+            # A missing legacy file needs neither a lock nor a sidecar.
+            path.stat()
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            logger.warning("Cannot access channel runtime config %s; skipping the import (entry kept)", path, exc_info=True)
+            return 0
+
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(_runtime_config_file_lock(path))
+            except OSError:
+                # Read-only legacy storage can still seed SQL. Without the
+                # writer lock, leave the source for the operator to remove.
+                logger.warning("Cannot lock legacy channel runtime config %s; importing without removing it", path, exc_info=True)
+                return self._import_legacy_snapshot(path, remove=False)
+            return self._import_legacy_snapshot(path, remove=True)
+
+    def _import_legacy_snapshot(self, path: Path, *, remove: bool) -> int:
+        from deerflow.persistence.channel_runtime_configs import CHANNEL_RUNTIME_CONFIG_PROVIDER_LENGTH, StoredChannelRuntimeConfig
+
         snapshot = _read_legacy_file(path)
         if snapshot is None:
             return 0
@@ -405,7 +451,7 @@ class SqlChannelRuntimeConfigStore:
         if skipped:
             logger.warning("Skipping %d malformed entries in channel runtime config %s (not an object, or an empty or oversized provider name)", skipped, path)
         inserted = self._repo.insert_missing(rows, now=time.time())
-        removed = _remove_legacy_file(path, signature)
+        removed = remove and _remove_legacy_file(path, signature)
         logger.info(
             "Imported %d of %d channel runtime configs from %s into channel_runtime_configs%s",
             inserted,
@@ -470,14 +516,13 @@ def _read_legacy_file(path: Path) -> tuple[dict[str, Any], ConfigSignature] | No
 
 
 def _remove_legacy_file(path: Path, imported_signature: ConfigSignature) -> bool:
-    """Delete the imported revision under the JSON writer's file lock."""
+    """Delete the imported revision while the caller still holds the writer lock."""
     try:
-        with _runtime_config_file_lock(path):
-            _, current_signature = read_config_with_signature(path)
-            if current_signature != imported_signature:
-                logger.warning("Channel runtime config %s changed during import; keeping the new file for a later import", path)
-                return False
-            path.unlink()
+        _, current_signature = read_config_with_signature(path)
+        if current_signature != imported_signature:
+            logger.warning("Channel runtime config %s changed during import; keeping the new file for review", path)
+            return False
+        path.unlink()
     except FileNotFoundError:
         return False
     except OSError:
