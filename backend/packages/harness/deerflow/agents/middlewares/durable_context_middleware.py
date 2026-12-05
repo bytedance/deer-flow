@@ -52,7 +52,7 @@ from deerflow.agents.middlewares.delegation_ledger import extract_delegations, r
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_content, redact_text
 from deerflow.agents.middlewares.skill_context import extract_skills, render_skill_context, render_skill_context_entry
-from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
+from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, without_response_chain_id
 from deerflow.agents.task_continuity.state import normalize_task_history, normalize_task_notes
 from deerflow.agents.thread_state import _DELEGATION_LEDGER_MAX_ENTRIES, TERMINAL_STATUSES, delegation_key, find_delegation_key
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
@@ -877,9 +877,13 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             content = redact_content(content, self._pii_redaction_config)
             return message.model_copy(update={"content": content}) if content != message.content else message
 
-        if anchor is not None:
-            anchor = project(anchor)
-        placed = [project(message) if is_durable_context_data(message) else message for message in _apply_to_history(history, pending)]
+        projected_anchor = project(anchor) if anchor is not None else None
+        projected_history = [project(message) if is_durable_context_data(message) else message for message in history]
+        if (anchor_write is None and projected_anchor is not anchor) or any(projected is not original for original, projected in zip(history, projected_history, strict=True)):
+            # Responses API continuations use the provider's stored history.
+            # Clear the chain on this request so it sends the projected history.
+            projected_history = [without_response_chain_id(message) for message in projected_history]
+        placed = _apply_to_history(projected_history, [project(message) for message in pending])
         # The authority contract rides only when durable content exists on the
         # wire (a frozen anchor, a pending update, or an earlier data message):
         # sending it on every request would change the effective system prompt
@@ -888,12 +892,12 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         # intentional cache reset. Once the contract exists it stays static, so
         # stable PII and skill visibility preserve the prefix on later calls.
         contract = None
-        if anchor is not None or pending or any(is_durable_context_data(message) for message in placed):
+        if projected_anchor is not None or pending or any(is_durable_context_data(message) for message in placed):
             contract = SystemMessage(
-                content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, anchor)),
+                content=self._contract_text(goal_present=self._goal_present_for_contract(state, placed, projected_anchor)),
                 additional_kwargs=provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "durable_context"),
             )
-        return request.override(messages=insert_after_leading_system_messages(placed, [message for message in (contract, anchor) if message is not None])), pending, anchor_write
+        return request.override(messages=insert_after_leading_system_messages(placed, [message for message in (contract, projected_anchor) if message is not None])), pending, anchor_write
 
     @override
     def wrap_model_call(

@@ -1,14 +1,17 @@
 """Durable snapshots and hidden updates across real middleware/replay boundaries."""
 
 import asyncio
+import json
 from copy import deepcopy
 
+import httpx
 import pytest
 from _agent_e2e_helpers import FakeToolCallingModel
 from fastapi import HTTPException
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
@@ -229,6 +232,64 @@ def test_artifact_injection_switch_filters_replayed_history_without_rewriting_st
     assert result["durable_context_snapshot"] == snapshot
     assert result["tool_artifacts"] == saved["tool_artifacts"]
     assert {message.id: message.content for message in result["messages"] if message.id in old_updates} == old_updates
+
+
+@pytest.mark.parametrize("artifact_turn", [1, 2], ids=["frozen-anchor", "retained-update"])
+def test_responses_api_replays_projected_durable_context(artifact_turn):
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": "durable-responses-replay"}}
+    saver = InMemorySaver()
+    artifact = {
+        "handle": "sample-artifact-handle",
+        "display_name": "sample.txt",
+        "artifact_type": "file",
+        "tool_name": "write_file",
+        "mime_type": "text/plain",
+        "real_ref": "synthetic-sample",
+    }
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        original = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        for turn in (1, 2):
+            state = {"messages": [HumanMessage(content=f"Turn {turn}")], "summary_text": "Keep this summary"}
+            if turn == artifact_turn:
+                state["tool_artifacts"] = [artifact]
+            original.invoke(state, config)
+        saved_replies = [message for message in original.get_state(config).values["messages"] if isinstance(message, AIMessage)]
+
+        resumed = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=False)], state_schema=ThreadState, checkpointer=saver)
+        resumed.invoke({"messages": [HumanMessage(content="Continue with the summary")]}, config)
+        restored_replies = [message for message in resumed.get_state(config).values["messages"] if isinstance(message, AIMessage)]
+
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    assert "sample-artifact-handle" in json.dumps(payloads[artifact_turn - 1]["input"])
+    assert [message.response_metadata["id"] for message in saved_replies] == ["resp_1", "resp_2"]
+    assert restored_replies[:-1] == saved_replies
+
+    replay = payloads[2]
+    assert "previous_response_id" not in replay
+    user_inputs = [item["content"] for item in replay["input"] if item.get("role") == "user"]
+    assert "Turn 1" in user_inputs
+    assert "Continue with the summary" in user_inputs
+    assert any("Keep this summary" in content for content in user_inputs)
+    assert "sample-artifact-handle" not in json.dumps(replay["input"])
 
 
 @pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
