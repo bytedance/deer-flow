@@ -765,10 +765,15 @@ class RunManager:
                 if record.terminal_commit_proof is not None and record.terminal_commit_proof.status != RunStatus.interrupted:
                     continue
                 task_active = record.task is not None and not record.task.done()
-                record.rollback_finalization_pending = action == "rollback" and task_active
+                # The durable row holds the winning action: a peer may have
+                # accepted a different action before this claim, and first
+                # action wins. The worker executes abort_action, so it must
+                # observe the same winner peers read from the row.
+                effective_action = row.get("cancel_action") or action
+                record.rollback_finalization_pending = effective_action == "rollback" and task_active
                 outcome = TerminalCommitProof(RunStatus.interrupted, row.get("error"), row.get("stop_reason"), copy.deepcopy(row.get("goal_verdict")))
                 self._acknowledge_terminal(record, outcome, revision)
-                record.abort_action = action
+                record.abort_action = effective_action
                 record.abort_event.set()
                 if task_active and not record.finalizing:
                     record.task.cancel()
@@ -1441,10 +1446,23 @@ class RunManager:
                 except Exception as exc:
                     raise RunStartupError(f"Failed to start run {run_id}: {exc}") from exc
                 if updated is False:
+                    # The row left pending under someone else's write. Read the
+                    # recorded winner so the local record agrees with what peer
+                    # retries see; without it a durably accepted rollback would
+                    # finalize as the default interrupt and split the verdicts.
+                    winning_action = None
+                    try:
+                        fresh = await self._store.get(run_id)
+                    except Exception:
+                        fresh = None
+                    if fresh is not None and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                        winning_action = fresh["cancel_action"]
                     async with self._run_registry_lock(run_id):
                         if record.status == RunStatus.pending:
                             record.status = RunStatus.interrupted
                             record.terminal_status_persisted = False
+                            if winning_action is not None:
+                                record.abort_action = winning_action
                             record.abort_event.set()
                             record.updated_at = _now_iso()
                     return RunStartOutcome.cancelled
@@ -2125,6 +2143,13 @@ class RunManager:
             record = self._runs.get(run_id)
             if record is not None:
                 if record.status == RunStatus.interrupted:
+                    # Idempotency covers retries of the accepted action, not a
+                    # different one: a rollback cannot upgrade an interrupt
+                    # after the worker captured no rollback point. Interrupt
+                    # stays idempotent for any cancelled run, and a rollback
+                    # retry stays idempotent while its finalization is pending.
+                    if action == "rollback" and record.abort_action != "rollback":
+                        return CancelOutcome.not_cancellable
                     return CancelOutcome.cancelled  # idempotent
                 if record.status not in (RunStatus.pending, RunStatus.running) and not record.scheduled_goal_cleanup_pending and (not self.heartbeat_enabled or self._store is None):
                     return CancelOutcome.not_cancellable
@@ -2221,6 +2246,19 @@ class RunManager:
 
         store_status = row.get("status")
         if store_status == "interrupted":
+            # Same cross-action rule as the local path: only a rollback retry
+            # of an accepted rollback keeps the idempotent acceptance, and
+            # only while an executor can still finish it. A NULL action means
+            # the row was not rollback-cancelled (graceful shutdown, failed
+            # durable-write fallback). An expired or absent lease means the
+            # owning worker is gone: terminal rows are never reclaimed, so a
+            # rollback recorded there would stay "accepted" forever with
+            # nobody left to restore the checkpoint. Both fail closed.
+            if action == "rollback":
+                if row.get("cancel_action") != "rollback":
+                    return CancelOutcome.not_cancellable
+                if is_lease_expired(row.get("lease_expires_at"), grace_seconds=self.grace_seconds):
+                    return CancelOutcome.not_cancellable
             return CancelOutcome.requested
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable
@@ -3570,6 +3608,25 @@ class RunManager:
                 timeout,
             )
 
+    @staticmethod
+    def _consume_abandoned_reads(reads: list[asyncio.Task], pending: set[asyncio.Task]) -> None:
+        """Retrieve timed-out read outcomes so teardown sees no stray I/O.
+
+        A read that finished after its cancellation was requested may have
+        committed a row snapshot; the worker was already signalled with the
+        harvest-time winner, so the late result is dropped, not re-delivered.
+        Failures and reads still active past the budget are logged.
+        """
+        for task in reads:
+            if task in pending or not task.done():
+                logger.warning("Shutdown winner read still active after the drain budget; its store session may close during teardown")
+                continue
+            if task.cancelled():
+                continue
+            error = task.exception()
+            if error is not None:
+                logger.warning("Shutdown winner read failed during drain: %r", error)
+
     async def shutdown(self, *, timeout: float = 5.0) -> None:
         """Cancel and bounded-await all in-flight runs on process shutdown.
 
@@ -3611,17 +3668,73 @@ class RunManager:
         deadline = loop.time() + timeout
 
         async with self._lock:
-            inflight = [record for record in self._runs.values() if record.status in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
-            # Terminal workers still own finalization, including after the
-            # durable commit (hooks, END and journal/sandbox cleanup). Await them
-            # without cancellation so resource teardown cannot overtake a worker
-            # that settles within this drain's budget.
-            finalizing = [record for record in self._runs.values() if record.status not in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
+            candidates = [record for record in self._runs.values() if record.task is not None and not record.task.done()]
+            unsignalled = [record.run_id for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.abort_event.is_set()]
+
+        # Read a cancellation the store accepted before shutdown but the
+        # heartbeat never surfaced locally, outside the registry lock (store
+        # I/O must not block local mutations). The worker executes
+        # abort_action, so it must match the durable winner: overwriting an
+        # accepted rollback with interrupt would advertise a restore to peer
+        # retries that this drain then never performs. The lookup only reads:
+        # graceful shutdown is not a user cancel request and must not enter
+        # first-action-wins arbitration — claiming the cancel slot would
+        # reject the completion CAS of a run still finishing its terminal
+        # tail inside this drain.
+        pending_winners: dict[str, str] = {}
+        abandoned_reads: list[asyncio.Task] = []
+        if self._store is not None and self.heartbeat_enabled and unsignalled:
+            # A bounded fraction of the drain budget keeps a slow store from
+            # starving cancellation while still reading a winner the store can
+            # deliver within the drain: an absolute cap below the store's
+            # latency would degrade an accepted rollback to interrupt and
+            # re-open the false-acceptance window this drain must close.
+            # Per-run tasks let a timeout harvest the winners that already
+            # returned instead of discarding them with the whole batch.
+            lookup_budget = max(0.0, deadline - loop.time()) / 2
+            reads = {run_id: asyncio.create_task(self._store.get(run_id)) for run_id in unsignalled}
+            try:
+                done, _ = await asyncio.wait(reads.values(), timeout=lookup_budget)
+            except BaseException:
+                for task in reads.values():
+                    task.cancel()
+                raise
+            for run_id, task in reads.items():
+                if task not in done:
+                    task.cancel()
+                    # A timed-out read still owns store resources (an async
+                    # SQL session). Keep it in the bounded drain below so
+                    # teardown cannot dispose the engine under its cleanup.
+                    abandoned_reads.append(task)
+                    continue
+                if task.cancelled():
+                    continue
+                error = task.exception()
+                if error is not None:
+                    # An unreadable row falls back to interrupt signalling,
+                    # the same degradation as an unread row on timeout.
+                    continue
+                fresh = task.result()
+                if isinstance(fresh, dict) and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                    pending_winners[run_id] = fresh["cancel_action"]
+
+        async with self._lock:
+            # Reclassify under the lock after the store await: a worker that
+            # staged its terminal status during the lookup owns its
+            # finalization and must be drained, not cancelled from the stale
+            # pre-read snapshot.
+            inflight = [record for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.task.done()]
+            inflight_ids = {record.run_id for record in inflight}
+            # Tasks that finished during the lookup stay in the drain so a
+            # crashed terminal tail still gets its exception retrieved and
+            # its finalization failure warned with the run_id.
+            finalizing = [record for record in candidates if record.run_id not in inflight_ids]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
                 if not record.abort_event.is_set() and (record.metadata or {}).get(RUN_GRANT_METADATA):
                     record.coordination_shutdown = True
-                record.abort_action = "interrupt"
+                if not record.abort_event.is_set():
+                    record.abort_action = pending_winners.get(record.run_id, "interrupt")
                 record.abort_event.set()
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that
@@ -3634,8 +3747,7 @@ class RunManager:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
             return
 
-        tasks = [record.task for record in inflight]
-        _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        _, pending = await asyncio.wait([record.task for record in inflight], timeout=max(0.0, deadline - loop.time()))
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
@@ -3698,6 +3810,17 @@ class RunManager:
         if pending:
             logger.warning("Run drain exceeded %.1fs on shutdown; %d run task(s) still active and may race checkpointer teardown", timeout, len(pending))
         logger.info("Drained %d in-flight run(s) on shutdown (%d settled within %.1fs)", len(inflight), len(inflight) - len(pending), timeout)
+
+        # Timed-out winner reads drain AFTER the status persistence: a
+        # cancellation-resistant read cleanup (a session closing on a wedged
+        # pooled connection) must not burn the budget the trailing
+        # interrupted-status writes need, or a healthy store loses the
+        # terminal row to orphan reconciliation. The wait stays bounded and
+        # still precedes shutdown's return, so read sessions finish closing
+        # before the Gateway disposes the persistence engine.
+        if abandoned_reads:
+            _, reads_pending = await asyncio.wait(abandoned_reads, timeout=max(0.0, deadline - loop.time()))
+            self._consume_abandoned_reads(abandoned_reads, reads_pending)
         await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
 
 
