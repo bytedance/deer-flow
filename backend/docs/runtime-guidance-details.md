@@ -258,9 +258,12 @@ size those runs explicitly. Use `--allow-large-cases` only
 on a provisioned machine. Duplicate CSV matrix values are ignored with a warning;
 use `--repetitions` for repeated samples. Summarize paired successful repetitions
 with `scripts/benchmark/checkpoint/summarize_channels.py` (all ratios are
-`delta/full`). `--profile-dir /tmp/checkpoint-profiles` writes one cProfile
-artifact per case for attribution. Profiled rows carry `profiled: true`, and the
-summarizer automatically excludes them from baseline summaries with a warning.
+`delta/full`). Each delta frequency shares the full baseline from the same
+input file, repetition, and workload. If that combination has multiple successful
+full rows, the summarizer warns on stderr and uses the last row. Use
+`--profile-dir /tmp/checkpoint-profiles` to write one cProfile artifact per case
+for attribution. Profiled rows carry `profiled: true`, and the summarizer
+automatically excludes them from baseline summaries with a warning.
 Storage-size collection relies on saver-specific diagnostic layouts; if those
 layouts change, the timing/correctness row remains successful while storage
 fields become `null` and `storage_stats_error` records the diagnostic failure.

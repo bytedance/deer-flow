@@ -21,7 +21,7 @@ import csv
 import json
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ _GROUP_FIELDS = (
     "payload_bytes",
 )
 _INPUT_INDEX_FIELD = "_benchmark_input_index"
+_INPUT_WORKLOAD_FIELDS = (_INPUT_INDEX_FIELD, *(field for field in _GROUP_FIELDS if field != "snapshot_frequency"))
 
 
 def _load_jsonl(paths: list[Path]) -> list[dict[str, Any]]:
@@ -86,6 +87,10 @@ def _group_key(row: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(row.get(field) for field in _GROUP_FIELDS)
 
 
+def _input_workload_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(row.get(field) for field in _INPUT_WORKLOAD_FIELDS)
+
+
 def _numeric(row: dict[str, Any], metric: str) -> float | None:
     value = row.get(metric)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -98,32 +103,55 @@ def _group_sort_key(key: tuple[Any, ...]) -> tuple[tuple[int, Any], ...]:
 
 
 def _summarize(rows: list[dict[str, Any]], *, metrics: list[str]) -> list[dict[str, Any]]:
+    # Full runs once per repetition and workload across all delta frequencies.
+    full_rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+    failed_full_rows: Counter[tuple[Any, ...]] = Counter()
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         if row.get("profiled"):
             continue
-        groups[_group_key(row)].append(row)
+        if row.get("mode") == "full":
+            workload_key = _input_workload_key(row)
+            if row.get("success"):
+                repetition_key = (*workload_key, row.get("repetition"))
+                if repetition_key in full_rows:
+                    print(
+                        f"Warning: Duplicate successful full baseline for input #{row.get(_INPUT_INDEX_FIELD, 0) + 1}, "
+                        f"{row.get('backend')}/{row.get('scenario')}, {row.get('update_count')} updates, "
+                        f"{row.get('payload_bytes')} payload bytes, repetition {row.get('repetition')}. Keeping the last row.",
+                        file=sys.stderr,
+                    )
+                full_rows[repetition_key] = row
+            else:
+                failed_full_rows[workload_key] += 1
+        else:
+            groups[_group_key(row)].append(row)
 
     summaries: list[dict[str, Any]] = []
     for key, group in sorted(groups.items(), key=lambda item: _group_sort_key(item[0])):
-        by_repetition: dict[Any, dict[str, dict[str, Any]]] = defaultdict(dict)
+        deltas: dict[tuple[Any, ...], dict[str, Any]] = {}
+        delta_workloads: set[tuple[Any, ...]] = set()
         for row in group:
-            if row.get("success") and row.get("mode") in {"full", "delta"}:
-                repetition_key = (row.get(_INPUT_INDEX_FIELD), row.get("repetition"))
-                by_repetition[repetition_key][row["mode"]] = row
-        pairs = [pair for pair in by_repetition.values() if "full" in pair and "delta" in pair]
+            if row.get("mode") != "delta":
+                continue
+            workload_key = _input_workload_key(row)
+            delta_workloads.add(workload_key)
+            if row.get("success"):
+                deltas[(*workload_key, row.get("repetition"))] = row
+        pairs = [(full_rows[repetition_key], delta) for repetition_key, delta in deltas.items() if repetition_key in full_rows]
         if not pairs:
             continue
 
         summary: dict[str, Any] = {field: key[index] for index, field in enumerate(_GROUP_FIELDS)}
         summary["paired_repetitions"] = len(pairs)
-        summary["failed_rows"] = sum(1 for row in group if not row.get("success"))
+        # Only files with a delta at this frequency contribute failed full rows.
+        summary["failed_rows"] = sum(1 for row in group if not row.get("success")) + sum(failed_full_rows[workload_key] for workload_key in delta_workloads)
         for metric in metrics:
             full_values: list[float] = []
             delta_values: list[float] = []
-            for pair in pairs:
-                full_value = _numeric(pair["full"], metric)
-                delta_value = _numeric(pair["delta"], metric)
+            for full, delta in pairs:
+                full_value = _numeric(full, metric)
+                delta_value = _numeric(delta, metric)
                 if full_value is None or delta_value is None:
                     continue
                 full_values.append(full_value)
