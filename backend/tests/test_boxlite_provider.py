@@ -270,6 +270,72 @@ def test_read_file_raises_on_non_utf8_bytes() -> None:
         box.read_file("/mnt/user-data/workspace/gbk.csv")
 
 
+def test_read_file_falls_back_to_cat_when_base64_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "省份,城市\n广东,深圳\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str):
+        calls.append(argv)
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert box.read_file(path, start_line=2, end_line=2) == "广东,深圳"
+    assert calls[0] == ("base64", "--", path)
+
+
+def test_read_file_cat_fallback_rejects_non_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/gbk.csv"
+    # SimpleBox.exec decodes with errors="replace"; the fallback sees U+FFFD.
+    lossy = "省份,城市\n".encode("gbk").decode("utf-8", errors="replace")
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str):
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(UnicodeDecodeError):
+        box.read_file(path)
+
+
+def test_read_file_cat_fallback_missing_file_raises_file_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/missing.csv"
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str):
+        if argv[0] == "base64":
+            return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    with pytest.raises(FileNotFoundError):
+        box.read_file(path)
+
+
+def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/lines.txt"
+    payload = b"line 1\nline 2\n" * 40
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str):
+        assert argv == ("base64", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=base64.encodebytes(payload).decode("ascii"), stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == payload.decode("utf-8")
+
+
 def test_grep_always_prints_filename_for_single_file_paths() -> None:
     fake = _FakeBox(name="box-id")
     box = BoxliteBox("box-id", box=fake, run=_fake_run)

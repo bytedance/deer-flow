@@ -204,6 +204,20 @@ class TestWriteGate:
         handler.assert_called_once()
         assert result.status != "error"
 
+    def test_existing_file_with_read_permission_error_blocks(self):
+        import errno
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        mw = _middleware({self.PATH: PermissionError(errno.EACCES, "Permission denied", self.PATH)})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
+        assert "cannot be read" in result.content
+
     @pytest.mark.parametrize(
         ("name", "args"),
         [
@@ -284,6 +298,41 @@ class TestWriteGate:
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
         assert "not valid UTF-8" in result.content
         assert target.read_bytes() == original
+
+    def test_boxlite_without_base64_blocks_write_of_non_utf8_file(self, monkeypatch):
+        # Leeminjing's minimal image: no base64. The cat fallback must still
+        # reject the GBK file and the gate must keep the write from truncating it.
+        import types
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+        from deerflow.community.boxlite.box import BoxliteBox
+
+        path = "/mnt/user-data/workspace/gbk.csv"
+        original = "省份,城市\n".encode("gbk")
+        lossy = original.decode("utf-8", errors="replace")
+        box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
+
+        def _fake_exec(*argv: str):
+            if argv[0] == "base64":
+                return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+            assert argv == ("cat", "--", path)
+            return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+
+        monkeypatch.setattr(box, "_exec", _fake_exec)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: False)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        request = _make_request("write_file", {"description": "d", "path": path, "content": ""})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
+        assert "not valid UTF-8" in result.content
 
     def test_other_os_errors_still_fail_open(self):
         mw = _middleware({self.PATH: OSError("connection reset")})
@@ -800,6 +849,7 @@ class TestBlockedPayloadElision:
         assert params["config"]["enabled"] is True
         assert params["config"]["elide_blocked_payloads"] is True
         assert params["config"]["elide_min_chars"] == 123
+        assert params["unreadable_file_policy"] == "block"
 
     def test_malformed_unhashable_ids_do_not_break_elision(self):
         import json
