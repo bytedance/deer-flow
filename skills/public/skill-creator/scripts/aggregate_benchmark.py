@@ -42,19 +42,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Above this magnitude, sums and squared deviations are computed on rescaled
+# values so that large but finite measurements cannot overflow.
+_UNSCALED_STATS_LIMIT = 1e150
+
+
 def calculate_stats(values: list[float]) -> dict:
     """Calculate mean, stddev, min, max for a list of values."""
     if not values:
         return {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
 
     n = len(values)
-    mean = sum(values) / n
+    scale = float(max(abs(x) for x in values))
+    if scale <= _UNSCALED_STATS_LIMIT:
+        scale = 1.0
+        scaled = values
+    else:
+        scaled = [x / scale for x in values]
+    mean = sum(scaled) / n
 
     if n > 1:
-        variance = sum((x - mean) ** 2 for x in values) / (n - 1)
-        stddev = math.sqrt(variance)
+        variance = sum((x - mean) ** 2 for x in scaled) / (n - 1)
+        stddev = math.sqrt(variance) * scale
     else:
         stddev = 0.0
+    mean *= scale
 
     return {
         "mean": round(mean, 4),
@@ -73,11 +85,19 @@ def _read_timing_number(timing_data: dict, key: str, timing_file: Path) -> int |
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or value < 0
-        or (isinstance(value, float) and not math.isfinite(value))
+        or not _is_finite_float(value)
     ):
         print(f"Warning: ignoring invalid {key} in {timing_file}; expected a finite non-negative number")
         return None
     return value
+
+
+def _is_finite_float(value: int | float) -> bool:
+    """Return whether a number fits in a finite float, as the statistics require."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def load_run_results(benchmark_dir: Path) -> dict:
@@ -151,7 +171,11 @@ def load_run_results(benchmark_dir: Path) -> dict:
 
                 # Read recorded tokens independently of the grading duration.
                 timing = grading.get("timing", {})
-                result["time_seconds"] = timing.get("total_duration_seconds", 0.0)
+                if not isinstance(timing, dict):
+                    print(f"Warning: ignoring non-object timing data in {grading_file}")
+                    timing = {}
+                grading_duration = _read_timing_number(timing, "total_duration_seconds", grading_file)
+                result["time_seconds"] = grading_duration if grading_duration is not None else 0.0
                 timing_file = run_dir / "timing.json"
                 try:
                     if timing_file.exists():

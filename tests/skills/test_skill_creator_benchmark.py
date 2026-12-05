@@ -2,6 +2,7 @@
 
 import builtins
 import json
+import math
 import runpy
 import subprocess
 import sys
@@ -19,8 +20,17 @@ def benchmark_script():
     return runpy.run_path(str(script))
 
 
+# Distinguishes an omitted grading timing object from explicit JSON null.
+OMIT_GRADING_TIMING = object()
+
+
 def write_run(
-    root, *, grading_timing=None, timing=None, config="with_skill", run_number=1
+    root,
+    *,
+    grading_timing=OMIT_GRADING_TIMING,
+    timing=None,
+    config="with_skill",
+    run_number=1,
 ):
     run_dir = root / "eval-1" / config / f"run-{run_number}"
     run_dir.mkdir(parents=True)
@@ -28,7 +38,7 @@ def write_run(
         "summary": {"pass_rate": 1.0, "passed": 1, "failed": 0, "total": 1},
         "execution_metrics": {"output_chars": 12450},
     }
-    if grading_timing is not None:
+    if grading_timing is not OMIT_GRADING_TIMING:
         grading["timing"] = grading_timing
     (run_dir / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
     if timing is not None:
@@ -55,7 +65,7 @@ def test_recorded_tokens_used_when_grading_already_has_duration(
 @pytest.mark.parametrize("layout", ["workspace", "legacy"])
 @pytest.mark.parametrize(
     "grading_timing",
-    [None, {}, {"total_duration_seconds": 0}, {"total_duration_seconds": 23.3}],
+    [OMIT_GRADING_TIMING, {}, {"total_duration_seconds": 0}, {"total_duration_seconds": 23.3}],
 )
 @pytest.mark.parametrize("tokens", [0, 84852])
 def test_recorded_tokens_preserved_in_both_layouts(
@@ -82,7 +92,7 @@ def test_recorded_tokens_preserved_in_both_layouts(
 def test_missing_token_measurements_keep_legacy_character_fallback(
     tmp_path, benchmark_script, timing_state, has_grading_duration, capsys
 ):
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     timing = None
     if timing_state in {"missing_tokens", "null_tokens"}:
         timing = {"total_duration_seconds": 25.0}
@@ -116,7 +126,7 @@ def test_non_object_timing_keeps_fallback_and_other_runs(
     tmp_path, benchmark_script, layout, has_grading_duration, timing_data, capsys
 ):
     root = tmp_path / "runs" if layout == "legacy" else tmp_path
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     run_dir = write_run(root, grading_timing=grading_timing)
     (run_dir / "timing.json").write_text(json.dumps(timing_data), encoding="utf-8")
     write_run(
@@ -162,6 +172,7 @@ def test_non_object_timing_keeps_fallback_and_other_runs(
         float("nan"),
         float("inf"),
         -float("inf"),
+        10**400,
     ],
     ids=[
         "string",
@@ -174,6 +185,7 @@ def test_non_object_timing_keeps_fallback_and_other_runs(
         "nan",
         "infinity",
         "negative-infinity",
+        "int-beyond-float-range",
     ],
 )
 def test_invalid_timing_field_warns_and_preserves_other_measurements(
@@ -181,7 +193,7 @@ def test_invalid_timing_field_warns_and_preserves_other_measurements(
 ):
     root = tmp_path / "runs" if layout == "legacy" else tmp_path
     timing = {"total_tokens": 0, "total_duration_seconds": 25.0, field: value}
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     run_dir = write_run(root, grading_timing=grading_timing, timing=timing)
     write_run(
         root, timing={"total_tokens": 0, "total_duration_seconds": 25.0}, run_number=2
@@ -242,7 +254,7 @@ def test_finite_non_negative_timing_numbers_are_preserved(
 def test_missing_or_null_timing_fields_use_fallbacks_without_warning(
     tmp_path, benchmark_script, has_grading_duration, timing, capsys
 ):
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     write_run(tmp_path, grading_timing=grading_timing, timing=timing)
 
     benchmark = benchmark_script["generate_benchmark"](tmp_path)
@@ -287,7 +299,7 @@ def test_cli_warns_and_writes_reports_for_invalid_timing(
     expected_duration,
 ):
     root = tmp_path / "runs" if layout == "legacy" else tmp_path
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     run_dir = write_run(root, grading_timing=grading_timing)
     timing_file = run_dir / "timing.json"
     if timing_content is None:
@@ -340,7 +352,7 @@ def test_unreadable_timing_warns_and_keeps_fallback_and_other_runs(
     capsys,
 ):
     root = tmp_path / "runs" if layout == "legacy" else tmp_path
-    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else None
+    grading_timing = {"total_duration_seconds": 23.3} if has_grading_duration else OMIT_GRADING_TIMING
     run_dir = write_run(
         root,
         grading_timing=grading_timing,
@@ -412,5 +424,194 @@ def test_recorded_tokens_propagate_to_summary_delta_and_markdown(
     assert benchmark["run_summary"]["without_skill"]["tokens"]["mean"] == 10000
     assert benchmark["run_summary"]["delta"]["tokens"] == "+74852"
     assert "| Tokens | 84852 ± 0 | 10000 ± 0 | +74852 |" in benchmark_script[
+        "generate_markdown"
+    ](benchmark)
+
+
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+@pytest.mark.parametrize(
+    "grading_timing",
+    [
+        None,
+        [],
+        "timing",
+        {"total_duration_seconds": None},
+        {"total_duration_seconds": "12.5"},
+        {"total_duration_seconds": True},
+        {"total_duration_seconds": -1},
+        {"total_duration_seconds": float("nan")},
+        {"total_duration_seconds": float("inf")},
+        {"total_duration_seconds": 10**400},
+    ],
+)
+@pytest.mark.parametrize("fallback", [12.5, None])
+def test_invalid_grading_timing_uses_available_fallback(
+    tmp_path, benchmark_script, capsys, layout, grading_timing, fallback
+):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    sibling = (
+        {"total_duration_seconds": fallback, "total_tokens": 100}
+        if fallback is not None
+        else None
+    )
+    directory = write_run(
+        root, run_number=1, grading_timing=grading_timing, timing=sibling
+    )
+    write_run(
+        root,
+        run_number=2,
+        grading_timing={"total_duration_seconds": 20.0},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    runs = {run["run_number"]: run["result"] for run in benchmark["runs"]}
+    expected = fallback if fallback is not None else 0.0
+    assert runs[1]["time_seconds"] == expected
+    assert runs[2]["time_seconds"] == 20.0
+    assert runs[1]["tokens"] == (100 if fallback is not None else 12450)
+    assert (
+        benchmark["run_summary"]["with_skill"]["time_seconds"]["mean"]
+        == (expected + 20.0) / 2
+    )
+    json.dumps(benchmark, allow_nan=False)
+    assert "| Time |" in benchmark_script["generate_markdown"](benchmark)
+    warnings = capsys.readouterr().out
+    if grading_timing == {"total_duration_seconds": None}:
+        assert warnings == ""
+    else:
+        assert "Warning:" in warnings
+        assert str(directory / "grading.json") in warnings
+
+
+@pytest.mark.parametrize("duration", [0, 0.0, 5, 5.5])
+def test_valid_grading_duration_keeps_precedence(
+    tmp_path, benchmark_script, capsys, duration
+):
+    write_run(
+        tmp_path,
+        grading_timing={"total_duration_seconds": duration},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert benchmark["runs"][0]["result"]["time_seconds"] == (
+        duration if duration else 12.5
+    )
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_writes_reports_after_null_grading_duration(tmp_path, benchmark_script):
+    write_run(
+        tmp_path,
+        grading_timing={"total_duration_seconds": None},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-B", benchmark_script["__file__"], str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    benchmark = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert benchmark["runs"][0]["result"]["time_seconds"] == 12.5
+    assert "12.5s" in (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+
+
+def run_benchmark_cli(benchmark_script, benchmark_dir):
+    return subprocess.run(
+        [sys.executable, "-B", benchmark_script["__file__"], str(benchmark_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )
+
+
+def reject_non_finite_json(constant):
+    raise AssertionError(f"benchmark.json contains {constant}")
+
+
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+@pytest.mark.parametrize(
+    "duration", [10**400, 2**1024], ids=["10-pow-400", "2-pow-1024"]
+)
+def test_cli_unrepresentable_grading_duration_uses_sibling_fallback(
+    tmp_path, benchmark_script, layout, duration
+):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    directory = write_run(
+        root,
+        run_number=1,
+        grading_timing={"total_duration_seconds": duration},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+    write_run(
+        root,
+        run_number=2,
+        grading_timing={"total_duration_seconds": 20.0},
+        timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+    )
+
+    result = run_benchmark_cli(benchmark_script, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Warning:" in result.stdout
+    assert str(directory / "grading.json") in result.stdout
+    benchmark = json.loads(
+        (tmp_path / "benchmark.json").read_text(encoding="utf-8"),
+        parse_constant=reject_non_finite_json,
+    )
+    runs = {run["run_number"]: run["result"] for run in benchmark["runs"]}
+    assert runs[1]["time_seconds"] == 12.5
+    assert runs[2]["time_seconds"] == 20.0
+    assert benchmark["run_summary"]["with_skill"]["time_seconds"]["mean"] == 16.25
+    markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert markdown == benchmark_script["generate_markdown"](benchmark)
+    assert "| Time | 16.2s ± 5.3s |" in markdown
+
+
+@pytest.mark.parametrize(
+    "durations,expected_mean,expected_stddev",
+    [
+        ((1e308, 20.0), 5e307, 1e308 / 2**0.5),
+        ((sys.float_info.max, sys.float_info.max), sys.float_info.max, 0.0),
+        ((10**308, 20), 5e307, 1e308 / 2**0.5),
+    ],
+    ids=["float-1e308-with-neighbor", "two-float-max", "int-1e308-with-neighbor"],
+)
+def test_cli_large_finite_grading_durations_write_finite_reports(
+    tmp_path, benchmark_script, durations, expected_mean, expected_stddev
+):
+    for run_number, duration in enumerate(durations, start=1):
+        write_run(
+            tmp_path,
+            run_number=run_number,
+            grading_timing={"total_duration_seconds": duration},
+            timing={"total_duration_seconds": 12.5, "total_tokens": 100},
+        )
+
+    result = run_benchmark_cli(benchmark_script, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "Warning:" not in result.stdout
+    benchmark = json.loads(
+        (tmp_path / "benchmark.json").read_text(encoding="utf-8"),
+        parse_constant=reject_non_finite_json,
+    )
+    runs = {run["run_number"]: run["result"] for run in benchmark["runs"]}
+    assert [runs[n]["time_seconds"] for n in sorted(runs)] == list(durations)
+    stats = benchmark["run_summary"]["with_skill"]["time_seconds"]
+    assert math.isclose(stats["mean"], expected_mean, rel_tol=1e-12)
+    assert math.isclose(stats["stddev"], expected_stddev, rel_tol=1e-12)
+    assert (tmp_path / "benchmark.md").read_text(encoding="utf-8") == benchmark_script[
         "generate_markdown"
     ](benchmark)
