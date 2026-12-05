@@ -42,6 +42,10 @@ dependencies = [
     "pyyaml>=6.0.3",
     "readabilipy>=0.3.0",
     "regex>=2026.4.4",
+    # Imported directly by deerflow.community.aio_sandbox; without this the
+    # modules break at import time when the harness is installed on its own.
+    # Lower bound reflects what the lockfile resolves and the tests run against.
+    "requests>=2.33.1",
     "tavily-python>=0.7.17",
     "firecrawl-py>=1.15.0",
     "tiktoken>=0.8.0",
