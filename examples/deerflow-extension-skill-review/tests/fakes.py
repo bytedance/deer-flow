@@ -8,11 +8,13 @@ lifecycle with content-addressed revisions.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass, replace
 from typing import Any
 
+import yaml
 from deerflow_extension_api import (
     AssessmentRef,
     AssetRevision,
@@ -139,10 +141,27 @@ MODEL_DOWN = ModelInvocationFailed("provider timeout")
 class _OpRow:
     operation: Operation
     assessment: AssessmentRef | None
+    key: str
+    restores: str | None = None
+
+
+def _metadata(main: str) -> dict[str, Any]:
+    """Front matter as YAML, like the host parser (an inline comment is not part of a value)."""
+    if not main.startswith("---\n"):
+        return {}
+    end = main.find("\n---", 4)
+    loaded = yaml.safe_load(main[4:end]) if end > 0 else None
+    return loaded if isinstance(loaded, dict) else {}
 
 
 class FakeMutations:
-    """An in-memory host for one skill with the stage / check / commit / revert lifecycle."""
+    """An in-memory host with the stage / check / commit / revert lifecycle.
+
+    It mirrors the host details the review service must handle: idempotent
+    ``commit`` and ``revert`` per key, ``BUSY`` from a busy worker pool,
+    ``PREPARED`` and ``ABORTED`` publication states, and the front-matter rule
+    that only the body and ``description`` may change.
+    """
 
     def __init__(self, *, skills: dict[str, str] | None = None, check_decision: str = "allow", owner_id: str = OWNER) -> None:
         self.main = dict(skills) if skills is not None else {SKILL: BASE_MAIN}
@@ -155,6 +174,14 @@ class FakeMutations:
         self.operations: dict[str, _OpRow] = {}
         self.stage_keys: dict[str, str] = {}
         self.read_calls: list[str] = []
+        self.commit_calls = 0
+        self.revert_calls = 0
+        #: ``get_proposal`` raises ``BUSY`` this many times before it answers.
+        self.busy_reads = 0
+        #: Publication of the next ``revert`` operations (default ``APPLIED``).
+        self.revert_publications: list[str] = []
+        #: ``commit`` records the operation, then the caller is cancelled.
+        self.cancel_after_commit = False
 
     @property
     def capabilities(self) -> MutationCapabilities:
@@ -175,6 +202,9 @@ class FakeMutations:
         name = target_ref.removeprefix("asset:")
         if expected_revision != self.revision(name):
             raise HostCapabilityError("REVISION_CONFLICT")
+        before, after = _metadata(self.main[name]), _metadata(content)
+        if {k: v for k, v in before.items() if k != "description"} != {k: v for k, v in after.items() if k != "description"}:
+            raise HostCapabilityError("FRONTMATTER_CHANGED")
         pid = f"prop-{len(self.proposals) + 1}"
         proposal = Proposal(
             proposal_id=pid,
@@ -193,6 +223,9 @@ class FakeMutations:
         return proposal
 
     async def get_proposal(self, *, proposal_id: str) -> Proposal:
+        if self.busy_reads:
+            self.busy_reads -= 1
+            raise HostCapabilityError("BUSY", retry_after=1)
         if proposal_id not in self.proposals:
             raise HostCapabilityError("NOT_FOUND_OR_FORBIDDEN", proposal_id)
         return self.proposals[proposal_id]
@@ -211,27 +244,49 @@ class FakeMutations:
 
     async def check(self, *, proposal_id: str) -> HostCheckResult:
         proposal = await self.get_proposal(proposal_id=proposal_id)
+        if proposal.state != "PENDING":
+            raise HostCapabilityError("PROPOSAL_UNAVAILABLE")
         return HostCheckResult(proposal_id, self.check_decision, proposal.candidate_hash, proposal.base_revision, "policy-1", "2999-01-01T00:00:00Z", "CHECK_PASSED" if self.check_decision == "allow" else "CHECK_BLOCKED")
 
+    def _existing(self, key: str) -> Operation | None:
+        return next((row.operation for row in self.operations.values() if row.key == key), None)
+
+    def _record(self, name: str, publication: str, key: str, *, after: str | None, proposal_id: str | None = None, reverts: str | None = None, assessment: AssessmentRef | None = None, restores: str | None = None) -> Operation:
+        before = self.revision(name)
+        if after is not None:
+            self.main[name] = after
+            self.seq[name] += 1
+        number = len(self.operations) + 1
+        after_revision = self.revision(name) if after is not None else before
+        operation = Operation(f"op-{number}", self.owner_id, name, publication, "READY", before, after_revision, number, proposal_id=proposal_id, reverts_operation_id=reverts)
+        self.operations[operation.operation_id] = _OpRow(operation, assessment, key, restores)
+        return operation
+
     async def commit(self, *, proposal_id: str, idempotency_key: str, assessment_ref: AssessmentRef | None = None) -> Operation:
+        existing = self._existing(idempotency_key)
+        if existing is not None:
+            return existing
         proposal = await self.get_proposal(proposal_id=proposal_id)
+        if proposal.operation_id:
+            raise HostCapabilityError("PROPOSAL_ALREADY_COMMITTED")
         if proposal.state != "PENDING":
-            raise HostCapabilityError("PROPOSAL_NOT_PENDING")
+            raise HostCapabilityError("PROPOSAL_UNAVAILABLE")
         if assessment_ref is not None and (assessment_ref.candidate_hash != proposal.candidate_hash or assessment_ref.base_revision != proposal.base_revision):
             raise HostCapabilityError("INVALID_ASSESSMENT")
-        name = proposal.name
-        if proposal.base_revision != self.revision(name):
+        if proposal.base_revision != self.revision(proposal.name):
             raise HostCapabilityError("REVISION_CONFLICT")
-        before = self.revision(name)
-        self.main[name] = self.contents[proposal_id][1]
-        self.seq[name] += 1
-        operation = Operation(f"op-{len(self.operations) + 1}", self.owner_id, name, "APPLIED", "READY", before, self.revision(name), len(self.operations) + 1, proposal_id=proposal_id)
-        self.operations[operation.operation_id] = _OpRow(operation, assessment_ref)
-        self.proposals[proposal_id] = replace(proposal, state="COMMITTED", operation_id=operation.operation_id)
+        self.commit_calls += 1
+        operation = self._record(proposal.name, "APPLIED", idempotency_key, after=self.contents[proposal_id][1], proposal_id=proposal_id, assessment=assessment_ref)
+        self.proposals[proposal_id] = replace(proposal, state="PUBLISHED", operation_id=operation.operation_id)
+        if self.cancel_after_commit:
+            self.cancel_after_commit = False
+            raise asyncio.CancelledError()  # durable admission happened; the response is lost
         return operation
 
     async def discard(self, *, proposal_id: str) -> Proposal:
         proposal = await self.get_proposal(proposal_id=proposal_id)
+        if proposal.operation_id:
+            raise HostCapabilityError("ALREADY_PUBLISHED")
         self.proposals[proposal_id] = replace(proposal, state="DISCARDED")
         return self.proposals[proposal_id]
 
@@ -241,19 +296,33 @@ class FakeMutations:
         return self.operations[operation_id].operation
 
     async def revert(self, *, operation_id: str, expected_current_revision: AssetRevision, idempotency_key: str) -> Operation:
+        existing = self._existing(idempotency_key)
+        if existing is not None:
+            return existing
         target = await self.get_operation(operation_id=operation_id)
+        if target.publication != "APPLIED":
+            raise HostCapabilityError("ROLLBACK_UNAVAILABLE")
         name = target.name
         if expected_current_revision != self.revision(name):
             raise HostCapabilityError("REVISION_CONFLICT")
+        self.revert_calls += 1
+        publication = self.revert_publications.pop(0) if self.revert_publications else "APPLIED"
+        restored = self.contents[target.proposal_id][0]
+        # ABORTED and PREPARED leave the disk on the applied revision for now.
+        after = restored if publication == "APPLIED" else None
+        return self._record(name, publication, idempotency_key, after=after, reverts=operation_id, restores=restored)
+
+    def finish_publication(self, operation_id: str) -> None:
+        """Recovery classifies a PREPARED revert as APPLIED and writes the restored bytes."""
+        row = self.operations[operation_id]
+        name = row.operation.name
         before = self.revision(name)
-        self.main[name] = self.contents[target.proposal_id][0]
+        self.main[name] = row.restores
         self.seq[name] += 1
-        operation = Operation(f"op-{len(self.operations) + 1}", self.owner_id, name, "APPLIED", "READY", before, self.revision(name), len(self.operations) + 1, reverts_operation_id=operation_id)
-        self.operations[operation.operation_id] = _OpRow(operation, None)
-        return operation
+        row.operation = replace(row.operation, publication="APPLIED", before_revision=before, after_revision=self.revision(name))
 
     async def find_operation(self, *, idempotency_key: str, method: str = "commit") -> Operation | None:
-        return None
+        return self._existing(idempotency_key)
 
 
 def deps(evidence: FakeEvidence | None = None, model: FakeModel | None = None, mutations: FakeMutations | None = None) -> ExtensionRuntimeDeps:

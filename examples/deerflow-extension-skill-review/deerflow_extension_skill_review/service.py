@@ -14,6 +14,7 @@ import difflib
 import logging
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from deerflow_extension_api import (
@@ -50,9 +51,27 @@ logger = logging.getLogger(__name__)
 EVALUATOR_NAME = "deerflow-extension-skill-review"
 EVALUATOR_VERSION = "1"
 _PROPOSAL_PENDING = "PENDING"
-_COMMITTED_PUBLICATIONS = frozenset({"PREPARED", "APPLIED", "NO_CHANGE"})
+#: Publication states of a host operation, grouped by what they mean for the candidate.
+_FINISHED = frozenset({"APPLIED", "NO_CHANGE"})
+_IN_FLIGHT = frozenset({"PREPARED", "NEEDS_REPAIR"})
+_ABORTED = "ABORTED"
+#: Host answers that prove a proposal is gone. Anything else (BUSY, UNAVAILABLE) proves nothing.
+_PROPOSAL_GONE = frozenset({"NOT_FOUND", "NOT_FOUND_OR_FORBIDDEN", "PROPOSAL_UNAVAILABLE"})
+#: ``stage`` refusals about the draft content rather than about the host.
+_DRAFT_REJECTED_BY_HOST = frozenset({"FRONTMATTER_CHANGED", "INVALID_FRONTMATTER", "QUOTA_EXCEEDED"})
 _MAX_CANDIDATES = 500
 _MAX_SEEN_RUNS = 1024
+
+
+def _expired(expires_at: str) -> bool:
+    """True when the host expiry time has passed. An unreadable time counts as not expired."""
+    try:
+        moment = datetime.fromisoformat(expires_at)
+    except (TypeError, ValueError):
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment <= datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -90,7 +109,18 @@ class ReviewResult:
 
 @dataclass
 class Candidate:
-    """A staged revision that waits for its owner. The id is the host proposal id."""
+    """A staged revision and what the owner did with it. The id is the host proposal id.
+
+    ``state`` follows the host, not the request that changed it:
+
+    - ``pending``: staged, waiting for the owner.
+    - ``publishing`` / ``reverting``: the host accepted the commit or revert
+      (``PREPARED`` or ``NEEDS_REPAIR``) and has not finished it. The accepted
+      operation id is kept, so a retry reads the outcome instead of acting twice.
+    - ``applied``, ``reverted``: the host finished the operation.
+    - ``aborted``: the host aborted the commit; the proposal cannot commit again.
+    - ``discarded``, ``expired``: the proposal is gone at the host.
+    """
 
     candidate_id: str
     owner_id: str
@@ -103,6 +133,9 @@ class Candidate:
     review_id: str
     state: str = "pending"
     operation_id: str | None = None
+    revert_operation_id: str | None = None
+    #: Bumped after an ABORTED revert, so the next default idempotency key is a new host request.
+    revert_attempt: int = 0
 
 
 class SkillReviewError(RuntimeError):
@@ -266,8 +299,9 @@ class ReviewService:
                 self._cooldown[key] = remaining - 1
                 reasons[name] = "COOLDOWN"
                 continue
-            if await self._has_pending(mutations, key):
-                reasons[name] = "PENDING_CANDIDATE"
+            pending = await self._pending_reason(mutations, key)
+            if pending is not None:
+                reasons[name] = pending
                 continue
             try:
                 candidate_view = await mutations.read_skill(source_ref=snapshot.snapshot_ref, name=name)
@@ -301,7 +335,6 @@ class ReviewService:
             draft = parse_draft(
                 result.structured_output,
                 current_content=view.content,
-                skill_name=view.name,
                 cited=(line.seq for line in lines),
                 max_bytes=mutations.capabilities.max_main_bytes,
             )
@@ -331,7 +364,10 @@ class ReviewService:
                 idempotency_key=f"skill-review:{job.run_id}:{view.name}",
             )
         except HostCapabilityError as exc:
-            return done("failed", f"STAGE_{exc.code}", view.name)
+            # The host judged the draft itself (front matter, size): a rejected
+            # draft, like the local checks. Anything else is a failed review.
+            status = "skipped" if exc.code in _DRAFT_REJECTED_BY_HOST else "failed"
+            return done(status, f"STAGE_{exc.code}", view.name)
 
         candidate = Candidate(
             candidate_id=proposal.proposal_id,
@@ -378,23 +414,39 @@ class ReviewService:
             cursor = page.next_cursor
         return events[: limits.max_events]
 
-    async def _has_pending(self, mutations: SkillMutationService, key: tuple[str, str]) -> bool:
-        """True while the skill's earlier candidate still waits at the host."""
+    async def _pending_reason(self, mutations: SkillMutationService, key: tuple[str, str]) -> str | None:
+        """Why the skill cannot get a new draft yet, or ``None`` when its slot is free.
+
+        The slot is released only when the host proves the earlier proposal is
+        no longer pending: it is gone, terminal, or past its expiry. A transient
+        answer such as ``BUSY`` proves nothing, so the skill is skipped this time
+        and the slot stays held.
+        """
         candidate_id = self._pending.get(key)
         if candidate_id is None:
-            return False
+            return None
+        candidate = self._candidates.get(candidate_id)
         try:
             proposal = await mutations.get_proposal(proposal_id=candidate_id)
-            pending = proposal.state == _PROPOSAL_PENDING
-        except HostCapabilityError:
-            pending = False
-        if not pending:
-            # The host expired or removed it; the slot is free again.
-            self._pending.pop(key, None)
-            candidate = self._candidates.get(candidate_id)
-            if candidate is not None and candidate.state == "pending":
-                candidate.state = "expired"
-        return pending
+        except HostCapabilityError as exc:
+            if exc.code not in _PROPOSAL_GONE:
+                return "PENDING_UNCONFIRMED"
+            self._release(key, candidate, "expired")
+            return None
+        if proposal.state == _PROPOSAL_PENDING and not _expired(proposal.expires_at):
+            return "PENDING_CANDIDATE"
+        if proposal.operation_id and candidate is not None:
+            # Committed through a request whose response this cache never saw.
+            candidate.operation_id = proposal.operation_id
+            self._release(key, candidate, "publishing")
+        else:
+            self._release(key, candidate, "discarded" if proposal.state == "DISCARDED" else "expired")
+        return None
+
+    def _release(self, key: tuple[str, str], candidate: Candidate | None, state: str) -> None:
+        self._pending.pop(key, None)
+        if candidate is not None and candidate.state == "pending":
+            candidate.state = state
 
     def _remember(self, candidate: Candidate) -> None:
         self._candidates[candidate.candidate_id] = candidate
@@ -428,12 +480,25 @@ class ReviewService:
         return "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True), "a/SKILL.md", "b/SKILL.md"))
 
     async def apply(self, candidate_id: str, *, owner_id: str | None = None, idempotency_key: str | None = None) -> Any:
-        """Publish a candidate: host ``check`` first, then ``commit`` with the review attached."""
+        """Publish a candidate: host ``check`` first, then ``commit`` with the review attached.
+
+        The host may be ahead of this cache: a client can lose the response, or
+        the caller can be cancelled after the host admitted the commit. So the
+        owner-bound proposal is read first. When it already carries an
+        operation, a retry returns that operation and never commits twice.
+        """
         candidate = self.get_candidate(candidate_id, owner_id=owner_id)
+        _, _, mutations = self._require()
+        if candidate.state == "pending":
+            proposal = await mutations.get_proposal(proposal_id=candidate_id)
+            if proposal.operation_id:
+                candidate.operation_id = proposal.operation_id
+        if candidate.operation_id is not None and candidate.state in {"pending", "publishing", "applied"}:
+            operation = await mutations.get_operation(operation_id=candidate.operation_id)
+            self._absorb_commit(candidate, operation)
+            return operation
         if candidate.state != "pending":
             raise SkillReviewError("NOT_PENDING", f"candidate is {candidate.state}")
-        _, _, mutations = self._require()
-        proposal = await mutations.get_proposal(proposal_id=candidate_id)
         check = await mutations.check(proposal_id=candidate_id)
         if check.decision != "allow":
             raise SkillReviewError("HOST_CHECK_DENIED", f"{check.reason_code} (decision={check.decision})")
@@ -448,14 +513,24 @@ class ReviewService:
                 report_id=candidate.review_id,
             ),
         )
-        if operation.publication in _COMMITTED_PUBLICATIONS:
-            candidate.state = "applied"
-            candidate.operation_id = operation.operation_id
-            key = (candidate.owner_id, candidate.skill_name)
-            self._pending.pop(key, None)
-            if self.settings.cooldown_runs:
-                self._cooldown[key] = self.settings.cooldown_runs
+        self._absorb_commit(candidate, operation)
         return operation
+
+    def _absorb_commit(self, candidate: Candidate, operation: Any) -> None:
+        """Move the candidate to the state of its host commit operation."""
+        key = (candidate.owner_id, candidate.skill_name)
+        candidate.operation_id = operation.operation_id
+        # Whatever the outcome, the proposal is no longer PENDING at the host.
+        if self._pending.get(key) == candidate.candidate_id:
+            del self._pending[key]
+        if operation.publication in _FINISHED:
+            if candidate.state != "applied" and self.settings.cooldown_runs:
+                self._cooldown[key] = self.settings.cooldown_runs
+            candidate.state = "applied"
+        elif operation.publication in _IN_FLIGHT:
+            candidate.state = "publishing"
+        elif operation.publication == _ABORTED:
+            candidate.state = "aborted"
 
     async def discard(self, candidate_id: str, *, owner_id: str | None = None) -> None:
         candidate = self.get_candidate(candidate_id, owner_id=owner_id)
@@ -467,19 +542,48 @@ class ReviewService:
         self._pending.pop((candidate.owner_id, candidate.skill_name), None)
 
     async def revert(self, candidate_id: str, *, owner_id: str | None = None, idempotency_key: str | None = None) -> Any:
-        """Roll back an applied candidate. The host appends a new operation."""
+        """Roll back an applied candidate. The host appends a new operation.
+
+        The candidate follows the publication state of the revert operation:
+        ``ABORTED`` leaves the applied revision on disk, so the candidate stays
+        ``applied`` and a later call starts a new revert. ``PREPARED`` keeps
+        the accepted operation id, and a later call reads its outcome.
+        """
         candidate = self.get_candidate(candidate_id, owner_id=owner_id)
+        _, _, mutations = self._require()
+        if candidate.state == "publishing" and candidate.operation_id is not None:
+            self._absorb_commit(candidate, await mutations.get_operation(operation_id=candidate.operation_id))
+        if candidate.state in {"reverting", "reverted"} and candidate.revert_operation_id is not None:
+            operation = await mutations.get_operation(operation_id=candidate.revert_operation_id)
+            self._absorb_revert(candidate, operation)
+            if candidate.state != "applied":
+                return operation
         if candidate.state != "applied" or candidate.operation_id is None:
             raise SkillReviewError("NOT_APPLIED", f"candidate is {candidate.state}")
-        _, _, mutations = self._require()
-        operation = await mutations.get_operation(operation_id=candidate.operation_id)
-        result = await mutations.revert(
+        applied = await mutations.get_operation(operation_id=candidate.operation_id)
+        operation = await mutations.revert(
             operation_id=candidate.operation_id,
-            expected_current_revision=operation.after_revision,
-            idempotency_key=idempotency_key or f"skill-review-revert:{candidate_id}",
+            expected_current_revision=applied.after_revision,
+            idempotency_key=idempotency_key or f"skill-review-revert:{candidate_id}:{candidate.revert_attempt}",
         )
-        candidate.state = "reverted"
-        return result
+        self._absorb_revert(candidate, operation)
+        return operation
+
+    @staticmethod
+    def _absorb_revert(candidate: Candidate, operation: Any) -> None:
+        """Move the candidate to the state of its host revert operation."""
+        if operation.publication in _FINISHED:
+            candidate.state = "reverted"
+            candidate.revert_operation_id = operation.operation_id
+        elif operation.publication in _IN_FLIGHT:
+            candidate.state = "reverting"
+            candidate.revert_operation_id = operation.operation_id
+        elif operation.publication == _ABORTED:
+            # Nothing was rolled back. A new attempt needs a new host request,
+            # because the host returns this ABORTED record for the same key.
+            candidate.state = "applied"
+            candidate.revert_operation_id = None
+            candidate.revert_attempt += 1
 
     def _require(self) -> tuple[CompletedRunEvidenceReader, ModelInvoker, SkillMutationService]:
         if self._evidence is None or self._invoker is None or self._mutations is None:

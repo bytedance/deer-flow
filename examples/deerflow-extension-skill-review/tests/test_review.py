@@ -219,7 +219,7 @@ async def test_a_disabled_skill_is_not_reviewed():
         (revise(seqs=(5, 99)), "UNKNOWN_EVIDENCE"),
         (revise(seqs=()), "NO_EVIDENCE"),
         (revise(content=BASE_MAIN), "UNCHANGED"),
-        (revise(content=FIXED_MAIN.replace(f"name: {SKILL}", "name: renamed")), "NAME_CHANGED"),
+        (revise(content=FIXED_MAIN.replace(f"name: {SKILL}", "name: renamed")), "STAGE_FRONTMATTER_CHANGED"),
         (revise(content=FIXED_MAIN + "x" * 5000), "TOO_LARGE"),
         ({"decision": "revise", "rationale": "", "evidence_seqs": [5]}, "EMPTY_REVISION"),
     ],
@@ -360,3 +360,99 @@ def test_the_transcript_stays_within_its_budget():
 def test_review_ids_are_content_addressed():
     assert review_record_id({"a": 1, "b": [2]}) == review_record_id({"b": [2], "a": 1})
     assert review_record_id({"a": 1}) != review_record_id({"a": 2})
+
+
+# -- review feedback on #8948: host states the service must follow --------------
+
+
+@pytest.mark.parametrize("publication", ["ABORTED", "PREPARED"])
+async def test_revert_follows_the_host_publication_state(publication):
+    """ABORTED keeps the rollback available; PREPARED keeps the accepted operation for recovery."""
+    mutations = FakeMutations()
+    mutations.revert_publications = [publication]
+    service, _, _, _ = await _started(mutations=mutations)
+    try:
+        candidate_id = (await _review(service)).candidate_id
+        await service.apply(candidate_id, owner_id=OWNER)
+        first = await service.revert(candidate_id, owner_id=OWNER)
+        candidate = service.get_candidate(candidate_id)
+        assert first.publication == publication
+        assert mutations.main[SKILL] == FIXED_MAIN, "the revised bytes are still in place"
+
+        if publication == "ABORTED":
+            assert candidate.state == "applied"
+            second = await service.revert(candidate_id, owner_id=OWNER)
+            assert second.operation_id != first.operation_id, "a retry after ABORTED needs a fresh host request"
+        else:
+            assert (candidate.state, candidate.revert_operation_id) == ("reverting", first.operation_id)
+            mutations.finish_publication(first.operation_id)
+            second = await service.revert(candidate_id, owner_id=OWNER)
+            assert second.operation_id == first.operation_id, "recovery reads the accepted operation, it does not revert twice"
+    finally:
+        await service.stop()
+    assert second.publication == "APPLIED"
+    assert mutations.main[SKILL] == BASE_MAIN
+    assert service.get_candidate(candidate_id).state == "reverted"
+    assert mutations.revert_calls == (2 if publication == "ABORTED" else 1)
+
+
+async def test_a_busy_host_keeps_the_pending_slot():
+    service, _, model, mutations = await _started(model=FakeModel(revise(), revise()))
+    try:
+        first = await _review(service, "run-1")
+        mutations.busy_reads = 1
+        busy = await _review(service, "run-2")
+        after = await _review(service, "run-3")
+    finally:
+        await service.stop()
+    assert (busy.status, busy.code) == ("skipped", "PENDING_UNCONFIRMED")
+    assert after.code == "PENDING_CANDIDATE"
+    assert list(mutations.proposals) == [first.candidate_id], "no second draft while the first is PENDING"
+    assert len(model.requests) == 1
+
+
+async def test_an_apply_retry_returns_the_original_operation():
+    service, _, _, mutations = await _started()
+    try:
+        candidate_id = (await _review(service)).candidate_id
+        first = await service.apply(candidate_id, owner_id=OWNER)
+        retry = await service.apply(candidate_id, owner_id=OWNER)
+    finally:
+        await service.stop()
+    assert retry.operation_id == first.operation_id
+    assert mutations.commit_calls == 1
+
+
+async def test_an_apply_cancelled_after_host_admission_reconciles_on_retry():
+    mutations = FakeMutations()
+    service, _, _, _ = await _started(mutations=mutations)
+    try:
+        candidate_id = (await _review(service)).candidate_id
+        mutations.cancel_after_commit = True
+        with pytest.raises(asyncio.CancelledError):
+            await service.apply(candidate_id, owner_id=OWNER)
+        assert service.get_candidate(candidate_id).state == "pending", "the cache did not see the commit"
+        retry = await service.apply(candidate_id, owner_id=OWNER)
+    finally:
+        await service.stop()
+    assert retry.publication == "APPLIED"
+    assert mutations.commit_calls == 1
+    assert service.get_candidate(candidate_id).state == "applied"
+
+
+COMMENTED_MAIN = BASE_MAIN.replace(f"name: {SKILL}\n", f"name: {SKILL}  # owned by the data team\n")
+
+
+async def test_front_matter_is_judged_by_the_host_like_any_yaml():
+    """A body-only revision of a skill whose name line carries a YAML comment is valid."""
+    mutations = FakeMutations(skills={SKILL: COMMENTED_MAIN})
+    body_only = COMMENTED_MAIN.replace("--fmt csv", "--format csv")
+    renamed = body_only.replace(f"name: {SKILL}  #", "name: renamed  #")
+    service, _, _, _ = await _started(mutations=mutations, model=FakeModel(revise(content=renamed), revise(content=body_only)))
+    try:
+        rejected = await _review(service, "run-1")
+        staged = await _review(service, "run-2")
+    finally:
+        await service.stop()
+    assert (rejected.status, rejected.code) == ("skipped", "STAGE_FRONTMATTER_CHANGED")
+    assert (staged.status, staged.code) == ("staged", "STAGED")

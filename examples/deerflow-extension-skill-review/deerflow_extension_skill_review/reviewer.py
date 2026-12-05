@@ -164,21 +164,13 @@ def build_messages(*, skill_name: str, skill_content: str, lines: Sequence[Trans
     )
 
 
-def _front_matter_name(content: str) -> str | None:
-    if not content.startswith("---"):
-        return None
-    end = content.find("\n---", 3)
-    if end < 0:
-        return None
-    for line in content[3:end].splitlines():
-        key, sep, value = line.partition(":")
-        if sep and key.strip() == "name":
-            return value.strip().strip("\"'")
-    return None
+def parse_draft(output: Mapping[str, object] | None, *, current_content: str, cited: Iterable[int], max_bytes: int) -> Draft:
+    """Accept a model draft only when it is a grounded, real, in-bounds change.
 
-
-def parse_draft(output: Mapping[str, object] | None, *, current_content: str, skill_name: str, cited: Iterable[int], max_bytes: int) -> Draft:
-    """Accept a model draft only when it is a grounded, real, in-bounds change."""
+    Front matter is not checked here. ``stage`` enforces the host rules (only
+    the body and ``description`` may change) with the host's own YAML parser,
+    so a second, narrower parser here could only reject drafts the host accepts.
+    """
     if not isinstance(output, Mapping):
         raise DraftRejected("NO_STRUCTURED_OUTPUT")
     if output.get("decision") != "revise":
@@ -190,8 +182,6 @@ def parse_draft(output: Mapping[str, object] | None, *, current_content: str, sk
         raise DraftRejected("UNCHANGED")
     if len(content.encode("utf-8")) > max_bytes:
         raise DraftRejected("TOO_LARGE", f"revision exceeds {max_bytes} bytes")
-    if _front_matter_name(content) != skill_name:
-        raise DraftRejected("NAME_CHANGED", "the revision must keep the front matter name")
     seqs = output.get("evidence_seqs")
     if not isinstance(seqs, list) or not seqs:
         raise DraftRejected("NO_EVIDENCE")

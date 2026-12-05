@@ -59,12 +59,15 @@ owner    ──> GET  /candidates/{id}      diff of SKILL.md
    in the user message as data.
 5. It accepts the draft only when all of these are true:
    - The decision is `revise`, and the content differs from the current skill.
-   - The front matter keeps the skill name.
    - The size is within the host `max_main_bytes`.
    - The draft cites at least one transcript `seq`, and every cited `seq` is a
      line that the reviewer sent.
 6. It stages the draft with the idempotency key `skill-review:<run_id>:<skill>`.
-   The live skill does not change.
+   The live skill does not change. The extension does not parse the front
+   matter. `stage` enforces the host rule (only the body and `description` can
+   change) with the host YAML parser. A draft that the host refuses for its
+   content ends as `STAGE_FRONTMATTER_CHANGED`, `STAGE_INVALID_FRONTMATTER` or
+   `STAGE_QUOTA_EXCEEDED`.
 
 ### Against self-reinforcement
 
@@ -75,7 +78,7 @@ strengthen its own mistakes. The example uses five guards:
 | --- | --- |
 | Host-direct model call | `model_invoker` does not enter the lead middleware chain, so the reviewer cannot count rounds or trigger a review of its own work. |
 | Owner approval | The extension only stages. A person applies the candidate. |
-| One pending candidate per skill | While a candidate waits, the skill is not reviewed again (`PENDING_CANDIDATE`). An expired or discarded candidate frees the slot. |
+| One pending candidate per skill | While a candidate waits, the skill is not reviewed again (`PENDING_CANDIDATE`). The slot is free only when the host shows that the proposal is gone, terminal or expired. A transient host answer such as `BUSY` keeps the slot (`PENDING_UNCONFIRMED`). |
 | Cooldown | After the owner applies a reviewer draft, the next `cooldown_runs` qualifying runs of that skill are not reviewed (`COOLDOWN`). Those runs mostly show the effect of the reviewer's own edit. |
 | Grounded drafts | A draft that cites no transcript line, or a line that does not exist, is dropped (`NO_EVIDENCE`, `UNKNOWN_EVIDENCE`). |
 
@@ -86,6 +89,22 @@ strengthen its own mistakes. The example uses five guards:
 of the review record: source run, snapshot, evidence revision, base revision,
 cited `seq` values and rationale. `revert` appends a new host operation, so the
 history stays append-only.
+
+The candidate state follows the publication state of the host operation, not
+the request:
+
+| Host publication | After `apply` | After `revert` |
+| --- | --- | --- |
+| `APPLIED`, `NO_CHANGE` | `applied` | `reverted` |
+| `PREPARED`, `NEEDS_REPAIR` | `publishing`, operation id kept | `reverting`, operation id kept |
+| `ABORTED` | `aborted` (the proposal cannot commit again) | stays `applied`, so a rollback is still available |
+
+A retry never acts twice. `apply` reads the owner-bound proposal first. When
+the host already recorded a commit, for example after a lost response or a
+cancellation after admission, `apply` returns that operation. A retry of a
+`reverting` or `reverted` candidate reads the recorded revert operation. After
+an `ABORTED` revert, the next attempt uses a new default idempotency key,
+because the host returns the recorded `ABORTED` operation for the old key.
 
 ## Install and configure
 
@@ -174,6 +193,10 @@ original bytes. The same file covers these refusal paths:
 - a denied host check
 - a full queue
 - `stop()` during a review
+- a `BUSY` host while a candidate is pending
+- `ABORTED` and `PREPARED` reverts
+- an `apply` retry, and an `apply` cancelled after host admission
+- a front-matter line with a YAML comment
 
 ## Scope and host gaps
 

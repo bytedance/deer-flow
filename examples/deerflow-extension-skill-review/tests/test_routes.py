@@ -59,7 +59,9 @@ def test_the_owner_reviews_the_diff_applies_and_reverts():
         applied = client.post(f"{base}/candidates/{listed['candidate_id']}/apply", json={})
         assert applied.status_code == 200 and applied.json()["publication"] == "APPLIED"
         assert mutations.main[SKILL] == FIXED_MAIN
-        assert client.post(f"{base}/candidates/{listed['candidate_id']}/apply", json={}).status_code == 409
+        retry = client.post(f"{base}/candidates/{listed['candidate_id']}/apply", json={})
+        assert retry.status_code == 200 and retry.json() == applied.json(), "a retry returns the original commit"
+        assert mutations.commit_calls == 1
 
         reverted = client.post(f"{base}/candidates/{listed['candidate_id']}/revert", json={})
         assert reverted.status_code == 200 and reverted.json()["reverts"] == applied.json()["operation_id"]
