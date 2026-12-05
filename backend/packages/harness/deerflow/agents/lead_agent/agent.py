@@ -1036,6 +1036,9 @@ def _assemble_lead_agent(
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
+    from deerflow.agents.factory import coordination_task_tools
+    from deerflow.coordination_runtime import is_coordination_worker_context
+    from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
     from deerflow.tools.builtins import setup_agent, update_agent
     from deerflow.tools.builtins.batch_task_tool import restrict_batch_continuation
@@ -1061,7 +1064,10 @@ def _assemble_lead_agent(
 
     requested_model_name: str | None = cfg.get("model_name") or cfg.get("model")
     is_plan_mode = cfg.get("is_plan_mode", False)
-    requested_subagent_enabled = cfg.get("subagent_enabled", False)
+    wakeup = any(origin_kind_of(config.get(section)) == "coordination_wakeup" for section in ("metadata", "configurable"))
+    requested_subagent_enabled = cfg.get("subagent_enabled", False) and not wakeup
+    runtime_context = config.get("context")
+    batch_options = {"batch_enabled": False} if is_coordination_worker_context(runtime_context) else {}
     subagent_execution_capacity = configured_subagent_max_running()
     max_concurrent_subagents = effective_subagent_concurrency(
         cfg.get("max_concurrent_subagents"),
@@ -1073,7 +1079,6 @@ def _assemble_lead_agent(
     interaction_policy = resolve_run_interaction_policy(config)
     non_interactive = not interaction_policy.allows_clarification
     # The live host capability never comes from checkpoint-configurable data.
-    runtime_context = config.get("context")
     scheduler_capability = runtime_context.get(SCHEDULER_CAPABILITY_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
     if is_bootstrap or cfg.get("is_subagent") or not is_scheduler_capability(scheduler_capability) or scheduler_capability.mode != interaction_policy.mode.value:
         scheduler_capability = None
@@ -1267,7 +1272,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id) + [setup_agent]
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id, **batch_options) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1346,6 +1351,7 @@ def _assemble_lead_agent(
             interaction_policy=interaction_policy,
             memory_enabled=memory_enabled,
             bash_available=has_bash_tool(authorized_tools),
+            **batch_options,
         )
         bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
@@ -1432,6 +1438,7 @@ def _assemble_lead_agent(
         app_config=resolved_app_config,
         chat_model=chat_model,
         include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
+        **batch_options,
     )
     selected_child_model = cfg.get("subagent_model_name")
     if selected_child_model is not None:
@@ -1441,6 +1448,10 @@ def _assemble_lead_agent(
             raise ValueError("A child model selection requires enabled subagents and a configured model name.")
         authorize_selected_model(selected_child_model, context=cfg, app_config=resolved_app_config)
         raw_tools = bind_selected_task_model(raw_tools, selected_child_model)
+    background_tools = coordination_task_tools(subagent_enabled=subagent_enabled and not wakeup and not agent_name and not cfg.get("is_subagent"), context=runtime_context, thread_id=cfg.get("thread_id"))
+    if background_tools:
+        raw_tools = [tool for tool in raw_tools if tool.name != "cancel_background_task"]
+        extra_tools.extend(background_tools)
     configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available) + extra_tools
     configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
     authorization_candidates = [*configured_tools]
@@ -1514,6 +1525,8 @@ def _assemble_lead_agent(
         interaction_policy=interaction_policy,
         memory_enabled=memory_enabled,
         bash_available=has_bash_tool(authorized_tools),
+        background_task_available=any(tool.name == "start_background_task" for tool in authorized_tools),
+        **batch_options,
     )
     bound_middlewares = normalize_middleware_state_schemas(middlewares, mode)
     verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)

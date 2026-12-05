@@ -21,12 +21,12 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
-from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointLineageTimeoutError,
@@ -67,6 +67,7 @@ from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
+from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
 from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
 from deerflow.runtime.checkpoint_state import graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
@@ -826,6 +827,10 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
     and removes the thread_meta row from the configured ThreadMetaStore
     (sqlite or memory).
     """
+    from app.gateway.coordination_workers import managed_task
+
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be deleted directly")
     run_manager = get_run_manager(request)
     try:
         async with goal_thread_lock(thread_id):
@@ -869,6 +874,16 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     # same owner, so they must not resolve their scope independently.
     user_id = get_effective_user_id()
     run_manager = get_run_manager(request)
+    workers = getattr(request.app.state, "coordination_workers", None)
+    if workers is not None:
+        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+        auth = getattr(request.state, "auth", None)
+        allow_cancel = auth is None or auth.has_permission("runs", "cancel")
+        try:
+            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
+        except TaskCancelPermissionRequired:
+            require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
     # First, so a failure leaves the thread intact and the deletion retryable.
@@ -1493,6 +1508,7 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             status=body.status,
             **({"archived": body.archived} if body.archived is not None else {}),
             project_id=project_filter,
+            exclude_managed_workers=True,
             limit=body.limit,
             offset=body.offset,
         )
@@ -1595,8 +1611,11 @@ class ThreadMoveRequest(BaseModel):
 async def move_thread(thread_id: ThreadId, body: ThreadMoveRequest, request: Request) -> ThreadResponse:
     """Move a thread between projects (or out). Organizational only: history,
     run state, and per-thread files are untouched (RFC v2 §6)."""
+    from app.gateway.coordination_workers import managed_task
     from app.gateway.deps import get_thread_store
 
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be moved directly")
     thread_store = get_thread_store(request)
     moved = await thread_store.set_project(thread_id, body.project_id)
     if not moved:
@@ -1667,6 +1686,23 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         values=serialize_channel_values_for_api(snapshot.values),
         interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
     )
+
+
+@router.get("/{thread_id}/coordination-tasks")
+@require_permission("runs", "read", owner_check=True)
+async def list_worker_tasks(
+    thread_id: ThreadId,
+    request: Request,
+    status: TaskStatus | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """List the owner's coordination tasks started by this conversation."""
+    from app.gateway.coordination_workers import worker_context
+
+    service, owner, _runs = worker_context(request)
+    tasks, total = await service.list_tasks(owner, parent_thread_id=thread_id, status=status, limit=limit, offset=offset)
+    return {"tasks": tasks, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/{thread_id}/goal", response_model=ThreadGoalResponse)
