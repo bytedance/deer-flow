@@ -38,6 +38,23 @@ describe("MarkdownContent bounded streaming cadence", () => {
     );
     expect(container.textContent).toBe(content);
   });
+
+  it("commits a whole code point when the reveal lands inside a surrogate pair", async () => {
+    rs.useFakeTimers();
+    // The first commit is 64 UTF-16 units; this content puts the high half of
+    // an astral character at index 63, so a unit-based cut stops between the
+    // two halves and the bubble shows U+FFFD for that frame.
+    const prefix = "x".repeat(63);
+    const content = `${prefix}😀${"y".repeat(120)}`;
+    const { container } = render(
+      <MarkdownContent content={content} isLoading={true} />,
+    );
+
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    expect(container.textContent).toBe(`${prefix}😀`);
+  });
 });
 
 describe("MarkdownContent streaming list transitions (DOM)", () => {
