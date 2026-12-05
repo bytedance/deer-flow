@@ -329,7 +329,47 @@ def test_read_file_cat_fallback_missing_file_raises_file_not_found(monkeypatch: 
     assert [call[0] for call in calls] == ["base64", "cat", "sh"]
 
 
-def test_read_file_missing_file_does_not_trigger_cat_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_file_reads_utf8_when_exec_raises_missing_base64_errno(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "hello 你好\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            # Missing command reported as an errno, not a "not found" string.
+            raise FileNotFoundError("[Errno 2] No such file or directory: 'base64'")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_reads_utf8_when_exec_reports_execvp_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = "/mnt/user-data/workspace/a.csv"
+    text = "hello 你好\n"
+    calls: list[tuple[str, ...]] = []
+    box = BoxliteBox("box-id", box=object(), run=_fake_run)
+
+    def _fake_exec(*argv: str, **_kwargs):
+        calls.append(argv)
+        if argv[0] == "base64":
+            # execvp's diagnostic names no command at all.
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
+        assert argv == ("cat", "--", path)
+        return types.SimpleNamespace(exit_code=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(box, "_exec", _fake_exec)
+
+    assert box.read_file(path) == text
+    assert [call[0] for call in calls] == ["base64", "cat"]
+
+
+def test_read_file_missing_file_classifies_after_cat_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     path = "/mnt/user-data/workspace/missing.csv"
     calls: list[tuple[str, ...]] = []
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
@@ -337,17 +377,17 @@ def test_read_file_missing_file_does_not_trigger_cat_fallback(monkeypatch: pytes
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
         if argv[0] == "base64":
-            # base64 exists; the file is what is missing.
             return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
-        assert argv[0] == "sh" and "test -e" in argv[2], "missing file must not fall back to cat"
+        if argv[0] == "cat":
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: {path}: No such file or directory")
+        assert argv[0] == "sh" and "test -e" in argv[2]
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(FileNotFoundError):
         box.read_file(path)
-    assert calls[0] == ("base64", "--", path)
-    assert all(call[0] != "cat" for call in calls)
+    assert [call[0] for call in calls] == ["base64", "cat", "sh"]
 
 
 def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,7 +395,7 @@ def test_read_file_ambiguous_missing_error_probes_existing_file(monkeypatch: pyt
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        if argv[0] == "base64":
+        if argv[0] in ("base64", "cat"):
             # execvp's missing command also says "No such file or directory".
             return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
         assert argv[0] == "sh" and "test -e" in argv[2]
@@ -374,7 +414,7 @@ def test_read_file_ambiguous_missing_error_probes_absent_file(monkeypatch: pytes
     box = BoxliteBox("box-id", box=object(), run=_fake_run)
 
     def _fake_exec(*argv: str, **_kwargs):
-        if argv[0] == "base64":
+        if argv[0] in ("base64", "cat"):
             return types.SimpleNamespace(exit_code=1, stdout="", stderr="failed to execvp: No such file or directory")
         assert argv[0] == "sh" and "test -e" in argv[2]
         return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
@@ -392,14 +432,14 @@ def test_read_file_maps_permission_denied_to_permission_error(monkeypatch: pytes
 
     def _fake_exec(*argv: str, **_kwargs):
         calls.append(argv)
-        assert argv[0] == "base64", "permission errors need no fallback or probe"
-        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: Permission denied")
+        assert argv[0] in ("base64", "cat"), "permission errors need no probe"
+        return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"{argv[0]}: {path}: Permission denied")
 
     monkeypatch.setattr(box, "_exec", _fake_exec)
 
     with pytest.raises(PermissionError):
         box.read_file(path)
-    assert [call[0] for call in calls] == ["base64"]
+    assert [call[0] for call in calls] == ["base64", "cat"]
 
 
 def test_read_file_decodes_wrapped_base64_stdout(monkeypatch: pytest.MonkeyPatch) -> None:

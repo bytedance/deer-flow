@@ -52,16 +52,6 @@ _B64_CHUNK = 60000
 _B64_WHITESPACE = str.maketrans("", "", " \t\r\n")
 
 
-def _base64_unavailable(message: str) -> bool:
-    """Whether a failed exec means the image has no ``base64`` command.
-
-    A missing *file* also reports "No such file or directory"; only a
-    command-not-found diagnostic may trigger the cat fallback.
-    """
-    text = (message or "").lower()
-    return "base64" in text and any(marker in text for marker in ("not found", "not recognized"))
-
-
 class BoxliteBox(Sandbox):
     """Adapter that delegates to a running BoxLite ``SimpleBox``.
 
@@ -260,16 +250,14 @@ class BoxliteBox(Sandbox):
             # Base64 keeps the bytes intact: SimpleBox.exec decodes stdout with
             # errors="replace", so a plain cat would already carry U+FFFD here.
             result = self._exec("base64", "--", resolved)
-        except Exception as exc:
-            if _base64_unavailable(str(exc)):
-                return self._read_text_via_cat(resolved)
-            raise self._read_failure(resolved, str(exc)) from exc
+        except Exception:
+            # A missing command can surface as "not found", an execvp ENOENT,
+            # or an errno tuple. Do not classify from the message: cat is safe
+            # for valid UTF-8, and its failure classifies the file below.
+            return self._read_text_via_cat(resolved)
 
         if result.exit_code not in (0, None):
-            stderr = (result.stderr or "").strip()
-            if result.exit_code == 127 or _base64_unavailable(stderr):
-                return self._read_text_via_cat(resolved)
-            raise self._read_failure(resolved, stderr)
+            return self._read_text_via_cat(resolved)
 
         try:
             data = base64.b64decode((result.stdout or "").translate(_B64_WHITESPACE), validate=True)
