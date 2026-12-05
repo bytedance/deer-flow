@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
 # Keep the exact unfinished prefix for leading-summary cleanup.
@@ -12,7 +13,15 @@ _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
 
 
-_JSON_CONTAINER_RE = re.compile(r"[\[{]")
+# A bare destination ends at whitespace, which keeps attached prose visible.
+_JSON_OR_LINK_RE = re.compile(
+    r"\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([ \t]*+"
+    r"(?:<[^<>\r\n]*>|(?:[^()<>\s]|\([^()<>\s]*\))*+)"
+    r"""(?:[ \t]++(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*+\)"""
+    r"|(?P<container>[\[{])"
+)
+_JSON_CONTAINER_START_RE = re.compile(r'\{[ \t\r\n]*(?=["}])|\[[ \t\r\n]*(?=[\[\]{"0-9tfnNI-])')
+_MAX_EXTRA_JSON_CANDIDATE_CHECKS = 32
 _NUMERIC_CITATION_RE = re.compile(r"\[[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*\]")
 _JSON_FENCE_LINE_RE = re.compile(r"^[ \t]*```(?P<language>json)?[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _JSON_FENCE_BODY_RE = re.compile(r"\s*(?=[\[{])")
@@ -33,15 +42,25 @@ def _split_json_fence(text: str) -> tuple[str, tuple[str, str]] | None:
     return None
 
 
+def _json_container_offsets(text: str) -> Iterator[int]:
+    """Find container openers outside inline Markdown links."""
+    for token in _JSON_OR_LINK_RE.finditer(text):
+        if token["container"]:
+            yield token.start()
+
+
 def decode_json_payload(text: str) -> object:
-    """Decode one outer container, allowing prose and citations around it."""
+    """Decode a single outer container, allowing prose, citations and links.
+
+    Reject ambiguous prose if checking the remaining container candidates
+    requires too many decodes.
+    """
     text = strip_think_blocks_outside_json_strings(text)
     fence = _split_json_fence(text)
     if fence is not None:
         candidate, surrounding = fence
     else:
-        for container in _JSON_CONTAINER_RE.finditer(text):
-            start = container.start()
+        for start in _json_container_offsets(text):
             # A numeric bracket after prose can be a citation. A container
             # at the start of the reply still goes through caller validation.
             if start > 0 and _NUMERIC_CITATION_RE.match(text, start):
@@ -54,13 +73,19 @@ def decode_json_payload(text: str) -> object:
 
     decoder = json.JSONDecoder()
     value, end = decoder.raw_decode(candidate)
+    remaining_checks = _MAX_EXTRA_JSON_CANDIDATE_CHECKS
     for prose in (*surrounding, candidate[end:]):
-        for container in _JSON_CONTAINER_RE.finditer(prose):
-            # Citation markers in prose can themselves be valid JSON arrays.
-            if _NUMERIC_CITATION_RE.match(prose, container.start()):
+        for start in _json_container_offsets(prose):
+            if _NUMERIC_CITATION_RE.match(prose, start) or not _JSON_CONTAINER_START_RE.match(prose, start):
                 continue
+            # A failed decode may scan the full text to build its error. Cap
+            # attempts across the response so ambiguous prose cannot repeat
+            # that work without bound. Callers can retry a rejected payload.
+            if remaining_checks == 0:
+                raise ValueError("Too many ambiguous JSON payload candidates.")
+            remaining_checks -= 1
             try:
-                decoder.raw_decode(prose, idx=container.start())
+                decoder.raw_decode(prose, idx=start)
             except json.JSONDecodeError:
                 continue
             raise ValueError("More than one JSON payload was found.")
