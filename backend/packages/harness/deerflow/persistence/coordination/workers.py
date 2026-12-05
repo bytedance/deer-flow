@@ -16,6 +16,7 @@ from deerflow.persistence.coordination.model import CoordinationExecutionRow as 
 from deerflow.persistence.coordination.model import CoordinationGrantRow as Grant
 from deerflow.persistence.coordination.model import CoordinationInputRow, CoordinationTaskRow, TaskStatus
 from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _snapshot, _touch
+from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET
 from deerflow.utils.time import coerce_iso
 
@@ -62,12 +63,32 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
     execution.status = "running"
 
 
-async def bind_admitted_wakeup(session, thread_id, owner, key):
-    """Validate and consume the event in the same transaction as parent run admission."""
+def wakeup_run_key(task_id, event_key, attempt):
+    key = f"{WAKEUP_KEY_PREFIX}{task_id}:{event_key}"
+    return f"{key}:{attempt}" if attempt else key
+
+
+def _wakeup_key_parts(key):
+    if key is not None and key.startswith(WAKEUP_KEY_PREFIX) and key.count(":") in (3, 4):
+        _, task_id, execution_id, kind, *_ = key.split(":")
+        return task_id, execution_id, kind
+    return None
+
+
+async def latest_wakeup_parent_run(session, thread_id, owner):
+    query = select(RunRow.run_id, RunRow.status).filter_by(thread_id=thread_id, user_id=owner, operation_kind="run")
+    return (await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(1))).one_or_none()
+
+
+async def bind_admitted_wakeup(session, thread_id, owner, key, run_id, *, parent_run_id=None):
+    """Link the event to the new run in the same admission transaction."""
     from deerflow.persistence.thread_meta.model import ThreadMetaRow
     from deerflow.runtime.runs.manager import ConflictError
 
-    _, task_id, execution_id, kind = key.split(":")
+    parts = _wakeup_key_parts(key)
+    if parts is None:
+        raise ConflictError("Missing background task update")
+    task_id, execution_id, kind = parts
     task = await session.scalar(select(CoordinationTaskRow).filter_by(id=task_id, owner_id=owner).with_for_update())
     event_key = f"{execution_id}:{kind}"
     if task is None or task.parent_thread_id != thread_id or not _wakeup_pending(task, event_key):
@@ -78,15 +99,47 @@ async def bind_admitted_wakeup(session, thread_id, owner, key):
     latest = await session.scalar(CoordinationWorkerRepository._latest(task_id))
     if not _is_current_wakeup(task, latest, execution_id, kind):
         raise ConflictError("Background task update is no longer current")
-    thread = await session.scalar(select(ThreadMetaRow).filter_by(thread_id=thread_id).with_for_update())
+    thread = await session.scalar(select(ThreadMetaRow).filter_by(thread_id=thread_id, user_id=owner).with_for_update())
     if thread is None or thread.incarnation != task.wakeup_state["thread_incarnation"]:
         raise ConflictError("Parent conversation changed")
-    _remove_wakeup(task, event_key)
+    entry = _wakeup_entry(task, event_key)
+    attempt = _next_wakeup_attempt(entry)
+    if key != wakeup_run_key(task_id, event_key, attempt):
+        raise ConflictError("Background task update attempt changed")
+    if (previous_id := entry.get("run_id")) is not None:
+        previous = await session.get(RunRow, previous_id)
+        if previous_id != parent_run_id or previous is None or previous.status != "error":
+            raise ConflictError("Background task update already has a run")
+    state = task.wakeup_state
+    linked = {"epoch": execution.epoch, "run_id": run_id, "attempt": attempt}
+    task.wakeup_state = {**state, "events": {**state["events"], event_key: linked}, "pending": True}
+
+
+async def acknowledge_started_wakeup(session, owner, key, run_id):
+    """Consume the linked wakeup when the worker durably claims the run."""
+    parts = _wakeup_key_parts(key)
+    if parts is None:
+        return
+    task_id, execution_id, kind = parts
+    task = await session.scalar(select(CoordinationTaskRow).filter_by(id=task_id, owner_id=owner).with_for_update())
+    event_key = f"{execution_id}:{kind}"
+    entry = _wakeup_entry(task, event_key) if task is not None else None
+    if entry is not None and entry.get("run_id") == run_id:
+        _remove_wakeup(task, event_key)
+
+
+def _wakeup_entry(task, event_key):
+    entry = (task.wakeup_state or {}).get("events", {}).get(event_key)
+    return {"epoch": entry} if isinstance(entry, int) else entry
+
+
+def _next_wakeup_attempt(entry):
+    return entry.get("attempt", -1) + 1
 
 
 def _wakeup_pending(task, event_key):
-    state = task.wakeup_state or {}
-    return task.status not in (TaskStatus.CANCELLING, TaskStatus.CANCELLED) and state.get("events", {}).get(event_key) == task.execution_epoch
+    entry = _wakeup_entry(task, event_key)
+    return entry is not None and entry["epoch"] == task.execution_epoch and task.status not in (TaskStatus.CANCELLING, TaskStatus.CANCELLED)
 
 
 def _is_current_pause(task, execution, execution_id):
@@ -105,7 +158,7 @@ def _is_current_wakeup(task, latest, execution_id, kind):
 
 def _remove_wakeup(task, event_key):
     state = task.wakeup_state
-    events = {key: epoch for key, epoch in state["events"].items() if key != event_key}
+    events = {key: entry for key, entry in state["events"].items() if key != event_key}
     task.wakeup_state = {**state, "events": events, "pending": bool(events)}
 
 
@@ -282,7 +335,9 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
         if task.parent_thread_id and task.wakeup_state:
             state = task.wakeup_state
             key = f"{execution.id}:{kind}"
-            task.wakeup_state = {**state, "events": {**state.get("events", {}), key: execution.epoch}, "pending": True}
+            events = dict(state.get("events", {}))
+            events.setdefault(key, execution.epoch)
+            task.wakeup_state = {**state, "events": events, "pending": True}
 
     async def wakeup_page(self, after, *, limit=100):
         async with self._sessions() as session:
@@ -320,10 +375,32 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 "artifacts": [self._artifact_ref(row) for row in await session.execute(artifacts)],
             }
 
-    async def suppress_wakeup(self, owner, task_id, event_key):
+    async def reconcile_wakeup(self, owner, task_id, event_key):
+        """Return the next admission attempt, or defer or retire the event."""
         async with self._write() as session:
             task = await self._lock_tree(session, owner, task_id)
-            if event_key in (task.wakeup_state or {}).get("events", {}):
+            entry = _wakeup_entry(task, event_key)
+            if entry is None:
+                return None
+            if _wakeup_pending(task, event_key):
+                run_id = entry.get("run_id")
+                if run_id is None:
+                    return 0
+                run = await session.get(RunRow, run_id)
+                if run is not None and run.status in ("pending", "running"):
+                    return None
+                if run is not None and run.status == "error":
+                    parent = await latest_wakeup_parent_run(session, task.parent_thread_id, owner)
+                    if parent is not None and parent.run_id == run_id:
+                        return _next_wakeup_attempt(entry)
+            _remove_wakeup(task, event_key)
+            return None
+
+    async def suppress_wakeup(self, owner, task_id, event_key, attempt):
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            entry = _wakeup_entry(task, event_key)
+            if entry is not None and _next_wakeup_attempt(entry) == attempt:
                 _remove_wakeup(task, event_key)
 
     async def task_for_thread(self, thread_id):

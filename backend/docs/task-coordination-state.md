@@ -60,8 +60,9 @@ changed settings returns HTTP 409.
 The response includes the task, its assignment (agent and thread), and the
 latest execution. After the task has admitted a Run, replaying the same create
 request returns the saved task view and its current `authorization_required`
-value, even if the Worker grant has expired. Read the same view with
-`GET /api/coordination/tasks/{task_id}`. Add a follow-up with
+value, even if the Worker grant has expired or the project is archived. Read
+the same view with `GET /api/coordination/tasks/{task_id}`. Project assignment
+on a new task requires an active project. Add a follow-up with
 `POST /api/coordination/tasks/{task_id}/inputs` and a JSON object containing
 `request_id` and `content`. The owner can replay an accepted input with the same
 ID and content to get its original receipt after task closure or grant expiry.
@@ -142,6 +143,13 @@ interrupted by Gateway shutdown can continue from a pending checkpoint written
 by that Run. When the checkpoint is missing, the Gateway settles the execution
 from the Run's durable outcome. Pending approvals still require an
 explicit response. Recovery also continues work already fenced for cancellation.
+
+A background worker's update is linked to its parent Run in the admission
+transaction. The parent worker acknowledges delivery when it durably transitions
+the Run from pending to running. If that Run fails before starting, recovery can
+admit a new attempt while the update is current and the failed Run is still the
+latest Run on the parent conversation. A live attempt holds its place, and a Run
+that reached the delivery transition is never replayed.
 
 The task view reports `authorization_required` when an open task lacks a
 valid grant or its current permissions no longer cover the work. Recovery

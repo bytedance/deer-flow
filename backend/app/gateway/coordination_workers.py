@@ -375,24 +375,28 @@ class CoordinationWorkers:
         after = ""
         while page := await self.repo.wakeup_page(after):
             for task_id, owner, state in page:
-                for event_key in state["events"]:
-                    try:
-                        await self._dispatch_wakeup(owner, task_id, event_key, state)
-                    except TaskNotFound:
-                        break
-                    except AgentRunError as exc:
-                        if exc.status_code in (400, 401, 403, 404, 422):
-                            await self.repo.suppress_wakeup(owner, task_id, event_key)
-                        elif exc.status_code != 409:
-                            logger.warning("Background task update deferred for task %s (%s)", task_id, exc.status_code)
+                try:
+                    for event_key in state["events"]:
+                        attempt = await self.repo.reconcile_wakeup(owner, task_id, event_key)
+                        if attempt is None:
+                            continue
+                        try:
+                            await self._dispatch_wakeup(owner, task_id, event_key, state, attempt)
+                        except AgentRunError as exc:
+                            if exc.status_code in (400, 401, 403, 404, 422):
+                                await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
+                            elif exc.status_code != 409:
+                                logger.warning("Background task update deferred for task %s (%s)", task_id, exc.status_code)
+                except TaskNotFound:
+                    continue
             after = page[-1][0]
 
-    async def _dispatch_wakeup(self, owner, task_id, event_key, state):
+    async def _dispatch_wakeup(self, owner, task_id, event_key, state, attempt):
         from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 
         event = await self.repo.wakeup_event(owner, task_id, event_key)
         if event is None:
-            await self.repo.suppress_wakeup(owner, task_id, event_key)
+            await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
             return
         task = await self.repo.get(owner, task_id)
         runs, _ = await self.authority(owner, task_id)
@@ -412,6 +416,7 @@ class CoordinationWorkers:
             thread_incarnation=state["thread_incarnation"],
             task_id=task_id,
             event_key=event_key,
+            attempt=attempt,
             input={"messages": [{"role": "user", "content": content + json.dumps(event, ensure_ascii=False), "additional_kwargs": metadata}]},
             context=state.get("context"),
             config=state.get("config"),
