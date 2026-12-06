@@ -1697,6 +1697,7 @@ class DeerFlowClient:
                 invalidate_caches = True
                 storage.set_skill_enabled_state(name, enabled)
             else:
+                from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
                 from deerflow.skills.mutations.guard import managed_global_state_write
                 from deerflow.skills.projection import skill_projection_mutation
 
@@ -1714,11 +1715,19 @@ class DeerFlowClient:
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
                     self._atomic_write_json(target, config_data)
-                    if os.fspath(config_path.resolve()) != os.fspath(target):
-                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
-                    reload_extensions_config()
-                    if os.fspath(config_path.resolve()) != os.fspath(target):
-                        raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    try:
+                        if os.fspath(config_path.resolve()) != os.fspath(target):
+                            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                        reload_extensions_config()
+                        if os.fspath(config_path.resolve()) != os.fspath(target):
+                            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                    except Exception:
+                        # The committed destination may still be in use by peers.
+                        try:
+                            SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=None if public else user_id)
+                        except Exception:
+                            logger.warning("Failed to publish skills cache reset after update conflict", exc_info=True)
+                        raise
         finally:
             if invalidate_caches:
                 self._invalidate_skill_cache(user_id=None if public else user_id)

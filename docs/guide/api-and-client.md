@@ -170,8 +170,9 @@ client.clear_goal("thread-1")
 ```
 
 If the shared extensions config symlink moves during a public skill update,
-`update_skill()` raises `RuntimeError`. Retry after the symlink points to the
-intended configuration.
+`update_skill()` raises `RuntimeError`. When the update already reached the
+previous file, the client publishes a cache reset there for peers still using
+it. Retry after the symlink points to the intended configuration.
 
 When continuing a thread, `values` still contains the full conversation state, while `messages-tuple` and `end.usage` cover only the current turn.
 

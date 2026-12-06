@@ -69,7 +69,7 @@ from deerflow.uploads.manager import PathTraversalError
 def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update, fault):
     import deerflow.client as embedded
     from deerflow.agents.lead_agent import prompt
-    from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+    from deerflow.config.shared_reset_marker import SharedResetChange, SharedResetMarkerTracker
     from deerflow.mcp import cache as mcp_cache
     from deerflow.mcp.cache import reset_mcp_tools_cache
     from deerflow.mcp.session_pool import get_session_pool
@@ -119,7 +119,10 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
     monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: model)
     # Keep marker polling in its normal throttled window so it cannot do the
     # embedded writer's local cache invalidation for it.
-    monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", SharedResetMarkerTracker(prompt.SKILLS_CACHE_RESET_MARKER, clock=lambda: 1.0))
+    marker = prompt.SKILLS_CACHE_RESET_MARKER
+    monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", SharedResetMarkerTracker(marker, clock=lambda: 1.0))
+    retired_peer = SharedResetMarkerTracker(marker, resolve_config_path=lambda: retired, poll_interval_seconds=0)
+    assert retired_peer.poll() is None
     reset_mcp_tools_cache()
     try:
         client = DeerFlowClient(config_path=str(config))
@@ -213,6 +216,16 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
             assert saved["mcpServers"] == mcp_config("fixture_committed")
         else:
             assert saved["skills"]["fixture-skill"]["enabled"] is False
+
+        if update == "skill":
+            assert marker.read(live) == (None, None)
+            change = retired_peer.poll()
+            if committed:
+                payload, _signature = marker.read(retired)
+                assert payload is not None
+                assert change == SharedResetChange(user_ids=None, generation=payload.generation)
+            else:
+                assert change is None
 
         observed.clear()
         list(client.stream("observe again", thread_id="after-update"))
