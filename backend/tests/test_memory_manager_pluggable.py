@@ -917,3 +917,127 @@ def test_a_retired_manager_cannot_publish_a_failure_deadline(monkeypatch) -> Non
     monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
     assert get_memory_manager() is replacement
     assert replacement._refreshed == [host_llm]
+
+
+def test_a_reset_during_the_judge_refresh_does_not_break_the_re_arm_lookup(monkeypatch) -> None:
+    """A reset that lands between the judge refresh and the re-arm must not
+    hand the lookup a dead backend.
+
+    ``reset_memory_manager()`` clears the singleton *and* re-opens the re-arm
+    gate, so the lookup that was mid-flight finds the gate open and a singleton
+    that no longer exists. Re-reading the global there passed ``None`` as the
+    manager, and the re-arm died on ``None.needs_host_model()``. The lookup
+    keeps its own reference instead and retries with the replacement."""
+    import threading
+
+    from deerflow.agents.memory import manager as manager_module
+
+    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+    _patch_model_set(monkeypatch, _model_signature("first"))
+    host_llm = object()
+    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
+
+    manager = get_memory_manager()
+
+    parked = threading.Event()
+    release = threading.Event()
+    original = manager_module._refresh_judge_for_reloaded_config
+
+    def _parking_refresh(manager_arg):
+        original(manager_arg)
+        parked.set()
+        assert release.wait(5), "the test never released the lookup"
+
+    monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", _parking_refresh)
+
+    results: list = []
+    failures: list = []
+
+    def _lookup() -> None:
+        try:
+            results.append(get_memory_manager())
+        except Exception as exc:  # noqa: BLE001 - the assertion reports it
+            failures.append(exc)
+
+    worker = threading.Thread(target=_lookup)
+    worker.start()
+    try:
+        assert parked.wait(5), "the lookup never reached the judge refresh"
+        # Reset on its own thread with a deadline: a retry that parked while
+        # holding ``_manager_lock`` must fail here, not hang the suite.
+        resetter = threading.Thread(target=reset_memory_manager)
+        resetter.start()
+        resetter.join(5)
+        assert not resetter.is_alive(), "reset_memory_manager() blocked on _manager_lock"
+    finally:
+        release.set()
+        worker.join(10)
+
+    assert not failures, f"the lookup died on the cleared singleton: {failures!r}"
+    assert len(results) == 1
+    replacement = results[0]
+    assert replacement is not manager, "a retired backend must not be handed back"
+    assert manager._refreshed == [], "a retired backend must not receive a client"
+    # The replacement is the live backend, so the next lookup arms it.
+    assert get_memory_manager() is replacement, "the lookup must return the live singleton"
+    assert replacement._refreshed == [host_llm]
+
+
+def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
+    """Each retry can lose to another reset, so the retry is bounded.
+
+    An unbounded ``while True`` would re-run the judge rebuild and the client
+    build once per reset, on a thread that holds no lock, for as long as the
+    resets keep landing. The lookup stops after its attempts, says so, and
+    serves the current singleton; the next lookup finishes what it lost. The
+    storm replaces the singleton through the globals instead of calling
+    ``reset_memory_manager()`` so that a lock-order regression fails on the
+    retry count instead of deadlocking the lookup thread, and it stops by
+    itself so an unbounded retry cannot spin the suite."""
+    import logging
+    import threading
+
+    from deerflow.agents.memory import manager as manager_module
+
+    set_memory_config(MemoryConfig(manager_class=f"{__name__}:_HostLlmRecordingBackend"))
+    _patch_model_set(monkeypatch, _model_signature("first"))
+    host_llm = object()
+    monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
+    get_memory_manager()
+
+    storm_limit = 10
+    refreshes: list = []
+    original = manager_module._refresh_judge_for_reloaded_config
+
+    def _resetting_refresh(manager_arg):
+        refreshes.append(manager_arg)
+        if len(refreshes) > storm_limit:
+            return
+        # What a concurrent ``reset_memory_manager()`` publishes, minus its
+        # ``_manager_lock`` acquisition: this test must fail, not deadlock, if
+        # the lookup ever starts holding that lock across the refresh.
+        manager_module._memory_manager = _HostLlmRecordingBackend(backend_config={}, mode="middleware")
+        manager_module._memory_judge_signature = None
+        manager_module._memory_model_armed_signature = None
+
+    monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", _resetting_refresh)
+
+    results: list = []
+    with caplog.at_level(logging.WARNING, logger="deerflow.agents.memory.manager"):
+        worker = threading.Thread(target=lambda: results.append(get_memory_manager()))
+        worker.start()
+        worker.join(10)
+
+    assert not worker.is_alive(), "the lookup never returned"
+    assert 1 < len(refreshes) <= 5, f"the lookup retried {len(refreshes)} times; the bound must stay small"
+    assert any("kept being reset" in record.getMessage() for record in caplog.records)
+    settled = results[0]
+    assert settled is manager_module._memory_manager
+    # The exhausted path serves what it has: no client, gate still open.
+    assert settled._refreshed == []
+    assert manager_module._memory_model_armed_signature is None
+
+    # The storm is over, so the next lookup finishes the refresh this one lost.
+    monkeypatch.setattr(manager_module, "_refresh_judge_for_reloaded_config", original)
+    assert get_memory_manager() is settled
+    assert settled._refreshed == [host_llm]

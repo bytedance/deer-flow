@@ -93,13 +93,13 @@ client or the real storage, because the payload shape is the contract.
 ## Extraction model
 
 - **Re-armed while the backend has none** — `MemoryManager.needs_host_model()`,
-  not "the config lists models": an entry that fails to build recovers like a
-  fresh install, and a backend that owns its model keeps the default `False`.
-- **A failed rebuild keeps the last good client**, retried per model set with a
-  per-set rate limit that outlives a switch to another failing set. An explicit
-  `backend_config.model` is never replaced, and an armed manager keeps its client
-  until a restart.
-- **One config read per re-arm** — digest and client come from the same snapshot.
+  not "the config lists models": a broken entry heals like a fresh install, and a
+  backend that owns its model keeps `False`.
+- **The first client wins until reset**, built from one config snapshot. A failed
+  rebuild keeps the last good client, retried per set with a rate limit that
+  outlives a switch to another failing set; an explicit `backend_config.model` wins.
+- **A lookup holds its own manager** and retries when `reset_memory_manager()`
+  retires it, instead of re-reading the cleared global.
 
 ## Injection
 

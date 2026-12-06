@@ -75,6 +75,10 @@ _memory_model_failures: dict[object, float] = {}
 _UNREADABLE = object()
 _MODEL_REBUILD_RETRY_SECONDS = 60.0
 _MAX_MODEL_FAILURE_SETS = 32
+# A lookup whose backend is retired by ``reset_memory_manager()`` re-reads the
+# singleton and retries. Bounded so a reset storm cannot spin one lookup through
+# judge and client rebuilds.
+_LOOKUP_REFRESH_ATTEMPTS = 3
 
 
 def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> dict[str, str | None]:
@@ -1379,18 +1383,38 @@ def get_memory_manager() -> MemoryManager:
     backend switching).
     """
     global _memory_manager, _memory_judge_signature, _memory_model_armed_signature
-    if _memory_manager is not None:
+    for _ in range(_LOOKUP_REFRESH_ATTEMPTS):
+        manager = _memory_manager
+        if manager is None:
+            break
         # The manager is built once; refresh only the judge so a hot-reloaded
         # memory.prescreen / memory.signal_classification takes effect (a mode
         # switch must not keep a stale judge deciding or a stale skip persisting).
-        _refresh_judge_for_reloaded_config(_memory_manager)
+        _refresh_judge_for_reloaded_config(manager)
+        # ``reset_memory_manager()`` clears the singleton *and* re-opens the
+        # re-arm gate, so a reset landing in the refresh above retires the
+        # backend this lookup is holding. Re-read the singleton and retry: the
+        # retired backend must not be handed back, and its open gate is not ours
+        # to close. (Re-reading the global here used to pass ``None`` to the
+        # re-arm, which then raised on ``needs_host_model()``.)
+        if _memory_manager is not manager:
+            continue
         # The extraction model is re-armed while the backend still has none: a
         # deployment that started empty, or with an entry that did not build. An
         # armed manager keeps its client, so the merged-config read stays off the
         # per-turn path for everything else.
         if _memory_model_armed_signature is None:
-            _refresh_llm_for_reloaded_models(_memory_manager)
-        return _memory_manager
+            _refresh_llm_for_reloaded_models(manager)
+            if _memory_manager is not manager:
+                continue
+        return manager
+
+    if _memory_manager is not None:
+        # Every attempt lost to another reset. Serve the current singleton
+        # unrefreshed rather than retrying forever: the next lookup finishes the
+        # judge refresh and the re-arm this one lost, and spinning here would
+        # only repeat the rebuild the reset keeps throwing away.
+        logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the current instance")
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
     # the update queue fires on a Timer thread, and gateway/agent threads all
