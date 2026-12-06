@@ -53,7 +53,8 @@ configuration and runtime compatibility. Completed siblings reuse their retained
 output; a safe retry gets a new attempt, thread, input-message and idempotency
 identity and counts against `max_calls`. When no calls remain, verified
 no-effect and compensation decisions still release their reserved slots. The
-workflow finishes failed once all remaining uncertain attempts are resolved.
+workflow finishes failed once all remaining uncertain attempts are resolved
+and releases any slots still retained by steps that never started.
 A changed request at a committed bridge position stops replay before dispatch.
 The last durable execution allowance is preserved rather than reset. Existing
 human output checkpoints still require their own exact-version approval.

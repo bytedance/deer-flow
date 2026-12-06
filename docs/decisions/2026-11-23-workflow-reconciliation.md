@@ -97,5 +97,7 @@ When the call allowance is exhausted, a verified no-effect or compensation
 decision closes the attempt and releases its own reservation. The workflow
 stays blocked while sibling outcomes remain uncertain, then finishes failed
 without allocating a retry. Cancellation takes precedence over that outcome.
+Terminal reconciliation also releases slots retained by already-safe siblings,
+including queued steps whose admission never started, in the same transaction.
 Replay validates committed bridge requests by ID before journaling or
 dispatching a frame. It can continue with new requests beyond committed history.

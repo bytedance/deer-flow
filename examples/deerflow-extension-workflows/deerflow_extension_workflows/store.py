@@ -224,6 +224,12 @@ class Store:
             released = 0
             if decision["outcome"] != "unknown":
                 released = self.reconciliation_release(db, record["id"], decision["step_id"])
+                if receipt["status"] in ("failed", "cancelled"):
+                    # The terminal transition proves all sibling attempts safe.
+                    # Even a queued step can have reserved a slot before admission.
+                    for step in record["steps"]:
+                        if step["step_id"] != decision["step_id"]:
+                            released += self.reconciliation_release(db, record["id"], step["step_id"])
             record["resolutions"][-1]["reservations_released"] = released
             record["revision"] = receipt["revision"]
             raw = json.dumps(record, allow_nan=False)

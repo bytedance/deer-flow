@@ -234,22 +234,34 @@ async def test_expired_cancellation_claim_remains_binding(cluster, monkeypatch, 
     assert len(runs.starts) == 1
 
 
-@pytest.mark.parametrize("outcome", ["no_effect", "compensated"])
-async def test_last_call_reconciliation_releases_slot_without_retry(cluster, monkeypatch, outcome):
+@pytest.mark.parametrize(("outcome", "queued_sibling"), [("no_effect", False), ("compensated", False), ("no_effect", True)])
+async def test_last_call_reconciliation_releases_slot_without_retry(cluster, monkeypatch, outcome, queued_sibling):
     a, b, runs = cluster
-    monkeypatch.setitem(a.config, "max_calls", 1)
-    monkeypatch.setitem(b.config, "max_calls", 1)
+    slot_count = 2 if queued_sibling else 1
+    monkeypatch.setitem(a.config, "max_calls", slot_count)
+    monkeypatch.setitem(b.config, "max_calls", slot_count)
     payload = await lost_cluster_receipt(cluster, monkeypatch)
     run_id = payload["run_id"]
     session = replace(context(runs), interaction="session")
+    if queued_sibling:
+
+        def retain_queued_slot():
+            # The old owner reserved a slot before persisting admission intent.
+            record = a.store.get("alice", run_id)
+            record["steps"].append({"step_id": "queued", "attempt": 1, "status": "queued", "admission_started": False, "run_id": None})
+            with closing(a.store.connect()) as db, db:
+                db.execute("UPDATE workflows SET data=? WHERE id=?", (json.dumps(record), run_id))
+                db.execute("INSERT INTO workflow_slots VALUES (?,?)", (run_id, "queued"))
+
+        await asyncio.to_thread(retain_queued_slot)
     decision = {**payload, "outcome": outcome}
-    assert await asyncio.to_thread(retained_slots, a, run_id) == 1
+    assert await asyncio.to_thread(retained_slots, a, run_id) == slot_count
     receipt = await b.reconcile(decision, session)
     assert receipt["status"] == "failed"
     assert receipt == await a.reconcile(decision, session)
     record = await asyncio.to_thread(a.store.get, "alice", run_id)
     assert record["steps"][0]["attempt"] == 1
-    assert record["resolutions"][-1]["reservations_released"] == 1
+    assert record["resolutions"][-1]["reservations_released"] == slot_count
     assert await asyncio.to_thread(retained_slots, a, run_id) == 0
     with pytest.raises(ValueError, match="not recoverable"):
         await a.recover({"run_id": run_id}, session)
