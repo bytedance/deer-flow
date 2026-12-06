@@ -19,6 +19,7 @@ Missing, empty or duplicate tool-call IDs are rejected before execution so an
 unanswerable approval cannot block the chat.
 See [HITL Tool Approval](../../backend/docs/CONFIGURATION.md#hitl-tool-approval) for
 configuration and safety semantics.
+Optional desktop automation (`computer_use`) relies on HITL approval (`always_ask_tools`) for session consent and host driver installation; see [Computer Use](computer-use.md).
 
 When a sandbox provider rejects a tool call because capacity is unavailable,
 the tool tells the agent how long to wait before retrying. If capacity remains
@@ -215,6 +216,8 @@ With the legacy MiniMax `/v1/image_generation` endpoint, a decode failure can st
 erase an existing output image. Use a fresh `--output-file` path to keep the previous image.
 
 The [music-generation skill](../../skills/public/music-generation/SKILL.md#output-handling) preserves existing output when the provider returns malformed, empty or unrecognized audio.
+Its optional `is_instrumental` field accepts the JSON booleans `true` and `false`. For other values, the CLI prints the error to stderr and exits with status 1 before sending a request to MiniMax.
+If `MINIMAX_API_KEY` is missing, the CLI prints the error to stderr, exits with status 1, and preserves any existing output file.
 
 The bundled skill-creator trigger evaluator drains CLI output through EOF, so a completed subprocess does not turn a recorded skill trigger into a false negative.
 The bundled skill-creator description optimizer reads YAML frontmatter consistently with skill validation, preserving quoted strings and multiline descriptions. Its scripts require PyYAML, as does the skill package validator. Invalid skill metadata is reported on stderr with a nonzero exit status rather than a traceback.
@@ -510,6 +513,17 @@ These are deployment settings; the model still supplies only `query` and optiona
 `time_range`. Omitted filters preserve the existing SDK request; an explicit
 empty list is forwarded and imposes no restriction of that kind. See the
 [tool configuration example](../../backend/docs/CONFIGURATION.md#tools).
+
+DDG `web_search` also supports deployment-level `include_domains` and
+`exclude_domains`. It post-filters returned URL hosts and subdomains without
+rewriting the query with `site:` operators; inclusion only removes rows and can
+return zero results. Exclusion wins, there are no refill requests, and
+`max_results` remains an upstream count rather than a new local result slice.
+With filtering enabled, empty or fully filtered results return a successful
+empty envelope; provider failures remain errors. Omitted or empty lists preserve
+existing behavior. Model arguments and DDG image search are unchanged. See
+[DuckDuckGo source filters](../../backend/docs/CONFIGURATION.md#duckduckgo-source-filters)
+for validation and the source-selection security boundary.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set

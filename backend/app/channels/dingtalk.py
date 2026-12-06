@@ -61,6 +61,17 @@ _MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024
 _MAX_INBOUND_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
 
+async def _open_http_client(*, timeout: httpx.Timeout | float) -> httpx.AsyncClient:
+    """Build an ``httpx.AsyncClient`` after loading the CA bundle off the loop.
+
+    Loading TLS trust before creating the client keeps CA-bundle filesystem I/O
+    off the shared event loop without risking an unclosed HTTP client if the
+    caller is cancelled mid-setup.
+    """
+    verify = await asyncio.to_thread(httpx.create_ssl_context)
+    return httpx.AsyncClient(timeout=timeout, verify=verify)
+
+
 def _normalize_conversation_type(raw: Any) -> str:
     """Normalize ``conversationType`` to ``"1"`` (P2P) or ``"2"`` (group).
 
@@ -422,7 +433,7 @@ class DingTalkChannel(Channel):
                 )
 
             token = await self._get_access_token()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
                 if conversation_type == _CONVERSATION_TYPE_GROUP:
                     response = await client.post(
                         f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
@@ -592,7 +603,7 @@ class DingTalkChannel(Channel):
             "localIp": client.get_host_ip(),
         }
         try:
-            async with httpx.AsyncClient(timeout=DINGTALK_STREAM_TICKET_TIMEOUT_SECONDS) as http:
+            async with await _open_http_client(timeout=DINGTALK_STREAM_TICKET_TIMEOUT_SECONDS) as http:
                 response = await http.post(client.OPEN_CONNECTION_API, headers=headers, json=body)
                 response.raise_for_status()
                 payload = response.json()
@@ -950,7 +961,7 @@ class DingTalkChannel(Channel):
             # receive_file without a try, so a token failure escaping here would
             # abort the whole chat turn instead of degrading to a failed-load marker.
             token = await self._get_access_token()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
                 response = await client.post(
                     f"{DINGTALK_API_BASE}/v1.0/robot/messageFiles/download",
                     headers={
@@ -1055,6 +1066,7 @@ class DingTalkChannel(Channel):
 
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="dingtalk",
             external_account_id=sender_staff_id,
             external_account_name=sender_nick or None,
@@ -1125,7 +1137,7 @@ class DingTalkChannel(Channel):
         async with self._token_lock:
             if self._cached_token and time.monotonic() < self._token_expires_at:
                 return self._cached_token
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(10.0)) as client:
                 response = await client.post(
                     f"{DINGTALK_API_BASE}/v1.0/oauth2/accessToken",
                     json={"appKey": self._client_id, "appSecret": self._client_secret},  # DingTalk API field names
@@ -1166,7 +1178,7 @@ class DingTalkChannel(Channel):
 
     async def _send_text_message_to_user(self, robot_code: str, user_id: str, text: str) -> None:
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
                 headers=self._api_headers(token),
@@ -1181,7 +1193,7 @@ class DingTalkChannel(Channel):
 
     async def _send_text_message_to_group(self, robot_code: str, conversation_id: str, text: str) -> None:
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
                 headers=self._api_headers(token),
@@ -1197,7 +1209,7 @@ class DingTalkChannel(Channel):
     async def _send_p2p_message(self, robot_code: str, user_id: str, text: str) -> None:
         text = _adapt_markdown_for_dingtalk(text)
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
                 headers=self._api_headers(token),
@@ -1228,7 +1240,7 @@ class DingTalkChannel(Channel):
         text = _adapt_markdown_for_dingtalk(text)
         token = await self._get_access_token()
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/groupMessages/send",
                 headers=self._api_headers(token),
@@ -1334,7 +1346,7 @@ class DingTalkChannel(Channel):
         fallback in ``send`` could then run, so the reply was lost.
         """
         token = await self._get_access_token()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
             response = await client.request(method, f"{DINGTALK_API_BASE}{path}", headers=self._api_headers(token), json=body)
             if response.is_error:
                 logger.warning("[DingTalk] card request %s %s returned %s: %s", method, path, response.status_code, response.text[:500])
@@ -1346,11 +1358,12 @@ class DingTalkChannel(Channel):
         try:
             file_bytes = await asyncio.to_thread(Path(file_path).read_bytes)
             token = await self._get_access_token()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+            async with await _open_http_client(timeout=httpx.Timeout(60.0)) as client:
                 response = await client.post(
                     f"{DINGTALK_API_BASE}/v1.0/files/upload",
                     headers={"x-acs-dingtalk-access-token": token},
-                    files={"file": ("upload", file_bytes)},
+                    # Explicit content type avoids mimetypes.init() statting /etc/mime.types on the event loop.
+                    files={"file": ("upload", file_bytes, "application/octet-stream")},
                     data={"type": media_type},
                 )
                 response.raise_for_status()

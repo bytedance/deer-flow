@@ -1,11 +1,12 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import deerflow.utils.llm_text as llm_text
-from app.gateway.authz import require_permission
-from app.gateway.deps import get_config
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.deps import get_config, get_current_user_from_request
 from deerflow.config.app_config import AppConfig
 from deerflow.utils.oneshot_llm import run_oneshot_llm
 
@@ -67,8 +68,6 @@ async def polish_input(
     request: Request,
     config: AppConfig = Depends(get_config),
 ) -> InputPolishResponse:
-    del request  # Required by the auth decorator.
-
     if not config.input_polish.enabled:
         raise HTTPException(status_code=404, detail="Input polishing is disabled")
 
@@ -84,6 +83,14 @@ async def polish_input(
         raise HTTPException(status_code=400, detail=f"Input text exceeds {max_chars} characters")
 
     model_name = config.input_polish.model_name
+    user = await get_current_user_from_request(request)
+    await asyncio.to_thread(
+        authorize_model_use,
+        user,
+        model_name,
+        is_internal=_is_internal_caller(request, user),
+        app_config=config,
+    )
     try:
         raw = await run_oneshot_llm(
             system_instruction=_build_system_instruction(),

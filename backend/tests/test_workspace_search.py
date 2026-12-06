@@ -46,6 +46,26 @@ async def test_title_query_is_literal_unicode_and_precedes_pagination(threads):
 
 
 @pytest.mark.anyio
+async def test_search_routes_legacy_tui_threads_to_the_default_agent(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    for thread_id, metadata in [
+        ("legacy", {"source": "tui"}),
+        ("custom", {}),
+        ("explicit-custom", {"source": "tui", "agent_name": "lead-agent"}),
+    ]:
+        await threads.create(thread_id, user_id="default", assistant_id="lead-agent", metadata=metadata)
+    await threads.create("other-owner", user_id="alice", assistant_id="lead-agent", metadata={"source": "tui"})
+
+    async def routes(owner):
+        corpus = GatewaySearchCorpus(threads, None, None, owner)
+        return {thread.thread_id: thread.agent_name for thread in await corpus.threads()}
+
+    assert await routes("default") == {"legacy": None, "custom": "lead-agent", "explicit-custom": "lead-agent"}
+    assert await routes("alice") == {"other-owner": "lead-agent"}
+
+
+@pytest.mark.anyio
 async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_ids(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 

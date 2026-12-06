@@ -38,6 +38,7 @@ from .store.base import (
 if TYPE_CHECKING:
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.runtime.events.store.base import RunEventStore
+    from deerflow.scheduler.runtime import ScheduledLaunchClaim
 
 logger = logging.getLogger(__name__)
 
@@ -2321,6 +2322,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically admit a normal agent run for a thread."""
 
@@ -2341,6 +2343,7 @@ class RunManager:
                 idempotency_request=idempotency_request,
                 run_id=run_id,
                 execution_fence=execution_fence,
+                scheduled_launch_claim=scheduled_launch_claim,
             )
 
         try:
@@ -2429,6 +2432,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically check for inflight runs and create a new one.
 
@@ -2458,6 +2462,8 @@ class RunManager:
 
         grace_seconds = self._run_ownership_config.grace_seconds if self._run_ownership_config else 10
 
+        if scheduled_launch_claim is not None and (self._store is None or "scheduled_launch_claim" not in inspect.signature(self._store.create_thread_operation_atomic).parameters or multitask_strategy != "reject"):
+            raise RunIdempotencyUnsupported("The configured RunStore cannot validate a scheduled launch claim")
         if execution_fence is not None and (self._store is None or not _store_accepts_idempotency_parameter(self._store, "execution_fence") or multitask_strategy != "reject"):
             raise RunIdempotencyUnsupported("The configured RunStore does not support execution fencing")
 
@@ -2560,6 +2566,8 @@ class RunManager:
                         "created_at": now,
                         "grace_seconds": grace_seconds,
                     }
+                    if scheduled_launch_claim is not None:
+                        create_kwargs["scheduled_launch_claim"] = scheduled_launch_claim
                     if execution_fence is not None:
                         create_kwargs["execution_fence"] = execution_fence
                     if idempotency_key is not None:

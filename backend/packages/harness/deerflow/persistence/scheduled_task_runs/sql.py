@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, or_, select, text, update
+from sqlalchemy import and_, case, func, literal, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -31,6 +31,31 @@ logger = logging.getLogger(__name__)
 
 EXECUTING_RUN_STATUSES: tuple[str, ...] = ("launching", "running")
 _SCHEDULER_BUDGET_LOCK_KEY = 4694001
+
+
+def _has_same_thread_blocker(candidate: type[ScheduledTaskRunRow], *, created_after: datetime | None):
+    other = aliased(ScheduledTaskRunRow)
+    queued_predecessor = and_(
+        other.status == "queued",
+        or_(other.created_at < candidate.created_at, and_(other.created_at == candidate.created_at, other.id < candidate.id)),
+    )
+    if created_after is not None:
+        queued_predecessor = and_(queued_predecessor, other.created_at > created_after)
+    return select(other.id).where(other.thread_id == candidate.thread_id, or_(other.status.in_(EXECUTING_RUN_STATUSES), queued_predecessor)).exists()
+
+
+def _launch_lease_time(session: AsyncSession, *, seconds_from_now: int = 0):
+    if session.get_bind().dialect.name == "postgresql":
+        return func.clock_timestamp() + timedelta(seconds=seconds_from_now)
+    # Match SQLAlchemy's six fractional digits for SQLite timestamp comparisons.
+    return func.strftime("%Y-%m-%d %H:%M:%f000", "now", f"{seconds_from_now} seconds")
+
+
+async def _launch_lease_is_alive(session: AsyncSession, expires_at: datetime | None) -> bool:
+    if expires_at is None:
+        return False
+    # Read the database clock after acquiring the occurrence lock.
+    return (await session.execute(select(literal(expires_at) >= _launch_lease_time(session)))).scalar_one()
 
 
 def _lease_is_alive(lease_expires_at: datetime | None, *, now: datetime, grace_seconds: int) -> bool:
@@ -480,8 +505,8 @@ class ScheduledTaskRunRepository:
     ):
         """SELECT for the next bounded drain batch, fair to task owners.
 
-        Only same-thread FIFO heads are eligible. Older running or launching
-        rows on the same thread block newer rows regardless of age. Queued rows
+        Only same-thread FIFO heads are eligible. Any running or launching
+        occurrence on the thread blocks all waiting rows. Queued rows
         at or before ``created_after`` are due for timeout and are excluded before
         FIFO checks, owner ranking, and the batch limit.
         Eligible rows are ranked within their owner by
@@ -498,24 +523,7 @@ class ScheduledTaskRunRepository:
         hold them back.
         """
         candidate = aliased(ScheduledTaskRunRow)
-        older = aliased(ScheduledTaskRunRow)
-        older_conditions = [
-            older.thread_id == candidate.thread_id,
-            older.status.in_(ACTIVE_RUN_STATUSES),
-            or_(
-                older.created_at < candidate.created_at,
-                and_(
-                    older.created_at == candidate.created_at,
-                    older.id < candidate.id,
-                ),
-            ),
-        ]
-        if created_after is not None:
-            # The timeout cutoff only removes expired queue entries. A running
-            # or launching occurrence remains a same-thread FIFO blocker no
-            # matter how long it has been active.
-            older_conditions.append(or_(older.status != "queued", older.created_at > created_after))
-        older_same_thread = exists(select(older.id).where(*older_conditions))
+        same_thread_blocker = _has_same_thread_blocker(candidate, created_after=created_after)
         executing_run = aliased(ScheduledTaskRunRow)
         executing_task = aliased(ScheduledTaskRow)
         executing = (
@@ -527,7 +535,7 @@ class ScheduledTaskRunRepository:
             .subquery("executing")
         )
         owner_task = aliased(ScheduledTaskRow)
-        eligible_conditions = [candidate.status == "queued", ~older_same_thread]
+        eligible_conditions = [candidate.status == "queued", ~same_thread_blocker]
         if created_after is not None:
             eligible_conditions.append(candidate.created_at > created_after)
         eligible = (
@@ -652,46 +660,36 @@ class ScheduledTaskRunRepository:
                 if int(owner_executing or 0) >= per_user_max_concurrent_runs:
                     await session.rollback()
                     return None
-            older = aliased(ScheduledTaskRunRow)
-            older_same_thread = exists(
-                select(older.id).where(
-                    older.thread_id == ScheduledTaskRunRow.thread_id,
-                    older.status.in_(ACTIVE_RUN_STATUSES),
-                    or_(
-                        older.created_at < ScheduledTaskRunRow.created_at,
-                        and_(
-                            older.created_at == ScheduledTaskRunRow.created_at,
-                            older.id < ScheduledTaskRunRow.id,
-                        ),
-                    ),
-                )
-            )
             claim_conditions = [
                 ScheduledTaskRunRow.id == run_record_id,
                 ScheduledTaskRunRow.status == "queued",
-                ~older_same_thread,
+                ~_has_same_thread_blocker(ScheduledTaskRunRow, created_after=created_after),
             ]
             if created_after is not None:
                 claim_conditions.append(ScheduledTaskRunRow.created_at > created_after)
-            result = await session.execute(
+            # Start the lease in the UPDATE, after any wait for the claim locks.
+            claimed = await session.scalar(
                 update(ScheduledTaskRunRow)
                 .where(*claim_conditions)
                 .values(
                     status="launching",
                     lease_owner=lease_owner,
-                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    lease_expires_at=_launch_lease_time(session, seconds_from_now=lease_seconds),
                     # attempt_count doubles as the launch-claim generation:
                     # late bookkeeping passes it back so a reclaim cannot be
                     # overwritten by an older attempt with the same owner.
                     attempt_count=ScheduledTaskRunRow.attempt_count + 1,
                 )
+                .returning(ScheduledTaskRunRow)
+                .execution_options(populate_existing=True)
             )
-            if result.rowcount != 1:
+            if claimed is None:
                 await session.rollback()
                 return None
+            # Return the generation issued by this UPDATE, even if a peer immediately reclaims it.
+            snapshot = self._row_to_dict(claimed)
             await session.commit()
-            row = await session.get(ScheduledTaskRunRow, run_record_id)
-            return self._row_to_dict(row) if row is not None else None
+            return snapshot
 
     async def requeue_claimed_run(
         self,
@@ -948,24 +946,15 @@ class ScheduledTaskRunRepository:
 
     async def recover_expired_launch_claims(self, *, error: str, now: datetime) -> int:
         """Recover single-instance claims that outlived their short lease."""
-        stmt = (
-            select(
-                ScheduledTaskRunRow.id,
-                ScheduledTaskRunRow.task_id,
-            )
-            .where(
-                ScheduledTaskRunRow.status == "launching",
-                or_(
-                    ScheduledTaskRunRow.lease_expires_at.is_(None),
-                    ScheduledTaskRunRow.lease_expires_at < now,
-                ),
-            )
-            .order_by(
-                ScheduledTaskRunRow.task_id.asc(),
-                ScheduledTaskRunRow.id.asc(),
-            )
-        )
         async with self._sf() as session:
+            stmt = (
+                select(ScheduledTaskRunRow.id, ScheduledTaskRunRow.task_id)
+                .where(
+                    ScheduledTaskRunRow.status == "launching",
+                    or_(ScheduledTaskRunRow.lease_expires_at.is_(None), ScheduledTaskRunRow.lease_expires_at < _launch_lease_time(session)),
+                )
+                .order_by(ScheduledTaskRunRow.task_id.asc(), ScheduledTaskRunRow.id.asc())
+            )
             row_keys = list((await session.execute(stmt)).all())
             recovered = 0
             for row_id, task_id in row_keys:
@@ -978,7 +967,7 @@ class ScheduledTaskRunRepository:
                 # can claim this same occurrence again, even under the same
                 # lease owner. Revalidate expiry under the write lock before
                 # clearing any claim or reconciling its underlying run.
-                if _lease_is_alive(row.lease_expires_at, now=now, grace_seconds=0):
+                if await _launch_lease_is_alive(session, row.lease_expires_at):
                     continue
                 candidate = await self._find_underlying_run(session, row, task)
                 row.lease_owner = None
@@ -1243,7 +1232,7 @@ class ScheduledTaskRunRepository:
                                 goal_verdict=refreshed.get("goal_verdict"),
                             )
                 if row.status == "launching" and row.run_id is None:
-                    if _lease_is_alive(row.lease_expires_at, now=now, grace_seconds=0):
+                    if await _launch_lease_is_alive(session, row.lease_expires_at):
                         continue
                     row.status = "queued"
                     row.lease_owner = None
