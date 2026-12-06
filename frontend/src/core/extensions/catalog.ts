@@ -28,6 +28,7 @@ export const extensionCatalog = [
   {
     key: "knowledgeSuite",
     package: "deerflow-extension-knowledge-suite",
+    namespace: null,
     // The suite can replace these legacy plugins but has no unique runtime namespace.
     compatibilityNamespaces: [
       "knowledge-center",
@@ -105,10 +106,6 @@ export const extensionCatalog = [
   },
 ] as const;
 
-function mergeNamespace(item: (typeof extensionCatalog)[number]) {
-  return "namespace" in item ? item.namespace : null;
-}
-
 export interface ExtensionCatalogEntry {
   id: string;
   title: string;
@@ -129,7 +126,7 @@ export function extensionDirectory(
 ): ExtensionCatalogEntry[] {
   const entries: ExtensionCatalogEntry[] = extensionCatalog.map((item) => {
     const meta = bundledMetadata(item.package);
-    const namespace = mergeNamespace(item);
+    const { namespace } = item;
     return {
       id: namespace ?? `catalog/${item.key}`,
       ...copy[item.key],
@@ -140,7 +137,9 @@ export function extensionDirectory(
       loaded: loaded.find((entry) => entry.namespace === namespace),
     };
   });
-  const known = new Set<string | null>(extensionCatalog.map(mergeNamespace));
+  const known = new Set<string | null>(
+    extensionCatalog.map((item) => item.namespace),
+  );
   for (const entry of loaded) {
     const page =
       entry.documentation?.id === entry.namespace

@@ -249,20 +249,43 @@ def test_seed_input_validation_does_not_change_the_database(installer, monkeypat
     assert "user:secret" not in result.stderr
 
 
-def test_docker_initialization_uses_compose_to_read_deerflow_dotenv(installer, monkeypatch):
-    args, logfile, _ = installer
+@pytest.mark.parametrize(
+    "tenant,base_url,error",
+    [
+        ("472", "http://weknora.example:8080", None),
+        ("", "", None),
+        ("472", "", "valid HTTP(S) WEKNORA_BASE_URL"),
+        ("472", "http://weknora.example\nanother line", "Invalid WeKnora registration values"),
+    ],
+)
+def test_docker_initialization_uses_compose_to_read_deerflow_dotenv(installer, monkeypatch, tenant, base_url, error):
+    args, logfile, sql_input = installer
     project = Path(args[1]).parents[2]
     dotenv = project / ".env"
     dotenv.write_text("WEKNORA_TENANT_ID=472\nWEKNORA_BASE_URL=${UPSTREAM_URL}\n")
-    compose_result = {"services": {"probe": {"environment": {"WEKNORA_TENANT_ID": "472", "WEKNORA_BASE_URL": "http://weknora.example:8080"}}}}
+    compose_result = {"services": {"probe": {"environment": {"WEKNORA_TENANT_ID": tenant, "WEKNORA_BASE_URL": base_url}}}}
     monkeypatch.setenv("COMPOSE_OUTPUT", json.dumps(compose_result))
+    # Simulate the absence of Bash 4's mapfile builtin.
+    bash_env = project / "bash-no-mapfile"
+    bash_env.write_text("if type mapfile >/dev/null 2>&1; then enable -n mapfile; fi\n")
+    monkeypatch.setenv("BASH_ENV", str(bash_env))
     result = subprocess.run([*args, "--init-db-only", "--postgres-container", "named-postgres"], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    compose, migrate, seed = logfile.read_text().splitlines()
+    compose, *calls = logfile.read_text().splitlines()
     assert compose.startswith(f"docker compose --env-file {dotenv} ")
     assert compose.endswith("config --format json")
+    if error:
+        assert result.returncode == 2
+        assert error in result.stderr
+        assert not calls and not sql_input.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    migrate, *registration = calls
     assert migrate.startswith("docker exec -i named-postgres psql ")
-    assert "--set=tenant_id=472" in seed and "--set=base_url=http://weknora.example:8080" in seed
+    if tenant:
+        (seed,) = registration
+        assert f"--set=tenant_id={tenant}" in seed and f"--set=base_url={base_url}" in seed
+    else:
+        assert not registration
 
 
 @pytest.mark.parametrize("initialize", ["--init-db", "--init-db-only"])

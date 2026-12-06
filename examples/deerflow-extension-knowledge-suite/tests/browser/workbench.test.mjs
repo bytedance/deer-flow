@@ -661,6 +661,27 @@ test("tag confirmation rejects an assignment changed elsewhere after opening the
   });
 });
 
+test("oversized manual content is a read-only preview and renaming uses only metadata",async()=>{
+  await fixture("manager",async({root,calls,input,click})=>{
+    await click("Operations"); await click("Manual.md"); await click("Edit document");
+    assert.equal(input("content"),undefined);
+    assert.match(root.textContent,/Preview of a read-only Markdown body/);
+    assert.match(root.textContent,/Preview starts here/);
+    input("title").value="Renamed";
+    root.find(node=>node.tag==="form" && node.find(child=>child.attrs.name==="title")).emit("submit");
+    await tick();
+    const writes=calls.filter(call=>call.method==="PUT");
+    assert.equal(writes.length,1);
+    assert.equal(writes[0].path,prefix+"/libraries/alpha/documents/doc1");
+    assert.deepEqual(JSON.parse(writes[0].body),{title:"Renamed"});
+  },({path,method})=>{
+    if (path.endsWith("/documents/doc1/edit")) return json({id:"doc1",title:"Manual.md",type:"manual",metadata:{
+      content_editable:false,content_preview:"Preview starts here",status:"publish",
+    }});
+    if (path.endsWith("/documents/doc1") && method==="PUT") return json({id:"doc1"});
+  });
+});
+
 test("a missing manual source does not open an empty editable body",async()=>{
   await fixture("manager",async({root,input,click})=>{
     await click("Operations"); await click("Manual.md"); await click("Edit document");

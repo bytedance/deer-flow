@@ -149,11 +149,11 @@ test("clean close is immediate and invalid title/body never submit",async()=>{
   assert.equal(clean.saves.length,0);
 });
 
-test("a rejected save retains local text and does not replay, including original line endings on a title-only edit",async()=>{
+test("a rejected save retains local text and does not replay, without re-sending the original body on a title-only edit",async()=>{
   const editor=fixture({content:"First\r\nSecond",onSave(){return Promise.reject(new Error("write uncertain"));}});
   editor.input("title").value="Changed title";
   await assert.rejects(editor.submit(),/write uncertain/);
-  assert.deepEqual(editor.saves,[{title:"Changed title",content:"First\r\nSecond"}]);
+  assert.deepEqual(editor.saves,[{title:"Changed title"}]);
   assert.equal(editor.closed,0);
   editor.dialog.requestClose();
   assert.equal(editor.closed,0);

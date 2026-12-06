@@ -50,9 +50,12 @@ class Documents:
             if isinstance(row.get("custom_metadata"), dict):
                 result["custom_metadata"] = row["custom_metadata"]
             metadata = row.get("metadata")
-            if row.get("type") == "manual" and isinstance(metadata, dict) and isinstance(metadata.get("content"), str):
-                result["metadata"] = {"content": metadata["content"]}
-                if metadata.get("status") in {"draft", "publish"}:
+            if row.get("type") == "manual" and isinstance(metadata, dict):
+                if metadata.get("content_editable") is False:
+                    result["metadata"] = {"content_editable": False, "content_preview": metadata["content_preview"]}
+                elif isinstance(metadata.get("content"), str):
+                    result["metadata"] = {"content": metadata["content"]}
+                if "metadata" in result and metadata.get("status") in {"draft", "publish"}:
                     result["metadata"]["status"] = metadata["status"]
         return result
 
@@ -68,16 +71,19 @@ class Documents:
         revision, item, connection, adapter = await self._library(principal, resource, manage=True)
         kb = item["native_base_id"]
         row = await self._document(adapter, connection, kb, doc)
-        if action == "document_update_manual" and row.get("type") != "manual":
-            raise ValueError("Only a manual document has editable source content")
         payload = None if body is None else body.model_dump(exclude_unset=True)
-        if action == "document_update_manual" and "status" not in payload:
-            # WeKnora defaults an omitted status to draft and disables its
-            # index, so do not silently unpublish an edited document.
+        if action == "document_update_manual":
+            if row.get("type") != "manual":
+                raise ValueError("Only a manual document has editable source content")
             metadata = row.get("metadata")
-            if not isinstance(metadata, dict) or metadata.get("status") not in {"draft", "publish"}:
-                raise ValueError("Cannot preserve current document publication state")
-            payload["status"] = metadata["status"]
+            # Reject content writes from stale clients whose edit baseline was a preview.
+            if isinstance(metadata, dict) and metadata.get("content_editable") is False:
+                raise ValueError("The stored Markdown exceeds the editing limit")
+            if "status" not in payload:
+                # An omitted state defaults to draft upstream and disables the index.
+                if not isinstance(metadata, dict) or metadata.get("status") not in {"draft", "publish"}:
+                    raise ValueError("Cannot preserve current document publication state")
+                payload["status"] = metadata["status"]
         if action == "document_tags_update":
             await self._check_tags(adapter, connection, kb, payload["tag_ids"])
             payload = {"kb_id": kb, "updates": {doc: payload["tag_ids"]}}

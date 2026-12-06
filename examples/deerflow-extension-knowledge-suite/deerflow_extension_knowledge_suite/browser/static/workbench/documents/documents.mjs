@@ -653,8 +653,12 @@ export function createDocuments({ u, root, context, state, active, error, write,
       dialog.status.textContent = "";
       const fallback = doc.title || doc.file_name || "";
       if (!metadataOnly && category(data.type ?? doc.type) === "manual") {
-        const content = typeof data.metadata?.content === "string" ? data.metadata.content : data.content;
-        if (typeof content !== "string") {
+        const metadata = data.metadata;
+        const readOnly = metadata?.content_editable === false;
+        const storedContent = typeof metadata?.content === "string" ? metadata.content : data.content;
+        const content = readOnly ? undefined : storedContent;
+        const contentPreview = readOnly ? metadata.content_preview : undefined;
+        if (typeof content !== "string" && typeof contentPreview !== "string") {
           dialog.error.textContent = t("The stored Markdown body is unavailable. No changes have been made.", "无法读取已保存的 Markdown 正文，未对文档做出修改。");
           dialog.panel.append(button(t("Edit metadata", "编辑文档信息"), () => editDocument(id, doc, trigger, true)));
           return;
@@ -666,9 +670,10 @@ export function createDocuments({ u, root, context, state, active, error, write,
         mountManualEditor(u, dialog, {
           title: data.title || fallback,
           content,
+          contentPreview,
           libraryName: library?.title || library?.name || "",
           updatedAt: updatedAt?.date.toISOString(),
-          onSave: body => write(dialog, path + "/manual", { method: "PUT", data: body }),
+          onSave: body => write(dialog, "content" in body ? path + "/manual" : path, { method: "PUT", data: body }),
         });
         return;
       }

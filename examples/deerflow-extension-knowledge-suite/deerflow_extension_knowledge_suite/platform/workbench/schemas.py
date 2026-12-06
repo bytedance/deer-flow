@@ -4,12 +4,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from ...management.administration._payloads import MANUAL_TEXT
+
 NativeId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,256}$")]
 ScopeId = Annotated[str, StringConstraints(pattern=r"^kp1_[a-f0-9]{64}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 Text = Annotated[str, StringConstraints(max_length=4000)]
-Content = Annotated[str, StringConstraints(min_length=1, max_length=400_000)]
+Content = Annotated[str, StringConstraints(min_length=1, max_length=MANUAL_TEXT)]
 URL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
 Key = Annotated[str, StringConstraints(pattern=r"^[!-~]{1,4096}$")]
 Provider = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]

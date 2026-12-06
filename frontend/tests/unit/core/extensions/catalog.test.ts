@@ -39,6 +39,7 @@ test("catalog covers every bundled extension package even without runtime regist
 
 test("catalog merge namespaces match the corresponding bundled plugin declarations", () => {
   for (const entry of extensionCatalog) {
+    expect(Object.hasOwn(entry, "namespace"), entry.package).toBe(true);
     const directory = resolve(process.cwd(), "../examples", entry.package);
     const namespaces = readdirSync(directory, { recursive: true })
       .filter((path) => typeof path === "string" && path.endsWith(".py"))

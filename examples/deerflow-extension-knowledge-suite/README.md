@@ -8,7 +8,7 @@
 ### Features
 
 - **Knowledge base management.** Administrators can create, edit, and delete knowledge bases and configure RAG or Wiki indexing, model assignments, and chunking. Users can browse the knowledge bases they are allowed to access.
-- **Documents and parsing.** Administrators can upload files or folders in batches, enter and edit documents manually, manage tags, check parsing progress, and cancel or reprocess documents where supported. Users can browse authorized documents, chunks, and tags.
+- **Documents and parsing.** Administrators can upload files or folders in batches, enter and edit documents manually, manage tags, check parsing progress, and cancel or reprocess documents where supported. Users can browse authorized documents, chunks, and tags. Manual Markdown bodies over 262,144 characters are preview-only; administrators can still rename those documents.
 - **Wiki and graphs.** Administrators can edit Wiki pages, manage the page tree, view and restore previous versions, and run Wiki maintenance. Users can browse pages, the page tree, and the graph for authorized knowledge bases with Wiki enabled.
 - **Model management.** Administrators can create, edit, and delete text, embedding, and reranking models, test connections, and update model API keys.
 - **Retrieval settings.** Administrators can configure vector and keyword retrieval, hybrid ranking fusion, and the default reranking model and thresholds for a WeKnora space. Users can query authorized knowledge bases under the active retrieval policy.

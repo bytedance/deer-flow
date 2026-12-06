@@ -1,6 +1,6 @@
 /** Hand-entered text editor; the parent owns the document mutation and provider status. */
 const MAX_TITLE = 255;
-const MAX_CONTENT = 400_000;
+const MAX_CONTENT = 262_144;
 const PREVIEW_LIMIT = 32_000;
 const PREVIEW_LINES = 1000;
 
@@ -10,7 +10,7 @@ function length(value) {
   return total;
 }
 
-function markdownPreview(u, content, target) {
+function markdownPreview(u, content, target, readOnly = false) {
   const {el,t}=u;
   target.replaceChildren();
   function inline(parent,text) {
@@ -65,35 +65,35 @@ function markdownPreview(u, content, target) {
   closeFence();
   if (!target.children.length) target.append(el("p",t("Nothing to preview yet.","暂无可预览内容。"),{class:"kb-muted"}));
   if (content.length>PREVIEW_LIMIT || preview.length>PREVIEW_LINES)
-    target.append(el("p",t("Preview shortened on this device. Saving uses the full text.","本机预览已截短；保存仍提交完整正文。"),{class:"kb-muted"}));
+    target.append(el("p",readOnly ? t("Only part of the stored body is shown.","这里只显示部分已保存的正文。") : t("Preview shortened on this device. Saving uses the full text.","本机预览已截短；保存仍提交完整正文。"),{class:"kb-muted"}));
 }
 
-export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,onSave}) {
+export function mountManualEditor(u,dialog,{title,content,contentPreview,libraryName,updatedAt,onSave}) {
   const {el,t,button,field,listen}=u;
   const rawTitle=typeof title==="string"?title:"";
-  const rawContent=typeof content==="string"?content:"";
+  const readOnly=typeof content!=="string";
   const validDate=typeof updatedAt==="string"&&Number.isFinite(Date.parse(updatedAt));
   const validLibrary=typeof libraryName==="string"&&libraryName.trim().length>0;
 
   const form=dialog.form(t("Save","保存"),async () => {
     const trimmed=titleField.value.trim();
-    const payload={title:trimmed,content:body.value===initialText ? rawContent : body.value};
+    const editedContent=body && body.value!==initialText ? body.value : undefined;
     if (!trimmed || length(trimmed)>MAX_TITLE) {
       form.submit.disabled=false;
       dialog.error.textContent=t("Enter a title of up to 255 characters.","请输入不超过 255 个字符的标题。");
       titleField.focus?.();
       return;
     }
-    if (!payload.content.trim() || length(payload.content)>MAX_CONTENT) {
+    if (editedContent!==undefined && (!editedContent.trim() || length(editedContent)>MAX_CONTENT)) {
       form.submit.disabled=false;
-      dialog.error.textContent=t("Enter a body of up to 400,000 characters.","请输入不超过 400,000 个字符的正文。");
+      dialog.error.textContent=t("Enter a body of up to 262,144 characters.","请输入不超过 262,144 个字符的正文。");
       setMode("edit");
       body.focus?.();
       return;
     }
     // Do not turn opening or previewing an unchanged editor into an update.
     if (!dirty()) { form.submit.disabled=false; return; }
-    await onSave(payload);
+    await onSave(editedContent===undefined ? {title:trimmed} : {title:trimmed,content:editedContent});
   });
   form.form.setAttribute("class","kb-manual-form");
   const info=el("div","",{class:"kb-manual-context"});
@@ -120,19 +120,21 @@ export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,
   const modes=el("div","",{class:"kb-manual-modes",role:"group","aria-label":t("Editor views","编辑器视图")});
   const panes=el("div","",{class:"kb-manual-panes"});
   const source=el("div","",{class:"kb-manual-source"});
-  const body=field(source,"content",t("Markdown body","Markdown 正文"),{
-    kind:"textarea",required:"",rows:"16",maxlength:String(MAX_CONTENT),value:rawContent,spellcheck:"false",
+  const body=readOnly ? null : field(source,"content",t("Markdown body","Markdown 正文"),{
+    kind:"textarea",required:"",rows:"16",value:content,spellcheck:"false",
   });
-  const initialText=body.value, initialTitle=titleField.value;
+  const initialText=body?.value, initialTitle=titleField.value;
   const preview=el("section","",{class:"kb-manual-preview","aria-label":t("Local Markdown preview","本地 Markdown 预览")});
   const shown=el("div","",{class:"kb-manual-preview-body"});
-  preview.append(el("p",t("Local preview · not saved","本地预览 · 未提交"),{class:"kb-muted kb-manual-preview-caption"}),shown);
+  preview.append(el("p",readOnly
+    ? t("Preview of a read-only Markdown body. The stored text exceeds the editing limit; you can still rename this document.","正文超过编辑上限，仅供预览；仍可重命名文档。")
+    : t("Local preview · not saved","本地预览 · 未提交"),{class:"kb-muted kb-manual-preview-caption"}),shown);
   const count=el("span","",{class:"kb-manual-count"});
   const confirmDiscard=el("section","",{class:"kb-manual-discard",role:"alert","aria-label":t("Unsaved changes","未保存修改")});
   confirmDiscard.hidden=true;
   let mode, allowDiscard=false;
 
-  function dirty(){ return titleField.value!==initialTitle || body.value!==initialText; }
+  function dirty(){ return titleField.value!==initialTitle || body?.value!==initialText; }
   function mayClose(){
     if (allowDiscard || !dirty()) return true;
     confirmDiscard.hidden=false;
@@ -148,8 +150,8 @@ export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,
   const cancel=button(t("Cancel","取消"),requestClose);
   const keep=button(t("Keep editing","继续编辑"),()=>{
     confirmDiscard.hidden=true;
-    setMode(mode==="preview" ? "edit" : mode);
-    body.focus?.();
+    setMode(mode==="preview" && !readOnly ? "edit" : mode);
+    (body ?? titleField).focus?.();
   });
   const discard=button(t("Discard changes","放弃修改"),()=>{allowDiscard=true;requestClose();},{class:"kb-danger"});
   const decision=el("div","",{class:"kb-actions"});
@@ -158,12 +160,12 @@ export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,
   dialog.setBeforeClose?.(mayClose);
 
   function update(){
-    const value=body.value;
+    const value=body?.value ?? contentPreview ?? "";
     const lines=value ? value.split(/\r?\n/).length : 0;
     const chars=length(value);
     count.textContent=u.zh ? chars+" 个字符 · "+lines+" 行" :
       chars+(chars===1?" character · ":" characters · ")+lines+(lines===1?" line":" lines");
-    if (mode!=="edit") markdownPreview(u,value,shown);
+    if (mode!=="edit") markdownPreview(u,value,shown,readOnly);
   }
   const modeControls=new Map();
   function setMode(next) {
@@ -176,13 +178,14 @@ export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,
     update();
   }
   for (const [key,label] of [["edit",t("Edit","编辑")],["split",t("Split","分屏")],["preview",t("Preview","预览")]]) {
+    if (readOnly && key!=="preview") continue;
     const control=button(label,()=>setMode(key),{"aria-pressed":"false"});
     modeControls.set(key,control);
     modes.append(control);
   }
 
   function insert({prefix,suffix="",kind="inline",lineTransform}) {
-    if (mode==="preview" || dialog.signal.aborted) return;
+    if (!body || mode==="preview" || dialog.signal.aborted) return;
     const value=body.value;
     let start=body.selectionStart ?? value.length, end=body.selectionEnd ?? start;
     let replacement, from, to;
@@ -218,13 +221,13 @@ export function mountManualEditor(u,dialog,{title,content,libraryName,updatedAt,
     ["1.",t("Numbered list","编号列表"),{kind:"line",lineTransform:(line,index)=>(index+1)+". "+line}],
     ["❯",t("Blockquote","引用"),{prefix:"> ",kind:"line"}],
     ["{}",t("Code block","代码块"),{prefix:"\n\x60\x60\x60\n",suffix:"\n\x60\x60\x60\n"}],
-  ]) formats.append(button(symbol,()=>insert(opts),{"aria-label":label,title:label}));
+  ]) if (!readOnly) formats.append(button(symbol,()=>insert(opts),{"aria-label":label,title:label}));
 
-  listen(body,"input",update,dialog.signal);
+  if (body) listen(body,"input",update,dialog.signal);
   bar.append(formats,modes);
   panes.append(source,preview);
   stage.append(bar,panes);
   form.form.append(info,stage,confirmDiscard);
   form.finish({actions:[cancel],feedback:count});
-  setMode(globalThis.matchMedia?.("(min-width: 900px)").matches ? "split" : "edit");
+  setMode(readOnly ? "preview" : globalThis.matchMedia?.("(min-width: 900px)").matches ? "split" : "edit");
 }

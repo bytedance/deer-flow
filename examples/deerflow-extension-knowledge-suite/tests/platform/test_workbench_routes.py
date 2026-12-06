@@ -47,6 +47,8 @@ def harness(monkeypatch):
     state["saved_probes"] = []
     state["probe_available"] = True
     state["document_tag_fields"] = {"tags": []}
+    state["document_title"] = "Document"
+    state["document_content"] = "Text"
     state["process_message"] = "解析已结束，无法取消"
 
     class Store:
@@ -86,7 +88,10 @@ def harness(monkeypatch):
             state["uploaded_bytes"] = request.content.count(b"\0")
             data = {"id": "upload-fixture", "knowledge_base_id": "managed", "parse_status": "pending"}
         elif path == "/api/v1/knowledge/manual/d1":
-            state["writes"].append(json.loads(request.content))
+            payload = json.loads(request.content)
+            state["writes"].append(payload)
+            state["document_title"] = payload["title"]
+            state["document_content"] = payload["content"]
             data = {"id": "d1", "type": "manual", "tenant_id": 10000, "knowledge_base_id": "managed"}
         elif path in {"/api/v1/initialization/remote/check", "/api/v1/initialization/embedding/test", "/api/v1/initialization/rerank/check"}:
             state["probes"].append(json.loads(request.content))
@@ -124,14 +129,17 @@ def harness(monkeypatch):
                     state["model_overrides"][model_id].update(state["writes"][-1])
                 data.update(state["model_overrides"][model_id])
         elif path == "/api/v1/knowledge/d1":
+            if request.method == "PUT":
+                state["writes"].append(json.loads(request.content))
+                state["document_title"] = state["writes"][-1]["title"]
             data = {
                 "id": "d1",
                 "type": "manual",
                 "tenant_id": state["tenant"],
                 "knowledge_base_id": "managed",
-                "title": "Document",
+                "title": state["document_title"],
                 "parse_status": "processing",
-                "metadata": {"content": "Text", "status": "publish"},
+                "metadata": {"content": state["document_content"], "status": "publish"},
                 **state["document_tag_fields"],
             }
         elif path in {"/api/v1/knowledge/d1/cancel-parse", "/api/v1/knowledge/d1/reparse"}:
@@ -297,6 +305,49 @@ def test_ordinary_manual_edit_preserves_published_state(harness):
     assert response.status_code == 200, response.text
     assert state["writes"] == [{"title": "Edited", "content": "Updated source.", "status": "publish"}]
     assert state["calls"][-1] == ("PUT", "/api/v1/knowledge/manual/d1", "synthetic-admin")
+
+
+def test_manual_body_at_the_limit_is_returned_complete(harness):
+    client, state = harness
+    content = "x" * (262_144 - 1) + "界"
+    state["document_content"] = content
+    response = client.get(DOC + "/edit", headers=A)
+    assert response.status_code == 200
+    assert response.json()["metadata"]["content"] == content
+
+    updated = "改" + content[1:]
+    response = client.put(DOC + "/manual", headers=A, json={"title": "Document", "content": updated})
+    assert response.status_code == 200
+    assert state["document_content"] == updated
+
+    response = client.put(DOC + "/manual", headers=A, json={"title": "Document", "content": updated + "日"})
+    assert response.status_code == 422
+    assert state["document_content"] == updated
+    assert len(state["writes"]) == 1
+
+
+def test_oversized_manual_body_is_preview_only_and_rename_does_not_write_it(harness):
+    client, state = harness
+    original = "x" * 262_144 + "\nLast paragraph"
+    state["document_content"] = original
+    response = client.get(DOC + "/edit", headers=A)
+    assert response.status_code == 200, response.text
+    metadata = response.json()["metadata"]
+    assert "content" not in metadata
+    assert metadata["content_editable"] is False
+    assert len(metadata["content_preview"]) <= 32_000
+    assert original.startswith(metadata["content_preview"])
+
+    response = client.put(DOC + "/manual", headers=A, json={"title": "Stale client", "content": original[:262_144]})
+    assert response.status_code == 422
+    assert not state["writes"]
+
+    response = client.put(DOC, headers=A, json={"title": "Renamed"})
+    assert response.status_code == 200, response.text
+    assert state["writes"] == [{"title": "Renamed"}]
+    assert state["document_title"] == "Renamed"
+    assert state["document_content"] == original
+    assert state["calls"][-1] == ("PUT", "/api/v1/knowledge/d1", "synthetic-admin")
 
 
 def test_library_model_change_uses_both_projections_and_does_not_touch_other_settings(harness):

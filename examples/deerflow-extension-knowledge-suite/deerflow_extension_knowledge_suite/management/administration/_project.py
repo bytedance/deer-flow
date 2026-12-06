@@ -106,7 +106,10 @@ def _document(data, ids, tenant, *, editing=True):
     elif data.get("type") == "manual" and isinstance(data.get("metadata"), dict):
         content = data["metadata"].get("content")
         if isinstance(content, str):
-            result["metadata"] = {"content": content[:MANUAL_TEXT]}
+            if len(content) <= MANUAL_TEXT:
+                result["metadata"] = {"content": content}
+            else:
+                result["metadata"] = {"content_editable": False, "content_preview": content[:32_000]}
         status = data["metadata"].get("status")
         if status in ("draft", "publish"):
             result.setdefault("metadata", {})["status"] = status

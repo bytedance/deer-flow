@@ -53,8 +53,7 @@ raise SystemExit(main())
 
 # Use Compose's dotenv parser rather than sourcing the deployment's .env as shell code.
 load_docker_registration_env() {
-  local env_file="${DEER_FLOW_COMPOSE_ENV_FILE:-$project/.env}" rendered values
-  local -a registration
+  local env_file="${DEER_FLOW_COMPOSE_ENV_FILE:-$project/.env}" rendered values tenant_id base_url
   [[ "$env_file" == /* ]] || env_file="$project/$env_file"
   [[ -f "$env_file" ]] || return 0
   if [[ "${WEKNORA_TENANT_ID+x}" == x && ( -z "${WEKNORA_TENANT_ID:-}" || "${WEKNORA_BASE_URL+x}" == x ) ]]; then
@@ -88,8 +87,12 @@ print(*values, sep="\n")
     echo "Invalid WeKnora registration values in the Compose environment." >&2
     return 2
   fi
-  mapfile -t registration <<< "$values"
-  export WEKNORA_TENANT_ID="${registration[0]:-}" WEKNORA_BASE_URL="${registration[1]:-}"
+  # Command substitution strips the final newline when the base URL is empty.
+  {
+    IFS= read -r tenant_id
+    IFS= read -r base_url || base_url=
+  } <<< "$values"
+  export WEKNORA_TENANT_ID="$tenant_id" WEKNORA_BASE_URL="$base_url"
 }
 
 init_db=false
