@@ -20,6 +20,7 @@ from telegram import Bot
 from telegram.error import NetworkError, TimedOut
 from telegram.request import BaseRequest
 
+from app.channels import telegram as telegram_module
 from app.channels.message_bus import MessageBus, OutboundMessage, ResolvedAttachment
 from app.channels.telegram import TelegramChannel
 
@@ -63,11 +64,14 @@ class _PhotoRequest(BaseRequest):
                 self.started.set()
                 await self.release.wait()
             error = self.errors.get(endpoint)
+            if isinstance(error, list):
+                error = error.pop(0) if error else None
             if isinstance(error, Exception):
                 raise error
             if error:
-                status, description = error
-                return status, json.dumps({"ok": False, "error_code": status, "description": description, "parameters": {"retry_after": 30} if status == 429 else {}}).encode()
+                status, description, *rest = error
+                retry_after = rest[0] if rest else 30
+                return status, json.dumps({"ok": False, "error_code": status, "description": description, "parameters": {"retry_after": retry_after} if status == 429 else {}}).encode()
             if endpoint == "sendPhoto":
                 data = next(iter(uploads.values()))[1]
                 width, height = struct.unpack(">II", data[16:24])
@@ -157,7 +161,6 @@ async def test_existing_photo_and_document_selection(channel, tmp_path, is_image
         (400, "Bad Request: PHOTO_INVALID_DIMENSIONS extra detail"),
         (403, "Forbidden: bot was blocked by the user"),
         (403, "PHOTO_INVALID_DIMENSIONS"),
-        (429, "Too Many Requests"),
         NetworkError("PHOTO_INVALID_DIMENSIONS"),
         TimedOut(),
     ],
@@ -173,13 +176,96 @@ async def test_unrelated_or_uncertain_photo_errors_do_not_resend(channel, tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [(400, "Bad Request: PHOTO_INVALID_DIMENSIONS"), (403, "Forbidden: bot was blocked by the user"), (429, "Too Many Requests"), NetworkError("offline connection failed")])
+@pytest.mark.parametrize("error", [(400, "Bad Request: PHOTO_INVALID_DIMENSIONS"), (403, "Forbidden: bot was blocked by the user"), NetworkError("offline connection failed")])
 async def test_document_fallback_failure_is_not_retried_or_registered(channel, tmp_path, error):
     instance, request = channel
     request.errors["sendDocument"] = error
     instance._last_bot_message["12345"] = 42
     assert not await instance.send_file(_message(), _attachment(tmp_path, 100, 3000))
     assert _endpoints(request) == ["sendPhoto", "sendDocument"]
+    assert instance._last_bot_message["12345"] == 42
+    instance._remember_reply_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dimensions", "is_image", "rate_limited_endpoint", "retry_after", "expected_endpoints"),
+    [
+        ((64, 64), True, "sendPhoto", 12, ["sendPhoto", "sendPhoto"]),
+        ((64, 64), False, "sendDocument", 60, ["sendDocument", "sendDocument"]),
+        ((100, 3000), True, "sendDocument", 15, ["sendPhoto", "sendDocument", "sendDocument"]),
+        ((100, 3000), True, "sendPhoto", 7, ["sendPhoto", "sendPhoto", "sendDocument"]),
+    ],
+)
+async def test_attachment_upload_retries_once_after_bounded_retry_after(channel, tmp_path, monkeypatch, dimensions, is_image, rate_limited_endpoint, retry_after, expected_endpoints):
+    instance, request = channel
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(telegram_module.asyncio, "sleep", fake_sleep)
+    attachment = replace(_attachment(tmp_path, *dimensions), is_image=is_image)
+    original = attachment.actual_path.read_bytes()
+    instance._last_bot_message["12345"] = 42
+    request.errors[rate_limited_endpoint] = [(429, "Too Many Requests: retry after", retry_after)]
+    message = _message()
+
+    assert await instance.send_file(message, attachment)
+
+    assert sleeps == [float(retry_after)]
+    assert _endpoints(request) == expected_endpoints
+    delivered_field = "photo" if expected_endpoints[-1] == "sendPhoto" else "document"
+    assert request.calls[-1][2][delivered_field][:2] == (attachment.filename, original)
+    assert request.calls[-1][1]["reply_parameters"]["message_id"] == 42
+    assert instance._last_bot_message["12345"] == 100 + len(expected_endpoints)
+    instance._remember_reply_thread.assert_awaited_once_with(message, 100 + len(expected_endpoints))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dimensions", "rate_limited_endpoint", "retry_after", "expected_sleeps", "expected_endpoints"),
+    [
+        ((64, 64), "sendPhoto", 30, [30.0], ["sendPhoto", "sendPhoto"]),
+        ((100, 3000), "sendDocument", 30, [30.0], ["sendPhoto", "sendDocument", "sendDocument"]),
+        ((64, 64), "sendPhoto", 61, [], ["sendPhoto"]),
+        ((100, 3000), "sendDocument", 3600, [], ["sendPhoto", "sendDocument"]),
+    ],
+)
+async def test_attachment_retry_after_stops_after_one_retry_or_over_cap(channel, tmp_path, monkeypatch, dimensions, rate_limited_endpoint, retry_after, expected_sleeps, expected_endpoints):
+    instance, request = channel
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(telegram_module.asyncio, "sleep", fake_sleep)
+    request.errors[rate_limited_endpoint] = (429, "Too Many Requests", retry_after)
+    instance._last_bot_message["12345"] = 42
+
+    assert not await instance.send_file(_message(), _attachment(tmp_path, *dimensions))
+
+    assert sleeps == expected_sleeps
+    assert _endpoints(request) == expected_endpoints
+    assert instance._last_bot_message["12345"] == 42
+    instance._remember_reply_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_attachment_retry_after_wait_propagates(channel, tmp_path, monkeypatch):
+    instance, request = channel
+
+    async def cancel_sleep(_delay: float) -> None:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(telegram_module.asyncio, "sleep", cancel_sleep)
+    request.errors["sendPhoto"] = [(429, "Too Many Requests", 25)]
+    instance._last_bot_message["12345"] = 42
+
+    with pytest.raises(asyncio.CancelledError):
+        await instance.send_file(_message(), _attachment(tmp_path))
+
+    assert _endpoints(request) == ["sendPhoto"]
     assert instance._last_bot_message["12345"] == 42
     instance._remember_reply_thread.assert_not_awaited()
 

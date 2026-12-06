@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from typing import Any
 
@@ -607,7 +607,11 @@ class TelegramChannel(Channel):
                     if chat_id > 0:
                         kwargs["allow_sending_without_reply"] = True
                 try:
-                    sent = await bot.send_photo(**kwargs)
+                    sent = await self._upload_with_retry_after(
+                        lambda: bot.send_photo(**kwargs),
+                        chat_id=msg.chat_id,
+                        filename=attachment.filename,
+                    )
                 except BadRequest as exc:
                     if str(exc).casefold() not in {"photo_invalid_dimensions", "image_process_failed"}:
                         raise
@@ -615,14 +619,22 @@ class TelegramChannel(Channel):
                     # A rejected photo can still be delivered unchanged as a file.
                     # Keep the reply target and reuse the already loaded bytes.
                     kwargs["document"] = kwargs.pop("photo")
-                    sent = await bot.send_document(**kwargs)
+                    sent = await self._upload_with_retry_after(
+                        lambda: bot.send_document(**kwargs),
+                        chat_id=msg.chat_id,
+                        filename=attachment.filename,
+                    )
             else:
                 kwargs = {"chat_id": chat_id, "document": input_file}
                 if reply_to:
                     kwargs["reply_to_message_id"] = reply_to
                     if chat_id > 0:
                         kwargs["allow_sending_without_reply"] = True
-                sent = await bot.send_document(**kwargs)
+                sent = await self._upload_with_retry_after(
+                    lambda: bot.send_document(**kwargs),
+                    chat_id=msg.chat_id,
+                    filename=attachment.filename,
+                )
 
             self._last_bot_message[msg.chat_id] = sent.message_id
             await self._remember_reply_thread(msg, sent.message_id)
@@ -999,6 +1011,42 @@ class TelegramChannel(Channel):
         if not math.isfinite(hint):
             return delay
         return max(delay, min(hint, TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS))
+
+    def _attachment_retry_after_delay(self, exc: Exception) -> float | None:
+        """Bounded flood-wait delay for a single attachment upload retry, or ``None``."""
+        if not self._is_retry_after(exc):
+            return None
+        try:
+            hint = self._retry_after_seconds(exc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(hint) or hint > TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS:
+            return None
+        return max(0.0, hint)
+
+    async def _upload_with_retry_after(
+        self,
+        upload: Callable[[], Awaitable[Any]],
+        *,
+        chat_id: str,
+        filename: str,
+    ) -> Any:
+        """Run a Bot API upload once, retrying once only on a bounded ``RetryAfter``."""
+        for attempt in range(2):
+            try:
+                return await upload()
+            except Exception as exc:
+                delay = self._attachment_retry_after_delay(exc) if attempt == 0 else None
+                if delay is None:
+                    raise
+                logger.warning(
+                    "[Telegram] attachment upload rate-limited in chat=%s; retrying %s in %.1fs",
+                    chat_id,
+                    filename,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
 
     @staticmethod
     def _is_retry_after(exc: Exception) -> bool:
