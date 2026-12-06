@@ -15,8 +15,9 @@ from langchain_openai import ChatOpenAI
 
 from deerflow.config import paths as paths_module
 from deerflow.config.app_config import AppConfig
-from deerflow.config.model_config import ModelConfig
+from deerflow.config.model_config import ModelConfig, RequestAdmissionConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models import request_admission
 from deerflow.skills import installer, security_scanner
 from deerflow.skills.installer import (
     SkillSecurityScanError,
@@ -1243,19 +1244,26 @@ async def test_archive_review_deadline_prevents_publication(tmp_path, monkeypatc
 
         monkeypatch.setattr(LocalSkillStorage, "_cleanup_install_tmp", staticmethod(observe_cleanup))
 
-    config = SimpleNamespace(skill_evolution=SimpleNamespace(moderation_model_name=None))
     skills_root = tmp_path / "skills"
     skills_root.mkdir()
-    if user_scoped:
-        monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
-        monkeypatch.setattr(paths_module, "_paths", None)
-        storage = UserScopedSkillStorage("test-user", host_path=str(skills_root), app_config=config)
-    else:
-        storage = LocalSkillStorage(host_path=str(skills_root), app_config=config)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        model = ChatOpenAI(model="archive-review", api_key="test-key", base_url="https://review.test/v1", http_async_client=client, max_retries=0)
-        monkeypatch.setattr(security_scanner, "create_chat_model", lambda **kwargs: model)
+        model = ModelConfig(
+            name="archive-review",
+            model="archive-review",
+            use="langchain_openai:ChatOpenAI",
+            api_key="test-key",
+            base_url="https://review.test/v1",
+            http_async_client=client,
+            max_retries=0,
+        )
+        config = AppConfig(models=[model], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+        if user_scoped:
+            monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+            monkeypatch.setattr(paths_module, "_paths", None)
+            storage = UserScopedSkillStorage("test-user", host_path=str(skills_root), app_config=config)
+        else:
+            storage = LocalSkillStorage(host_path=str(skills_root), app_config=config)
         installing = asyncio.create_task(storage.ainstall_skill_from_archive(review_archive))
         observing_read = None
         try:
@@ -1329,6 +1337,76 @@ async def test_archive_review_passes_remaining_budget_to_sync_sdk(tmp_path, monk
 
     assert installed["skill_name"] == "reviewed"
     assert transport_timeouts == pytest.approx(expected_timeouts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wait_seconds", "configured_timeout", "expected_timeouts"), [(61, 240, (59, 57)), (61, 15, (15, 15)), (121, 240, ())])
+async def test_archive_review_recomputes_sdk_timeout_after_admission(tmp_path, monkeypatch, review_archive, wait_seconds, configured_timeout, expected_timeouts):
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    elapsed = 0
+    transport_timeouts = []
+    admission_calls = 0
+    waiting_for_admission = asyncio.Event()
+    monkeypatch.setattr(loop, "time", lambda: started_at + elapsed)
+    monkeypatch.setattr(request_admission, "monotonic", loop.time)
+    monkeypatch.setattr(request_admission, "_registry", {})
+    policy = RequestAdmissionConfig(requests_per_minute=60)
+    limiter = request_admission.get_request_admission("archive-review", policy)
+    limiter.defer_for(61)
+    try_or_enqueue = limiter._try_or_enqueue
+
+    def observe_admission(*, blocking):
+        nonlocal admission_calls
+        admission_calls += 1
+        admitted, ticket = try_or_enqueue(blocking=blocking)
+        if ticket is not None:
+            waiting_for_admission.set()
+        return admitted, ticket
+
+    monkeypatch.setattr(limiter, "_try_or_enqueue", observe_admission)
+
+    def respond(request):
+        nonlocal elapsed
+        transport_timeouts.append(request.extensions["timeout"]["read"])
+        elapsed += 2
+        return _review_allow_response()
+
+    transport = httpx.MockTransport(respond)
+    with httpx.Client(transport=transport) as client:
+        async with httpx.AsyncClient(transport=transport) as async_client:
+            model = ModelConfig(
+                name="archive-review",
+                model="archive-review",
+                use=f"{__name__}:_SyncArchiveReviewChatOpenAI",
+                api_key="test-key",
+                base_url="https://review.test/v1",
+                http_client=client,
+                http_async_client=async_client,
+                timeout=configured_timeout,
+                max_retries=7,
+                request_admission=policy,
+            )
+            config = AppConfig(models=[model], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+            storage = LocalSkillStorage(host_path=str(tmp_path / "skills"), app_config=config)
+            installing = asyncio.create_task(storage.ainstall_skill_from_archive(review_archive))
+            try:
+                await asyncio.wait_for(waiting_for_admission.wait(), 5)
+                assert not transport_timeouts
+                elapsed = wait_seconds
+                if expected_timeouts:
+                    assert (await asyncio.wait_for(installing, 5))["skill_name"] == "reviewed"
+                else:
+                    with pytest.raises(SkillSecurityScanError, match="archive model review timed out"):
+                        await asyncio.wait_for(installing, 5)
+            finally:
+                installing.cancel()
+                await asyncio.gather(installing, return_exceptions=True)
+
+    assert transport_timeouts == pytest.approx(expected_timeouts)
+    assert admission_calls == (2 if expected_timeouts else 1)
+    assert not limiter._waiters
+    assert storage.custom_skill_exists("reviewed") is bool(expected_timeouts)
 
 
 def test_safe_extract_allows_explicit_directory_before_nested_file(tmp_path):

@@ -13,6 +13,7 @@ from typing import Any
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.models import create_chat_model
+from deerflow.models.factory import ainvoke_chat_model_before_deadline
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills.types import SKILL_MD_FILE
 from deerflow.tracing import inject_langfuse_metadata
@@ -117,7 +118,8 @@ async def scan_skill_content(
     ``tools/skill_manage_tool.py``. Standalone callers (Gateway skill routes,
     ``skills/installer.py``) have no root to inherit from and keep the default.
 
-    Archive callers pass an absolute event-loop deadline to limit provider timeouts.
+    Archive callers pass an absolute event-loop deadline. Provider timeouts use
+    the remaining budget after request admission.
     """
     rubric = (
         "You are a security reviewer for AI agent skills. "
@@ -141,17 +143,7 @@ async def scan_skill_content(
         model_kwargs = {"thinking_enabled": False, "app_config": config, "attach_tracing": attach_tracing}
         if model_name:
             model_kwargs["name"] = model_name
-        if model_review_deadline is not None:
-            clock = asyncio.get_running_loop().time
-
-            def create_archive_review_model():
-                remaining = model_review_deadline - clock()
-                if remaining <= 0:
-                    raise TimeoutError
-                return create_chat_model(request_timeout_limit=remaining, **model_kwargs)
-
-            model = await run_assembly(create_archive_review_model)
-        else:
+        if model_review_deadline is None:
             model = await run_assembly(create_chat_model, **model_kwargs)
         invoke_config: dict[str, Any] = {"run_name": "security_agent"}
         if attach_tracing:
@@ -172,15 +164,21 @@ async def scan_skill_content(
                 model_name=model_name,
                 environment=os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
             )
-        if model_review_deadline is not None and clock() >= model_review_deadline:
-            raise TimeoutError
-        response = await model.ainvoke(
-            [
-                {"role": "system", "content": rubric},
-                {"role": "user", "content": prompt},
-            ],
-            config=invoke_config,
-        )
+        messages = [
+            {"role": "system", "content": rubric},
+            {"role": "user", "content": prompt},
+        ]
+        if model_review_deadline is None:
+            response = await model.ainvoke(messages, config=invoke_config)
+        else:
+            response = await ainvoke_chat_model_before_deadline(
+                messages,
+                name=model_name or None,
+                app_config=config,
+                attach_tracing=attach_tracing,
+                config=invoke_config,
+                deadline=model_review_deadline,
+            )
         model_responded = True
         raw = extract_response_text(getattr(response, "content", ""))
         parsed = _extract_json_object(raw)
