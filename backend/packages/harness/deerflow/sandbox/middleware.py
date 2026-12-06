@@ -3,7 +3,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, NotRequired, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -40,7 +40,12 @@ from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
+from deerflow.sandbox.skill_view import (
+    DEFERRED_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    DeferredSkillView,
+)
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
@@ -61,6 +66,11 @@ class SandboxMiddlewareState(AgentState):
 
     sandbox: SandboxStateField
     thread_data: ThreadDataStateField
+
+
+# Keep the checkpointed skill policy out of user-writable state channels. Add
+# the literal key after class creation so TypedDict does not name-mangle it.
+SandboxMiddlewareState.__annotations__[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = NotRequired[list[str] | None]
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
@@ -133,6 +143,29 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
     ) -> None:
         if shared_view is not None and isinstance(runtime.context, dict):
             runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+
+    @staticmethod
+    def _persist_shared_thread_skill_view(
+        state: SandboxMiddlewareState,
+        runtime: Runtime,
+        update: dict | None,
+    ) -> dict | None:
+        context = runtime.context if isinstance(runtime.context, dict) else {}
+        shared_view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+        if isinstance(shared_view, tuple) and all(isinstance(name, str) for name in shared_view):
+            persisted_view: list[str] | None = list(shared_view)
+        elif SHARED_THREAD_SKILL_VIEW_STATE_KEY in state:
+            # A fresh run may use a different skill policy. Clear a checkpointed
+            # view when before_agent runs, while leaving resumed tool-node runs
+            # free to reuse the view already stored in graph state.
+            persisted_view = None
+        else:
+            return update
+
+        state_update = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: persisted_view}
+        if update is None:
+            return state_update
+        return {**update, **state_update}
 
     def _prepare_projection_and_shared_view(
         self,
@@ -350,6 +383,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
 
     @override
     def before_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
+        update = self._before_agent(state, runtime)
+        return self._persist_shared_thread_skill_view(state, runtime, update)
+
+    def _before_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return super().before_agent(state, runtime)
@@ -481,6 +518,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
 
     @override
     async def abefore_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
+        update = await self._abefore_agent(state, runtime)
+        return self._persist_shared_thread_skill_view(state, runtime, update)
+
+    async def _abefore_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
         thread_id = self._bind_skill_scope(runtime)
         if thread_id is None:
             return await super().abefore_agent(state, runtime)

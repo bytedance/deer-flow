@@ -17,6 +17,7 @@ from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.status_contract import (
@@ -749,6 +750,50 @@ def test_task_tool_forwards_is_internal_true_to_executor(monkeypatch):
 
     _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-1")
     assert captured["executor_kwargs"]["is_internal"] is True
+
+
+@pytest.mark.parametrize(
+    ("context_view", "checkpoint_view", "expected"),
+    [
+        (None, ["my-skill"], ("my-skill",)),
+        (None, [], ()),
+        (("live-skill",), ["old-skill"], ("live-skill",)),
+        ((), ["old-skill"], ()),
+        (None, None, None),
+        (None, ["my-skill", 42], None),
+    ],
+    ids=["resumed", "resumed-empty", "live-context", "live-empty", "missing", "invalid-checkpoint"],
+)
+def test_task_tool_recovers_parent_skill_view_after_resume(monkeypatch, context_view, checkpoint_view, expected):
+    runtime = _make_runtime()
+    if context_view is not None:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = context_view
+    if checkpoint_view is not None:
+        runtime.state[SHARED_THREAD_SKILL_VIEW_KEY] = checkpoint_view
+    captured = {}
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def execute_async(self, prompt, task_id=None):
+            return task_id
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: _make_subagent_config())
+    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _: _make_result(FakeSubagentStatus.COMPLETED, result="done"))
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+
+    result = _run_task_tool(runtime=runtime, description="test", prompt="p", subagent_type="general-purpose", tool_call_id="tc-resumed")
+
+    assert _task_tool_message(result).additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
+    if expected is None:
+        assert "parent_sandbox_skills" not in captured
+    else:
+        assert captured["parent_sandbox_skills"] == expected
 
 
 def test_task_tool_preserves_overwrite_sandbox_state_for_executor(monkeypatch):

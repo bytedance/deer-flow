@@ -33,7 +33,7 @@ from deerflow.mcp_scope import (
 from deerflow.models.selection import authorize_selected_model
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
 from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
 from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
@@ -1169,6 +1169,13 @@ async def task_tool(
         "acceptance_criteria": acceptance_criteria,
     }
     parent_sandbox_skills = parent_context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    if not (isinstance(parent_sandbox_skills, tuple) and all(isinstance(name, str) for name in parent_sandbox_skills)):
+        state = getattr(runtime, "state", None)
+        persisted_view = state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) if isinstance(state, dict) else None
+        if isinstance(persisted_view, list) and all(isinstance(name, str) for name in persisted_view):
+            parent_sandbox_skills = tuple(persisted_view)
+        else:
+            parent_sandbox_skills = None
     if isinstance(parent_sandbox_skills, tuple):
         executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
     approval_runtime = parent_context.get("__tool_approval_runtime")

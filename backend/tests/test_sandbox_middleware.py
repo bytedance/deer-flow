@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
 from deerflow.agents.thread_state import ThreadState
+from deerflow.runtime.checkpoint_state import graph_writable_channels
 from deerflow.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
 from deerflow.sandbox.lease import (
     ensure_sandbox_lease_owner,
@@ -28,6 +29,7 @@ from deerflow.sandbox.prewarm import should_prewarm_sandbox
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async, ls_tool
 
 
@@ -200,6 +202,7 @@ def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
     thread_hints = get_type_hints(ThreadState, include_extras=True)
 
     assert middleware_hints["sandbox"] == thread_hints["sandbox"]
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY in middleware_hints
 
 
 @pytest.mark.anyio
@@ -235,6 +238,27 @@ async def test_abefore_agent_uses_async_provider_acquire() -> None:
     assert result == {"sandbox": {"sandbox_id": "async-sandbox"}}
     assert provider.thread_ids == ["thread-2"]
     assert provider.user_ids == ["owner-2"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("async_hook", [False, True])
+async def test_before_agent_persists_shared_skill_view_for_resumed_tool_node(monkeypatch, async_hook) -> None:
+    middleware = SandboxMiddleware()
+    monkeypatch.setattr(middleware, "_bind_skill_scope", lambda _runtime: "thread-1")
+    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, ("skill-a", "skill-b")))
+    monkeypatch.setattr(middleware, "_can_defer_sandbox_acquisition", lambda *_args, **_kwargs: True)
+    runtime = Runtime(context={"thread_id": "thread-1", "user_id": "owner-1"})
+
+    update = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
+
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["skill-a", "skill-b"]}
+    assert runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] == ("skill-a", "skill-b")
+
+
+def test_persisted_shared_skill_view_is_not_user_writable() -> None:
+    channels = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: object(), "messages": object()}
+
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY not in graph_writable_channels(SimpleNamespace(channels=channels))
 
 
 def test_explicit_skill_policy_eagerly_acquires_and_syncs_existing_thread(
@@ -314,7 +338,7 @@ async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatc
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["allowed"]}
         assert prepared == [("thread-lazy-policy", "owner-policy")]
         assert provider.thread_ids == []
         assert provider.skill_syncs == []
@@ -353,7 +377,7 @@ async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: []}
         tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
         with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
             if async_hook:
