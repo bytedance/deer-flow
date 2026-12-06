@@ -17,6 +17,21 @@ const RESEARCH_PROMPT =
 const UNFINISHED_TEMPLATE_MESSAGE =
   "Replace the suggestion placeholder before sending.";
 
+const isMac = process.platform === "darwin";
+const editingShortcuts = {
+  start: isMac ? "Meta+ArrowUp" : "Control+Home",
+  end: isMac ? "Meta+ArrowDown" : "Control+End",
+  undo: "ControlOrMeta+z",
+  redo: isMac ? "Meta+Shift+z" : "Control+y",
+};
+
+function pressEditingShortcut(
+  input: Locator,
+  action: keyof typeof editingShortcuts,
+) {
+  return input.press(editingShortcuts[action]);
+}
+
 async function chooseResearchPrompt(page: Page) {
   const textarea = page.getByPlaceholder(/how can i assist you/i);
   await page.getByRole("button", { name: "Research", exact: true }).click();
@@ -26,7 +41,7 @@ async function chooseResearchPrompt(page: Page) {
 
 async function chooseResearchPromptWithReference(page: Page) {
   const textarea = await chooseResearchPrompt(page);
-  await textarea.press("Control+Home");
+  await pressEditingShortcut(textarea, "start");
   await textarea.pressSequentially("@dat");
   await page.getByRole("option", { name: /data-analysis/i }).click();
   await expect(page.getByTestId("inline-skill-reference")).toBeVisible();
@@ -113,7 +128,7 @@ test.describe("Project-scoped submit staleness", () => {
       await textarea.press("Enter");
       await intercepted;
 
-      await textarea.press("Control+z");
+      await pressEditingShortcut(textarea, "undo");
       await expect
         .poll(() =>
           page.evaluate(() => Object.values(window.sessionStorage).join("\n")),
@@ -702,7 +717,7 @@ test.describe("Chat workspace", () => {
     await expect(textarea).toBeEnabled();
     await expect(textarea).toHaveValue(RESEARCH_PROMPT);
     await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
-    await textarea.press("Control+End");
+    await pressEditingShortcut(textarea, "end");
     await textarea.press("Enter");
     const fieldStart = RESEARCH_PROMPT.indexOf("[topic]");
     await expect
@@ -1168,7 +1183,7 @@ test.describe("Chat workspace", () => {
     const textarea = await chooseResearchPrompt(page);
     await selectTextareaRange(textarea, RESEARCH_PROMPT.indexOf("[topic]"));
     await page.keyboard.insertText("[topic] ");
-    await textarea.press("Control+Home");
+    await pressEditingShortcut(textarea, "start");
     await page.keyboard.insertText("Please: ");
 
     await page.reload();
@@ -1183,14 +1198,14 @@ test.describe("Chat workspace", () => {
     expect(streamCalled).toBe(false);
 
     await page.keyboard.insertText("AI agents");
-    await textarea.press("Control+z");
+    await pressEditingShortcut(textarea, "undo");
     await expect(textarea).toHaveValue(incomplete);
     await textarea.press("Enter");
     await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
     expect(streamCalled).toBe(false);
 
-    await textarea.press("Control+y");
-    await textarea.press("Control+End");
+    await pressEditingShortcut(textarea, "redo");
+    await pressEditingShortcut(textarea, "end");
     await page.keyboard.insertText(" Use [topic] as the heading.");
     const filled =
       "Please: Conduct a deep dive research on [topic] AI agents, and summarize the findings. Use [topic] as the heading.";
@@ -1242,15 +1257,15 @@ test.describe("Chat workspace", () => {
     await selectTextareaRange(textarea, start);
     await page.keyboard.insertText(field);
     await expect(textarea).toHaveValue(withDuplicate);
-    await textarea.press("Control+a");
-    await textarea.press("Control+z");
+    await textarea.press("ControlOrMeta+A");
+    await pressEditingShortcut(textarea, "undo");
     await expect(textarea).toHaveValue(RESEARCH_PROMPT);
     await textarea.press("Enter");
     await expect
       .poll(() => textareaSelection(textarea))
       .toEqual([start, start + field.length]);
-    await textarea.press("Control+End");
-    await textarea.press("Control+y");
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "redo");
     await expect(textarea).toHaveValue(withDuplicate);
 
     await textarea.press("Enter");
@@ -1260,8 +1275,8 @@ test.describe("Chat workspace", () => {
     await selectTextareaRange(textarea, start, start + field.length);
     await textarea.press("Backspace");
     await expect(textarea).toHaveValue(RESEARCH_PROMPT);
-    await textarea.press("Control+End");
-    await textarea.press("Control+z");
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "undo");
     await expect(textarea).toHaveValue(withDuplicate);
 
     await textarea.press("Enter");
@@ -1274,7 +1289,7 @@ test.describe("Chat workspace", () => {
     await page.goto("/workspace/chats/new");
     const editor = await chooseResearchPromptWithReference(page);
     const skill = page.getByRole("option", { name: /data-analysis/i });
-    await editor.press("Control+End");
+    await pressEditingShortcut(editor, "end");
     await editor.pressSequentially(" @dat");
     await expect(skill).toHaveAttribute("aria-selected", "true");
     await skill.click();
@@ -1311,13 +1326,13 @@ test.describe("Chat workspace", () => {
       );
     }, pasted);
     await expect(editor).toContainText("including <examples> & limitations");
-    await editor.press("Control+z");
+    await pressEditingShortcut(editor, "undo");
     await expect(editor).toContainText("[topic]");
-    await editor.press("Control+End");
+    await pressEditingShortcut(editor, "end");
     await editor.press("Enter");
     await expect.poll(() => inlineSelection(page)).toBe("[topic]");
 
-    await editor.press("Control+y");
+    await pressEditingShortcut(editor, "redo");
     const message = await sendComposerMessage(page, editor);
     expect(textFromMessageContent(message.content)).toBe(
       `@data-analysis Conduct a deep dive research on ${pasted}, and summarize the findings.`,
@@ -1337,7 +1352,7 @@ test.describe("Chat workspace", () => {
 
     const prefix = "Please: ";
     const draft = prefix + RESEARCH_PROMPT;
-    await textarea.press("Control+Home");
+    await pressEditingShortcut(textarea, "start");
     await page.keyboard.insertText(prefix);
     await expect(textarea).toHaveValue(draft);
     await selectTextareaRange(
@@ -1346,17 +1361,17 @@ test.describe("Chat workspace", () => {
       prefix.length + start + field.length,
     );
     await page.keyboard.insertText(field);
-    await textarea.press("Control+End");
-    await textarea.press("Control+z");
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "undo");
     await textarea.press("Enter");
     await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
 
-    await textarea.press("Control+z");
+    await pressEditingShortcut(textarea, "undo");
     await expect(textarea).toHaveValue(RESEARCH_PROMPT);
-    await textarea.press("Control+y");
+    await pressEditingShortcut(textarea, "redo");
     await expect(textarea).toHaveValue(draft);
-    await textarea.press("Control+End");
-    await textarea.press("Control+y");
+    await pressEditingShortcut(textarea, "end");
+    await pressEditingShortcut(textarea, "redo");
     const message = await sendComposerMessage(page, textarea);
     expect(textFromMessageContent(message.content)).toBe(draft);
   });
