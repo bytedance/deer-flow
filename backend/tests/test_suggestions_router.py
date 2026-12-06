@@ -123,6 +123,44 @@ def test_format_conversation_formats_roles():
     assert suggestions._format_conversation(messages) == "User: Hi\nAssistant: Hello\nsystem: note"
 
 
+def test_generate_suggestions_clips_long_messages_in_prompt(monkeypatch):
+    # The web UI sends the full text of the last six messages; after a research
+    # turn that is a multi-thousand-word report, resent on every turn.
+    report = "Findings. " * 5_000
+    req = suggestions.SuggestionsRequest(
+        messages=[
+            suggestions.SuggestionMessage(role="user", content="Write a report on deer antlers"),
+            suggestions.SuggestionMessage(role="assistant", content=report),
+            suggestions.SuggestionMessage(role="user", content="Shorter please"),
+            suggestions.SuggestionMessage(role="assistant", content=report),
+        ],
+        n=3,
+        model_name=None,
+    )
+    fake_model = MagicMock()
+    fake_model.ainvoke = AsyncMock(return_value=MagicMock(content='["Q1", "Q2", "Q3"]'))
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: fake_model)
+
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+
+    assert result.suggestions == ["Q1", "Q2", "Q3"]
+    prompt = fake_model.ainvoke.await_args.args[0][1].content
+    assert len(prompt) < 5_000
+    assert "User: Write a report on deer antlers\nAssistant: Findings." in prompt
+    assert "User: Shorter please\n" in prompt
+
+
+@pytest.mark.parametrize("length", [0, 1, 999, 1000])
+def test_format_conversation_keeps_messages_up_to_the_cap(length):
+    text = "x" * length
+    assert suggestions._format_conversation([suggestions.SuggestionMessage(role="assistant", content=text)]) == f"Assistant: {text}".strip()
+
+
+def test_format_conversation_marks_clipped_messages():
+    formatted = suggestions._format_conversation([suggestions.SuggestionMessage(role="assistant", content="x" * 1001)])
+    assert formatted == "Assistant: " + "x" * 1000 + " …"
+
+
 def test_generate_suggestions_parses_and_limits(monkeypatch):
     req = suggestions.SuggestionsRequest(
         messages=[
