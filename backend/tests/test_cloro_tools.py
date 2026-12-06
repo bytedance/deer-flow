@@ -375,6 +375,13 @@ class TestOfflineTransport:
         assert result["ai_overview"] == {"text": "An overview.", "sources": []}
         assert "'aioverview.sources' payload type: int" in caplog.text
 
+    def test_people_also_ask_without_organic_links_is_returned(self, monkeypatch, mock_config_with_key):
+        payload = _google_payload([], peopleAlsoAsk=[{"question": "What is cloro?"}])
+        self._use_transport(monkeypatch, lambda request: httpx.Response(200, json=payload))
+        result = _run("q")
+
+        assert result == {"query": "q", "total_results": 0, "results": [], "people_also_ask": ["What is cloro?"]}
+
     def test_http_error_keeps_the_upstream_body_out_of_logs_and_output(self, monkeypatch, mock_config_with_key, caplog):
         body = {"success": False, "error": {"message": "query secret-marker rejected"}}
         self._use_transport(monkeypatch, lambda request: httpx.Response(400, json=body))

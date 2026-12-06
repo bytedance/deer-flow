@@ -226,7 +226,8 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
             break
 
     overview = _ai_overview(result) if include_ai_overview else None
-    if not normalized_results and overview is None:
+    questions = _people_also_ask(result)
+    if not normalized_results and overview is None and not questions:
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
 
     output: dict[str, object] = {
@@ -234,7 +235,6 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
         "total_results": len(normalized_results),
         "results": normalized_results,
     }
-    questions = _people_also_ask(result)
     if questions:
         output["people_also_ask"] = questions
     if overview is not None:
