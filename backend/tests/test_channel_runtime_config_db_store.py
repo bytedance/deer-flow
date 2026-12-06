@@ -19,7 +19,9 @@ import selectors
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 import sqlalchemy as sa
@@ -322,6 +324,48 @@ def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory,
     assert not target.exists()
     if linked:
         assert entry.readlink() == target
+
+
+def test_import_rechecks_destination_after_waiting_for_database_write(session_factory, tmp_path):
+    entry = tmp_path / "runtime-config.json"
+    first, selected = tmp_path / "first.json", tmp_path / "selected.json"
+    _write_legacy(first, {"slack": {**SLACK, "bot_token": "retired"}})
+    _write_legacy(selected, {"slack": SLACK})
+    original = first.read_bytes()
+    symlink_or_skip(entry, first)
+    replacement = tmp_path / "replacement"
+    symlink_or_skip(replacement, selected)
+    store = _store(session_factory, cipher=_cipher(), legacy_path=entry)
+    engine = session_factory.kw["bind"]
+    writing = Event()
+
+    def observe_insert(_connection, _cursor, statement, _params, _context, _many):
+        if statement.startswith("INSERT INTO channel_runtime_configs"):
+            writing.set()
+
+    sa.event.listen(engine, "before_cursor_execute", observe_insert)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, engine.begin() as blocker:
+            if engine.dialect.name == "sqlite":
+                blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                blocker.exec_driver_sql("LOCK TABLE channel_runtime_configs IN SHARE MODE")
+            migration = pool.submit(store.import_legacy_json)
+            assert writing.wait(timeout=5)
+            assert not migration.done()
+            replacement.replace(entry)
+            blocker.commit()
+            assert migration.result(timeout=10) == 1
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", observe_insert)
+
+    assert store.get_provider_config("slack") == SLACK
+    assert store.versions() == {"slack": 1}
+    assert first.read_bytes() == original
+    assert entry.readlink() == selected
+    assert not selected.exists()
+    assert store.import_legacy_json() == 0
+    assert store.get_provider_config("slack") == SLACK
 
 
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires POSIX file permission enforcement")

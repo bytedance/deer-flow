@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from app.channels.credential_staging import cleanup_stale_credential_staging, credential_staging_prefix
 from deerflow.config.file_signature import ConfigSignature, read_config_with_signature
@@ -91,6 +91,10 @@ def _cleanup_runtime_config_staging(configured: Path, target: Path) -> None:
 
 class ChannelRuntimeConfigEncryptionUnavailable(RuntimeError):
     """The database store has no credentials key, so it refuses to persist credentials."""
+
+
+class ChannelRuntimeConfigRecoveryRequired(RuntimeError):
+    """A failed publication left a file or its active snapshot unresolved."""
 
 
 class RuntimeConfigStore(Protocol):
@@ -184,7 +188,7 @@ class RuntimeConfigRecovery:
     """File restoration and whether recovery can use the selected snapshot."""
 
     all_restored: bool
-    active_restored: bool
+    active: Literal["restored", "superseded", "unconfirmed"]
 
 
 RuntimeConfigEdit = Callable[[dict[str, Any] | None], dict[str, Any]]
@@ -263,9 +267,17 @@ class ChannelRuntimeConfigStore:
 
     def refresh_after_live_update(self, provider: str, config: dict[str, Any] | None) -> bool:
         """Refresh after the transport operation and check that its settings are still selected."""
+        applied = _TOMBSTONE if config is None else config
         with self._lock:
-            self._refresh_active()
-            return self._data.get(provider) == (_TOMBSTONE if config is None else config)
+            try:
+                self._refresh_active()
+            except (OSError, RuntimeError, ValueError):
+                # The live operation already completed. Readiness must not
+                # restart the old transport from a stale cache after DELETE.
+                self._data[provider] = dict(applied)
+                self._data_path = None
+                raise
+            return self._data.get(provider) == applied
 
     def publish_for_live_update(self, provider: str, edit: RuntimeConfigEdit | None) -> LiveRuntimeConfigPublication:
         """Publish before touching a transport, with revision-guarded recovery."""
@@ -282,19 +294,25 @@ class ChannelRuntimeConfigStore:
                 conflicts.add(target)
             try:
                 with self._lock:
-                    target = self._refresh_active()
+                    target = os.fspath(self._refresh_active())
+                    active_config = self._data.get(provider)
             except (OSError, RuntimeError, ValueError):
                 logger.warning("Cannot refresh channel runtime config after publication failure", exc_info=True)
-                return RuntimeConfigRecovery(all_restored=not conflicts, active_restored=False)
-            return RuntimeConfigRecovery(all_restored=not conflicts, active_restored=os.fspath(target) not in conflicts)
+                return RuntimeConfigRecovery(all_restored=not conflicts, active="unconfirmed")
+            if target not in conflicts:
+                return RuntimeConfigRecovery(all_restored=not conflicts, active="restored")
+            # A newer provider block supersedes the attempted edit. A change
+            # elsewhere in the file can still leave the attempted edit in place.
+            active = "superseded" if active_config != publications[target].data.get(provider) else "unconfirmed"
+            return RuntimeConfigRecovery(all_restored=False, active=active)
 
         try:
             _, published = self._update_provider(provider, _TOMBSTONE if edit is None else edit, publications=publications)
-        except Exception:
+        except Exception as exc:
             if publications:
                 recovery = restore()
-                if not recovery.all_restored:
-                    logger.warning("Channel runtime config changed while recovering a failed publication for %s", provider)
+                if not (recovery.all_restored and recovery.active == "restored"):
+                    raise ChannelRuntimeConfigRecoveryRequired("Cannot fully recover the failed channel runtime config publication") from exc
             raise
         return LiveRuntimeConfigPublication(published if edit is not None else None, restore)
 
@@ -319,9 +337,14 @@ class ChannelRuntimeConfigStore:
                     data = self._load(target, fallback=fallback)
                     previous = data.get(provider)
                     target_key = os.fspath(target)
-                    if publications is not None and (last := publications.get(target_key)) is not None and last.matches(target, data):
-                        # The link returned to a destination this request also
-                        # changed. Keep its original provider settings.
+                    last = publications.get(target_key) if publications is not None else None
+                    if last is not None and previous == last.data.get(provider):
+                        if data == last.data and not last.matches(target, data):
+                            # A replacement with identical contents has no
+                            # evidence that this publication still owns it.
+                            raise ChannelRuntimeConfigRecoveryRequired("Channel runtime config revision changed during publication")
+                        # Replaying this edit must retain the original provider
+                        # values even when a peer edited a different provider.
                         previous = last.previous
                     # Build an edit from this destination's input, even when
                     # a rotation makes us apply the same operation again.
@@ -559,7 +582,9 @@ class SqlChannelRuntimeConfigStore:
             logger.warning("Skipping %d malformed entries in channel runtime config %s (not an object, or an empty or oversized provider name)", skipped, path)
         if not still_selected():
             return None
-        inserted = self._repo.insert_missing(rows, now=time.time())
+        inserted = self._repo.insert_missing(rows, now=time.time(), should_commit=still_selected)
+        if inserted is None:
+            return None
         # The SQL insert already happened. A late rotation only affects cleanup.
         removed = remove and _remove_legacy_file(path, signature, still_selected=still_selected)
         logger.info(

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
 from app.channels.runtime_config_store import (
+    ChannelRuntimeConfigRecoveryRequired,
     ChannelRuntimeConfigStore,
     RuntimeConfigEdit,
     RuntimeConfigStore,
@@ -821,6 +822,9 @@ async def _change_runtime_channel_config(
 
         try:
             publication = await run_drained_write("Publish channel runtime config", store.publish_for_live_update, (HTTPException,), provider, selected_edit)
+        except ChannelRuntimeConfigRecoveryRequired:
+            logger.warning("Channel runtime configuration needs recovery after a failed publication", exc_info=True)
+            raise HTTPException(status_code=503, detail="Channel runtime configuration needs reconciliation. Check the Gateway logs.") from None
         except (OSError, RuntimeError, ValueError):
             logger.warning("Cannot publish the channel runtime configuration", exc_info=True)
             raise HTTPException(status_code=503, detail="Channel runtime configuration is unavailable. Check the Gateway logs.") from None
@@ -833,15 +837,18 @@ async def _change_runtime_channel_config(
                 recovery = await run_drained_write("Restore channel runtime config", publication.restore)
                 if not recovery.all_restored:
                     logger.warning("Channel runtime config changed before %s could be restored", provider)
-                if recovery.active_restored:
+                if recovery.active != "unconfirmed":
                     await _reconcile_runtime_channel(request, provider)
             except Exception:
                 logger.exception("Could not restore channel runtime configuration for %s", provider)
             else:
-                if recovery.active_restored:
+                if recovery.active != "unconfirmed":
                     if recovery.all_restored:
                         raise
-                    recovery_detail = "A retired channel configuration file changed during recovery. Check the Gateway logs."
+                    if recovery.active == "restored":
+                        recovery_detail = "A retired channel configuration file changed during recovery. Check the Gateway logs."
+                    else:
+                        recovery_detail = "The active channel configuration changed during recovery. Check the Gateway logs."
             raise HTTPException(status_code=503, detail=recovery_detail) from None
         # The transport change (and any binding revocation) completed. If
         # another destination took over, honor it and report the conflict.

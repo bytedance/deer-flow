@@ -795,7 +795,9 @@ bots. For a symlinked config, the import removes the plaintext destination
 and preserves the configured symlink. After acquiring the JSON writer lock,
 the importer checks which destination the link selects and retries on the new
 destination if it changed. The import holds that lock through cleanup. If
-another program changes the selection after the SQL commit or replaces the
+the destination changes while SQL waits to write, the importer checks it
+again before committing and retries against the selected file. If another
+program changes the selection after the SQL commit or replaces the
 imported file without using the lock, cleanup keeps the affected file. Review it
 before restarting the Gateway since existing SQL rows take precedence on
 later imports. A readable legacy file that cannot be locked can seed SQL and
@@ -814,10 +816,15 @@ Gateway attempts to restore the previous provider settings while it still owns
 the published revision. A competing file update takes precedence. If recovery
 restores the active settings but encounters a conflict on a retired file, the
 Gateway reconciles the active transport and reports the retired file conflict
-with `503`. If the selected snapshot cannot be read during recovery, the Store
-keeps its last cached settings. Check the Gateway logs, repair the storage or
-transport, and retry the intended operation. A Gateway crash between the file write and the live
-operations can leave the file ahead of the transport or connection records.
+with `503`. A newer active provider block can also drive transport
+reconciliation while the Gateway reports the conflict. If the selected
+snapshot cannot be read after a failed operation, the store keeps its last
+cached settings. After a completed transport and binding change, the store
+retains the applied provider settings when the file cannot be read back.
+Check the Gateway logs, repair the storage or
+transport, and retry the intended operation. A Gateway crash between the file
+write and the live operations can leave the file ahead of the transport or
+connection records.
 
 For a symlinked runtime config, keep its destination directory writable. An update checks the destination
 after acquiring its sidecar lock and again before acknowledging the operation.

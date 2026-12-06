@@ -107,7 +107,8 @@ def test_failed_live_update_does_not_undo_a_newer_destination(tmp_path, change):
         symlink_or_skip(configured, new_target)
 
     recovery = publication.restore()
-    assert recovery.all_restored == recovery.active_restored == (change == "rotation")
+    assert recovery.all_restored == (change == "rotation")
+    assert recovery.active == ("restored" if change == "rotation" else "superseded")
     assert ChannelRuntimeConfigStore(configured).get_provider_config("slack") == store.get_provider_config("slack") == newer
     assert ChannelRuntimeConfigStore(target).get_provider_config("telegram") == TELEGRAM
 
@@ -143,7 +144,7 @@ def test_failed_live_update_restores_all_untouched_publications_after_link_rotat
     else:
         publication = store.publish_for_live_update("slack", lambda _: SLACK)
         recovery = publication.restore()
-        assert recovery.all_restored and recovery.active_restored
+        assert recovery.all_restored and recovery.active == "restored"
     assert attempts[:2] == [first, second]
     assert configured.readlink() == (first if rotation == "back" else second)
     assert store.load_all() == {"telegram": TELEGRAM}
