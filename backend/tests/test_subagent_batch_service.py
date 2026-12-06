@@ -41,6 +41,25 @@ class FakeStatus(Enum):
         return self in {FakeStatus.COMPLETED, FakeStatus.FAILED, FakeStatus.CANCELLED, FakeStatus.TIMED_OUT}
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [("transient", True), ("busy", True), ("circuit_open", True), ("quota", False), ("burst_rate", False), (None, False)],
+)
+def test_provider_outage_detection_uses_the_llm_fallback_marker(reason, expected):
+    metadata = {"deerflow_error_fallback": True}
+    if reason is not None:
+        metadata["error_reason"] = reason
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "additional_kwargs": metadata}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is expected
+
+
+def test_provider_outage_detection_ignores_unmarked_error_text():
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "content": "provider unavailable"}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is False
+
+
 def _request(**overrides) -> BatchSubmitRequest:
     values = {
         "user_id": "user-1",

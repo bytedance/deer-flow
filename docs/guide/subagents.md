@@ -419,6 +419,20 @@ If an item's final lease expires after exhausting the retry budget, the batch re
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
 
+Durable batches also pause automatically after three consecutive item attempts
+end with a framework-classified provider-unavailable error (transient, busy, or
+circuit-open). Quota and burst-rate failures do not trigger this pause, and a
+successful item or another failure type resets the consecutive-failure count.
+The batch response exposes `pause_reason`. Already-running items may finish,
+but queued items stop being claimed; the pause survives Gateway restarts and
+does not clear automatically when the provider recovers.
+
+After confirming that the model endpoint works again, use the batch panel's
+resume action or `POST /api/threads/{thread_id}/subagent-batches/{batch_id}/resume`.
+Resuming clears the pause reason and failure count and permits queued items to
+run again. It does not reset exhausted items: retry those individually through
+the item retry action before or after resuming the batch.
+
 Explicit item retries atomically check the item's failed status and the retry
 generation observed during the request's repository read. If another request
 retries that observed generation first, the stale request returns HTTP 409,

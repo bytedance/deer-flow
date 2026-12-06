@@ -123,6 +123,20 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
+_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+
+
+def _has_provider_unavailable_fallback(result: object) -> bool:
+    """Read the framework-owned failure marker from a subagent's last AI message."""
+    messages = getattr(result, "ai_messages", None)
+    if not isinstance(messages, list):
+        return False
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("type") != "ai":
+            continue
+        metadata = message.get("additional_kwargs")
+        return isinstance(metadata, dict) and metadata.get("deerflow_error_fallback") is True and metadata.get("error_reason") in _PROVIDER_UNAVAILABLE_REASONS
+    return False
 
 
 def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
@@ -714,6 +728,7 @@ class SubagentBatchService:
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
+                provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
             # Do not finalize on process shutdown. The durable lease expires and
