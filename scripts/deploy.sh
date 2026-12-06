@@ -544,10 +544,9 @@ fi
 # appended here, so the default (local) and provisioner modes never expose the
 # host daemon. Mounting the socket = root-equivalent host control; see SECURITY.md.
 
-docker_socket="$(read_dotenv_value DEER_FLOW_DOCKER_SOCKET)"
-docker_socket="${docker_socket:-/var/run/docker.sock}"
-
 if [ "$sandbox_mode" = "aio" ]; then
+    docker_socket="$(read_dotenv_value DEER_FLOW_DOCKER_SOCKET)"
+    docker_socket="${docker_socket:-/var/run/docker.sock}"
     if [ ! -S "$docker_socket" ]; then
         # On Windows (Git Bash / MSYS), Docker Desktop mounts the default
         # /var/run/docker.sock into containers even though no host socket file exists.
@@ -570,6 +569,13 @@ if [ "$sandbox_mode" = "aio" ]; then
     echo -e "${YELLOW}  Mounting host Docker socket into gateway (DooD = host root-equivalent). See SECURITY.md.${NC}"
     COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.dood.yaml")
 fi
+
+# Resolve the summary values before starting, so a dotenv problem stops the
+# deploy up front instead of failing it after the stack is already running.
+RESOLVED_PORT="$(read_dotenv_value PORT)"
+RESOLVED_PORT="${RESOLVED_PORT:-2026}"
+RESOLVED_BIND_HOST="$(read_dotenv_value BIND_HOST)"
+RESOLVED_BIND_HOST="${RESOLVED_BIND_HOST:-127.0.0.1}"
 
 echo ""
 
@@ -616,11 +622,6 @@ echo "=========================================="
 echo "  DeerFlow is running!"
 echo "=========================================="
 echo ""
-RESOLVED_PORT="$(read_dotenv_value PORT)"
-RESOLVED_PORT="${RESOLVED_PORT:-2026}"
-RESOLVED_BIND_HOST="$(read_dotenv_value BIND_HOST)"
-RESOLVED_BIND_HOST="${RESOLVED_BIND_HOST:-127.0.0.1}"
-
 echo "  🌐 Application: http://localhost:${RESOLVED_PORT}"
 echo "  📡 API Gateway: http://localhost:${RESOLVED_PORT}/api/*"
 echo "  🤖 Runtime:     Gateway embedded"
