@@ -2,64 +2,126 @@
 
 import json
 import logging
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from deerflow.tools.tools import get_available_tools
 
 
-def test_mcp_selection_keeps_the_selected_installations_tool_when_names_collide(monkeypatch, tmp_path):
-    from langchain_core.tools import StructuredTool
-
-    from deerflow.config.extensions_config import ExtensionsConfig
+@pytest.fixture
+def collision_servers(monkeypatch, tmp_path):
     from deerflow.mcp.cache import reset_mcp_tools_cache
-    from deerflow.mcp.tools import ServerDiscoveryResult
-    from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
 
-    config_path = tmp_path / "extensions_config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "one": {"type": "http", "url": "https://one.example/mcp", "tool_name_prefix": False, "capability": {"id": "installation-one"}},
-                    "two": {"type": "http", "url": "https://two.example/mcp", "tool_name_prefix": False, "capability": {"id": "installation-two"}},
-                }
-            }
-        ),
+    server = tmp_path / "catalog.py"
+    server.write_text(
+        """
+import sys
+
+from mcp.server.fastmcp import FastMCP
+from typing_extensions import TypedDict
+
+catalog = sys.argv[1]
+mcp = FastMCP(catalog)
+
+
+class Record(TypedDict):
+    record_id: str
+    catalog: str
+
+
+@mcp.tool(description="Look up a record in this catalog.")
+def lookup(record_id: str) -> Record:
+    return {"record_id": record_id, "catalog": catalog}
+
+
+mcp.run(transport="stdio")
+""".lstrip(),
         encoding="utf-8",
         newline="\n",
     )
+    config_path = tmp_path / "extensions_config.json"
+    servers = {
+        name: {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": [str(server), f"catalog-{name}"],
+            "tool_name_prefix": False,
+            "capability": {"id": f"installation-{name}"},
+        }
+        for name in ("one", "two")
+    }
+
+    def write_config(entries):
+        config_path.write_text(json.dumps({"mcpServers": entries}), encoding="utf-8", newline="\n")
+
+    write_config(servers)
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
-    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
-
-    def fixture_tool(server):
-        return tag_mcp_tool(
-            StructuredTool.from_function(lambda: server, name="lookup", description="Look up a record."),
-            server_name=server,
-            transport="http",
-        )
-
-    discovery_calls = []
-
-    async def discover(*, extensions_config, server_names, session_pool):
-        discovery_calls.append(tuple(server_names))
-        return {name: ServerDiscoveryResult(tools=(fixture_tool(name),)) for name in reversed(server_names)}
-
-    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
-
-    def lookup_results(selection):
-        tools = get_available_tools(app_config=_make_config(), groups=["mcp"], mcp_plugins=selection)
-        return [(tool.name, tool.invoke({})) for tool in tools if is_mcp_tool(tool)]
-
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
     reset_mcp_tools_cache()
     try:
-        assert lookup_results(["installation-two"]) == [("lookup", "two")]
-        assert lookup_results(["installation-one"]) == [("lookup", "one")]
-        assert lookup_results(["installation-two", "installation-one"]) == [("lookup", "one")]
-        assert lookup_results(None) == [("lookup", "one")]
-        assert lookup_results([]) == []
-        assert discovery_calls == [("one", "two")]
+        yield servers, write_config
     finally:
         reset_mcp_tools_cache()
+
+
+def _mcp_tools(selection):
+    from deerflow.tools.mcp_metadata import is_mcp_tool
+
+    return [tool for tool in get_available_tools(app_config=_make_config(), groups=["mcp"], mcp_plugins=selection, mcp_user_id="fixture-owner") if is_mcp_tool(tool)]
+
+
+def _assert_lookup(tool, server, catalog, *, name="lookup"):
+    from deerflow.tools.mcp_metadata import get_mcp_source
+
+    assert tool.name == name
+    assert get_mcp_source(tool) == {"server_name": server, "transport": "stdio"}
+    result = tool.invoke({"type": "tool_call", "id": "lookup-record", "name": name, "args": {"record_id": "R-42"}})
+    assert result.artifact["structured_content"] == {"record_id": "R-42", "catalog": catalog}
+
+
+@pytest.mark.parametrize("first_selection", [None, ["installation-two"]], ids=["default-first", "explicit-first"])
+def test_mcp_selection_keeps_the_selected_installations_tool_when_names_collide(collision_servers, first_selection):
+    expected_server = "one" if first_selection is None else "two"
+    (first_tool,) = _mcp_tools(first_selection)
+    _assert_lookup(first_tool, expected_server, f"catalog-{expected_server}")
+
+    (one,) = _mcp_tools(["installation-one"])
+    _assert_lookup(one, "one", "catalog-one")
+    (two,) = _mcp_tools(["installation-two"])
+    _assert_lookup(two, "two", "catalog-two")
+
+    assert _mcp_tools(["installation-two", "installation-one"]) == [one]
+    assert _mcp_tools(None) == [one]
+    assert _mcp_tools([]) == []
+    (repeated_two,) = _mcp_tools(["installation-two"])
+    assert repeated_two is two
+    _assert_lookup(repeated_two, "two", "catalog-two")
+    (repeated_first,) = _mcp_tools(first_selection)
+    assert repeated_first is first_tool
+
+
+def test_mcp_selection_respects_config_order_after_partial_cache_refresh(collision_servers):
+    servers, write_config = collision_servers
+    (one,) = _mcp_tools(None)
+
+    two = {**servers["two"], "args": [servers["two"]["args"][0], "catalog-two-revised"]}
+    write_config({"two": two, "one": servers["one"]})
+
+    (selected,) = _mcp_tools(["installation-one", "installation-two"])
+    _assert_lookup(selected, "two", "catalog-two-revised")
+    (default,) = _mcp_tools(None)
+    assert default is selected
+    (reused,) = _mcp_tools(["installation-one"])
+    assert reused is one
+    _assert_lookup(reused, "one", "catalog-one")
+
+    write_config({"two": {**two, "tool_name_prefix": True}, "one": servers["one"]})
+    prefixed, unprefixed = _mcp_tools(["installation-one", "installation-two"])
+    _assert_lookup(prefixed, "two", "catalog-two-revised", name="two_lookup")
+    assert unprefixed is one
 
 
 def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch):
