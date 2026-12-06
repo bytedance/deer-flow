@@ -67,8 +67,8 @@ from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
-    abuild_checkpoint_state_accessor,
     build_thread_checkpoint_state_accessor,
+    read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
     start_run,
@@ -84,7 +84,7 @@ from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
-from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind, serialize_channel_values_for_api
+from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
 from deerflow.runtime.runs.store.base import format_run_cursor_created_at, normalize_run_created_at_iso
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
@@ -1333,26 +1333,8 @@ async def wait_run(
 
     if completed:
         record = await _refresh_store_backed_run(run_mgr, record)
-        if record.status == RunStatus.error:
-            # A failure before the first checkpoint leaves an earlier answer at
-            # the thread head. Return this run's error, never that old state.
-            return serialize_wait_run_status(record)
-
-    # Idempotent reuse is not bound to a run-specific checkpoint id. The latest
-    # thread head may be a later run, so do not claim it as this run's result.
-    if completed and not reused:
-        try:
-            accessor, config = await abuild_checkpoint_state_accessor(
-                request,
-                thread_id=thread_id,
-                assistant_id=body.assistant_id,
-            )
-            snapshot = await accessor.aget(config)
-            snapshot_config = snapshot.config or {}
-            if snapshot_config.get("configurable", {}).get("checkpoint_id"):
-                return serialize_channel_values_for_api(snapshot.values)
-        except Exception:
-            logger.exception("Failed to fetch final state for run %s", record.run_id)
+        if not reused:
+            return await read_wait_run_result(request, record)
 
     return serialize_wait_run_status(record)
 
