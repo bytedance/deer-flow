@@ -213,6 +213,53 @@ def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
     assert resolved.description == initial.description
 
 
+def test_registry_ttl_rechecks_sql_signature_without_reloading_catalog(
+    sql_store,
+    monkeypatch,
+):
+    definition = _definition()
+    sql_store.create(definition)
+    signature_calls = 0
+    snapshot_calls = 0
+    original_signature = sql_store.signature
+    original_snapshot = sql_store.snapshot
+
+    def signature():
+        nonlocal signature_calls
+        signature_calls += 1
+        return original_signature()
+
+    def snapshot():
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot()
+
+    monkeypatch.setattr(sql_store, "signature", signature)
+    monkeypatch.setattr(sql_store, "snapshot", snapshot)
+    monkeypatch.setattr(registry, "get_managed_subagent_store", lambda _config=None: sql_store)
+    monkeypatch.setattr(registry, "_managed_definitions_cache", {})
+    registry_clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(registry, "time", registry_clock)
+    config = SubagentsAppConfig()
+
+    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
+    assert signature_calls == 0
+    assert snapshot_calls == 1
+
+    registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
+    assert registry.get_subagent_config(definition.name, app_config=config).description == definition.description
+    assert signature_calls == 1
+    assert snapshot_calls == 1
+
+    updated = definition.model_copy(update={"description": "Updated description"})
+    sql_store.update(updated)
+    registry_clock.monotonic = lambda: 2 * registry._MANAGED_SIGNATURE_TTL_SECONDS
+
+    assert registry.get_subagent_config(definition.name, app_config=config).description == updated.description
+    assert signature_calls == 2
+    assert snapshot_calls == 2
+
+
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):
     """An update inside one clock tick must still invalidate peer snapshots."""
     sql_store.create(_definition())
