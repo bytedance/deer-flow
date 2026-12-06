@@ -3457,6 +3457,15 @@ def _read_file_result(runtime: Runtime, content: str, *, status: str = "success"
     )
 
 
+def _binary_file_error(requested_path: str) -> str:
+    """Actionable hint shared by read_file and str_replace for non-UTF-8 files."""
+    return (
+        f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
+        "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
+        "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
+    )
+
+
 def _read_file_failure(runtime: Runtime, content: str, exc: BaseException | None = None) -> str | ToolMessage:
     category = "unknown"
     if isinstance(exc, (FileNotFoundError, SandboxFileNotFoundError)):
@@ -3557,12 +3566,7 @@ def read_file_tool(
     except IsADirectoryError as e:
         return _read_file_failure(runtime, f"Error: Path is a directory, not a file: {requested_path}", e)
     except UnicodeDecodeError as e:
-        text = (
-            f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
-            "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
-            "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
-        )
-        return _read_file_failure(runtime, text, e)
+        return _read_file_failure(runtime, _binary_file_error(requested_path), e)
     except Exception as e:
         return _read_file_failure(runtime, f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}", e)
 
@@ -3995,6 +3999,10 @@ def str_replace_tool(
         return f"Error: File not found: {requested_path}"
     except PermissionError:
         return f"Error: Permission denied accessing file: {requested_path}"
+    except UnicodeDecodeError:
+        # The read-before-write gate could not obtain text; writing anything
+        # would overwrite the original bytes with mojibake.
+        return _binary_file_error(requested_path)
     except Exception as e:
         return f"Error: Unexpected error replacing string: {_sanitize_error(e, runtime)}"
 

@@ -129,6 +129,8 @@ The catalog version describes this manifest, not a remotely detected server
 version. A catalog listing does not install, enable, or authorize anything.
 
 The MCP form saves a personal HTTP endpoint and Authorization header.
+Before saving, it rejects a server URL that does not parse, is not HTTP(S), or
+embeds credentials, and shows the same localized message for each case.
 The advanced JSON editor retains stdio, SSE, OAuth token configuration, and
 per-user credential mappings supported by the existing MCP runtime. The presence
 of `oauth` in a manifest is not a new interactive OAuth implementation. Lark
@@ -219,9 +221,10 @@ Writes still return 405 locally.
 Focused backend coverage includes real HTTP install/edit/delete against a
 temporary config, role checks, secret-free discovery, identity preservation,
 Agent persistence, delegated selection, and a real local stdio MCP invocation.
-Browser tests cover catalog installation, Agent selection save/reopen, existing
-icon editing, filtering, and desktop/mobile settings layouts. Browser fixture
-screenshots show sample integrations; they are not production default settings.
+Browser tests cover catalog installation, rejected server URLs, Agent
+selection save/reopen, existing icon editing, filtering, and desktop/mobile
+settings layouts. Browser fixture screenshots show sample integrations; they
+are not production default settings.
 
 ## Personal and deployment MCP configuration
 

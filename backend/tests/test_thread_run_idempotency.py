@@ -459,7 +459,7 @@ def test_stream_reused_store_only_running_run_returns_409(monkeypatch):
             idempotency_reused=True,
         )
 
-    monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)

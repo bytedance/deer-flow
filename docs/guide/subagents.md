@@ -341,6 +341,14 @@ checked automatically. This criterion standardizes verdicts, path boundaries, an
 instead of requiring ad hoc bash/Python checks, and makes insufficient evidence explicit.
 Execution completion status and automatic retry policy are unchanged.
 
+For an object whose required fields are known, use
+`file:../outputs/grading.json json-keys:["summary","expectations"]` with either
+`task` or `batch_task`. Names are case-sensitive, literal top-level keys. Extra keys
+and values such as `null` are allowed. Missing keys and non-object roots return
+`does not hold`. The list must be a nonempty JSON array of unique, nonempty
+strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
+and size limits apply. The verdict does not validate values or change execution status.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
