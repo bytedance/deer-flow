@@ -136,13 +136,13 @@ class Recovery:
         """Persist intent before effects; replay verifies every emitted request."""
         record = entry["record"]
         replay = entry.get("replay", [])
-        index = entry.setdefault("frame_index", 0)
-        entry["frame_index"] = index + 1
+        index = entry.get("frame_index", 0)
         entry["recover_frame"] = False
         if index < len(replay):
             expected = replay[index]
             if expected["frame"] != frame:
                 raise ValueError("Recovery diverged from committed bridge history")
+            entry["frame_index"] = index + 1
             pending = entry.setdefault("replay_pending", {})
             for message in frame["messages"]:
                 if message.get("type") == "agent":
@@ -157,10 +157,17 @@ class Recovery:
             # not the durable identity/input of any already-started request.
             # Match each such bridge request once before allowing row reuse.
             requests = entry.get("reconciliation_replay", {})
+            matched = []
             for message in frame["messages"]:
-                old = requests.pop(str(message.get("id")), None)
-                if old == message:
-                    entry["recover_frame"] = True
+                bridge_id = str(message.get("id"))
+                if bridge_id not in requests:
+                    continue
+                if requests[bridge_id] != message:
+                    raise ValueError("Recovery diverged from committed bridge history")
+                matched.append(bridge_id)
+            for bridge_id in matched:
+                requests.pop(bridge_id, None)
+            entry["recover_frame"] = bool(matched)
             item = {"frame": copy.deepcopy(frame), "responses": None}
             size = len(json.dumps(item).encode())
             if record.get("journal_bytes", 0) + size > 4 * 1024 * 1024:
@@ -168,6 +175,7 @@ class Recovery:
             record["journal_bytes"] = record.get("journal_bytes", 0) + size
             record["journal"].append(item)
             await self.save(entry["owner"], record)
+            entry["frame_index"] = index + 1
         # Restore requests outstanding across earlier response batches too.
         pending = entry.pop("replay_pending", {})
         current = {m.get("id") for m in frame["messages"]}

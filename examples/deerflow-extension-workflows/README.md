@@ -29,8 +29,8 @@ attempt:
 | --- | --- |
 | **Unknown** | Record the investigation and keep dependents and any retained capacity blocked. |
 | **Completed** | Observe a successful child and copy its bounded, attributable result. A missing, advanced, interrupted or unbound result cannot advance dependents. |
-| **No external effect** | Explicitly authorize one new attempt after observing the old child terminal, or after durable proof that admission was rejected/not started. |
-| **External effects compensated** | Explicitly attest that the external effects were safely compensated and authorize one new attempt under the same observation requirement. |
+| **No external effect** | Resolve the attempt after observing the old child terminal, or after durable proof that admission was rejected/not started. |
+| **External effects compensated** | Attest that external effects were safely compensated under the same observation requirement. |
 
 If the admission receipt was lost, supply the child run ID from the displayed
 stable thread. The host proves its persisted, plugin-scoped admission key and
@@ -51,12 +51,16 @@ choose **Recover workflow** explicitly, even if the original run had an unattend
 recovery grant. A restart cannot consume that grant to bypass reconciliation review. Recovery rechecks current permissions,
 configuration and runtime compatibility. Completed siblings reuse their retained
 output; a safe retry gets a new attempt, thread, input-message and idempotency
-identity and counts against `max_calls`. Changed replay inputs fail closed.
+identity and counts against `max_calls`. When no calls remain, verified
+no-effect and compensation decisions still release their reserved slots. The
+workflow finishes failed once all remaining uncertain attempts are resolved.
+A changed request at a committed bridge position stops replay before dispatch.
 The last durable execution allowance is preserved rather than reset. Existing
 human output checkpoints still require their own exact-version approval.
-Cancellation remains binding: after cancellation cleanup, a completed/no-effect/compensated
-reconciliation can release retained capacity and close the existing attempt,
-but cannot resurrect the workflow or create another attempt. Finish pending cancellation cleanup before reconciling.
+Cancellation remains binding, including after the cancellation owner's lease
+expires. Verified reconciliation can close the attempt and release reserved
+capacity without retrying. Pending cancellation control commands still require
+cleanup before reconciliation.
 
 The session-only backend action is `reconcile` (not a model tool):
 
@@ -585,16 +589,12 @@ permission to execute as a user. Recovery requires a fresh valid browser-session
 capability and current permission/config/runtime checks. Automatic unattended
 takeover requires a separately designed durable authorization/delegation contract.
 
-**Manual reconciliation boundary:** the current product retains stable child
-identities, uncertain status and occupied child capacity. Operators must compare
-the recorded conversation/run and external system effects before deciding what
-happened. There is currently **no supported reconciliation API/UI to attest an
-outcome, audit that decision, and release the reservation atomically**. Do not
-treat direct database edits, deleting a workflow, or retrying it under a new ID
-as that missing closure. This follow-up remains open. Cancellation requests do
-not roll back effects; if the host consumes a cancellation after the extension's
-bounded observation window, the workflow may retain `needs_reconciliation` even
-when the child subsequently becomes interrupted.
+**Manual reconciliation boundary:** the extension retains stable child
+identities, uncertain status and occupied child capacity. Operators compare
+the recorded run and external system effects before recording the outcome in
+the workflow panel. If cancellation completes after the extension's bounded
+observation window, the workflow may retain `needs_reconciliation` until the
+operator verifies the terminal child and records a decision.
 
 An expired owner in the middle of cancellation is exposed as recoverable for
 **Cancel workflow** cleanup. Recovery rejects a persisted cancellation even if no

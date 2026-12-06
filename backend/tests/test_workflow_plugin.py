@@ -166,6 +166,32 @@ async def test_reconcile_unknown_blocks_and_safe_retry_uses_new_attempt(plugin, 
     assert len(record["attempt_history"]) == 1
 
 
+def test_exhausted_workflow_stays_blocked_until_other_attempts_are_resolved(plugin):
+    from deerflow_extension_workflows.reconciliation import apply_decision
+
+    failed = {"step_id": "first", "attempt": 1, "status": "needs_reconciliation"}
+    sibling = {"step_id": "second", "attempt": 1, "status": "running", "run_id": "child"}
+    request = {"id": 1, "type": "agent", "payload": {"stepId": "first"}}
+    record = {
+        "id": "workflow",
+        "status": "needs_reconciliation",
+        "revision": 1,
+        "steps": [failed, sibling],
+        "journal": [{"frame": {"messages": [request], "outcome": None}, "responses": None}],
+    }
+    decision = {"step_id": "first", "attempt": 1, "revision": 1, "decision_id": "first", "outcome": "no_effect", "evidence_ref": "incident://first"}
+    first = apply_decision(record, decision, {"run_id": "first-child", "child_status": "error"}, actor="alice", now=0, max_calls=2)
+    assert first["status"] == "needs_reconciliation"
+    assert sibling["status"] == "running"
+    assert failed["attempt"] == 1
+
+    record["revision"] = first["revision"]
+    second = {**decision, "revision": first["revision"], "step_id": "second", "decision_id": "second", "outcome": "completed"}
+    receipt = apply_decision(record, second, {"status": "completed", "run_id": "child", "output": "verified"}, actor="alice", now=1, max_calls=2)
+    assert receipt["status"] == "failed"
+    assert sibling["output"] == "verified"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", ["active", "advanced", "missing", "interrupt", "proof", "run_marker_only", "conflicting_stamp", "different_key"])
 async def test_reconcile_never_commits_unverified_result(plugin, monkeypatch, invalid):

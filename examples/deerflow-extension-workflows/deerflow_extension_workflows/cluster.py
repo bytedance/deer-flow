@@ -86,9 +86,6 @@ class Cluster:
         await self.check_configuration(self.new_entry(owner, record, context.agent_runs))
         record = await asyncio.to_thread(self.store.claim, owner, run_id, for_cancel=True)
         entry = self.new_entry(owner, record, context.agent_runs)
-        record["status"] = "cancelling"
-        record["cancel_requested"] = True
-        await self.save(owner, record)
         self.entries[run_id] = entry
         guardian = asyncio.create_task(self.follow_lease(entry))
         try:

@@ -85,3 +85,17 @@ does not repeat it. Browser checks cover the operator form, exact request bindin
 safe error display and explicit recovery. Run extension packaging, lint/format,
 blocking IO and the relevant host boundaries; report unsupported deployed checks
 separately rather than treating a simulated AgentRuns handle as real auth proof.
+
+## Review follow-up
+
+A PostgreSQL cancellation claim stores the cancellation flag in the same
+transaction as the new lease. Reconciliation also recognizes legacy records
+whose durable status is `cancelling` and preserves that intent across later
+decisions. An unresolved control command still requires cancellation cleanup.
+
+When the call allowance is exhausted, a verified no-effect or compensation
+decision closes the attempt and releases its own reservation. The workflow
+stays blocked while sibling outcomes remain uncertain, then finishes failed
+without allocating a retry. Cancellation takes precedence over that outcome.
+Replay validates committed bridge requests by ID before journaling or
+dispatching a frame. It can continue with new requests beyond committed history.

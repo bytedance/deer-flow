@@ -128,12 +128,14 @@ class PostgresStore(Store):
             record = json.loads(row[0])
             if record["status"] in TERMINAL - {"recoverable"}:
                 raise ValueError("Workflow is not recoverable")
-            if not for_cancel and (record["status"] == "cancelling" or db.execute("SELECT 1 FROM workflow_controls WHERE workflow=? AND key='cancel'", (run_id,)).fetchone()):
-                raise ValueError("Cancellation pending; cancel this workflow instead of recovering it")
             if not for_cancel:
+                if record["status"] == "cancelling" or record.get("cancel_requested") is True or db.execute("SELECT 1 FROM workflow_controls WHERE workflow=? AND key='cancel'", (run_id,)).fetchone():
+                    raise ValueError("Cancellation pending; cancel this workflow instead of recovering it")
                 self._capacity(db, owner, run_id)
             self._claim(db, owner, record)
             record.update(status="cancelling" if for_cancel else "queued", revision=record.get("revision", 0) + 1)
+            if for_cancel:
+                record["cancel_requested"] = True
             db.execute("UPDATE workflows SET status=?,data=?,revision=? WHERE id=?", (record["status"], json.dumps(record), record["revision"], run_id))
             return record
 

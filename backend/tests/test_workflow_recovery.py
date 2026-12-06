@@ -27,6 +27,35 @@ async def restart_snapshot(plugin, run_id):
     return record
 
 
+async def test_reconciled_bridge_frame_preserves_committed_request_identity(plugin, monkeypatch):
+    service = plugin[2]
+    committed = {"id": 1, "type": "agent", "payload": {"stepId": "original"}}
+    changed = {"id": 1, "type": "agent", "payload": {"stepId": "different"}}
+    new = {"id": 2, "type": "agent", "payload": {"stepId": "next"}}
+    entry = {
+        "owner": "alice",
+        "record": {"journal": []},
+        "reconciliation_replay": {"1": committed},
+    }
+    saves = []
+
+    async def save(owner, record):
+        saves.append(copy.deepcopy(record["journal"]))
+
+    monkeypatch.setattr(service, "save", save)
+    with pytest.raises(ValueError, match="diverged from committed bridge history"):
+        await service.begin_frame(entry, {"messages": [changed], "outcome": None})
+    assert saves == []
+    assert entry.get("frame_index", 0) == 0
+    assert entry["reconciliation_replay"] == {"1": committed}
+
+    await service.begin_frame(entry, {"messages": [committed], "outcome": None})
+    assert entry["recover_frame"] is True
+    await service.begin_frame(entry, {"messages": [new], "outcome": None})
+    assert entry["recover_frame"] is False
+    assert [item["frame"]["messages"] for item in saves[-1]] == [[committed], [new]]
+
+
 async def test_restart_approval_reuses_outputs_and_exact_version(plugin):
     _, actions, service, runs = plugin
     result = await launch(

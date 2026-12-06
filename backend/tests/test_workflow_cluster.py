@@ -1,8 +1,10 @@
 """Real PostgreSQL coordination; opt in with DEERFLOW_TEST_WORKFLOW_POSTGRES."""
 
 import asyncio
+import json
 import os
 import uuid
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -99,8 +101,6 @@ async def lost_cluster_receipt(cluster, monkeypatch, *, cancel=False):
 
 
 def retained_slots(service, run_id):
-    from contextlib import closing
-
     with closing(service.store.connect(readonly=True)) as db:
         return db.execute("SELECT count(*) FROM workflow_slots WHERE workflow=?", (run_id,)).fetchone()[0]
 
@@ -192,6 +192,69 @@ async def test_reconciliation_releases_cancelled_child_without_resurrecting_work
         await a.recover({"run_id": payload["run_id"]}, session)
     assert len(runs.starts) == 1
     assert (await asyncio.to_thread(b.store.get, "alice", payload["run_id"]))["steps"][0]["attempt"] == 1
+
+
+@pytest.mark.parametrize("legacy_claim", [False, True])
+async def test_expired_cancellation_claim_remains_binding(cluster, monkeypatch, legacy_claim):
+    a, b, runs = cluster
+    payload = await lost_cluster_receipt(cluster, monkeypatch)
+    run_id = payload["run_id"]
+    session = replace(context(runs), interaction="session")
+
+    def claim_then_expire():
+        # Model a crash after the cancellation claim and before child cleanup.
+        record = a.store.get("alice", run_id)
+        record["status"] = "recoverable"
+        with closing(a.store.connect()) as db, db:
+            db.execute("UPDATE workflows SET status=?,data=? WHERE id=?", (record["status"], json.dumps(record), run_id))
+        claimed = a.store.claim("alice", run_id, for_cancel=True)
+        stored = a.store.get("alice", run_id)
+        assert stored["status"] == "cancelling"
+        if not legacy_claim:
+            assert stored["cancel_requested"] is True
+        else:
+            # Older versions committed the status before the flag.
+            stored.pop("cancel_requested", None)
+        with closing(a.store.connect()) as db, db:
+            if legacy_claim:
+                db.execute("UPDATE workflows SET data=? WHERE id=?", (json.dumps(stored), run_id))
+            db.execute("UPDATE extension_execution_leases SET expires_at=0 WHERE resource_id=?", (run_id,))
+        return claimed["revision"]
+
+    revision = await asyncio.to_thread(claim_then_expire)
+    unknown = await b.reconcile({**payload, "revision": revision, "outcome": "unknown"}, session)
+    assert unknown["status"] == "needs_reconciliation"
+    assert await asyncio.to_thread(retained_slots, a, run_id) == 1
+    decision = {**payload, "revision": unknown["revision"], "decision_id": "verify-cancel", "outcome": "no_effect"}
+    assert (await b.reconcile(decision, session))["status"] == "cancelled"
+    record = await asyncio.to_thread(b.store.get, "alice", run_id)
+    assert record["cancel_requested"] is True
+    assert record["steps"][0]["attempt"] == 1
+    assert await asyncio.to_thread(retained_slots, a, run_id) == 0
+    assert len(runs.starts) == 1
+
+
+@pytest.mark.parametrize("outcome", ["no_effect", "compensated"])
+async def test_last_call_reconciliation_releases_slot_without_retry(cluster, monkeypatch, outcome):
+    a, b, runs = cluster
+    monkeypatch.setitem(a.config, "max_calls", 1)
+    monkeypatch.setitem(b.config, "max_calls", 1)
+    payload = await lost_cluster_receipt(cluster, monkeypatch)
+    run_id = payload["run_id"]
+    session = replace(context(runs), interaction="session")
+    decision = {**payload, "outcome": outcome}
+    assert await asyncio.to_thread(retained_slots, a, run_id) == 1
+    receipt = await b.reconcile(decision, session)
+    assert receipt["status"] == "failed"
+    assert receipt == await a.reconcile(decision, session)
+    record = await asyncio.to_thread(a.store.get, "alice", run_id)
+    assert record["steps"][0]["attempt"] == 1
+    assert record["resolutions"][-1]["reservations_released"] == 1
+    assert await asyncio.to_thread(retained_slots, a, run_id) == 0
+    with pytest.raises(ValueError, match="not recoverable"):
+        await a.recover({"run_id": run_id}, session)
+    assert len(runs.starts) == 1
+    await b.delete({"run_id": run_id}, session)
 
 
 async def test_expired_owner_cannot_write_after_takeover(cluster):

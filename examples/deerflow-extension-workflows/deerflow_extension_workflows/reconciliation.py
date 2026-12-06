@@ -45,7 +45,7 @@ def blocked_step(record, decision):
     if record["status"] not in ("needs_reconciliation", "recoverable", "queued", "running", "cancelling", "paused", "waiting_approval"):
         raise ValueError("Workflow does not require reconciliation")
     row = next((s for s in record["steps"] if s["step_id"] == decision["step_id"]), None)
-    if row is None or row["attempt"] != decision["attempt"] or row["status"] in ("completed", "queued"):
+    if row is None or row["attempt"] != decision["attempt"] or row["status"] in ("completed", "queued") or row.get("reconciled_without_retry"):
         raise ValueError("Attempt is no longer blocked; reload before reconciling")
     return row
 
@@ -76,25 +76,29 @@ def apply_decision(record, decision, observed, *, actor, now, max_calls):
     if len(resolutions) >= 128:
         raise ValueError("Reconciliation audit limit (128)")
     outcome = decision["outcome"]
-    cancelled = record.get("cancel_requested") is True
+    cancelled = record["status"] == "cancelling" or record.get("cancel_requested") is True
+    if cancelled:
+        # Older cancellation claims may have committed only the status.
+        record["cancel_requested"] = True
+    call_limit_reached = record.get("reconciliation_call_limit_reached") is True
     before = row["status"]
     if outcome != "unknown":
         if not observed:
             raise ValueError("An observed child outcome is required")
-        if not cancelled:
+        if not cancelled and outcome != "completed" and sum(s["attempt"] for s in record["steps"]) >= max_calls:
+            record["reconciliation_call_limit_reached"] = call_limit_reached = True
+        if not cancelled and not call_limit_reached:
             rewind_request(record, row)
         if outcome == "completed":
             if observed.get("status") != "completed" or "output" not in observed:
                 raise ValueError("Completed reconciliation requires an attributable result")
             row.update(copy.deepcopy(observed))
             row.pop("error", None)
-        elif cancelled:
+        elif cancelled or call_limit_reached:
             row.update(copy.deepcopy(observed))
-            row.update(status="cancelled")
+            row.update(status="cancelled" if cancelled else "failed", reconciled_without_retry=True)
             row.pop("error", None)
         else:
-            if sum(s["attempt"] for s in record["steps"]) >= max_calls:
-                raise ValueError("Total Agent call limit; cannot authorize another attempt")
             record.setdefault("attempt_history", []).append(copy.deepcopy(row))
             attempt = row["attempt"] + 1
             message_id = "workflow-" + identity([record["id"], row["step_id"], attempt])[:32]
@@ -110,9 +114,15 @@ def apply_decision(record, decision, observed, *, actor, now, max_calls):
     record.pop("budget_deadline", None)
     record["reconciliation_pending_recovery"] = True
     record.update(status="needs_reconciliation", error="Uncertain child outcomes remain blocked")
-    safe = ("completed", "queued", "cancelled") if cancelled else ("completed", "queued")
-    if outcome != "unknown" and all(s["status"] in safe or (not cancelled and s["status"] == "running" and s.get("run_id")) for s in record["steps"]):
-        record.update(status="cancelled" if cancelled else "recoverable", error=None if cancelled else "Reconciled; sign in and recover the compatible workflow")
+    stopping = cancelled or call_limit_reached
+    safe = ("completed", "queued", "cancelled") if stopping else ("completed", "queued")
+    if outcome != "unknown" and all(step["status"] in safe or step.get("reconciled_without_retry") or (not stopping and step["status"] == "running" and step.get("run_id")) for step in record["steps"]):
+        if cancelled:
+            record.update(status="cancelled", error=None)
+        elif call_limit_reached:
+            record.update(status="failed", error="Total Agent call limit; reconciled without retrying")
+        else:
+            record.update(status="recoverable", error="Reconciled; sign in and recover the compatible workflow")
     receipt = {"run_id": record["id"], "decision_id": decision["decision_id"], "status": record["status"], "revision": record.get("revision", 0) + 1}
     resolutions.append(
         {
