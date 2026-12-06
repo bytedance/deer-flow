@@ -138,63 +138,127 @@ type SuggestionTemplateEdit = {
   inserted: string;
   before: SuggestionTemplatePlaceholder | undefined;
   after: SuggestionTemplatePlaceholder | undefined;
+  selectionBefore: TextRange | undefined;
+  selectionAfter: TextRange | undefined;
   partialEdit:
     | (DraftEdit & { placeholder: SuggestionTemplatePlaceholder })
     | undefined;
+};
+
+type SuggestionTemplateInput = {
+  inputType?: string;
+  selectionBefore?: TextRange;
+  selectionAfter?: TextRange;
 };
 
 /** Tracks field provenance alongside the browser's native edit history. */
 export class SuggestionTemplateEditHistory {
   private edits: SuggestionTemplateEdit[] = [];
   private position = 0;
+  private draggedField:
+    | { text: string; placeholder: SuggestionTemplatePlaceholder }
+    | undefined;
 
   constructor(public draft: string) {}
+
+  endDrag() {
+    this.draggedField = undefined;
+  }
 
   record(
     text: string,
     before: SuggestionTemplatePlaceholder | undefined,
-    selection?: TextRange,
+    {
+      inputType,
+      selectionBefore,
+      selectionAfter,
+    }: SuggestionTemplateInput = {},
   ) {
+    const drop = inputType === "insertFromDrop" ? this.draggedField : undefined;
+    this.endDrag();
+    const delta = text.length - this.draft.length;
+    let selection = selectionBefore;
+    if (selectionAfter && drop && delta >= drop.text.length) {
+      // Use the browser's drop position when the same text occurs nearby.
+      const end = selectionAfter.end;
+      const start = end - delta;
+      if (start >= 0 && text.slice(start, end).trim() === drop.text) {
+        selection = { start, end: start };
+      }
+    } else if (delta < 0 && selection && selection.start === selection.end) {
+      const caret = selectionAfter?.start;
+      if (caret !== undefined && caret === selectionAfter?.end) {
+        selection = { start: caret, end: caret - delta };
+      }
+    }
     const edit = suggestionDraftEdit(this.draft, text, selection);
     if (!edit) return before;
+    const removed = this.draft.slice(edit.start, edit.end);
+    const inserted = text.slice(edit.start, edit.end + edit.delta);
     let after = moveSuggestionTemplatePlaceholderThroughEdit(
       before,
       edit,
       text,
     );
     let partialEdit: SuggestionTemplateEdit["partialEdit"];
-    if (before && !after) {
+    if (drop?.text === inserted.trim()) {
+      const start = edit.start + inserted.length - inserted.trimStart().length;
+      after = offsetSuggestionTemplatePlaceholder(drop.placeholder, start);
+    } else if (
+      inputType === "deleteByDrag" &&
+      before &&
+      !inserted &&
+      edit.start <= before.start &&
+      edit.end >= before.end
+    ) {
+      // Smart drag editing can remove spacing that is absent from the drop.
+      const start = edit.start + removed.length - removed.trimStart().length;
+      this.draggedField = {
+        text: removed.trim(),
+        placeholder: offsetSuggestionTemplatePlaceholder(before, -start),
+      };
+    } else if (before && !after) {
       const overlaps = edit.start < before.end && edit.end > before.start;
       if (overlaps && (edit.start > before.start || edit.end < before.end)) {
         partialEdit = { ...edit, placeholder: before };
       }
     } else if (!before) {
-      // Only consecutive edits inside the replacement can restore the field.
-      // Its original range stays fixed. The accumulated delta gives the end
-      // of the replacement in the current draft.
+      // A consecutive edit can extend the replacement at either edge. Convert
+      // its end back to the original draft before combining the ranges.
       const previous = this.edits[this.position - 1]?.partialEdit;
       if (
         previous &&
-        edit.start >= previous.start &&
-        edit.end <= previous.end + previous.delta
+        edit.end >= previous.start &&
+        edit.start <= previous.end + previous.delta
       ) {
-        const combined = { ...previous, delta: previous.delta + edit.delta };
-        after = moveSuggestionTemplatePlaceholderThroughEdit(
-          combined.placeholder,
-          combined,
-          text,
-        );
-        if (!after) partialEdit = combined;
+        const start = Math.min(previous.start, edit.start);
+        const end = Math.max(previous.end, edit.end - previous.delta);
+        const { placeholder } = previous;
+        if (start > placeholder.start || end < placeholder.end) {
+          partialEdit = {
+            start,
+            end,
+            delta: previous.delta + edit.delta,
+            placeholder,
+          };
+          after = moveSuggestionTemplatePlaceholderThroughEdit(
+            placeholder,
+            partialEdit,
+            text,
+          );
+        }
       }
     }
     this.edits.length = this.position;
     this.edits.push({
       start: edit.start,
-      removed: this.draft.slice(edit.start, edit.end),
-      inserted: text.slice(edit.start, edit.end + edit.delta),
+      removed,
+      inserted,
       before,
       after,
-      partialEdit,
+      selectionBefore,
+      selectionAfter,
+      partialEdit: after ? undefined : partialEdit,
     });
     this.position++;
     this.draft = text;
@@ -202,13 +266,15 @@ export class SuggestionTemplateEditHistory {
   }
 
   restore(text: string, undo: boolean, selection?: TextRange) {
+    this.endDrag();
     let position = this.position;
     let draft = this.draft;
+    let match: number | undefined;
     // One native undo or redo can span multiple input events. Replay their
-    // changes in order to reach the value the browser actually restored.
+    // changes and use the selection to distinguish identical draft values.
     for (;;) {
       const edit = this.edits[undo ? position - 1 : position];
-      if (!edit) return;
+      if (!edit) break;
       position += undo ? -1 : 1;
       const { start } = edit;
       const [removed, inserted] = undo
@@ -217,15 +283,35 @@ export class SuggestionTemplateEditHistory {
       draft =
         draft.slice(0, start) + inserted + draft.slice(start + removed.length);
       if (draft !== text) continue;
+      const expected = undo ? edit.selectionBefore : edit.selectionAfter;
+      if (
+        selection &&
+        selection.start === expected?.start &&
+        selection.end === expected.end
+      ) {
+        match = position;
+        break;
+      }
       if (this.draft === text && removed === inserted) {
         const end = start + inserted.length;
-        if (selection?.start !== (undo ? start : end) || selection.end !== end)
-          return;
+        if (
+          selection?.start !== (undo ? start : end) ||
+          selection.end !== end
+        ) {
+          continue;
+        }
       }
-      this.position = position;
-      this.draft = text;
-      return { placeholder: undo ? edit.before : edit.after };
+      match ??= position;
+      if (!selection) break;
     }
+    if (match === undefined) return;
+    this.position = match;
+    this.draft = text;
+    return {
+      placeholder: undo
+        ? this.edits[match]!.before
+        : this.edits[match - 1]!.after,
+    };
   }
 }
 

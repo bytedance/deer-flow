@@ -185,6 +185,7 @@ import {
 } from "./input-box-helpers";
 import {
   extensionMentionMetadata,
+  findUniqueTextOutsideReferences,
   inlineReferences,
   reconcileConversationReferences,
   MAX_EXPLICIT_SKILLS,
@@ -2657,13 +2658,13 @@ export function InputBox({
       let rewrittenPlaceholder: SuggestionTemplatePlaceholder | undefined;
       if (originalPlaceholder) {
         const { text } = originalPlaceholder;
-        const start = rewrittenText.indexOf(text);
+        const start = findUniqueTextOutsideReferences(rewrittenText, text);
         // A rewrite can reorder the text. Carry the field forward only when
         // its occurrence is unambiguous in both versions.
         if (
-          start === -1 ||
-          start !== rewrittenText.lastIndexOf(text) ||
-          originalText.indexOf(text) !== originalText.lastIndexOf(text)
+          start === undefined ||
+          findUniqueTextOutsideReferences(originalText, text) !==
+            originalPlaceholder.start
         ) {
           toast.warning(t.inputBox.suggestionPlaceholderRequired);
           focusSuggestionPlaceholder(originalText);
@@ -3164,7 +3165,7 @@ export function InputBox({
   const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {
     const tracked = suggestionPlaceholderRef.current;
     let entry = suggestionEditHistoryRef.current;
-    let selection = beforeSuggestionEditRef.current;
+    const selectionBefore = beforeSuggestionEditRef.current;
     beforeSuggestionEditRef.current = undefined;
     if (!tracked && !entry) return;
 
@@ -3196,11 +3197,10 @@ export function InputBox({
         : undefined;
     const undo = inputType === "historyUndo";
     const before = entry.history.draft;
-    const delta = text.length - before.length;
+    const selectionAfter = composerSelection(editor);
     let placeholder = tracked?.placeholder;
     if (undo || inputType === "historyRedo") {
-      const historySelection = composerSelection(editor);
-      const restored = entry.history.restore(text, undo, historySelection);
+      const restored = entry.history.restore(text, undo, selectionAfter);
       if (restored) {
         placeholder = restored.placeholder;
       } else {
@@ -3208,10 +3208,11 @@ export function InputBox({
         // edit. Move any current field through the observed text change.
         suggestionEditHistoryRef.current = null;
         if (placeholder) {
+          const delta = text.length - before.length;
           const start =
-            historySelection &&
-            (delta > 0 ? historySelection.end - delta : historySelection.start);
-          selection =
+            selectionAfter &&
+            (delta > 0 ? selectionAfter.end - delta : selectionAfter.start);
+          const selection =
             start !== undefined && start >= 0 && delta !== 0
               ? { start, end: start + Math.max(0, -delta) }
               : undefined;
@@ -3224,14 +3225,11 @@ export function InputBox({
         }
       }
     } else {
-      if (selection && selection.start === selection.end && delta < 0) {
-        const caret =
-          editor === textarea
-            ? textarea.selectionStart
-            : referenceCaret(editor);
-        if (caret !== null) selection = { start: caret, end: caret - delta };
-      }
-      placeholder = entry.history.record(text, placeholder, selection);
+      placeholder = entry.history.record(text, placeholder, {
+        inputType,
+        selectionBefore,
+        selectionAfter,
+      });
     }
 
     suggestionPlaceholderRef.current = placeholder
@@ -3283,6 +3281,9 @@ export function InputBox({
   return (
     <div
       ref={promptRootRef}
+      onDragEndCapture={() =>
+        suggestionEditHistoryRef.current?.history.endDrag()
+      }
       onInputCapture={handleSuggestionEdit}
       onKeyDownCapture={handleVoiceKeyDown}
       onSubmitCapture={(event) => {
@@ -4090,6 +4091,7 @@ function SuggestionList({
   onSelectPlaceholder: (newText: string) => void;
 }) {
   const { t } = useI18n();
+  const menuPromptRef = useRef<string | undefined>(undefined);
   const handleSuggestionClick = useCallback(
     (prompt: string | undefined) => {
       if (prompt) onSelectPlaceholder(prompt);
@@ -4118,7 +4120,16 @@ function SuggestionList({
         <DropdownMenuTrigger asChild>
           <Suggestion icon={PlusIcon} suggestion={t.common.create} />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start">
+        <DropdownMenuContent
+          align="start"
+          onCloseAutoFocus={(event) => {
+            const prompt = menuPromptRef.current;
+            menuPromptRef.current = undefined;
+            if (!prompt) return;
+            event.preventDefault();
+            handleSuggestionClick(prompt);
+          }}
+        >
           <DropdownMenuGroup>
             {t.inputBox.suggestionsCreate.map((suggestion, index) =>
               "type" in suggestion && suggestion.type === "separator" ? (
@@ -4127,7 +4138,15 @@ function SuggestionList({
                 !("type" in suggestion) && (
                   <DropdownMenuItem
                     key={suggestion.suggestion}
-                    onClick={() => handleSuggestionClick(suggestion.prompt)}
+                    onSelect={() => {
+                      if (
+                        findSuggestionTemplatePlaceholder(suggestion.prompt)
+                      ) {
+                        menuPromptRef.current = suggestion.prompt;
+                      } else {
+                        handleSuggestionClick(suggestion.prompt);
+                      }
+                    }}
                   >
                     {suggestion.icon && <suggestion.icon className="size-4" />}
                     {suggestion.suggestion}

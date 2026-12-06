@@ -153,16 +153,19 @@ describe("SuggestionTemplateEditHistory", () => {
 
   test("restores the marker after typing the missing part and punctuation in the same span", () => {
     const history = new SuggestionTemplateEditHistory(original);
-    expect(history.record(shortened, field, deletion)).toBeUndefined();
+    expect(
+      history.record(shortened, field, { selectionBefore: deletion }),
+    ).toBeUndefined();
     expect(
       history.record("Research [topic please.", undefined, {
-        start: 14,
-        end: 14,
+        selectionBefore: { start: 14, end: 14 },
       }),
     ).toBeUndefined();
-    expect(history.record(restored, undefined, { start: 15, end: 15 })).toEqual(
-      field,
-    );
+    expect(
+      history.record(restored, undefined, {
+        selectionBefore: { start: 15, end: 15 },
+      }),
+    ).toEqual(field);
     expect(history.restore(shortened, true)).toEqual({
       placeholder: undefined,
     });
@@ -171,9 +174,91 @@ describe("SuggestionTemplateEditHistory", () => {
 
   test("allows replacing the remaining field with literal bracketed text", () => {
     const history = new SuggestionTemplateEditHistory(original);
-    expect(history.record(shortened, field, deletion)).toBeUndefined();
     expect(
-      history.record(restored, undefined, { start: 9, end: 14 }),
+      history.record(shortened, field, { selectionBefore: deletion }),
+    ).toBeUndefined();
+    expect(
+      history.record(restored, undefined, {
+        selectionBefore: { start: 9, end: 14 },
+      }),
     ).toBeUndefined();
   });
+
+  test("distinguishes an undo of a whole replacement from an undo of a suffix", () => {
+    const caret = { start: field.end, end: field.end };
+    const withSuffix = "Research [topic] details, please.";
+    const history = new SuggestionTemplateEditHistory(original);
+    expect(
+      history.record(original, field, {
+        selectionBefore: field,
+        selectionAfter: caret,
+      }),
+    ).toBeUndefined();
+    expect(
+      history.record(withSuffix, undefined, { selectionBefore: caret }),
+    ).toBeUndefined();
+
+    expect(history.restore(original, true, field)).toEqual({
+      placeholder: field,
+    });
+    expect(history.restore(withSuffix, false)).toEqual({
+      placeholder: undefined,
+    });
+    expect(history.restore(original, true, caret)).toEqual({
+      placeholder: undefined,
+    });
+  });
+
+  test("allows a literal drop after the original drag has ended", () => {
+    const history = new SuggestionTemplateEditHistory(original);
+    const withoutField = "Research , please.";
+    expect(
+      history.record(withoutField, field, {
+        inputType: "deleteByDrag",
+        selectionBefore: field,
+      }),
+    ).toBeUndefined();
+    history.endDrag();
+    expect(
+      history.record(withoutField + field.text, undefined, {
+        inputType: "insertFromDrop",
+      }),
+    ).toBeUndefined();
+  });
+
+  test.each([
+    ["unchanged spacing", "", ""],
+    ["a space removed by smart delete", " ", ""],
+    ["a space added by smart insert", "", " "],
+  ])(
+    "moves the field next to an identical literal with %s",
+    (_, removedSpace, insertedSpace) => {
+      const withLiteral = `${original} ${field.text}`;
+      const history = new SuggestionTemplateEditHistory(withLiteral);
+      const withoutField = withLiteral.replace(removedSpace + field.text, "");
+      const dropStart = withoutField.indexOf(field.text);
+      const insertion = insertedSpace + field.text;
+      const dropEnd = dropStart + insertion.length;
+      expect(
+        history.record(withoutField, field, {
+          inputType: "deleteByDrag",
+          selectionBefore: field,
+        }),
+      ).toBeUndefined();
+      const dropped =
+        withoutField.slice(0, dropStart) +
+        insertion +
+        withoutField.slice(dropStart);
+      expect(
+        history.record(dropped, undefined, {
+          inputType: "insertFromDrop",
+          selectionAfter: { start: dropStart, end: dropEnd },
+        }),
+      ).toEqual({
+        start: dropStart + insertedSpace.length,
+        end: dropEnd,
+        text: field.text,
+      });
+    },
+  );
 });

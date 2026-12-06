@@ -50,6 +50,22 @@ export function inlineReferences(text: string): InlineReference[] {
   return result;
 }
 
+export function findUniqueTextOutsideReferences(draft: string, text: string) {
+  if (!text) return;
+  const references = inlineReferences(draft);
+  let match: number | undefined;
+  let start = draft.indexOf(text);
+  while (start !== -1) {
+    const end = start + text.length;
+    if (!references.some((ref) => start < ref.end && end > ref.start)) {
+      if (match !== undefined) return;
+      match = start;
+    }
+    start = draft.indexOf(text, start + 1);
+  }
+  return match;
+}
+
 export function readableReferences(text: string) {
   let value = text;
   for (const reference of inlineReferences(text).reverse()) {
