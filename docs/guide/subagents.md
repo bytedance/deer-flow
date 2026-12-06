@@ -355,14 +355,16 @@ nonempty JSON array of unique, nonempty strings. The check matches ATX headings
 with one to six `#` markers, up to three leading spaces, and a space or tab
 after the markers. It trims surrounding spaces, tabs, and optional closing
 markers. Matching is case-sensitive and includes literal inline
-Markdown. Headings can appear in any order and at any level. The scan skips
-fenced code blocks and opening YAML frontmatter. Setext headings and section
+Markdown. Headings can appear in any order and use levels one through six.
+The scan skips opening YAML frontmatter, fenced code blocks (including fences
+inside lists), and HTML blocks such as comments. Setext headings and section
 body text are outside the check's scope.
 
 The file must be valid UTF-8, may include a BOM, and must be read completely
 within 50,000 bytes. Missing files, invalid UTF-8, or missing headings return
 `does not hold`. Invalid lists, unauthorized paths, oversize files, and
-incomplete reads return `UNVERIFIED`. The verdict leaves the execution status intact.
+incomplete reads return `UNVERIFIED`. Reaching the Markdown parser's nesting
+limit also leaves headings `UNVERIFIED`. The verdict leaves the execution status intact.
 
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 

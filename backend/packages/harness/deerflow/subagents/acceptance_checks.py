@@ -80,6 +80,8 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, TypedDict
 
+from markdown_it import MarkdownIt
+
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
 
@@ -721,8 +723,8 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
     return base
 
 
-def _extract_markdown_atx_headings(text: str) -> set[str]:
-    """Scan top-level ATX headings outside fenced code and opening frontmatter."""
+def _extract_markdown_atx_headings(text: str) -> set[str] | None:
+    """Return literal ATX headings, or None if the block scan hit its nesting limit."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if lines[0].rstrip(" \t") == "---":
         for index in range(1, len(lines)):
@@ -730,36 +732,25 @@ def _extract_markdown_atx_headings(text: str) -> set[str]:
                 lines = lines[index + 1 :]
                 break
 
+    # Block rules distinguish actual headings from text in lists, code and HTML.
+    # Skip inline parsing and read the source line to preserve literal text.
+    parser = MarkdownIt("commonmark")
+    tokens = parser.block.parse("\n".join(lines), parser, {}, []) or []
     headings: set[str] = set()
-    fence_marker = ""
-    fence_length = 0
-    for line in lines:
+    for token in tokens:
+        if token.type in ("list_item_open", "blockquote_open") and token.level + 1 >= parser.options.maxNesting:
+            # The tokenizer can skip the rest of the input at the nesting limit.
+            return None
+        if token.type != "heading_open" or not token.markup.startswith("#") or token.map is None:
+            continue
+        line = lines[token.map[0]]
         unindented = line.lstrip(" ")
-        if not unindented or len(line) - len(unindented) > 3:
+        if len(line) - len(unindented) > 3 or not unindented.startswith("#"):
             continue
-
-        marker = unindented[0]
-        if marker in ("`", "~"):
-            suffix = unindented.lstrip(marker)
-            length = len(unindented) - len(suffix)
-            if fence_marker:
-                if marker == fence_marker and length >= fence_length and not suffix.strip(" \t"):
-                    fence_marker = ""
-            elif length >= 3 and (marker == "~" or marker not in suffix):
-                fence_marker, fence_length = marker, length
-            continue
-        if fence_marker or marker != "#":
-            continue
-
-        suffix = unindented.lstrip("#")
-        if len(unindented) - len(suffix) > 6 or not suffix.startswith((" ", "\t")):
-            continue
-        heading = suffix.strip(" \t")
+        heading = unindented.lstrip("#").strip(" \t")
         before_closer = heading.rstrip("#")
-        if before_closer.endswith((" ", "\t")):
-            heading = before_closer.rstrip(" \t")
         if before_closer:
-            headings.add(heading)
+            headings.add(before_closer.rstrip(" \t") if before_closer.endswith((" ", "\t")) else heading)
     return headings
 
 
@@ -767,13 +758,18 @@ def _check_markdown_headings(base: AcceptanceLeaf, runtime: Any, resolved: str, 
     content = _read_complete_bounded_file(base, runtime, resolved, thread_data, probed_size, file_type="Markdown", admission_denied=admission_denied)
     if content is None:
         return base
-    base["checked"] = True
     try:
         text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
+        base["checked"] = True
         base["detail"] = "invalid UTF-8 Markdown file"
         return base
-    missing = sorted(set(required_headings) - _extract_markdown_atx_headings(text))
+    headings = _extract_markdown_atx_headings(text)
+    if headings is None:
+        base["detail"] = "Markdown block nesting limit reached; headings unverified"
+        return base
+    base["checked"] = True
+    missing = sorted(set(required_headings) - headings)
     if missing:
         base["detail"] = f"Markdown file is missing required headings: {json.dumps(missing, ensure_ascii=False)}"
     else:

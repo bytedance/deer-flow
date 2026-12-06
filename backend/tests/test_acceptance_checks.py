@@ -606,13 +606,31 @@ def test_markdown_headings_match_literal_atx_text(check_markdown):
         ("   ~~~bash\n# Hidden\n  ~~~~\t\n# Risks", True),
         ("\x60\x60\x60info\x60\n# Risks", True),
         ("Risks\n=====\n####### Risks\n#Risks\n    # Risks\n\t# Risks\n> # Risks\n# **Risks**", False),
+        pytest.param("- ```text\n  # Risks\n  ```\n", False, id="list-fence-only"),
+        pytest.param("- ```text\n  # Hidden\n  ```\n\n# Risks", True, id="after-list-fence"),
+        pytest.param("- Item\n\n  # Risks", True, id="heading-inside-list"),
+        pytest.param("1. Item\n\n    # Risks", False, id="heading-beyond-indent-limit"),
+        pytest.param("<!--\n# Risks\n-->\n", False, id="html-comment-only"),
+        pytest.param("<!--\n# Hidden\n-->\n\n# Risks", True, id="after-html-comment"),
         ("Body\u2028# Risks", False),
         ("# risks", False),
         ("", False),
     ],
 )
 def test_markdown_headings_respect_block_boundaries(text, holds):
-    assert ("Risks" in _extract_markdown_atx_headings(text)) is holds
+    headings = _extract_markdown_atx_headings(text)
+    assert headings is not None
+    assert ("Risks" in headings) is holds
+
+
+def test_markdown_headings_report_incomplete_nested_block_scan():
+    # The parser can consume the trailing heading when a list is nested too far.
+    text = "\n".join("  " * depth + "- Item" for depth in range(40)) + "\n\n# Risks"
+    assert _extract_markdown_atx_headings(text) is None
+
+
+def test_markdown_headings_preserve_literal_unicode_spacing():
+    assert _extract_markdown_atx_headings("# \u00a0Risks\u00a0 ##") == {"\u00a0Risks\u00a0"}
 
 
 def test_markdown_headings_list_missing_names_with_bounded_detail(check_markdown):
