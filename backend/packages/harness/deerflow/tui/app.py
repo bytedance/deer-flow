@@ -671,11 +671,7 @@ class DeerFlowTUI(App):
                 legacy = data.get("topOfMind")
                 if isinstance(legacy, str):
                     top = legacy.strip()
-        self._dispatch(
-            SystemMessage(
-                f"Memory: {len(facts)} facts · top of mind: {top or '—'}"
-            )
-        )
+        self._dispatch(SystemMessage(f"Memory: {len(facts)} facts · top of mind: {top or '—'}"))
 
     def _show_usage(self) -> None:
         usage = self.state.usage or {}
