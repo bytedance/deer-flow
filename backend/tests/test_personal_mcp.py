@@ -258,7 +258,7 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
     path.write_text(json.dumps({"mcpServers": {"shared": {"type": "http", "url": "https://example.com/mcp"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     shared = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name="shared_test", description="Shared tool"), server_name="shared")
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [shared])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: [shared])
 
     async def discover(config, **kwargs):
         name = next(iter(config.mcp_servers))
@@ -271,7 +271,8 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
     monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools", discover)
     config = SimpleNamespace(tools=[], models=[], get_model_config=lambda _: None)
     for user in ("alice", "bob"):
-        create(personal_client, user)
+        assert create(personal_client, user).status_code == 200
+    for user in ("alice", "bob"):
         identity = set_current_user(SimpleNamespace(id=user))
         try:
             tools = get_available_tools(app_config=config)
@@ -281,8 +282,11 @@ def test_tool_assembly_combines_platform_and_only_current_owner(personal_client,
             assert personal[0].invoke({}) == f"Bearer {user}"
             # Selecting the peer's installation cannot add that peer's tools.
             peer = "bob" if user == "alice" else "alice"
-            peer_id = next(iter(read_user_mcp_config(peer)["mcpServers"].values()), {}).get("capability", {}).get("id", "not-owned")
+            peer_id = read_user_mcp_config(peer)["mcpServers"]["github"]["capability"]["id"]
             assert not any(tool.name.startswith("personal_") for tool in get_available_tools(app_config=config, mcp_plugins=[peer_id]))
+            own_id = read_user_mcp_config(user)["mcpServers"]["github"]["capability"]["id"]
+            own_tools = get_available_tools(app_config=config, mcp_plugins=[own_id])
+            assert [tool.invoke({}) for tool in own_tools if tool.name.startswith("personal_")] == [f"Bearer {user}"]
         finally:
             reset_current_user(identity)
 
@@ -299,7 +303,7 @@ def test_deployment_name_collision_does_not_publish_a_personal_tool(personal_cli
     path.write_text(json.dumps({"mcpServers": {name: {"type": "http", "url": "https://example.com/platform"}}}))
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
     platform = tag_mcp_tool(StructuredTool.from_function(lambda: "platform", name=name + "_test", description="Shared tool"), server_name=name)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: [platform])
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: [platform])
 
     async def discover(config, **kwargs):
         async def personal():
