@@ -14,6 +14,7 @@ _MISSING = object()
 # encoding. Shared with :func:`mcp_scope_belongs_to_thread` so the two can
 # never drift apart.
 _V2_SCOPE_PREFIX = "v2:"
+_V3_SCOPE_PREFIX = "v3:"
 
 
 def is_valid_thread_incarnation(value: object) -> TypeGuard[str | None]:
@@ -28,6 +29,7 @@ class ChatStdioScope:
     user_id: str
     thread_id: str
     thread_incarnation: str | None
+    credential_generation: str | None = None
 
 
 McpSessionScope = str | ChatStdioScope
@@ -39,6 +41,7 @@ def mcp_session_scope_key(
     thread_id: str,
     thread_incarnation: str | None = None,
     chat_stdio: bool = False,
+    credential_generation: str | None = None,
 ) -> McpSessionScope:
     """Return the canonical user/thread/incarnation session key.
 
@@ -49,8 +52,16 @@ def mcp_session_scope_key(
     """
     if not is_valid_thread_incarnation(thread_incarnation):
         raise RuntimeError("MCP session scope requires a non-empty thread incarnation")
+    if credential_generation is not None and (not isinstance(credential_generation, str) or not credential_generation):
+        raise RuntimeError("MCP credential generation must be a non-empty string")
     if chat_stdio:
-        return ChatStdioScope(user_id, thread_id, thread_incarnation)
+        return ChatStdioScope(user_id, thread_id, thread_incarnation, credential_generation)
+    if credential_generation is not None:
+        return _V3_SCOPE_PREFIX + json.dumps(
+            [user_id, thread_id, thread_incarnation, credential_generation],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
     scope = f"{user_id}:{thread_id}"
     if thread_incarnation is None:
         return scope
@@ -66,10 +77,13 @@ def mcp_session_scope_key(
 def mcp_scope_belongs_to_thread(scope_key: McpSessionScope, *, user_id: str, thread_id: str) -> bool:
     """Return whether *scope_key* was minted for this user/thread identity.
 
-    Matches the Chat stdio scope, legacy ``user:thread`` scope (NULL incarnation)
-    and versioned ``v2:[user, thread, incarnation]`` scope. The incarnation is deliberately
-    *not* compared — a caller tearing down a whole thread has to invalidate every
-    generation of it, and the current generation cannot be read reliably at
+    Matches Chat stdio scopes and the string encodings
+    :func:`mcp_session_scope_key` can produce: the legacy
+    ``user:thread`` scope (NULL incarnation) and the versioned
+    ``v2:[user, thread, incarnation]`` and credential-aware
+    ``v3:[user, thread, incarnation, credential_generation]`` scopes. Teardown
+    compares the owner and thread identity to invalidate every generation of
+    the thread. The current generation cannot be read reliably at
     teardown time (see ``MCPSessionPool.close_thread_scope``).
 
     The legacy branch is a prefix-free string compare, so a crafted ``user_id``
@@ -81,13 +95,17 @@ def mcp_scope_belongs_to_thread(scope_key: McpSessionScope, *, user_id: str, thr
         return scope_key.user_id == user_id and scope_key.thread_id == thread_id
     if scope_key == f"{user_id}:{thread_id}":
         return True
-    if not scope_key.startswith(_V2_SCOPE_PREFIX):
+    if scope_key.startswith(_V2_SCOPE_PREFIX):
+        prefix, length = _V2_SCOPE_PREFIX, 3
+    elif scope_key.startswith(_V3_SCOPE_PREFIX):
+        prefix, length = _V3_SCOPE_PREFIX, 4
+    else:
         return False
     try:
-        decoded = json.loads(scope_key[len(_V2_SCOPE_PREFIX) :])
+        decoded = json.loads(scope_key[len(prefix) :])
     except ValueError:
         return False
-    return isinstance(decoded, list) and len(decoded) == 3 and decoded[0] == user_id and decoded[1] == thread_id
+    return isinstance(decoded, list) and len(decoded) == length and decoded[0] == user_id and decoded[1] == thread_id
 
 
 def runtime_thread_incarnation(runtime: Any | None) -> str | None:

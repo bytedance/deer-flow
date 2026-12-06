@@ -36,6 +36,7 @@ from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNA
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
 from app.gateway.checkpoint_lineage import CheckpointLineageError, CheckpointLineageTimeoutError, checkpoint_exists, find_checkpoint_introducing_message, replay_lineage_lookup_deadline, replay_lineage_timeout_http_error
 from app.gateway.checkpoint_mode_errors import CHECKPOINT_MODE_ERRORS, checkpoint_mode_http_error
+from app.gateway.conversation_reader import default_history_hidden_run_ids
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -43,6 +44,7 @@ from app.gateway.internal_auth import (
     INTERNAL_SYSTEM_ROLE,
     get_internal_user,
     get_trusted_internal_owner_user_id,
+    thread_ownership_established,
 )
 from app.gateway.knowledge_scope_admission import admit_message_knowledge_scope
 from app.gateway.run_models import RunCreateRequest
@@ -58,12 +60,13 @@ from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONT
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
-from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_NOTICE, MODEL_LENGTH_TERMINATION_MARKER
+from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_NOTICE, MODEL_LENGTH_TERMINATION_MARKER, MODEL_STREAM_INTERRUPTED_NOTICE
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
@@ -80,6 +83,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    MemoryStreamBridge,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -104,7 +108,7 @@ from deerflow.runtime.checkpoint_state import graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
-from deerflow.runtime.events.store.base import IncompleteMessageRunLookupError, RunEventStore
+from deerflow.runtime.events.store.base import IncompleteMessageRunLookupError
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.journal import RUN_ANSWER_SUMMARY_LIMIT, build_checkpoint_history_seed_events
 from deerflow.runtime.keyed_lock import KeyedLockTable
@@ -203,9 +207,14 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             SCHEDULED_ORIGIN_KEY,
             CHAT_MODE_KEY,
             _TURN_MODE_OPTIONS,
+            # Framework-written durable projections are not caller-owned metadata.
+            "durable_context_data",
+            "durable_context_sections",
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
+            COMPUTER_OBSERVATION_MARKER_KEY,
+            COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
@@ -688,9 +697,11 @@ def _normalize_input_messages(
 
 #: State channels only the server writes. ``goal_outcome`` is the "goal met"
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
+#: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
+#: would forge the prefix the cache key is derived from.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
-SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL})
+SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot"})
 
 #: The ``write_todos`` status contract the todo middleware renders.
 _TODO_STATUSES = frozenset({"pending", "in_progress", "completed", "blocked", "waiting"})
@@ -2366,9 +2377,10 @@ def _is_checkpoint_user_message(message: Any) -> bool:
     return not _skips_input_guardrail(dict(_message_additional_kwargs(message)), message.get("name"))
 
 
-async def _matches_interrupted_answer(run_mgr: RunManager, events: RunEventStore, thread_id: str, run_id: str, message_id: str, *, user_id: str) -> bool:
+async def _matches_interrupted_answer(request: Request, thread_id: str, run_id: str, message_id: str, *, user_id: str) -> bool:
     """Bind an uncheckpointed answer to its journal or one unambiguous interrupted run."""
     page_size = 200
+    run_mgr = get_run_manager(request)
     records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=page_size, raise_on_store_error=True)
     record = await run_mgr.get(run_id, user_id=user_id, raise_on_store_error=True)
     if record is None:
@@ -2376,7 +2388,12 @@ async def _matches_interrupted_answer(run_mgr: RunManager, events: RunEventStore
     if record is None or record.thread_id != thread_id or record.user_id != user_id or record.status != RunStatus.interrupted:
         return False
     try:
-        origins = await events.find_latest_ai_message_run_ids(thread_id, {message_id}, user_id=user_id)
+        # Trusted internal callers can see historical stamps on an owned
+        # thread. The source run itself still has to belong to the caller.
+        journal_user_id = user_id
+        if getattr(getattr(request.state, "user", None), "system_role", None) == INTERNAL_SYSTEM_ROLE and await thread_ownership_established(request, thread_id):
+            journal_user_id = None
+        origins = await get_run_event_store(request).find_latest_ai_message_run_ids(thread_id, {message_id}, user_id=journal_user_id)
     except IncompleteMessageRunLookupError:
         return False
     if message_id in origins:
@@ -2410,7 +2427,43 @@ def _mode_options(section: object) -> dict[str, Any]:
     return options
 
 
-def replay_runs_matching_answer(records: list[RunRecord], message: Any) -> list[RunRecord]:
+REGENERATE_RUN_FALLBACK_LIMIT = 50
+EDIT_REPLAY_SOURCE_STATUSES = frozenset({RunStatus.success, RunStatus.error, RunStatus.timeout, RunStatus.interrupted})
+
+
+async def replay_hidden_run_ids(run_mgr: RunManager, thread_id: str, *, user_id: str | None) -> set[str]:
+    if callable(getattr(run_mgr, "list_successful_regenerate_sources", None)) and callable(getattr(run_mgr, "list_edit_replay_visibility", None)):
+        return await default_history_hidden_run_ids(run_mgr, thread_id, user_id=user_id)
+
+    # Minimal run-manager test doubles may expose only the recent run list.
+    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=REGENERATE_RUN_FALLBACK_LIMIT, raise_on_store_error=True)
+    latest_replays: dict[str, str | None] = {}
+    latest_edits: dict[str, str | None] = {}
+    failed_attempt_ids: set[str] = set()
+
+    def _created_at_sort_key(item: Any) -> str:
+        created_at = getattr(item, "created_at", None)
+        if hasattr(created_at, "isoformat"):
+            return created_at.isoformat()
+        return str(created_at or "")
+
+    for record in sorted(reversed(records), key=_created_at_sort_key):
+        metadata = getattr(record, "metadata", None) or {}
+        source = metadata.get("regenerate_from_run_id")
+        status = getattr(record, "status", None)
+        if isinstance(source, str) and source:
+            latest_replays[source] = status
+        if metadata.get("replay_kind") == "edit":
+            if isinstance(source, str) and source:
+                latest_edits[source] = status
+            if status in {RunStatus.error.value, RunStatus.timeout.value, RunStatus.interrupted.value}:
+                failed_attempt_ids.add(record.run_id)
+    superseded_ids = {source for source, status in latest_replays.items() if status == RunStatus.success.value}
+    hidden_source_ids = {source for source, status in latest_edits.items() if status in {RunStatus.pending.value, RunStatus.running.value, RunStatus.waiting_for_input.value, RunStatus.success.value}}
+    return superseded_ids | hidden_source_ids | failed_attempt_ids
+
+
+def replay_runs_matching_answer(records: list[RunRecord], message: Any, *, editing: bool = False) -> list[RunRecord]:
     """Match stored raw or visible answer summaries in the order supplied by the run store."""
     text = message_to_text(message)
     if not text:
@@ -2418,17 +2471,21 @@ def replay_runs_matching_answer(records: list[RunRecord], message: Any) -> list[
     raw_texts = [text]
     # The journal observes the generation before the length middleware appends its notice.
     termination = _message_additional_kwargs(message).get(MODEL_LENGTH_TERMINATION_MARKER)
-    if isinstance(termination, Mapping) and termination.get("suppressed_tool_call_count") and text.endswith(MODEL_LENGTH_CAPPED_NOTICE):
-        raw_texts.append(text.removesuffix(MODEL_LENGTH_CAPPED_NOTICE).rstrip())
-    summaries = {answer[:RUN_ANSWER_SUMMARY_LIMIT].strip() for raw in raw_texts for answer in (raw.strip(), strip_leading_think_blocks(raw))}
-    matches = []
-    for record in records:
-        if record.status != RunStatus.success:
-            continue
-        summary = (record.last_ai_message or "").strip()
-        if summary and summary in summaries:
-            matches.append(record)
-    return matches
+    if isinstance(termination, Mapping) and termination.get("suppressed_tool_call_count"):
+        for notice in (MODEL_LENGTH_CAPPED_NOTICE, MODEL_STREAM_INTERRUPTED_NOTICE):
+            if text.endswith(notice):
+                raw_texts.append(text.removesuffix(notice).rstrip())
+                break
+    texts = {answer for raw in raw_texts for answer in (raw.strip(), strip_leading_think_blocks(raw)) if answer}
+    summaries = {answer[:RUN_ANSWER_SUMMARY_LIMIT].strip() for answer in texts}
+    statuses = EDIT_REPLAY_SOURCE_STATUSES if editing else {RunStatus.success}
+    candidates = [(record, (record.last_ai_message or "").strip()) for record in records if record.status in statuses]
+    exact = [record for record, summary in candidates if summary and summary in summaries]
+    if exact or not editing:
+        return exact
+    # Editing also supports older progress rows which kept only an answer
+    # prefix. A caller must still reject ambiguous matches.
+    return [record for record, summary in candidates if summary and any(answer.startswith(summary) for answer in texts)]
 
 
 @contextmanager
@@ -2457,7 +2514,7 @@ def replay_owner_user_id(request: Request) -> str | None:
     return get_trusted_internal_owner_user_id(request) or (str(user.id) if user is not None else None)
 
 
-async def find_legacy_replay_run(request: Request, thread_id: str, message_id: str, source: Mapping[str, Any], target_run_id: str | None, answer: Any) -> RunRecord | None:
+async def find_legacy_replay_run(request: Request, thread_id: str, message_id: str, source: Mapping[str, Any], target_run_id: str | None, answer: Any, *, editing: bool = False) -> RunRecord | None:
     """Find a run attributable to this answer and caller, including before turn markers existed."""
     owner = replay_owner_user_id(request)
     if owner is None:
@@ -2476,16 +2533,24 @@ async def find_legacy_replay_run(request: Request, thread_id: str, message_id: s
             origins = {}
         journal_id = origins.get(message_id)
     run_ids = [value for value in (journal_id, source_id) if isinstance(value, str) and value and not is_history_seed_run(thread_id, value)]
+    # A journal seed can still be visible after a replay referenced its backing
+    # run. The seed owns visibility; its backing run supplies execution options.
+    seeded_answer = isinstance(journal_id, str) and is_history_seed_run(thread_id, journal_id)
+    use_edit_visibility = editing and not seeded_answer
+    hidden_run_ids = await replay_hidden_run_ids(manager, thread_id, user_id=owner) if use_edit_visibility else set()
     for run_id in dict.fromkeys(run_ids):
+        if run_id in hidden_run_ids:
+            continue
         record = await manager.get(run_id, user_id=owner, raise_on_store_error=True)
         # A cache hit alone does not prove the run belongs to this turn and caller.
         if record is not None and record.thread_id == thread_id and record.user_id == owner:
             return record
-    if run_ids or answer is None:
+    if any(run_id not in hidden_run_ids for run_id in run_ids) or answer is None:
         # A pruned run must never borrow another run's identical answer.
         return None
-    records = await manager.list_by_thread(thread_id, user_id=owner, limit=10, raise_on_store_error=True)
-    matches = replay_runs_matching_answer([row for row in records if row.thread_id == thread_id and row.user_id == owner], answer)
+    records = await manager.list_by_thread(thread_id, user_id=owner, limit=REGENERATE_RUN_FALLBACK_LIMIT, raise_on_store_error=True)
+    candidates = [row for row in records if row.thread_id == thread_id and row.user_id == owner and row.run_id not in hidden_run_ids]
+    matches = replay_runs_matching_answer(candidates, answer, editing=use_edit_visibility)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -2621,6 +2686,7 @@ async def _recover_source_message_metadata(
     checkpoint_ns: str = "",
     resuming: bool = False,
     pinned_clarification: bool = False,
+    editing: bool = False,
 ) -> Mapping[str, Any] | None:
     """An ordinary source may have empty metadata. None means its message is missing."""
     checkpoint_kwargs: dict[str, Any] = {}
@@ -2667,11 +2733,7 @@ async def _recover_source_message_metadata(
             )
             owner = replay_owner_user_id(request)
             with replay_source_read_errors(thread_id):
-                if (
-                    owner is None
-                    or _message_additional_kwargs(source).get("run_id") != target_run_id
-                    or not await _matches_interrupted_answer(get_run_manager(request), get_run_event_store(request), thread_id, target_run_id, target_message_id, user_id=owner)
-                ):
+                if owner is None or _message_additional_kwargs(source).get("run_id") != target_run_id or not await _matches_interrupted_answer(request, thread_id, target_run_id, target_message_id, user_id=owner):
                     source = None
         if source is None:
             raise HTTPException(
@@ -2717,7 +2779,7 @@ async def _recover_source_message_metadata(
     if source is not None:
         if target_message_id and _TURN_MODE_OPTIONS not in metadata:
             with replay_source_read_errors(thread_id):
-                record = await find_legacy_replay_run(request, thread_id, target_message_id, metadata, target_run_id, answer)
+                record = await find_legacy_replay_run(request, thread_id, target_message_id, metadata, target_run_id, answer, editing=editing)
                 options = _stored_mode_options(record)
                 if selected_mode(options) is None and answer is not None and not metadata.get(CHAT_MODE_KEY):
                     # A later turn can have changed the head's mode. Only the
@@ -3187,6 +3249,8 @@ async def start_run_reporting_reuse(
             target_run_id = run_metadata.get("regenerate_from_run_id")
             if isinstance(target_run_id, str) and target_run_id:
                 recovery_args["target_run_id"] = target_run_id
+            if run_metadata.get("replay_kind") == "edit":
+                recovery_args["editing"] = True
             source_metadata = await _recover_source_message_metadata(
                 request,
                 thread_id=thread_id,
@@ -4110,7 +4174,7 @@ async def sse_consumer(
     """Async generator that yields SSE frames from the bridge.
 
     The ``finally`` block implements ``on_disconnect`` semantics, but only for
-    the stream returned by the *creating* endpoint (``apply_on_disconnect=True``):
+    the stream returned to the *creating* request (``apply_on_disconnect=True``):
 
     - ``cancel``: abort the background task on client disconnect.
     - ``continue``: let the task run; events are discarded.
@@ -4119,20 +4183,22 @@ async def sse_consumer(
     cancel-on-disconnect policy expresses the creator's intent for their own
     connection, and a read-only observer closing a join must not cancel the
     run (a runs:read-only credential would otherwise cancel without
-    runs:cancel just by disconnecting).
+    runs:cancel just by disconnecting). The ``/runs/stream`` routes pass
+    ``RunStart.created``, so a same-key retry, which streams the creator's own
+    cached record, only observes the run too.
 
     ``emit_gap_on_missing_stream`` is a separate creating-retry signal, default
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse; default callers (joins, stateless ``/api/runs/stream``,
-    tests) keep ``end`` when a terminal record's stream is gone.
+    request's reuse. A valid memory reconnect cursor also requests replay
+    explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
     if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream:
-            # Creating-endpoint retry: a bare `end` looks like the run
-            # produced nothing. Point the client at durable state instead.
+        if emit_gap_on_missing_stream or (isinstance(bridge, MemoryStreamBridge) and bridge.is_replay_cursor(last_event_id)):
+            # A bare `end` can hide events the client has not seen.
+            # Point the client at durable state instead.
             yield format_sse(
                 "gap",
                 {

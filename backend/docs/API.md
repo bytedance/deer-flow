@@ -407,10 +407,10 @@ admitted once the cancellation completes. The run can read `interrupted` while
 it is still finalizing, so a retry may briefly get 409; back off and retry.
 `continue` keeps the run going; read
 its result from the run record and thread state. A run that ends first is never
-cancelled. Observer joins never cancel. Neither does a `/runs/wait` retry with
-the same `Idempotency-Key`, whether the run is on this worker or another, nor a
-wait on a managed coordination worker's thread, whose run the task driver
-started.
+cancelled. Observer joins never cancel. Neither does a `/runs/stream` or
+`/runs/wait` retry with the same `Idempotency-Key`, whether the run is on this
+worker or another, nor a stream or wait on a managed coordination worker's
+thread, whose run the task driver started.
 
 **Request Body:**
 ```json
@@ -564,7 +564,7 @@ selected ordinary mode can be used. Selecting Chat in this case replays the
 turn with ordinary agent defaults. A temporary storage error looking up the
 source run returns a retryable `503`. Duplicate answer summaries alone cannot
 identify an original run for preparation (`409`). Editing a backfilled
-answer requires a successful source run on the same thread owned by the
+answer requires a finished source run on the same thread owned by the
 replaying caller. This also applies to trusted internal callers. An active
 or applied steering input on the caller's original run also prevents partial
 replay of its inherited turn on a branch.
