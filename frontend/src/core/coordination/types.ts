@@ -34,6 +34,7 @@ export type TaskSummary = {
     pending_input?: {
       kind: "clarification" | "hitl_approval" | "interrupt";
       interrupt_id?: string | null;
+      prompt?: string | null;
       request?: {
         request_id?: string;
         actions?: Array<{ request_id?: string }>;

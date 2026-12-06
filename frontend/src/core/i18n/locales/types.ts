@@ -731,6 +731,8 @@ export interface Translations {
     authorizationExpired: string;
     renewAuthorization: string;
     followUp: string;
+    replyToWorker: string;
+    replyPlaceholder: string;
     continueWorker: string;
     sendingReopensWorker: string;
     textOnly: string;

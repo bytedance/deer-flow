@@ -871,6 +871,8 @@ export const zhCN: Translations = {
     authorizationExpired: "此智能体的授权已过期。",
     renewAuthorization: "重新授权",
     followUp: "给智能体发消息",
+    replyToWorker: "回复智能体",
+    replyPlaceholder: "输入你的回复…",
     continueWorker: "继续此智能体",
     sendingReopensWorker: "发送消息将重新打开此智能体",
     textOnly: "智能体仅接收文本。请移除附件和引用后再发送。",

@@ -3,14 +3,21 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronDown, File, Maximize2, Square, X } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import { toast } from "sonner";
 
 import {
   PromptInput,
   PromptInputBody,
   PromptInputFooter,
-  PromptInputProvider,
   PromptInputSubmit,
   PromptInputTextarea,
 } from "@/components/ai-elements/prompt-input";
@@ -59,10 +66,15 @@ import {
 } from "./session-relations-card";
 import { WorkerAuthorizationAlert } from "./worker-authorization-alert";
 
+type WorkerDrafts = Map<string, string>;
+type WorkerInputRetries = Map<string, { payload: string; requestId: string }>;
+
 export function WorkerThreadPanel() {
   const { selectedTaskId, tasks, close } = useWorkerPanel();
   const { t } = useI18n();
   const [streamingTaskId, setStreamingTaskId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<WorkerDrafts>(() => new Map());
+  const retries = useRef<WorkerInputRetries>(new Map());
   const retrieval = useCoordinationTask(
     selectedTaskId,
     selectedTaskId !== null && selectedTaskId === streamingTaskId,
@@ -108,6 +120,9 @@ export function WorkerThreadPanel() {
     <WorkerConversation
       key={item.task.id}
       item={item}
+      drafts={drafts}
+      setDrafts={setDrafts}
+      retries={retries}
       onStreamingTaskChange={setStreamingTaskId}
     />
   );
@@ -115,9 +130,15 @@ export function WorkerThreadPanel() {
 
 function WorkerConversation({
   item,
+  drafts,
+  setDrafts,
+  retries,
   onStreamingTaskChange,
 }: {
   item: TaskSummary;
+  drafts: WorkerDrafts;
+  setDrafts: Dispatch<SetStateAction<WorkerDrafts>>;
+  retries: RefObject<WorkerInputRetries>;
   onStreamingTaskChange: (taskId: string | null) => void;
 }) {
   const { t } = useI18n();
@@ -128,7 +149,7 @@ function WorkerConversation({
   const [composerOpen, setComposerOpen] = useState(false);
   const reopenHintId = useId();
   const actionInFlight = useRef(false);
-  const retry = useRef<{ payload: string; requestId: string } | null>(null);
+  const replyPromptId = useId();
   const { task, assignment, execution } = item;
   const threadId = assignment?.thread_id;
   const [settings] = useThreadSettings(threadId ?? task.id);
@@ -164,13 +185,44 @@ function WorkerConversation({
     !authorizationRequired &&
     !["cancelling", "cancelled"].includes(task.status);
   const canContinue = editable && !needsApproval && !item.waiting_for_input;
-  const showComposer =
-    (canContinue && composerOpen) ||
-    (editable && !needsApproval && replyRequired);
+  const showReplyComposer = editable && !needsApproval && replyRequired;
+  const showComposer = (canContinue && composerOpen) || showReplyComposer;
+  const followUpKey = JSON.stringify([task.id]);
+  const pauseKey = JSON.stringify([
+    task.id,
+    execution?.id,
+    pendingInput?.interrupt_id ?? pendingInput?.kind ?? "",
+  ]);
+  const draftKey = showReplyComposer ? pauseKey : followUpKey;
+  const draft = drafts.get(draftKey) ?? "";
+  const replyPrompt =
+    showReplyComposer && pendingInput?.kind === "interrupt"
+      ? pendingInput.prompt?.trim()
+      : undefined;
+  const inputLabel = showReplyComposer
+    ? t.coordinationTasks.replyToWorker
+    : t.coordinationTasks.followUp;
+  const showReopenHint = settled && !showReplyComposer;
   const canCancel =
     hasPermission(user, PERMISSIONS.RUNS_CANCEL) &&
     ["queued", "running"].includes(task.status);
   const title = task.title ?? task.objective;
+
+  function updateDraft(value: string, submittedText?: string) {
+    setDrafts((current) => {
+      const previous = current.get(draftKey) ?? "";
+      if (
+        value === previous ||
+        (submittedText !== undefined && submittedText !== previous)
+      ) {
+        return current;
+      }
+      const updated = new Map(current);
+      if (value) updated.set(draftKey, value);
+      else updated.delete(draftKey);
+      return updated;
+    });
+  }
 
   async function runAction(
     action: () => Promise<unknown>,
@@ -203,18 +255,21 @@ function WorkerConversation({
         },
   ) {
     await runAction(async () => {
-      const expectedExecutionId = "value" in input ? execution?.id : undefined;
-      const payload = JSON.stringify({ ...input, expectedExecutionId });
-      const requestId =
-        retry.current?.payload === payload ? retry.current.requestId : uuid();
-      retry.current = { payload, requestId };
+      const retryKey = "value" in input ? pauseKey : followUpKey;
+      const payload = JSON.stringify(input);
+      const previous = retries.current.get(retryKey);
+      const attempt =
+        previous?.payload === payload
+          ? previous
+          : { payload, requestId: uuid() };
+      retries.current.set(retryKey, attempt);
+      const { requestId } = attempt;
       if ("value" in input) {
-        if (!expectedExecutionId)
-          throw new Error("Worker pause is unavailable");
+        if (!execution?.id) throw new Error("Worker pause is unavailable");
         await resumeCoordinationTask(task.id, {
           ...input,
           requestId,
-          expectedExecutionId,
+          expectedExecutionId: execution.id,
         });
       } else {
         await submitCoordinationInput(task.id, {
@@ -222,7 +277,8 @@ function WorkerConversation({
           content: input.content,
         });
       }
-      retry.current = null;
+      if (retries.current.get(retryKey) === attempt)
+        retries.current.delete(retryKey);
     });
   }
 
@@ -446,63 +502,97 @@ function WorkerConversation({
 
       {showComposer ? (
         <div className="shrink-0 px-3 pt-2 pb-3" {...textOnlyPromptEvents}>
-          {settled && (
+          {showReopenHint && (
             <p id={reopenHintId} className="text-muted-foreground mb-2 text-xs">
               {t.coordinationTasks.sendingReopensWorker}
             </p>
           )}
-          <PromptInputProvider>
-            <PromptInput
-              className="bg-background/85 rounded-2xl *:data-[slot='input-group']:rounded-2xl"
-              maxFiles={0}
-              onSubmit={async ({ text, files }) => {
-                const message = text.trim();
-                if (!message || files.length || busy || !showComposer)
-                  throw new Error("Worker input is unavailable");
-                if (replyRequired) {
-                  await send({
-                    value: message,
-                    expectedInterruptId:
-                      pendingInput?.interrupt_id ??
-                      pendingInput?.request?.request_id,
-                  });
-                } else {
-                  await send({ content: message });
-                  if (settled) setComposerOpen(false);
-                }
-              }}
+          {replyPrompt && (
+            <p
+              id={replyPromptId}
+              className="mb-2 max-h-32 overflow-y-auto text-sm break-words whitespace-pre-wrap"
             >
-              <PromptInputBody>
-                <PromptInputTextarea
-                  className="max-h-36 min-h-16 text-sm"
-                  maxLength={16384}
-                  autoFocus={!replyRequired}
-                  placeholder={t.coordinationTasks.followUp}
-                  aria-label={t.coordinationTasks.followUp}
-                  aria-describedby={settled ? reopenHintId : undefined}
-                />
-              </PromptInputBody>
-              <PromptInputFooter className="justify-end">
-                {!replyRequired && (
+              {replyPrompt}
+            </p>
+          )}
+          <PromptInput
+            key={draftKey}
+            className="bg-background/85 rounded-2xl *:data-[slot='input-group']:rounded-2xl"
+            maxFiles={0}
+            onSubmit={async ({ text, files }) => {
+              const message = text.trim();
+              if (!message || files.length || busy)
+                throw new Error("Worker input is unavailable");
+              if (showReplyComposer) {
+                await send({
+                  value: message,
+                  expectedInterruptId:
+                    pendingInput?.interrupt_id ??
+                    pendingInput?.request?.request_id,
+                });
+              } else {
+                await send({ content: message });
+                if (settled) setComposerOpen(false);
+              }
+              updateDraft("", text);
+            }}
+          >
+            <PromptInputBody>
+              <PromptInputTextarea
+                className="max-h-36 min-h-16 text-sm"
+                maxLength={16384}
+                autoFocus={!showReplyComposer}
+                value={draft}
+                onChange={(event) => updateDraft(event.currentTarget.value)}
+                placeholder={
+                  showReplyComposer
+                    ? t.coordinationTasks.replyPlaceholder
+                    : inputLabel
+                }
+                aria-label={inputLabel}
+                aria-describedby={
+                  replyPrompt
+                    ? replyPromptId
+                    : showReopenHint
+                      ? reopenHintId
+                      : undefined
+                }
+              />
+            </PromptInputBody>
+            <PromptInputFooter className="justify-end">
+              {showReplyComposer ? (
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy || !draft.trim()}
+                >
+                  {t.coordinationTasks.replyToWorker}
+                </Button>
+              ) : (
+                <>
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
                     disabled={busy}
-                    onClick={() => setComposerOpen(false)}
+                    onClick={() => {
+                      updateDraft("");
+                      setComposerOpen(false);
+                    }}
                   >
                     {t.common.cancel}
                   </Button>
-                )}
-                <PromptInputSubmit
-                  aria-label={t.sidecar.send}
-                  className="rounded-full"
-                  disabled={busy}
-                  variant="outline"
-                />
-              </PromptInputFooter>
-            </PromptInput>
-          </PromptInputProvider>
+                  <PromptInputSubmit
+                    aria-label={t.sidecar.send}
+                    className="rounded-full"
+                    disabled={busy}
+                    variant="outline"
+                  />
+                </>
+              )}
+            </PromptInputFooter>
+          </PromptInput>
         </div>
       ) : canContinue ? (
         <div className="flex shrink-0 justify-end px-3 pt-2 pb-3">

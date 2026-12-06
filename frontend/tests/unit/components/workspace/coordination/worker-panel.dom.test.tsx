@@ -183,9 +183,17 @@ function worker(
   };
 }
 
-function Providers({ children }: { children: ReactNode }) {
+function Providers({
+  children,
+  queryClient,
+}: {
+  children: ReactNode;
+  queryClient?: QueryClient;
+}) {
   const [client] = useState(
-    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    () =>
+      queryClient ??
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   );
   return (
     <QueryClientProvider client={client}>
@@ -229,9 +237,9 @@ afterEach(() => {
   mocks.getTask.mockImplementation(() => new Promise(() => undefined));
 });
 
-function openWorker(task: TaskSummary) {
+function openWorker(task: TaskSummary, queryClient?: QueryClient) {
   render(
-    <Providers>
+    <Providers queryClient={queryClient}>
       <WorkerPanelProvider tasks={[task]} onOpen={() => undefined}>
         <ThreadWorkersTrigger />
         <WorkerThreadPanel />
@@ -385,7 +393,7 @@ it.each(["succeeded", "running"] as const)(
   },
 );
 
-it("closes the follow-up composer when selecting a different worker", () => {
+it("keeps each worker’s follow-up draft when switching workers", () => {
   function SwitchWorker() {
     const { openTask } = useWorkerPanel();
     return (
@@ -416,10 +424,143 @@ it("closes the follow-up composer when selecting a different worker", () => {
   fireEvent.change(workerInput(), { target: { value: "Revise this" } });
   fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
   expectComposerHidden();
+  fireEvent.click(continueWorker());
+  expect(workerInput().value).toBe("");
+  fireEvent.change(workerInput(), { target: { value: "Check these sources" } });
   fireEvent.click(screen.getByRole("button", { name: "Open Review" }));
   expectComposerHidden();
   fireEvent.click(continueWorker());
-  expect(workerInput().value).toBe("");
+  expect(workerInput().value).toBe("Revise this");
+  fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
+  fireEvent.click(continueWorker());
+  expect(workerInput().value).toBe("Check these sources");
+});
+
+function pausedWorker(
+  executionId: string,
+  interruptId: string,
+  prompt?: string,
+) {
+  const task = worker("Review", "running", true);
+  Object.assign(task.execution!, {
+    id: executionId,
+    status: "waiting_for_input",
+    pause_kind: null,
+    pending_input: { kind: "interrupt", interrupt_id: interruptId, prompt },
+  });
+  return task;
+}
+
+function replyInput() {
+  return screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Reply to worker",
+  });
+}
+
+function replyButton() {
+  return screen.getByRole<HTMLButtonElement>("button", {
+    name: "Reply to worker",
+  });
+}
+
+it("preserves a follow-up across task refreshes and isolates replies by pause", async () => {
+  const running = worker("Review", "running");
+  const firstPause = pausedWorker("run-1", "pause-1", "First question");
+  const secondPause = pausedWorker("run-1", "pause-2", "Second question");
+  const client = new QueryClient();
+  mocks.getTask.mockResolvedValue(running);
+  openWorker(running, client);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  fireEvent.click(continueWorker());
+  fireEvent.change(workerInput(), { target: { value: "Review the appendix" } });
+
+  async function refresh(task: TaskSummary) {
+    mocks.getTask.mockResolvedValue(task);
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: COORDINATION_TASKS_QUERY_KEY,
+      });
+    });
+    await screen.findByText(task.execution?.pending_input?.prompt ?? "Running");
+  }
+
+  await refresh(firstPause);
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("");
+  expectComposerHidden();
+  expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+  expect(replyButton().textContent).toBe("Reply to worker");
+  fireEvent.click(replyButton());
+  expect(mocks.fetchWrite).not.toHaveBeenCalled();
+  fireEvent.change(replyInput(), { target: { value: "First answer" } });
+
+  await refresh(secondPause);
+  expect(replyInput().value).toBe("");
+  fireEvent.change(replyInput(), { target: { value: "Second answer" } });
+  await refresh(firstPause);
+  expect(replyInput().value).toBe("First answer");
+  await refresh(secondPause);
+  expect(replyInput().value).toBe("Second answer");
+
+  mocks.getTask.mockResolvedValue(running);
+  mocks.fetchWrite.mockResolvedValueOnce(Response.json(running));
+  fireEvent.click(replyButton());
+  expect(
+    (
+      await screen.findByRole<HTMLTextAreaElement>("textbox", {
+        name: "Message this worker",
+      })
+    ).value,
+  ).toBe("Review the appendix");
+  expect(requestBody(0)).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    expected_execution_id: "run-1",
+    expected_interrupt_id: "pause-2",
+    value: "Second answer",
+  });
+
+  await refresh(secondPause);
+  expect(replyInput().value).toBe("");
+  await refresh(firstPause);
+  expect(replyInput().value).toBe("First answer");
+  await refresh(running);
+  mocks.fetchWrite.mockResolvedValueOnce(Response.json({ sequence: 2 }));
+  fireEvent.click(sendButton());
+  await waitFor(() => expect(workerInput().value).toBe(""));
+  expect(mocks.fetchWrite.mock.calls.map(([url]) => url)).toEqual([
+    "/api/coordination/tasks/Review/resume",
+    "/api/coordination/tasks/Review/inputs",
+  ]);
+  expect(requestBody(1)).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    content: "Review the appendix",
+  });
+});
+
+it("shows the raw interrupt question without a matching chat message and submits its reply", async () => {
+  const question = "Which region should I review?";
+  const paused = pausedWorker("run-1", "graph-pause", question);
+  mocks.getTask.mockResolvedValue(paused);
+  mocks.fetchWrite.mockResolvedValue(Response.json(paused));
+  openWorker(worker("Review", "running"));
+
+  const prompt = await screen.findByText(question);
+  expect(mocks.messages.mock.lastCall?.[0].thread.messages).toEqual([]);
+  expect(replyInput().getAttribute("aria-describedby")).toBe(prompt.id);
+  expect(prompt.hidden).toBe(false);
+  fireEvent.change(replyInput(), { target: { value: "West" } });
+  fireEvent.click(replyButton());
+  await waitFor(() =>
+    expect(mocks.fetchWrite).toHaveBeenCalledExactlyOnceWith(
+      "/api/coordination/tasks/Review/resume",
+      expect.objectContaining({ method: "POST" }),
+    ),
+  );
+  expect(requestBody(0)).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    value: "West",
+    expected_execution_id: "run-1",
+    expected_interrupt_id: "graph-pause",
+  });
 });
 
 it("binds an inline clarification reply to the pause without crypto.randomUUID", async () => {
@@ -438,8 +579,8 @@ it("binds an inline clarification reply to the pause without crypto.randomUUID",
   expect(
     screen.queryByRole("button", { name: "Continue this worker" }),
   ).toBeNull();
-  fireEvent.change(workerInput(), { target: { value: "West" } });
-  fireEvent.click(sendButton());
+  fireEvent.change(replyInput(), { target: { value: "West" } });
+  fireEvent.click(replyButton());
   await waitFor(() =>
     expect(mocks.fetchWrite).toHaveBeenCalledWith(
       "/api/coordination/tasks/Review/resume",
@@ -454,61 +595,92 @@ it("binds an inline clarification reply to the pause without crypto.randomUUID",
   });
 });
 
-it("keeps the same request ID for a retry and changes it when either pause ID changes", async () => {
-  const paused = (id: string, interruptId: string) => {
-    const task = worker("Review", "running", true);
-    Object.assign(task.execution!, {
-      id,
-      pause_kind: null,
-      pending_input: { kind: "interrupt", interrupt_id: interruptId },
-    });
-    return task;
-  };
-  const initial = paused("run-1", "pause-1");
-  mocks.getTask.mockResolvedValue(initial);
+it("retries each pause with its own request ID and keeps the follow-up retry", async () => {
+  const running = worker("Review", "running");
+  const firstPause = pausedWorker("run-1", "pause-1", "First pause");
+  const nextInterrupt = pausedWorker("run-1", "pause-2", "Next interrupt");
+  const nextExecution = pausedWorker("run-2", "pause-2", "Next execution");
+  mocks.getTask.mockResolvedValue(running);
   mocks.fetchWrite
+    .mockImplementationOnce(async () => {
+      mocks.getTask.mockResolvedValue(firstPause);
+      throw new Error("Connection lost");
+    })
     .mockRejectedValueOnce(new Error("Connection lost"))
     .mockImplementationOnce(async () => {
-      mocks.getTask.mockResolvedValue(paused("run-1", "pause-2"));
+      mocks.getTask.mockResolvedValue(nextInterrupt);
       throw new Error("Connection lost");
     })
     .mockImplementationOnce(async () => {
-      mocks.getTask.mockResolvedValue(paused("run-2", "pause-2"));
+      mocks.getTask.mockResolvedValue(nextExecution);
       throw new Error("Connection lost");
     })
-    .mockResolvedValueOnce(Response.json(initial));
-  openWorker(initial);
-  fireEvent.change(workerInput(), { target: { value: "West" } });
+    .mockImplementationOnce(async () => {
+      mocks.getTask.mockResolvedValue(running);
+      return Response.json(running);
+    })
+    .mockResolvedValueOnce(Response.json({ sequence: 2 }));
 
-  for (let count = 1; count <= 4; count += 1) {
-    await act(async () => fireEvent.click(sendButton()));
-    await waitFor(() => {
-      expect(mocks.fetchWrite).toHaveBeenCalledTimes(count);
-      expect(mocks.getTask.mock.calls.length).toBeGreaterThanOrEqual(count + 1);
-      expect(sendButton().disabled).toBe(false);
-    });
+  openWorker(running);
+  fireEvent.click(continueWorker());
+  fireEvent.change(workerInput(), { target: { value: "West" } });
+  await act(async () => fireEvent.click(sendButton()));
+  await screen.findByText("First pause");
+  expect(replyInput().value).toBe("");
+
+  fireEvent.change(replyInput(), { target: { value: "West" } });
+  await act(async () => fireEvent.click(replyButton()));
+  expect(replyInput().value).toBe("West");
+  expect(replyButton().disabled).toBe(false);
+  await act(async () => fireEvent.click(replyButton()));
+
+  for (const prompt of ["Next interrupt", "Next execution"]) {
+    await screen.findByText(prompt);
+    expect(replyInput().value).toBe("");
+    fireEvent.change(replyInput(), { target: { value: "West" } });
+    await act(async () => fireEvent.click(replyButton()));
   }
-  const first = requestBody(0);
-  expect(first).toEqual({
+
+  await screen.findByRole("textbox", { name: "Message this worker" });
+  expect(workerInput().value).toBe("West");
+  await act(async () => fireEvent.click(sendButton()));
+  expect(mocks.fetchWrite.mock.calls.map(([url]) => url)).toEqual([
+    "/api/coordination/tasks/Review/inputs",
+    "/api/coordination/tasks/Review/resume",
+    "/api/coordination/tasks/Review/resume",
+    "/api/coordination/tasks/Review/resume",
+    "/api/coordination/tasks/Review/resume",
+    "/api/coordination/tasks/Review/inputs",
+  ]);
+  const followUp = requestBody(0);
+  expect(followUp).toEqual({
+    request_id: expect.stringMatching(uuidV4),
+    content: "West",
+  });
+  expect(requestBody(5)).toEqual(followUp);
+
+  const firstReply = requestBody(1);
+  expect(firstReply).toEqual({
     request_id: expect.stringMatching(uuidV4),
     expected_execution_id: "run-1",
     expected_interrupt_id: "pause-1",
     value: "West",
   });
-  expect(requestBody(1)).toEqual(first);
-  const nextInterrupt = requestBody(2);
-  expect(nextInterrupt).toEqual({
-    ...first,
+  expect(requestBody(2)).toEqual(firstReply);
+  expect(requestBody(3)).toEqual({
+    ...firstReply,
     expected_interrupt_id: "pause-2",
     request_id: expect.stringMatching(uuidV4),
   });
-  expect(nextInterrupt.request_id).not.toBe(first.request_id);
-  expect(requestBody(3)).toEqual({
-    ...nextInterrupt,
+  expect(requestBody(4)).toEqual({
+    ...firstReply,
     expected_execution_id: "run-2",
+    expected_interrupt_id: "pause-2",
     request_id: expect.stringMatching(uuidV4),
   });
-  expect(requestBody(3).request_id).not.toBe(nextInterrupt.request_id);
+  expect(
+    new Set([0, 1, 3, 4].map((index) => requestBody(index).request_id)).size,
+  ).toBe(4);
 });
 
 it("keeps worker input locked until an authorized renewal refreshes the task", async () => {
