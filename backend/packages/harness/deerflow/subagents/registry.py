@@ -77,12 +77,12 @@ def _managed_definitions(*, app_config: Any | None = None) -> tuple[ManagedSubag
         if cached is not None and checked_at - cached[0] < _MANAGED_SIGNATURE_TTL_SECONDS:
             return cached[2]
 
-        signature = store.signature()
+        signature, loaded_definitions = store.snapshot()
         if cached is not None and cached[1] == signature:
             _managed_definitions_cache[cache_key] = (checked_at, signature, cached[2])
             return cached[2]
 
-        definitions = tuple(store.list())
+        definitions = tuple(loaded_definitions)
         _managed_definitions_cache[cache_key] = (checked_at, signature, definitions)
         return definitions
 

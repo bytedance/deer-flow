@@ -7,6 +7,7 @@ import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -159,6 +160,57 @@ def test_file_signature_detects_same_size_update_with_unchanged_mtime(
     assert path.stat().st_mtime_ns == metadata.st_mtime_ns
     assert file_store.get("researcher").description == "Summarizes a bounded topic"
     assert file_store.signature() != before
+
+
+def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
+    file_store,
+    tmp_path,
+    monkeypatch,
+):
+    initial = _definition().model_copy(update={"description": "Initial description"})
+    replacement = initial.model_copy(update={"description": "Changed description"})
+    file_store.create(initial)
+    path = tmp_path / "managed-subagents" / "researcher.json"
+    metadata = path.stat()
+    original_read_bytes = Path.read_bytes
+    mutated = False
+
+    def read_bytes_then_edit(path_obj):
+        nonlocal mutated
+        payload = original_read_bytes(path_obj)
+        if path_obj == path and not mutated:
+            mutated = True
+            path.write_text(
+                replacement.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+                newline="",
+            )
+            os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        return payload
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_then_edit)
+    monkeypatch.setattr(registry, "get_managed_subagent_store", lambda _config=None: file_store)
+    monkeypatch.setattr(registry, "_managed_definitions_cache", {})
+    registry_clock = SimpleNamespace(monotonic=lambda: 0.0)
+    monkeypatch.setattr(registry, "time", registry_clock)
+    config = SubagentsAppConfig()
+
+    registry.get_subagent_config(initial.name, app_config=config)
+    assert mutated
+    assert path.stat().st_size == metadata.st_size
+    assert path.stat().st_mtime_ns == metadata.st_mtime_ns
+
+    path.write_text(
+        initial.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+        newline="",
+    )
+    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    registry_clock.monotonic = lambda: registry._MANAGED_SIGNATURE_TTL_SECONDS
+
+    resolved = registry.get_subagent_config(initial.name, app_config=config)
+    assert resolved is not None
+    assert resolved.description == initial.description
 
 
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):

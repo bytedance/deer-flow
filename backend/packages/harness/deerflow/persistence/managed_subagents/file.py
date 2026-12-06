@@ -38,16 +38,27 @@ class FileManagedSubagentStore(ManagedSubagentStore):
         return ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8"))
 
     def list(self) -> list[ManagedSubagentDefinition]:
+        return self._read_snapshot()[1]
+
+    def _read_snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
         root = get_paths().managed_subagents_dir
         if not root.exists():
-            return []
+            return (), []
+        signature: list[tuple[str, bytes]] = []
         definitions: list[ManagedSubagentDefinition] = []
         for path in sorted(root.glob("*.json")):
             try:
-                definitions.append(ManagedSubagentDefinition.model_validate_json(path.read_text(encoding="utf-8")))
-            except Exception:  # noqa: BLE001 — one corrupt definition must not hide the catalog
+                payload = path.read_bytes()
+            except OSError:
+                continue
+            signature.append((path.name, hashlib.sha256(payload).digest()))
+            try:
+                definitions.append(ManagedSubagentDefinition.model_validate_json(payload))
+            except Exception:  # noqa: BLE001 - one corrupt definition must not hide the catalog
                 logger.warning("Skipping invalid managed subagent definition %s", path, exc_info=True)
-        return sorted(definitions, key=lambda item: item.name)
+        return tuple(signature), sorted(definitions, key=lambda item: item.name)
 
     def create(self, definition: ManagedSubagentDefinition) -> None:
         normalize_managed_subagent_name(definition.name, for_creation=True)
@@ -77,17 +88,12 @@ class FileManagedSubagentStore(ManagedSubagentStore):
             return True
 
     def signature(self) -> Hashable:
-        root = get_paths().managed_subagents_dir
-        if not root.exists():
-            return ()
-        signature: list[tuple[str, bytes]] = []
-        for path in sorted(root.glob("*.json")):
-            try:
-                digest = hashlib.sha256(path.read_bytes()).digest()
-            except OSError:
-                continue
-            signature.append((path.name, digest))
-        return tuple(signature)
+        return self._read_snapshot()[0]
+
+    def snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        return self._read_snapshot()
 
     @staticmethod
     def _atomic_write(path: Path, definition: ManagedSubagentDefinition, *, overwrite: bool = True) -> None:
