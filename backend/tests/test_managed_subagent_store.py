@@ -140,6 +140,27 @@ def test_sql_signature_detects_update_behind_existing_max_timestamp(sql_store):
     assert sql_store.signature() != before
 
 
+def test_file_signature_detects_same_size_update_with_unchanged_mtime(
+    file_store,
+    tmp_path,
+):
+    definition = _definition()
+    file_store.create(definition)
+    path = tmp_path / "managed-subagents" / "researcher.json"
+    before = file_store.signature()
+    metadata = path.stat()
+
+    file_store.update(
+        definition.model_copy(update={"description": "Summarizes a bounded topic"}),
+    )
+    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+
+    assert path.stat().st_size == metadata.st_size
+    assert path.stat().st_mtime_ns == metadata.st_mtime_ns
+    assert file_store.get("researcher").description == "Summarizes a bounded topic"
+    assert file_store.signature() != before
+
+
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):
     """An update inside one clock tick must still invalidate peer snapshots."""
     sql_store.create(_definition())

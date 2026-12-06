@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import tempfile
@@ -79,13 +80,13 @@ class FileManagedSubagentStore(ManagedSubagentStore):
         root = get_paths().managed_subagents_dir
         if not root.exists():
             return ()
-        signature: list[tuple[str, int, int]] = []
+        signature: list[tuple[str, bytes]] = []
         for path in sorted(root.glob("*.json")):
             try:
-                stat = path.stat()
+                digest = hashlib.sha256(path.read_bytes()).digest()
             except OSError:
                 continue
-            signature.append((path.name, stat.st_mtime_ns, stat.st_size))
+            signature.append((path.name, digest))
         return tuple(signature)
 
     @staticmethod
