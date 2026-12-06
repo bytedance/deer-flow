@@ -214,6 +214,71 @@ def test_create_chat_result_preserves_whitespace_without_inline_think_tags():
     assert result.generations[0].text == indented
 
 
+def test_create_chat_result_preserves_literal_think_tags_with_split_reasoning():
+    model = _make_model()
+    answer = "```xml\n<think>example</think>\n```"
+    response = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": answer,
+                    "reasoning_content": "Internal reasoning.",
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result = model._create_chat_result(response)
+    message = result.generations[0].message
+
+    assert message.content == answer
+    assert message.additional_kwargs["reasoning_content"] == "Internal reasoning."
+    assert result.generations[0].text == answer
+
+
+def test_create_chat_result_only_strips_leading_inline_think_block():
+    model = _make_model()
+    body_only = "Use `<think>example</think>` inside code."
+    response_body_only = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": body_only,
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result_body_only = model._create_chat_result(response_body_only)
+    msg_body_only = result_body_only.generations[0].message
+    assert msg_body_only.content == body_only
+    assert "reasoning_content" not in msg_body_only.additional_kwargs
+
+    response_leading_and_body = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>plan</think>\n\nUse `<think>example</think>` inside code.",
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "model": "MiniMax-M3",
+    }
+
+    result_leading = model._create_chat_result(response_leading_and_body)
+    msg_leading = result_leading.generations[0].message
+    assert msg_leading.content == body_only
+    assert msg_leading.additional_kwargs["reasoning_content"] == "plan"
+
+
 def test_convert_chunk_to_generation_chunk_preserves_reasoning_deltas():
     model = _make_model()
     first = model._convert_chunk_to_generation_chunk(

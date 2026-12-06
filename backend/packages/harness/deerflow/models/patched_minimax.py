@@ -32,7 +32,7 @@ from deerflow.models.assistant_payload_replay import (
 )
 from deerflow.models.openai_response import GuardedChatOpenAI
 
-_THINK_TAG_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
+_LEADING_THINK_TAG_RE = re.compile(r"^\s*<think>\s*(.*?)\s*</think>", re.DOTALL)
 
 
 def _extract_reasoning_text(
@@ -66,19 +66,12 @@ def _extract_reasoning_text(
 
 
 def _strip_inline_think_tags(content: str) -> tuple[str, str | None]:
-    reasoning_parts: list[str] = []
-
-    def _replace(match: re.Match[str]) -> str:
-        reasoning = match.group(1).strip()
-        if reasoning:
-            reasoning_parts.append(reasoning)
-        return ""
-
-    cleaned, count = _THINK_TAG_RE.subn(_replace, content)
-    if count == 0:
+    match = _LEADING_THINK_TAG_RE.match(content)
+    if match is None:
         return content, None
-    reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
-    return cleaned.strip(), reasoning
+    reasoning = match.group(1).strip() or None
+    cleaned = content[match.end() :].strip()
+    return cleaned, reasoning
 
 
 def _merge_reasoning(*values: str | None) -> str | None:
@@ -249,15 +242,18 @@ class PatchedChatMiniMax(GuardedChatOpenAI):
             choice = choices[index] if index < len(choices) else {}
             message = generation.message
             if isinstance(message, AIMessage):
-                content = message.content if isinstance(message.content, str) else None
-                cleaned_content = content
-                inline_reasoning = None
-                if isinstance(content, str):
-                    cleaned_content, inline_reasoning = _strip_inline_think_tags(content)
-
                 choice_message = choice.get("message", {}) if isinstance(choice, Mapping) else {}
                 split_reasoning = _extract_reasoning_text(choice_message.get("reasoning_details"))
                 direct_reasoning = _extract_reasoning_text(choice_message.get("reasoning_content"))
+                existing_reasoning = _extract_reasoning_text(message.additional_kwargs.get("reasoning_content"))
+                has_split_reasoning = bool(split_reasoning or direct_reasoning or existing_reasoning)
+
+                content = message.content if isinstance(message.content, str) else None
+                cleaned_content = content
+                inline_reasoning = None
+                if isinstance(content, str) and not has_split_reasoning:
+                    cleaned_content, inline_reasoning = _strip_inline_think_tags(content)
+
                 merged_reasoning = _merge_reasoning(
                     split_reasoning,
                     direct_reasoning,
