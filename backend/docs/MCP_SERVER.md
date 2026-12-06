@@ -27,8 +27,12 @@ it, the images go in a user message right after the tool results, marked as tool
 output, and the tool message refers to them by number. The stored tool message
 keeps the images, and a thread that already holds an image result recovers on
 its next turn. The Responses API, Anthropic and native Gemini receive the images
-in the tool result. Direct SDK factories without a model capability profile
-get no placeholders; their images are handled as for a vision model.
+in the tool result. An image stored only as a provider file ID cannot be sent
+through Chat Completions, so the tool message gets a text note in its place.
+Direct SDK factories have no model capability profile, so they get no
+placeholders. They move tool images to a user message only when
+`RuntimeFeatures(vision=True)` declares a model that accepts images; without
+it, tool images stay in the tool message.
 
 When the compatibility middleware rewrites history, the OpenAI Responses API
 request replays the projected messages. After a switch to a text-only model,
