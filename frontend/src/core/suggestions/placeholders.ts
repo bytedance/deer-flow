@@ -10,7 +10,7 @@ export const SUGGESTION_TEMPLATE_PLACEHOLDER_PATTERN =
   /\[(?:主题|来源|topic|source)\]/i;
 
 type TextRange = { start: number; end: number };
-type DraftEdit = TextRange & { delta: number; sameText?: boolean };
+type DraftEdit = TextRange & { delta: number };
 
 export type SuggestionTemplatePlaceholder = TextRange & { text: string };
 
@@ -50,7 +50,7 @@ function suggestionDraftEdit(
     before.slice(0, selection.start) === after.slice(0, selection.start) &&
     before.slice(selection.end) === after.slice(selection.end + delta)
   ) {
-    return { ...selection, delta, sameText };
+    return { ...selection, delta };
   }
   if (sameText) return;
   let start = 0;
@@ -71,6 +71,40 @@ function suggestionDraftEdit(
   return { start, end, delta };
 }
 
+function offsetSuggestionTemplatePlaceholder(
+  placeholder: SuggestionTemplatePlaceholder,
+  offset: number,
+): SuggestionTemplatePlaceholder {
+  return offset
+    ? {
+        ...placeholder,
+        start: placeholder.start + offset,
+        end: placeholder.end + offset,
+      }
+    : placeholder;
+}
+
+function moveSuggestionTemplatePlaceholderThroughEdit(
+  placeholder: SuggestionTemplatePlaceholder | undefined,
+  edit: DraftEdit,
+  draft: string,
+): SuggestionTemplatePlaceholder | undefined {
+  if (!placeholder) return;
+
+  // A whole-field edit replaces the placeholder. A partial edit can keep it
+  // at an edge outside the selection, provided the full field still matches.
+  const keepsStart = edit.start > placeholder.start;
+  const keepsEnd = edit.end < placeholder.end;
+  if (!keepsStart && !keepsEnd) return;
+  if (keepsStart && keepsEnd && edit.delta !== 0) return;
+
+  const moved = offsetSuggestionTemplatePlaceholder(
+    placeholder,
+    keepsStart ? 0 : edit.delta,
+  );
+  if (draft.slice(moved.start, moved.end) === moved.text) return moved;
+}
+
 export function moveSuggestionTemplatePlaceholder(
   placeholder: SuggestionTemplatePlaceholder,
   before: string,
@@ -79,7 +113,7 @@ export function moveSuggestionTemplatePlaceholder(
 ): SuggestionTemplatePlaceholder | undefined {
   const edit = suggestionDraftEdit(before, after, selection);
   return edit
-    ? moveSuggestionTemplatePlaceholderThroughEdits(placeholder, [edit])
+    ? moveSuggestionTemplatePlaceholderThroughEdit(placeholder, edit, after)
     : placeholder;
 }
 
@@ -91,21 +125,11 @@ export function moveSuggestionTemplatePlaceholderThroughEdits(
   if (!placeholder) return;
 
   let offset = 0;
-  for (const { start, end, delta, sameText } of edits) {
-    // An identical replacement only counts if it covers the entire field.
-    if (sameText && (start > placeholder.start || end < placeholder.end)) {
-      continue;
-    }
+  for (const { start, end, delta } of edits) {
     if (end <= placeholder.start) offset += delta;
     else if (start < placeholder.end) return;
   }
-  return offset
-    ? {
-        ...placeholder,
-        start: placeholder.start + offset,
-        end: placeholder.end + offset,
-      }
-    : placeholder;
+  return offsetSuggestionTemplatePlaceholder(placeholder, offset);
 }
 
 type SuggestionTemplateEdit = {
@@ -114,6 +138,9 @@ type SuggestionTemplateEdit = {
   inserted: string;
   before: SuggestionTemplatePlaceholder | undefined;
   after: SuggestionTemplatePlaceholder | undefined;
+  partialEdit:
+    | (DraftEdit & { placeholder: SuggestionTemplatePlaceholder })
+    | undefined;
 };
 
 /** Tracks field provenance alongside the browser's native edit history. */
@@ -130,7 +157,36 @@ export class SuggestionTemplateEditHistory {
   ) {
     const edit = suggestionDraftEdit(this.draft, text, selection);
     if (!edit) return before;
-    const after = moveSuggestionTemplatePlaceholderThroughEdits(before, [edit]);
+    let after = moveSuggestionTemplatePlaceholderThroughEdit(
+      before,
+      edit,
+      text,
+    );
+    let partialEdit: SuggestionTemplateEdit["partialEdit"];
+    if (before && !after) {
+      const overlaps = edit.start < before.end && edit.end > before.start;
+      if (overlaps && (edit.start > before.start || edit.end < before.end)) {
+        partialEdit = { ...edit, placeholder: before };
+      }
+    } else if (!before) {
+      // Only consecutive edits inside the replacement can restore the field.
+      // Its original range stays fixed. The accumulated delta gives the end
+      // of the replacement in the current draft.
+      const previous = this.edits[this.position - 1]?.partialEdit;
+      if (
+        previous &&
+        edit.start >= previous.start &&
+        edit.end <= previous.end + previous.delta
+      ) {
+        const combined = { ...previous, delta: previous.delta + edit.delta };
+        after = moveSuggestionTemplatePlaceholderThroughEdit(
+          combined.placeholder,
+          combined,
+          text,
+        );
+        if (!after) partialEdit = combined;
+      }
+    }
     this.edits.length = this.position;
     this.edits.push({
       start: edit.start,
@@ -138,6 +194,7 @@ export class SuggestionTemplateEditHistory {
       inserted: text.slice(edit.start, edit.end + edit.delta),
       before,
       after,
+      partialEdit,
     });
     this.position++;
     this.draft = text;

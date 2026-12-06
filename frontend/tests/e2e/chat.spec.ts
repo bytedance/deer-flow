@@ -1325,6 +1325,95 @@ test.describe("Chat workspace", () => {
     expect(streamCalls).toBe(1);
   });
 
+  test("keeps the template unfinished after changing punctuation in a partial field selection", async ({
+    page,
+  }) => {
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    const end = start + field.length;
+    const editedPrompt = RESEARCH_PROMPT.replace(`${field},`, `${field}:`);
+    await selectTextareaRange(textarea, end - 1, end + 1);
+    await page.keyboard.insertText("]:");
+    await expect(textarea).toHaveValue(editedPrompt);
+
+    await textarea.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => textareaSelection(textarea)).toEqual([start, end]);
+    expect(streamCalls).toBe(0);
+
+    await page.keyboard.insertText(field);
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(editedPrompt);
+    expect(streamCalls).toBe(1);
+  });
+
+  for (const edit of ["deletion", "composition"] as const) {
+    test(`keeps the Chinese template unfinished after restoring the bracket during ${edit}`, async ({
+      page,
+      context,
+      baseURL,
+    }) => {
+      await context.addCookies([
+        { name: "locale", value: "zh-CN", url: baseURL! },
+      ]);
+
+      let streamCalls = 0;
+      page.on("request", (request) => {
+        if (request.url().endsWith("/runs/stream")) streamCalls++;
+      });
+
+      await page.goto("/workspace/chats/new");
+      await page.getByRole("button", { name: "研究", exact: true }).click();
+      const textarea = page.getByPlaceholder("今天我能为你做些什么？");
+      const prompt = "深入浅出的研究一下[主题]，并总结发现。";
+      const field = "[主题]";
+      const start = prompt.indexOf(field);
+      const end = start + field.length;
+      await expect(textarea).toHaveValue(prompt);
+      await selectTextareaRange(textarea, end - 1, end + 1);
+
+      if (edit === "deletion") {
+        await textarea.press("Backspace");
+        await expect(textarea).toHaveValue(prompt.replace("]，", ""));
+        await page.keyboard.insertText("],,");
+      } else {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Input.imeSetComposition", {
+          text: ",,",
+          selectionStart: 2,
+          selectionEnd: 2,
+        });
+        await cdp.send("Input.insertText", { text: "],," });
+      }
+      const editedPrompt = prompt.replace("]，", "],,");
+      await expect(textarea).toHaveValue(editedPrompt);
+
+      const send = page.getByRole("button", { name: "发送", exact: true });
+      await send.click();
+      await expect(
+        page.getByText("发送前请先填写建议模板中的占位内容。"),
+      ).toBeVisible();
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, end]);
+      expect(streamCalls).toBe(0);
+
+      await page.keyboard.insertText(field);
+      const submitted = page.waitForRequest("**/runs/stream");
+      await send.click();
+      const message = (await submitted).postDataJSON().input.messages.at(-1);
+      expect(textFromMessageContent(message.content)).toBe(editedPrompt);
+      expect(streamCalls).toBe(1);
+    });
+  }
+
   test("selects the research field in the suggestion click before the next frame", async ({
     page,
   }) => {

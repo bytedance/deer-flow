@@ -3,6 +3,7 @@ import { describe, expect, test } from "@rstest/core";
 import {
   findSuggestionTemplatePlaceholder,
   moveSuggestionTemplatePlaceholder,
+  SuggestionTemplateEditHistory,
 } from "@/core/suggestions/placeholders";
 
 describe("findSuggestionTemplatePlaceholder", () => {
@@ -78,6 +79,45 @@ describe("moveSuggestionTemplatePlaceholder", () => {
     ).toBeUndefined();
   });
 
+  test("keeps the field when an overlapping edit changes only following punctuation", () => {
+    const placeholder = { start: 9, end: 16, text: "[topic]" };
+
+    expect(
+      moveSuggestionTemplatePlaceholder(
+        placeholder,
+        "Research [topic], please.",
+        "Research [topic]: please.",
+        { start: 15, end: 17 },
+      ),
+    ).toEqual(placeholder);
+  });
+
+  test("moves the field when an overlapping edit changes the length of its prefix", () => {
+    const placeholder = { start: 9, end: 16, text: "[topic]" };
+
+    expect(
+      moveSuggestionTemplatePlaceholder(
+        placeholder,
+        "Research [topic].",
+        "Research — [topic].",
+        { start: 8, end: 10 },
+      ),
+    ).toEqual({ ...placeholder, start: 11, end: 18 });
+  });
+
+  test("clears the marker when a partial edit changes the tracked field", () => {
+    const placeholder = { start: 9, end: 16, text: "[topic]" };
+
+    expect(
+      moveSuggestionTemplatePlaceholder(
+        placeholder,
+        "Research [topic], and mention [topic].",
+        "Research [topics]: and mention [topic].",
+        { start: 15, end: 17 },
+      ),
+    ).toBeUndefined();
+  });
+
   test("keeps track of the original when identical text is inserted beside it", () => {
     const before = "Research [topic].";
     const after = "Research [topic][topic].";
@@ -100,6 +140,40 @@ describe("moveSuggestionTemplatePlaceholder", () => {
         start: 9,
         end: 16,
       }),
+    ).toBeUndefined();
+  });
+});
+
+describe("SuggestionTemplateEditHistory", () => {
+  const field = { start: 9, end: 16, text: "[topic]" };
+  const original = "Research [topic], please.";
+  const shortened = "Research [topi please.";
+  const restored = "Research [topic]: please.";
+  const deletion = { start: 14, end: 17 };
+
+  test("restores the marker after typing the missing part and punctuation in the same span", () => {
+    const history = new SuggestionTemplateEditHistory(original);
+    expect(history.record(shortened, field, deletion)).toBeUndefined();
+    expect(
+      history.record("Research [topic please.", undefined, {
+        start: 14,
+        end: 14,
+      }),
+    ).toBeUndefined();
+    expect(history.record(restored, undefined, { start: 15, end: 15 })).toEqual(
+      field,
+    );
+    expect(history.restore(shortened, true)).toEqual({
+      placeholder: undefined,
+    });
+    expect(history.restore(restored, false)).toEqual({ placeholder: field });
+  });
+
+  test("allows replacing the remaining field with literal bracketed text", () => {
+    const history = new SuggestionTemplateEditHistory(original);
+    expect(history.record(shortened, field, deletion)).toBeUndefined();
+    expect(
+      history.record(restored, undefined, { start: 9, end: 14 }),
     ).toBeUndefined();
   });
 });
