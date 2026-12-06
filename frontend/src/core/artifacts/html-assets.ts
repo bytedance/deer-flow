@@ -13,6 +13,10 @@ function trimURLWhitespace(value: string) {
   return value.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
 }
 
+function isFragmentLink(value: string) {
+  return trimURLWhitespace(value).startsWith("#");
+}
+
 /** Locate CSS URL tokens without treating comments or ordinary strings as URLs. */
 async function rewriteCss(
   css: string,
@@ -299,7 +303,11 @@ export async function prepareHtmlPreview(
   try {
     const document = new DOMParser().parseFromString(content, "text/html");
     const baseElement = document.querySelector("base[href]");
-    preserveLocalFragments = baseElement?.getAttribute("href")?.trim() === "";
+    const links = Array.from(document.querySelectorAll("a[href], area[href]"));
+    preserveLocalFragments =
+      baseElement?.getAttribute("href")?.trim() === "" ||
+      (!baseElement &&
+        links.some((link) => isFragmentLink(link.getAttribute("href")!)));
     let base = source.href;
     if (baseElement) {
       try {
@@ -311,9 +319,9 @@ export async function prepareHtmlPreview(
     if (preserveLocalFragments) {
       // Keep native fragment navigation, including reports that disable scripts.
       // Other hyperlinks need an absolute destination in the opaque preview.
-      for (const link of document.querySelectorAll("a[href], area[href]")) {
+      for (const link of links) {
         const href = link.getAttribute("href")!;
-        if (trimURLWhitespace(href).startsWith("#")) continue;
+        if (isFragmentLink(href)) continue;
         try {
           link.setAttribute("href", new URL(href, base).href);
         } catch {
@@ -386,15 +394,15 @@ export async function prepareHtmlPreview(
     // base after inlining assets to avoid starting duplicate stylesheet loads.
     if (!preserveLocalFragments) baseElement?.setAttribute("href", base);
     signal?.throwIfAborted();
+    const prepared = Array.from(document.childNodes, (node) =>
+      node === document.documentElement
+        ? document.documentElement.outerHTML
+        : new XMLSerializer().serializeToString(node),
+    ).join("");
     return {
-      content: appendHtmlPreviewBaseHref(
-        Array.from(document.childNodes, (node) =>
-          node === document.documentElement
-            ? document.documentElement.outerHTML
-            : new XMLSerializer().serializeToString(node),
-        ).join(""),
-        artifactUrl,
-      ),
+      content: preserveLocalFragments
+        ? prepared
+        : appendHtmlPreviewBaseHref(prepared, artifactUrl),
       failedResources,
     };
   } finally {

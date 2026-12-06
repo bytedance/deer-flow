@@ -383,20 +383,21 @@ test.describe("Artifact preview stability", () => {
         .toBe(1);
       expect(resources).toHaveLength(4);
       expect(resources.every((resource) => resource.authenticated)).toBe(true);
-      if (fixture.name.startsWith("empty")) {
+      if (fixture.name === "default" || fixture.name.startsWith("empty")) {
         await frame.getByRole("link", { name: "Jump to section" }).click();
         await expect
           .poll(() =>
-            frame.locator("body").evaluate(() => ({
-              protocol: location.protocol,
-              hash: location.hash,
-              reached:
-                Math.abs(
-                  document.getElementById("details")!.getBoundingClientRect()
-                    .top,
-                ) < innerHeight,
-              scrolled: scrollY > 0,
-            })),
+            frame.locator("body").evaluate(() => {
+              const section = document.getElementById("details");
+              return {
+                protocol: location.protocol,
+                hash: location.hash,
+                reached:
+                  section !== null &&
+                  Math.abs(section.getBoundingClientRect().top) < innerHeight,
+                scrolled: scrollY > 0,
+              };
+            }),
           )
           .toEqual({
             protocol: "data:",
