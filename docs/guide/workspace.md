@@ -34,6 +34,8 @@ Screen readers announce the main chat button as **Send** when composing a
 message and **Stop current task** while a response is streaming, in the
 workspace language. Use the separate **Send update** button to queue or steer
 a running task when those controls are available.
+A steer pending at the final check before tool dispatch sends the agent back
+to the model with the new input so it can reconsider the planned actions.
 
 If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
