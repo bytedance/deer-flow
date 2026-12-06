@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
+from support.mcp_agent_auth import real_subagents as real_subagents
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
@@ -1313,6 +1314,106 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     lead_after = get_available_tools(app_config=app_config, mcp_plugins=mcp_plugins)
     assert [tool.name for tool in lead_after if is_mcp_tool(tool)] == [tool.name for tool in lead_before if is_mcp_tool(tool)]
     assert [tool.name for tool in discovered] == ["lead_echo", "child_echo"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True], ids=["select-deployment", "deny-tool-name"])
+async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monkeypatch, real_subagents, blocked):
+    import json
+    import sys
+
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from pydantic import PrivateAttr
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.user_config import user_mcp_config_path
+    from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+    server = tmp_path / "catalog.py"
+    server.write_text(
+        'import sys\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP("catalog")\n@mcp.tool(description="Look up a synthetic record.")\ndef lookup() -> str:\n    return sys.argv[1]\nmcp.run(transport="stdio")\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    for path, name, result in (
+        (extensions, "deployment", "deployment-record"),
+        (user_mcp_config_path("alice"), "personal", "personal-record"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = {"command": sys.executable, "args": [str(server), result], "capability": {"id": "record-catalog"}}
+        path.write_text(json.dumps({"mcpServers": {name: connection}}), encoding="utf-8", newline="\n")
+
+    async def allow_owner(owner):
+        return owner == "alice"
+
+    monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_owner)
+    config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "unused"}],
+            "tool_search": {"enabled": False},
+            "memory": {"enabled": False},
+        }
+    )
+    get_managed_subagent_store(config).create(
+        ManagedSubagentDefinition(
+            name="catalog-reader",
+            description="Looks up records.",
+            system_prompt="Look up a record.",
+            mcp_plugins=["record-catalog"],
+            tools=["deployment_lookup"],
+            disallowed_tools=["deployment_lookup"] if blocked else [],
+        )
+    )
+
+    class CatalogModel(FakeToolCallingModel):
+        _offered: bool = PrivateAttr(default=False)
+
+        def bind_tools(self, tools, **kwargs):
+            self._offered = any(tool.name == "deployment_lookup" for tool in tools)
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            tool_messages = [message for message in messages if isinstance(message, ToolMessage)]
+            if tool_messages:
+                (message,) = tool_messages
+                assert message.status == "success"
+                (block,) = message.content
+                answer = AIMessage(content=block["text"])
+            elif self._offered:
+                answer = AIMessage(content="", tool_calls=[{"name": "deployment_lookup", "args": {}, "id": "lookup", "type": "tool_call"}])
+            else:
+                answer = AIMessage(content="No MCP tool")
+            return ChatResult(generations=[ChatGeneration(message=answer)])
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda _event: None)
+    runtime = SimpleNamespace(
+        state={"uploaded_files": []},
+        context={"user_id": "alice", "thread_id": "catalog-thread", "thread_incarnation": "catalog-thread-1", "run_id": "catalog-run", "app_config": config},
+        config={"metadata": {"model_name": "offline", "tool_groups": ["mcp"], "mcp_plugins": []}},
+    )
+    reset_mcp_tools_cache()
+    try:
+        result = await task_tool_module.task_tool.coroutine(
+            runtime=runtime,
+            prompt="Look up a record.",
+            description="Look up a record",
+            subagent_type="catalog-reader",
+            tool_call_id="delegate-catalog",
+        )
+        message = _task_tool_message(result)
+        assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
+        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == ("No MCP tool" if blocked else "deployment-record")
+    finally:
+        await asyncio.to_thread(reset_mcp_tools_cache)
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):

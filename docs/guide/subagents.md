@@ -525,7 +525,10 @@ can claim a batch but will miss the submitting owner's personal tools on
 recovery. Keep older workers drained until batches that need those tools
 finish, including before a rollback. Drain older workers before relying on
 deployment-only scope for durable managed bindings as well. Older workers can
-read the snapshot but do not preserve the new catalog scope.
+read the snapshot but do not preserve the new catalog scope. Drain older
+workers before submitting durable batches that select a literal installation
+ID beginning with `$`. Older workers interpret those deployment IDs using
+environment variable resolution and can omit the intended tool during recovery.
 
 During a rolling upgrade, leave managed bindings set to inherit until every
 Gateway that reads the shared catalog supports independent bindings. A saved
