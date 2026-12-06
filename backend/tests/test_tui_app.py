@@ -733,6 +733,67 @@ async def test_unknown_command_shows_error_system_row():
 
 
 # --------------------------------------------------------------------------- #
+# /memory handler
+# --------------------------------------------------------------------------- #
+
+
+class _MemoryClient(_FakeClient):
+    def __init__(self, data):
+        self.data = data
+
+    def get_memory(self):
+        return self.data
+
+
+class _MemorySession(_FakeSession):
+    def __init__(self, data):
+        self.client = _MemoryClient(data)
+
+
+@pytest.mark.asyncio
+async def test_memory_prefers_deermem_user_summary():
+    session = _MemorySession(
+        {
+            "facts": [],
+            "user": {
+                "topOfMind": {
+                    "summary": "Preparing the quarterly report",
+                    "updatedAt": "2026-12-05T00:00:00Z",
+                }
+            },
+        }
+    )
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._show_memory()
+        await pilot.pause()
+    assert any("top of mind: Preparing the quarterly report" in r.text for r in _system_rows(app))
+
+
+@pytest.mark.asyncio
+async def test_memory_falls_back_to_legacy_top_level_summary():
+    session = _MemorySession({"facts": [], "topOfMind": "Legacy focus"})
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._show_memory()
+        await pilot.pause()
+    assert any("top of mind: Legacy focus" in r.text for r in _system_rows(app))
+
+
+@pytest.mark.asyncio
+async def test_memory_shows_dash_when_both_summaries_empty():
+    session = _MemorySession({"facts": [], "user": {"topOfMind": {"summary": ""}}})
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._show_memory()
+        await pilot.pause()
+    assert any("top of mind: —" in r.text for r in _system_rows(app))
+
+
+# --------------------------------------------------------------------------- #
 # /goal handler
 # --------------------------------------------------------------------------- #
 
