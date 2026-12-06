@@ -415,6 +415,9 @@ such a checkout, use `bash ./scripts/<name>.sh ...`.
 
    Hook setup calls pre-commit through uv, so uv's tool directory need not be on `PATH`.
 
+   To select a different Python executable, pass its path as one Make argument,
+   for example `make install PYTHON="/path with spaces/bin/python3"`.
+
 3. **(Optional) Pre-pull sandbox image**:
    ```bash
    # Recommended if using Docker/Container-based sandbox
