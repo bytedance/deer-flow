@@ -1220,3 +1220,66 @@ async def test_runtime_event_preference_lookup_fails_closed_on_malformed_shape(e
     assert repo.terminal_failures == []
     assert channel.sent == []
     assert channel.owners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_value",
+    [
+        pytest.param("false", id="string-value"),
+        pytest.param(1, id="integer-value"),
+        pytest.param(None, id="none-value"),
+    ],
+)
+async def test_runtime_event_preference_fallback_fails_closed_on_malformed_value(event_value):
+    row = _delivery_row(event="run_completed")
+    row["source_kind"] = "run"
+    repo = FakeDeliveryRepo([row])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda provider: channel,
+        resolve_notification_preferences=lambda owner: {"wecom": True, "run_completed": event_value},
+    )
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert repo.sent == []
+    assert repo.failed == [("delivery-1", "could not verify notification preference", False)]
+    assert repo.terminal_failures == []
+    assert channel.sent == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_event_preference_fallback_requires_explicit_opt_in():
+    row = _delivery_row(event="run_completed")
+    row["source_kind"] = "run"
+    repo = FakeDeliveryRepo([row])
+    channel = FakeChannel()
+    worker = NotificationDeliveryWorker(
+        delivery_repo=repo,
+        resolve_channel=lambda provider: channel,
+        resolve_notification_preferences=lambda owner: {"wecom": True},
+    )
+
+    await worker.run_once(now=datetime.now(UTC))
+
+    assert repo.sent == []
+    assert repo.failed == [("delivery-1", "disabled_by_owner", False)]
+    assert repo.terminal_failures == [("delivery-1", "disabled_by_owner")]
+    assert channel.sent == []
+
+    opt_in_row = _delivery_row(event="run_completed")
+    opt_in_row["source_kind"] = "run"
+    opt_in_repo = FakeDeliveryRepo([opt_in_row])
+    opt_in_channel = FakeChannel()
+    opt_in_worker = NotificationDeliveryWorker(
+        delivery_repo=opt_in_repo,
+        resolve_channel=lambda provider: opt_in_channel,
+        resolve_notification_preferences=lambda owner: {"wecom": True, "run_completed": True},
+    )
+
+    await opt_in_worker.run_once(now=datetime.now(UTC))
+
+    assert opt_in_repo.sent == ["delivery-1"]
+    assert len(opt_in_channel.sent) == 1
