@@ -111,6 +111,7 @@ Each guide is the full reference for its topic. Open the one you need.
 | --- | --- |
 | Models, providers, `config.yaml`, environment variables | [Configuration](docs/guide/configuration.md) |
 | DeepSeek web search, thinking mode and citation excerpts | [DeepSeek Web Search](backend/docs/CONFIGURATION.md#deepseek-web-search) |
+| DDG web search source filters | [DuckDuckGo source filters](backend/docs/CONFIGURATION.md#duckduckgo-source-filters) |
 | Docker, local development, upgrades, production deployment | [Running the Application](docs/guide/deployment.md) |
 | Workspace file tools, isolated shell providers, uploads and outputs | [Sandbox](docs/guide/sandbox.md) |
 | boxd machines, bounded output copies and cleanup retries | [boxd sandbox provider](backend/packages/harness/deerflow/community/boxd_sandbox/README.md) |

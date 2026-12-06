@@ -43,11 +43,12 @@ Inspect the external system before arranging further work.
 Migration `0053_batch_recovery` adds nullable policy, attempt and dispatch fields;
 legacy batches retain `retry`. Upgrade all batch workers before enabling this
 policy. Downgrade is refused while conservative work or unknown outcomes remain
-outstanding. To roll back from `0065_merge_batch_recovery` to the upstream
-`0064_coordination_channel_origin` schema, use the Alembic downgrade target
+outstanding. To roll back from `0067_merge_batch_recovery` to the upstream
+`0066_coord_task_list_index` schema, use the Alembic downgrade target
 `0053_batch_recovery@0052_batch_continuation`. This removes the batch recovery
-columns while preserving the upstream schema, including coordination task
-channel origins.
+columns while preserving the upstream schema, including explicit item retry
+generations and the owner-scoped coordination task index. Databases stamped at
+earlier batch recovery revisions upgrade through the retained merge history.
 
 There is no guarantee of exactly-once external effects: the regression
 establishes that this crash recovery path does not repeat the write.
@@ -76,10 +77,11 @@ reports are not copied into every dependent's context.
 
 ## Requested follow-up
 
-`continuation` describes remaining work the user already requested. After terminal
-batch results are saved, the lead performs that work in the original conversation
-through ordinary Run admission. Preserve the originating model selection, reasoning,
-limits and admitted retrieval scope. Busy conversations wait. While a question is
+`continuation` describes remaining work the user already requested. The lead
+performs that work in the original conversation through ordinary Run admission
+after the batch results and the source Run's successful outcome are both saved.
+Preserve the originating model selection, reasoning, limits and admitted
+retrieval scope. Busy conversations wait. While a question is
 unanswered the claim is kept until its lease expires, so the conversation is not
 reread on every poll.
 
@@ -88,10 +90,24 @@ Pending claims rotate so busy conversations do not starve others. Manual item re
 hold an unadmitted follow-up but do not re-arm one already dispatched. Without a Goal,
 a follow-up cannot request another automatic follow-up.
 
+After an ordinary source Run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching follow-ups
+and stops any Run admitted by those follow-ups, including after a lost launch
+reply.
+
+A source Run interruption, user rollback, or token or loop hard stop cancels
+batches whose follow-up is pending or dispatching. A later cleanup or delivery
+error preserves an existing hard stop. When a token or loop hard stop ends with
+a provider fallback, the worker attempts to stop sandbox commands. If that
+cleanup fails, the worker logs the failure and retains the provider error and
+hard-stop reason. Use the batch's cancellation control to stop an ordinary
+batch or cancel any eligible batch directly.
+
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion
-suppress pending work; a failed, cancelled or hard-stopped source Run cannot restart.
+suppress pending follow-ups. A failed, cancelled or hard-stopped source Run cannot
+wake a Goal.
 
 ## Authority, cancellation and recovery
 

@@ -46,7 +46,7 @@ type ChannelRuntimeConfigDialogProps = {
   provider: ChannelProvider | null;
   open: boolean;
   submitting: boolean;
-  initialStep?: "setup" | "binding";
+  initialStep?: "setup" | "binding" | "edit";
   onOpenChange: (open: boolean) => void;
   onSubmit: (
     provider: ChannelProvider,
@@ -120,6 +120,13 @@ export function ChannelRuntimeConfigDialog({
     if (!nextOpen) submissionGeneration.current += 1;
     onOpenChange(nextOpen);
   };
+  const handleConfigured = (updated: ChannelProvider) => {
+    if (initialStep === "edit") {
+      onConfigured?.(updated);
+    } else {
+      setConfiguredProvider(updated);
+    }
+  };
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (showQR || completionProvider) return;
@@ -128,7 +135,7 @@ export function ChannelRuntimeConfigDialog({
     if (hasWechatQR && submission) {
       void submission.then((updated) => {
         if (updated && submissionGeneration.current === generation)
-          setConfiguredProvider(updated);
+          handleConfigured(updated);
       });
     }
   };
@@ -212,17 +219,20 @@ export function ChannelRuntimeConfigDialog({
           </div>
 
           {hasWechatQR && completionProvider ? (
-            <WechatQRCompletion
-              provider={completionProvider}
-              onDone={() => onConfigured?.(completionProvider)}
-              bindingToResume={pendingBinding}
-              onRestart={(binding) => {
-                setPendingBinding(binding);
-                setStep("setup");
-                setMethod("qr");
-                setConfiguredProvider(null);
-              }}
-            />
+            open && (
+              <WechatQRCompletion
+                provider={completionProvider}
+                fromRuntimeSetup={configuredProvider !== null}
+                onDone={() => onConfigured?.(completionProvider)}
+                bindingToResume={pendingBinding}
+                onRestart={(binding) => {
+                  setPendingBinding(binding);
+                  setStep("setup");
+                  setMethod("qr");
+                  setConfiguredProvider(null);
+                }}
+              />
+            )
           ) : hasWechatQR ? (
             <Tabs
               value={selectedMethod}
@@ -246,7 +256,7 @@ export function ChannelRuntimeConfigDialog({
               </TabsList>
               <TabsContent value="qr" className="pt-5">
                 {showQR && open ? (
-                  <WechatQRLogin onConfigured={setConfiguredProvider} />
+                  <WechatQRLogin onConfigured={handleConfigured} />
                 ) : null}
               </TabsContent>
               <TabsContent value="token" className="pt-5">

@@ -13,15 +13,25 @@ from support.postgres import asyncpg_test_url
 from deerflow.persistence import bootstrap
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
-UPSTREAM_HEAD = "0064_coordination_channel_origin"
-PREVIOUS_RECOVERY_HEAD = "0061_merge_batch_recovery"
+UPSTREAM_HEAD = "0066_coord_task_list_index"
+PREVIOUS_RECOVERY_HEAD = "0065_merge_batch_recovery"
+RECOVERY_REVISIONS = ("0053_batch_recovery", "0056_merge_batch_recovery", "0059_merge_batch_recovery", "0061_merge_batch_recovery", PREVIOUS_RECOVERY_HEAD)
+RETRY_GENERATION_REVISIONS = ("0065_batch_item_retry_generation", UPSTREAM_HEAD)
+
+
+async def assert_upstream_shape(conn):
+    assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("thread_shares"))
+    assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("mcp_oauth_attempts"))
+    assert {"channel_origin", "run_settings"} <= await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("coord_tasks")})
+    assert "retry_generation" in await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batch_items")})
+    assert "ix_coord_tasks_owner_created" in await conn.run_sync(lambda sync: {index["name"] for index in sa.inspect(sync).get_indexes("coord_tasks")})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-@pytest.mark.parametrize("previous", ["0055_thread_shares", "0053_batch_recovery", "0058_mcp_browser_oauth", "0056_merge_batch_recovery", "0059_merge_batch_recovery", "0060_coordination_run_settings", UPSTREAM_HEAD, PREVIOUS_RECOVERY_HEAD])
+@pytest.mark.parametrize("previous", ["0055_thread_shares", "0058_mcp_browser_oauth", "0060_coordination_run_settings", "0064_coordination_channel_origin", *RECOVERY_REVISIONS, *RETRY_GENERATION_REVISIONS])
 async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade(tmp_path, backend, previous):
-    has_recovery = previous in {"0053_batch_recovery", "0056_merge_batch_recovery", "0059_merge_batch_recovery", PREVIOUS_RECOVERY_HEAD}
+    has_recovery = previous in RECOVERY_REVISIONS
     schema = None
     if backend == "postgres":
         uri = os.environ.get("TEST_POSTGRES_URI")
@@ -52,16 +62,18 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
             )
             if has_recovery:
                 await conn.execute(sa.text("UPDATE subagent_batch_items SET attempt_id='saved-attempt'"))
+            if previous in RETRY_GENERATION_REVISIONS:
+                await conn.execute(sa.text("UPDATE subagent_batch_items SET retry_generation=7"))
         await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("thread_shares"))
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("mcp_oauth_attempts"))
-            assert {"channel_origin", "run_settings"} <= await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("coord_tasks")})
+            await assert_upstream_shape(conn)
             assert (await conn.execute(sa.text("SELECT recovery_policy FROM subagent_batches"))).scalar_one() is None
             expected_attempt = "saved-attempt" if has_recovery else None
             assert tuple((await conn.execute(sa.text("SELECT status,result,attempt_id,dispatch_started_at FROM subagent_batch_items"))).one()) == ("succeeded", "old report", expected_attempt, None)
+            expected_generation = 7 if previous in RETRY_GENERATION_REVISIONS else None
+            assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == expected_generation
         async with engine.begin() as conn:
             await conn.execute(sa.text("UPDATE subagent_batches SET recovery_policy='conservative', status='running'"))
             await conn.execute(sa.text("UPDATE subagent_batch_items SET status='outcome_unknown', attempt_id='attempt', dispatch_started_at=CURRENT_TIMESTAMP"))
@@ -69,9 +81,8 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
             await asyncio.to_thread(command.downgrade, cfg, "0052_batch_continuation")
         async with engine.begin() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("thread_shares"))
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("mcp_oauth_attempts"))
-            assert {"channel_origin", "run_settings"} <= await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("coord_tasks")})
+            await assert_upstream_shape(conn)
+            assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == expected_generation
             await conn.execute(sa.text("UPDATE subagent_batches SET status='cancelled'"))
         remove_recovery = "0053_batch_recovery@0052_batch_continuation"
         with pytest.raises(RuntimeError, match="outcomes remain unknown"):
@@ -79,6 +90,8 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == bootstrap._get_head_revision()
             assert (await conn.execute(sa.text("SELECT status,attempt_id FROM subagent_batch_items"))).one() == ("outcome_unknown", "attempt")
+            await assert_upstream_shape(conn)
+            assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == expected_generation
         # Rolling back the other branch keeps the active recovery fence.
         await asyncio.to_thread(command.downgrade, cfg, "0055_thread_shares@0052_batch_continuation")
         async with engine.connect() as conn:
@@ -87,19 +100,19 @@ async def test_batch_recovery_upgrade_preserves_legacy_rows_and_guards_downgrade
             assert (await conn.execute(sa.text("SELECT attempt_id FROM subagent_batch_items"))).scalar_one() == "attempt"
         await asyncio.to_thread(command.upgrade, cfg, "head")
         async with engine.begin() as conn:
-            await conn.execute(sa.text("UPDATE subagent_batch_items SET status='cancelled'"))
+            await conn.execute(sa.text("UPDATE subagent_batch_items SET status='cancelled', retry_generation=9"))
         await asyncio.to_thread(command.downgrade, cfg, remove_recovery)
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT version_num FROM alembic_version"))).scalar_one() == UPSTREAM_HEAD
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("thread_shares"))
-            assert await conn.run_sync(lambda sync: sa.inspect(sync).has_table("mcp_oauth_attempts"))
-            assert {"channel_origin", "run_settings"} <= await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("coord_tasks")})
+            await assert_upstream_shape(conn)
             columns = await conn.run_sync(lambda sync: {col["name"] for col in sa.inspect(sync).get_columns("subagent_batch_items")})
             assert not {"attempt_id", "dispatch_started_at"} & columns
             assert (await conn.execute(sa.text("SELECT result FROM subagent_batch_items"))).scalar_one() == "old report"
+            assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == 9
         await bootstrap.bootstrap_schema(engine, backend=backend, postgres_schema=schema or "")
         async with engine.connect() as conn:
             assert (await conn.execute(sa.text("SELECT attempt_id FROM subagent_batch_items"))).scalar_one() is None
+            assert (await conn.execute(sa.text("SELECT retry_generation FROM subagent_batch_items"))).scalar_one() == 9
     finally:
         if schema:
             async with engine.begin() as conn:

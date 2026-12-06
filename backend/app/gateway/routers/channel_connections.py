@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import secrets
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -50,6 +51,7 @@ class ChannelProviderResponse(BaseModel):
     enabled: bool
     configured: bool
     connectable: bool
+    personal_binding_enabled: bool
     unavailable_reason: str | None = None
     auth_mode: str
     connection_status: str
@@ -87,8 +89,13 @@ class ChannelConnectResponse(BaseModel):
     mode: str
     url: str | None = None
     code: str
+    attempt_id: str
     instruction: str
     expires_in: int
+
+
+class ChannelConnectStatusResponse(BaseModel):
+    connection_id: str | None
 
 
 class ChannelConnectRequest(BaseModel):
@@ -403,27 +410,6 @@ def _connect_url(config: ChannelConnectionsConfig, provider: str, code: str) -> 
     raise HTTPException(status_code=404, detail="Unknown channel provider")
 
 
-def _connection_updated_at(connection: dict[str, Any]) -> datetime:
-    value = connection.get("updated_at")
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if isinstance(value, str) and value:
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            pass
-    return datetime.min.replace(tzinfo=UTC)
-
-
-def _newest_connection_by_provider(connections: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    by_provider: dict[str, dict[str, Any]] = {}
-    for item in connections:
-        existing = by_provider.get(item["provider"])
-        if existing is None or _connection_updated_at(item) > _connection_updated_at(existing):
-            by_provider[item["provider"]] = item
-    return by_provider
-
-
 def _credential_fields(provider: str) -> list[ChannelCredentialFieldResponse]:
     fields = _CREDENTIAL_FIELDS.get(provider)
     if fields is None:
@@ -450,28 +436,21 @@ def _provider_response(
     channels_config: dict[str, Any],
     provider: str,
     meta: dict[str, str],
-    connection: dict[str, Any] | None = None,
+    binding_statuses: Sequence[str] = (),
 ) -> ChannelProviderResponse:
     from app.gateway.auth_disabled import is_auth_disabled
 
+    personal_binding_enabled = not is_auth_disabled()
     status, unavailable_reason = _provider_status(config, channels_config, provider)
+    connectable = status["enabled"] and status["configured"] and unavailable_reason is None
+    connection_status = binding_statuses[0] if binding_statuses else "not_connected"
     if unavailable_reason is not None:
-        # The runtime provider is unavailable, so a stale "connected" row must
-        # not be reported as connected. Other statuses (e.g. "revoked") are
-        # preserved so consumers can still distinguish a revoked binding from a
-        # never-connected one.
-        if connection and connection["status"] != "connected":
-            connection_status = connection["status"]
-        else:
+        if connection_status == "connected":
             connection_status = "not_connected"
-    elif connection:
-        connection_status = connection["status"]
-    elif is_auth_disabled() and status["configured"] and unavailable_reason is None:
-        # Auth-disabled local mode routes every channel message to the default
-        # user, so a configured running channel needs no per-user binding.
+    elif "connected" in binding_statuses or (not personal_binding_enabled and connectable):
+        # Any active workspace keeps this provider connected. Local mode routes
+        # directly to the default user as soon as the runtime is ready.
         connection_status = "connected"
-    else:
-        connection_status = "not_connected"
     credential_values = _credential_values(provider, channels_config)
     if provider == "telegram" and not credential_values.get("bot_username"):
         bot_username = str(_provider_config(config, provider).bot_username or "").strip()
@@ -482,7 +461,8 @@ def _provider_response(
         display_name=meta["display_name"],
         enabled=status["enabled"],
         configured=status["configured"],
-        connectable=status["enabled"] and status["configured"] and unavailable_reason is None,
+        connectable=connectable,
+        personal_binding_enabled=personal_binding_enabled,
         unavailable_reason=unavailable_reason,
         auth_mode=meta["auth_mode"],
         connection_status=connection_status,
@@ -561,7 +541,10 @@ async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
                 raise
     owner_user_id = _get_user_id(request)
     connections = await repo.list_connections(owner_user_id) if repo is not None else []
-    by_provider = _newest_connection_by_provider(connections)
+    # list_connections returns newest first, including the most recent inactive status.
+    binding_statuses: dict[str, list[str]] = {}
+    for connection in connections:
+        binding_statuses.setdefault(connection["provider"], []).append(connection["status"])
 
     enabled_providers = [provider for provider in _PROVIDER_META if config.provider_status(provider)["enabled"]]
     # Readiness reconciliation is independent per provider; run it
@@ -573,8 +556,7 @@ async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
 
     providers: list[ChannelProviderResponse] = []
     for provider in enabled_providers:
-        connection = by_provider.get(provider)
-        providers.append(_provider_response(config, channels_config, provider, _PROVIDER_META[provider], connection))
+        providers.append(_provider_response(config, channels_config, provider, _PROVIDER_META[provider], binding_statuses.get(provider, ())))
     return ChannelProvidersResponse(enabled=config.enabled, providers=providers)
 
 
@@ -658,7 +640,7 @@ async def _disconnect_channel_provider_runtime(provider: str, request: Request) 
 
 
 @router.post("/{provider}/connect", response_model=ChannelConnectResponse)
-async def connect_channel_provider(provider: str, request: Request, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
+async def connect_channel_provider(provider: str, request: Request, response: Response, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
     config = await _get_channel_connections_config(request)
     channels_config = await _get_channels_config(request)
     if not config.enabled:
@@ -686,14 +668,28 @@ async def connect_channel_provider(provider: str, request: Request, body: Channe
         provider=provider,
         metadata={"notification_group_name": group_name} if group_name else None,
     )
+    response.headers["Cache-Control"] = "no-store"
     return ChannelConnectResponse(
         provider=provider,
         mode=_PROVIDER_META[provider]["auth_mode"],
         url=_connect_url(config, provider, code),
         code=code,
+        attempt_id=repo.hash_state(code),
         instruction=_connect_instruction(provider, code),
         expires_in=_STATE_TTL_SECONDS,
     )
+
+
+@router.get("/{provider}/connect/{attempt_id}", response_model=ChannelConnectStatusResponse)
+async def get_channel_connect_status(provider: str, attempt_id: str, request: Request, response: Response) -> ChannelConnectStatusResponse:
+    owner_user_id = _get_user_id(request)
+    config = await _get_channel_connections_config(request)
+    response.headers["Cache-Control"] = "no-store"
+    if not config.enabled:
+        return ChannelConnectStatusResponse(connection_id=None)
+    repo = _get_repository(request, config)
+    connection_id = await repo.get_binding_connection_id(owner_user_id=owner_user_id, provider=provider, attempt_id=attempt_id)
+    return ChannelConnectStatusResponse(connection_id=connection_id)
 
 
 @router.post("/{provider}/runtime-config", response_model=ChannelProviderResponse)

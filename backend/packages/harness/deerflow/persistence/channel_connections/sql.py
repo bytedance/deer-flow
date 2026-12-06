@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 # now-visible state, so a small bound converges under realistic contention.
 _UPSERT_MAX_ATTEMPTS = 3
 
+# Legacy upserts replace capabilities, which the browser API already omits.
+# A legacy rebind therefore clears the generation used by earlier receipts.
+_BINDING_GENERATION = "_deerflow_binding_generation"
+
 
 class ChannelCredentialCipher(CredentialsCipher):
     """Historical constructors for the channel-credentials cipher.
@@ -104,7 +108,8 @@ class ChannelConnectionRepository:
         data["external_account_id"] = data["external_account_id"] or None
         data["workspace_id"] = data["workspace_id"] or None
         data["scopes"] = data.pop("scopes_json") or []
-        data["capabilities"] = data.pop("capabilities_json") or {}
+        data["capabilities"] = dict(data.pop("capabilities_json") or {})
+        data["capabilities"].pop(_BINDING_GENERATION, None)
         data["metadata"] = data.pop("metadata_json") or {}
         for key in ("created_at", "updated_at", "last_seen_at", "last_error_at"):
             value = data.get(key)
@@ -126,17 +131,22 @@ class ChannelConnectionRepository:
         capabilities: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         status: str = "connected",
+        binding_attempt_id: str | None = None,
     ) -> dict[str, Any]:
         external_account_id_value = self._normalize_optional_identity(external_account_id)
         workspace_id_value = self._normalize_optional_identity(workspace_id)
+        confirming = binding_attempt_id is not None and status == "connected"
 
-        def _apply(row: ChannelConnectionRow) -> None:
+        def _apply(row: ChannelConnectionRow, generation: str | None) -> None:
             row.status = status
             row.external_account_name = external_account_name
             row.workspace_name = workspace_name
             row.bot_user_id = bot_user_id
             row.scopes_json = list(scopes or [])
             row.capabilities_json = dict(capabilities or {})
+            row.capabilities_json.pop(_BINDING_GENERATION, None)
+            if generation:
+                row.capabilities_json[_BINDING_GENERATION] = generation
             row.metadata_json = dict(metadata or {})
 
         async def _revoke_other_active_owners(session: AsyncSession) -> None:
@@ -164,11 +174,18 @@ class ChannelConnectionRepository:
             ChannelConnectionRow.external_account_id == external_account_id_value,
             ChannelConnectionRow.workspace_id == workspace_id_value,
         )
+        if confirming:
+            stmt = stmt.with_for_update()
 
         async with self.session_factory() as session:
             last_error: IntegrityError | None = None
             for _ in range(_UPSERT_MAX_ATTEMPTS):
                 try:
+                    # SQLite ignores FOR UPDATE. Reserve its writer before two
+                    # fresh attempts can read and replace the same generation.
+                    if confirming and session.get_bind().dialect.name == "sqlite":
+                        connection = await session.connection()
+                        await connection.exec_driver_sql("BEGIN IMMEDIATE")
                     row = (await session.execute(stmt)).scalar_one_or_none()
                     # Revoke any other owner's active row for this external identity
                     # *before* our connected row is flushed, so the partial unique
@@ -182,8 +199,24 @@ class ChannelConnectionRepository:
                             external_account_id=external_account_id_value,
                             workspace_id=workspace_id_value,
                         )
-                        session.add(row)
-                    _apply(row)
+                    generation = None
+                    if confirming:
+                        attempt = await session.scalar(
+                            select(ChannelOAuthStateRow)
+                            .where(
+                                ChannelOAuthStateRow.state_hash == binding_attempt_id,
+                                ChannelOAuthStateRow.owner_user_id == owner_user_id,
+                                ChannelOAuthStateRow.provider == provider,
+                                ChannelOAuthStateRow.consumed_at.is_not(None),
+                            )
+                            .with_for_update()
+                        )
+                        if attempt is not None:
+                            current_generation = (row.capabilities_json or {}).get(_BINDING_GENERATION) if row.status == "connected" else None
+                            generation = current_generation or self._new_id()
+                            attempt.metadata_json = {**(attempt.metadata_json or {}), "connection_id": row.id, _BINDING_GENERATION: generation}
+                    _apply(row, generation)
+                    session.add(row)
                     await session.commit()
                     await session.refresh(row)
                     return self._connection_to_dict(row)
@@ -519,11 +552,31 @@ class ChannelConnectionRepository:
                 return None
             return {
                 "owner_user_id": row.owner_user_id,
+                "attempt_id": state_hash,
                 "provider": row.provider,
                 "requested_scopes": row.requested_scopes_json or [],
                 "metadata": row.metadata_json or {},
                 "redirect_after": row.redirect_after,
             }
+
+    async def get_binding_connection_id(self, *, owner_user_id: str, provider: str, attempt_id: str, now: datetime | None = None) -> str | None:
+        """Read the active connection confirmed by this owner's short-lived binding attempt."""
+        async with self.session_factory() as session:
+            return await session.scalar(
+                select(ChannelConnectionRow.id)
+                .join(ChannelOAuthStateRow, ChannelConnectionRow.id == ChannelOAuthStateRow.metadata_json["connection_id"].as_string())
+                .where(
+                    ChannelOAuthStateRow.state_hash == attempt_id,
+                    ChannelOAuthStateRow.owner_user_id == owner_user_id,
+                    ChannelOAuthStateRow.provider == provider,
+                    ChannelOAuthStateRow.consumed_at.is_not(None),
+                    ChannelOAuthStateRow.expires_at >= (now or datetime.now(UTC)),
+                    ChannelConnectionRow.owner_user_id == owner_user_id,
+                    ChannelConnectionRow.provider == provider,
+                    ChannelConnectionRow.status == "connected",
+                    ChannelConnectionRow.capabilities_json[_BINDING_GENERATION].as_string() == ChannelOAuthStateRow.metadata_json[_BINDING_GENERATION].as_string(),
+                )
+            )
 
     async def find_connection_by_external_identity(
         self,

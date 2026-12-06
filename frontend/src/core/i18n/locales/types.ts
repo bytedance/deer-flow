@@ -804,6 +804,31 @@ export interface Translations {
     memorySaveFirst: string;
     memoryLoadFailed: string;
     memoryActionFailed: string;
+    ruleTracking: {
+      track: string;
+      tracked: string;
+      history: string;
+      pending: string;
+      pendingHint: string;
+      current: string;
+      quote: string;
+      effectiveDate: string;
+      retirementDate: string;
+      replacement: string;
+      replacementHint: string;
+      replace: string;
+      withdraw: string;
+      ignore: string;
+      more: string;
+      unavailable: string;
+      active: string;
+      superseded: string;
+      withdrawn: string;
+      delete: string;
+      deleteLabel: (content: string | null) => string;
+      deleteTitle: string;
+      deleteDescription: string;
+    };
   };
 
   // Trash view (Projects Phase 2)
@@ -1584,7 +1609,18 @@ export interface Translations {
     connect: string;
     modify: string;
     reconnect: string;
-    disconnect: string;
+    addConnection: string;
+    reconnectForNotifications: string;
+    unlinkMyAccount: string;
+    accountUnlinked: string;
+    channelAdministration: string;
+    disableChannel: string;
+    disableTitle: (name: string) => string;
+    disableDescription: (name: string) => string;
+    adminSetupRequired: string;
+    providerListUnavailable: string;
+    connectionListUnavailable: string;
+    runtimeSaved: string;
     connected: string;
     notConnected: string;
     pending: string;
@@ -1658,6 +1694,7 @@ export interface Translations {
       copyFailed: string;
       expiresAt: (time: string) => string;
       waiting: (provider: string) => string;
+      checkConnections: string;
       connected: (provider: string) => string;
       done: string;
       expired: string;
@@ -1669,7 +1706,6 @@ export interface Translations {
     saveAndConnect: string;
     saveChanges: string;
     descriptions: Record<string, string>;
-    connectedAs: (name: string) => string;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       supported: string;

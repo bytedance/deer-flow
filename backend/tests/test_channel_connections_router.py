@@ -66,8 +66,9 @@ def _make_app(
     *,
     runtime_config_store: ChannelRuntimeConfigStore | None = None,
     set_channels_config_state: bool = True,
+    user_factory=_user,
 ):
-    app = make_authed_test_app(user_factory=_user)
+    app = make_authed_test_app(user_factory=user_factory)
     app.state.channel_connections_config = config
     app.state.channel_connection_repo = repo
     if set_channels_config_state:
@@ -172,6 +173,7 @@ def test_get_providers_uses_existing_channels_config(tmp_path):
     assert body["enabled"] is True
     by_provider = {item["provider"]: item for item in body["providers"]}
     assert set(by_provider) == {"telegram", "slack", "discord", "feishu", "dingtalk", "wechat", "wecom"}
+    assert all(provider["personal_binding_enabled"] for provider in by_provider.values())
     assert by_provider["telegram"]["configured"] is True
     assert by_provider["telegram"]["auth_mode"] == "deep_link"
     assert by_provider["telegram"]["credential_values"] == {
@@ -246,6 +248,11 @@ def test_get_providers_reports_connected_without_binding_in_auth_disabled_mode(t
     monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     repo = anyio.run(_make_repo, tmp_path)
+
+    async def seed_history():
+        await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="U-old", status="revoked")
+
+    anyio.run(seed_history)
     app = _make_app(_enabled_connections_config(), repo, _channels_config())
 
     with TestClient(app) as client:
@@ -255,6 +262,7 @@ def test_get_providers_reports_connected_without_binding_in_auth_disabled_mode(t
     by_provider = {item["provider"]: item for item in response.json()["providers"]}
     # Auth-disabled local mode routes channel messages to the default user, so
     # a configured running channel is effectively connected without a binding.
+    assert all(not provider["personal_binding_enabled"] for provider in by_provider.values())
     assert by_provider["slack"]["connection_status"] == "connected"
     assert by_provider["feishu"]["connection_status"] == "connected"
 
@@ -410,7 +418,8 @@ def test_get_providers_restarts_configured_channel_when_service_can_reconcile(tm
     anyio.run(close_engine)
 
 
-def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
+@pytest.mark.parametrize("newest_status", ["connected", "pending"])
+def test_get_providers_uses_newest_connection_status_per_provider(tmp_path, newest_status):
     import anyio
 
     repo = anyio.run(_make_repo, tmp_path)
@@ -429,7 +438,7 @@ def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
             provider="slack",
             external_account_id="U-new",
             workspace_id="T-new",
-            status="connected",
+            status=newest_status,
         )
 
     anyio.run(seed_connections)
@@ -440,9 +449,29 @@ def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
 
     assert response.status_code == 200
     by_provider = {item["provider"]: item for item in response.json()["providers"]}
-    assert by_provider["slack"]["connection_status"] == "connected"
+    assert by_provider["slack"]["connection_status"] == newest_status
 
     anyio.run(close_engine)
+
+
+def test_get_providers_stays_connected_until_the_last_workspace_is_unlinked(tmp_path):
+    import anyio
+
+    repo = anyio.run(_make_repo, tmp_path)
+    app = _make_app(_enabled_connections_config(), repo, _channels_config(), user_factory=_non_admin_user)
+
+    async def bind(workspace):
+        return await repo.upsert_connection(owner_user_id=str(_non_admin_user().id), provider="slack", external_account_id="U1", workspace_id=workspace)
+
+    try:
+        with TestClient(app) as client:
+            bindings = [client.portal.call(bind, workspace) for workspace in ("T1", "T2")]
+            for binding, expected in zip(bindings, ("connected", "revoked"), strict=True):
+                assert client.delete(f"/api/channels/connections/{binding['id']}").status_code == 204
+                providers = client.get("/api/channels/providers").json()["providers"]
+                assert next(item["connection_status"] for item in providers if item["provider"] == "slack") == expected
+    finally:
+        anyio.run(close_engine)
 
 
 def test_get_connections_returns_current_user_connections_only(tmp_path):
@@ -516,6 +545,7 @@ def test_connect_slack_returns_binding_command_and_persists_state(tmp_path):
         response = client.post("/api/channels/slack/connect")
 
     assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
     body = response.json()
     assert body["provider"] == "slack"
     assert body["mode"] == "binding_code"
@@ -529,6 +559,66 @@ def test_connect_slack_returns_binding_command_and_persists_state(tmp_path):
     assert anyio.run(count_states) == 1
 
     anyio.run(close_engine)
+
+
+def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, monkeypatch):
+    from queue import Queue
+
+    import anyio
+    from slack_sdk import WebClient
+
+    from app.channels.message_bus import MessageBus
+    from app.channels.slack import SlackChannel
+
+    repo = anyio.run(_make_repo, tmp_path)
+    user = _non_admin_user()
+    app = _make_app(_enabled_connections_config(), repo, _channels_config(), user_factory=lambda: user)
+    slack = SlackChannel(bus=MessageBus(), config={"connection_repo": repo})
+    slack._web_client = WebClient(token="offline")
+    replies = Queue()
+
+    def post_reply(url, args):
+        replies.put(args["json"]["text"])
+        return {"status": 200, "headers": {}, "body": '{"ok": true}'}
+
+    monkeypatch.setattr(slack._web_client, "_perform_urllib_http_request", post_reply)
+
+    def bind(code, workspace):
+        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "text": f"/connect {code}"}, team_id=workspace)
+        assert code not in replies.get(timeout=5)
+
+    try:
+        with TestClient(app) as client:
+            slack._loop = client.portal.call(asyncio.get_running_loop)
+
+            def poll(attempt, provider="slack"):
+                response = client.get(f"/api/channels/{provider}/connect/{attempt['attempt_id']}")
+                assert response.status_code == 200
+                assert response.headers["cache-control"] == "no-store"
+                return response.json()
+
+            first, second, incomplete = [client.post("/api/channels/slack/connect").json() for _ in range(3)]
+            assert first["code"] != first["attempt_id"]
+            pending = {"connection_id": None}
+            bind(first["attempt_id"], "T1")
+            assert poll(first) == pending
+            bind(second["code"], "T2")
+            rows = client.get("/api/channels/connections").json()["connections"]
+            assert [row["workspace_id"] for row in rows] == ["T2"]
+            second_receipt = {"connection_id": rows[0]["id"]}
+            assert poll(second) == second_receipt
+            assert poll(first) == pending
+            bind(first["code"], "T1")
+            bind(incomplete["code"], "")
+            rows = client.get("/api/channels/connections").json()["connections"]
+            assert poll(first) == {"connection_id": next(row["id"] for row in rows if row["workspace_id"] == "T1")}
+            assert poll(second) == second_receipt
+            assert poll(incomplete) == poll({"attempt_id": "unknown"}) == pending
+            assert poll(first, "discord") == pending
+            user = _user()
+            assert poll(first) == pending
+    finally:
+        anyio.run(close_engine)
 
 
 def test_connect_binding_code_caps_pending_states_per_provider(tmp_path):
@@ -648,6 +738,11 @@ def test_browser_group_names_survive_state_consumption_and_bind_two_groups(tmp_p
         assert len({row["id"] for row in rows}) == 2
         assert len({row["workspace_id"] for row in rows}) == 2
         assert {row["workspace_name"] for row in rows} == {"Release team", "Support team"}
+        with TestClient(app) as client:
+            for response, name in zip(responses, ("Release team", "Support team"), strict=True):
+                attempt_id = response.json()["attempt_id"]
+                receipt = client.get(f"/api/channels/{provider}/connect/{attempt_id}").json()
+                assert receipt["connection_id"] == next(row["id"] for row in rows if row["workspace_name"] == name)
     finally:
         anyio.run(close_engine)
 
@@ -1416,11 +1511,11 @@ def test_disconnect_connection_is_current_user_scoped(tmp_path):
     anyio.run(close_engine)
 
 
-@pytest.mark.parametrize("worker_env", [{}, {"GATEWAY_WORKERS": "1"}, {"WEB_CONCURRENCY": "1"}, {"GATEWAY_WORKERS": ""}])
-def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, worker_env):
+@pytest.mark.parametrize("environment", [{}, {"GATEWAY_WORKERS": "1"}, {"WEB_CONCURRENCY": "1"}, {"GATEWAY_WORKERS": ""}, {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_ENV": "local", "ENVIRONMENT": "local"}])
+def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, environment):
     from app.channels.wechat_qr_login import WechatQRLogin
 
-    for name, value in worker_env.items():
+    for name, value in environment.items():
         monkeypatch.setenv(name, value)
     app = _make_app(_enabled_connections_config(), None, {})
     login = WechatQRLogin()
@@ -1437,6 +1532,7 @@ def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, w
         confirmed = client.post(f"{url}/poll")
         assert confirmed.status_code == 200
         assert confirmed.json()["status"] == "confirmed"
+        assert confirmed.json()["provider"]["personal_binding_enabled"] is (environment.get("DEER_FLOW_AUTH_DISABLED") != "1")
         assert confirmed.json()["provider"]["credential_values"]["bot_token"] == "********"
         assert "new-secret" not in confirmed.text
         assert _channels(app)["wechat"]["bot_token"] == "new-secret"

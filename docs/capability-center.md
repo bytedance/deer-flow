@@ -24,6 +24,7 @@ deferred to a separate proposal and PR.
 | Deployment MCP settings and cache reload | Administrator-only `/api/mcp/config` and `extensions_config.json` |
 | Lark installation and personal account authorization | Existing `/api/integrations/lark` services |
 | Skill archives, enable state, user storage | Existing `/api/skills` services |
+| Computer Use status and local driver installation | `backend/app/gateway/capabilities.py` (`ComputerUseAdapter`) and `backend/packages/harness/deerflow/community/cua/status.py` |
 | Agent selection | Agent config `mcp_plugins` and existing `skills` |
 | Integration-specific UI | `frontend/src/components/workspace/capabilities/plugin-adapters.tsx` |
 
@@ -128,6 +129,8 @@ The catalog version describes this manifest, not a remotely detected server
 version. A catalog listing does not install, enable, or authorize anything.
 
 The MCP form saves a personal HTTP endpoint and Authorization header.
+Before saving, it rejects a server URL that does not parse, is not HTTP(S), or
+embeds credentials, and shows the same localized message for each case.
 The advanced JSON editor retains stdio, SSE, OAuth token configuration, and
 per-user credential mappings supported by the existing MCP runtime. The presence
 of `oauth` in a manifest is not a new interactive OAuth implementation. Lark
@@ -142,7 +145,7 @@ service's authorization and validation; never add a provider branch to the galle
 
 - `GET /api/capabilities/catalog`: validated bundled manifests.
 - `GET /api/capabilities/installations/{adapter}`: safe installation projections
-  for `mcp`, `business`, `lark`, and `skills`; separate requests isolate integration failures.
+  for `mcp`, `business`, `lark`, `skills`, and `computer_use`; separate requests isolate integration failures.
 - `POST /api/capabilities/installations`: installation dispatch with `plugin_id`,
   `name`, adapter `configuration`, and optional `scope` (default `deployment`).
   Deployment scope requires an administrator; authenticated users may choose
@@ -160,6 +163,11 @@ OAuth secrets, and per-user credential mappings. `configured` means credentials
 are present; it does not mean a connection test succeeded. `health: unknown`
 is deliberate when no live check has run. Lark's existing configuration dialog
 owns live account verification.
+For `computer_use`, `installed` reports only whether the pinned local driver is
+installed (or `remote.base_url` is configured for `remote_cua`), `auth_status`
+is `configured` when all registration and readiness prerequisites pass and
+`required` otherwise, and `health` stays `unknown` without loading the native
+driver library during listing.
 
 ## Compatibility and execution
 
@@ -213,9 +221,10 @@ Writes still return 405 locally.
 Focused backend coverage includes real HTTP install/edit/delete against a
 temporary config, role checks, secret-free discovery, identity preservation,
 Agent persistence, delegated selection, and a real local stdio MCP invocation.
-Browser tests cover catalog installation, Agent selection save/reopen, existing
-icon editing, filtering, and desktop/mobile settings layouts. Browser fixture
-screenshots show sample integrations; they are not production default settings.
+Browser tests cover catalog installation, rejected server URLs, Agent
+selection save/reopen, existing icon editing, filtering, and desktop/mobile
+settings layouts. Browser fixture screenshots show sample integrations; they
+are not production default settings.
 
 ## Personal and deployment MCP configuration
 

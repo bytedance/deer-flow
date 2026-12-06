@@ -60,6 +60,7 @@ from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
 from deerflow.config.agents_config import load_agent_config, validate_agent_name
 from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
     effective_subagent_concurrency,
@@ -498,6 +499,7 @@ def build_middlewares(
     skill_authorization=None,
     extensions=None,
     subagent_execution_capacity: int | None = None,
+    computer_takeover_registered: bool = False,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -689,6 +691,19 @@ def build_middlewares(
     if model_config is not None and model_config.supports_vision:
         middlewares.append(ViewImageMiddleware())
 
+    computer_cfg = getattr(resolved_app_config, "computer_use", None)
+    computer_use_enabled = isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerObservationMiddleware
+
+        middlewares.append(
+            ComputerObservationMiddleware(
+                supports_vision=bool(model_config is not None and model_config.supports_vision),
+                max_frames=computer_cfg.observation.max_frames,
+                pii_redaction_config=getattr(resolved_app_config, "pii_redaction", None),
+            )
+        )
+
     # Auto-promote deferred MCP schemas from PR1 routing metadata before the
     # deferred filter decides which schemas to hide for this model call.
     if mcp_routing_middleware is not None:
@@ -781,6 +796,11 @@ def build_middlewares(
     safety_config = resolved_app_config.safety_finish_reason
     if safety_config.enabled:
         middlewares.append(SafetyFinishReasonMiddleware.from_config(safety_config))
+
+    if computer_use_enabled:
+        from deerflow.computer.middleware import ComputerTakeoverMiddleware
+
+        middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
@@ -1247,7 +1267,7 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model) + [setup_agent]
+        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1401,6 +1421,7 @@ def _assemble_lead_agent(
     # Resolve the model once so tool guidance uses the same effective settings.
     chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=resolved_app_config, attach_tracing=False, model_overrides=agent_model_overrides)
     raw_tools = get_available_tools(
+        mcp_user_id=resolved_user_id,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
         mcp_plugins=getattr(agent_config, "mcp_plugins", None),
@@ -1410,6 +1431,7 @@ def _assemble_lead_agent(
         **({"scheduler_capability": scheduler_capability} if scheduler_capability is not None else {}),
         app_config=resolved_app_config,
         chat_model=chat_model,
+        include_computer_tools=(not bool(cfg.get("is_subagent")) and not is_bootstrap and interaction_policy.allows_clarification and not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False)),
     )
     selected_child_model = cfg.get("subagent_model_name")
     if selected_child_model is not None:
@@ -1445,6 +1467,11 @@ def _assemble_lead_agent(
         top_k=resolved_app_config.tool_search.auto_promote_top_k,
     )
     mcp_routing_hints_section = get_mcp_routing_hints_prompt_section(authorized_tools, deferred_names=setup.deferred_names)
+    from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+
+    has_computer_takeover_tool = any(
+        getattr(tool, "name", None) == "computer_request_takeover" and isinstance(getattr(tool, "metadata", None), Mapping) and tool.metadata.get(COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY) is True for tool in final_tools
+    )
     middlewares = build_middlewares(
         config,
         model_name=model_name,
@@ -1459,6 +1486,7 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
+        computer_takeover_registered=has_computer_takeover_tool,
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,

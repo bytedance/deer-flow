@@ -16,6 +16,16 @@ from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.utils import oneshot_llm
 
 
+@pytest.fixture(autouse=True)
+def _bypass_route_model_auth_for_unit_tests(request, monkeypatch):
+    # Direct __wrapped__ unit tests pass request=None to focus on text cleaning
+    # and validation; TestInputPolishModelAuthorization exercises real HTTP auth.
+    if request.cls is TestInputPolishModelAuthorization:
+        return
+    monkeypatch.setattr(input_polish, "get_current_user_from_request", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(input_polish, "authorize_model_use", lambda *_args, **_kwargs: None)
+
+
 def _config(
     *,
     enabled: bool = True,
@@ -269,3 +279,108 @@ def test_polish_input_ignores_invalid_block_types(monkeypatch, block_type: objec
 
     assert result.rewritten_text == "Please summarize the report."
     assert result.changed is True
+
+
+class TestInputPolishModelAuthorization:
+    """POST /api/input-polish must enforce the shared model:use authorization policy."""
+
+    @pytest.fixture
+    def route_env(self, monkeypatch):
+        from fastapi import FastAPI, Request
+        from fastapi.testclient import TestClient
+
+        from app.gateway import authz
+        from app.gateway.deps import get_config
+        from app.gateway.routers import models
+        from deerflow.authz.rbac import RbacAuthorizationProvider
+        from deerflow.config.authorization_config import AuthorizationConfig
+
+        user = SimpleNamespace(id="user-123", system_role="user", oauth_provider=None, oauth_id=None)
+        config = AppConfig(
+            models=[ModelConfig(name=name, model=name, use="langchain_openai:ChatOpenAI") for name in ["restricted", "allowed"]],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+            authorization=AuthorizationConfig(enabled=True, fail_closed=True),
+        )
+        provider = RbacAuthorizationProvider(roles={"user": {"models": {"allow": ["allowed"]}}})
+        monkeypatch.setattr(authz, "_get_route_authorization_config", lambda: config.authorization)
+        monkeypatch.setattr(authz, "_get_cached_route_provider", lambda _config: provider)
+        monkeypatch.setattr(models, "get_optional_user_from_request", AsyncMock(return_value=user))
+
+        invoked: list[str] = []
+        fake_model = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content="Please summarize the report clearly.")))
+
+        def create_model(**kwargs):
+            invoked.append(kwargs["name"] if kwargs["name"] is not None else config.models[0].name)
+            return fake_model
+
+        monkeypatch.setattr(oneshot_llm, "create_chat_model", create_model)
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def authenticate(request: Request, call_next):
+            request.state.user = user
+            request.state.auth_source = "session"
+            request.state.auth = authz.AuthContext(user, ["runs:create"])
+            return await call_next(request)
+
+        app.dependency_overrides[get_config] = lambda: config
+        app.include_router(models.router)
+        app.include_router(input_polish.router)
+        with TestClient(app) as client:
+            yield SimpleNamespace(client=client, config=config, provider=provider, invoked=invoked, model=fake_model)
+
+    @pytest.mark.parametrize("configured_model", [None, "restricted"])
+    def test_denied_default_and_configured_models_return_403_without_invoking_llm(self, route_env, configured_model):
+        route_env.config.input_polish.model_name = configured_model
+        assert route_env.client.get("/api/models/restricted").status_code == 403
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 403
+        assert route_env.invoked == []
+        route_env.model.ainvoke.assert_not_awaited()
+
+    @pytest.mark.parametrize("configured_model", [None, "allowed"])
+    def test_allowed_default_and_configured_models_polish_successfully(self, route_env, configured_model):
+        if configured_model is None:
+            route_env.config.models.reverse()
+        route_env.config.input_polish.model_name = configured_model
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 200
+        assert response.json()["rewritten_text"] == "Please summarize the report clearly."
+        assert route_env.invoked == ["allowed"]
+        route_env.model.ainvoke.assert_awaited_once()
+
+    def test_disabled_authorization_preserves_existing_behavior(self, route_env):
+        route_env.config.authorization.enabled = False
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 200
+        assert route_env.invoked == ["restricted"]
+
+    @pytest.mark.parametrize("fail_closed", [False, True])
+    def test_provider_failure_honors_fail_closed_policy(self, route_env, monkeypatch, fail_closed):
+        route_env.config.authorization.fail_closed = fail_closed
+        route_env.config.input_polish.model_name = "allowed"
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("provider unavailable")
+
+        monkeypatch.setattr(route_env.provider, "authorize", broken)
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == (403 if fail_closed else 200)
+        assert route_env.invoked == ([] if fail_closed else ["allowed"])
+
+    def test_explicit_deny_is_not_bypassed_when_fail_open(self, route_env):
+        route_env.config.authorization.fail_closed = False
+
+        response = route_env.client.post("/api/input-polish", json={"text": "make this clearer"})
+
+        assert response.status_code == 403
+        assert route_env.invoked == []
