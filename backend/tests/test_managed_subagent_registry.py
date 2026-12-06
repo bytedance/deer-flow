@@ -208,6 +208,22 @@ def test_mcp_selection_follows_definition_and_override_precedence(monkeypatch):
     assert registry.BUILTIN_SUBAGENTS["general-purpose"].mcp_plugins is None
 
 
+def test_managed_mcp_selection_scope_follows_the_effective_binding(monkeypatch):
+    managed = _managed("planner").model_copy(update={"mcp_plugins": ["deployment-id"]})
+    monkeypatch.setattr(registry, "_managed_definitions", lambda **_: [managed])
+    config = SubagentsAppConfig.model_validate({"custom_agents": {"yaml-agent": {"description": "Agent", "system_prompt": "Work.", "mcp_plugins": ["personal-id"]}}})
+    planner = registry.get_subagent_config("planner", app_config=config)
+    assert planner.mcp_plugins == ["deployment-id"]
+    assert planner.mcp_deployment_only is True
+    assert registry.get_subagent_config("yaml-agent", app_config=config).mcp_deployment_only is False
+
+    for selection in (None, ["personal-id"]):
+        config = SubagentsAppConfig.model_validate({"agents": {"planner": {"mcp_plugins": selection}}})
+        planner = registry.get_subagent_config("planner", app_config=config)
+        assert planner.mcp_plugins == selection
+        assert planner.mcp_deployment_only is False
+
+
 def test_yaml_mcp_selection_preserves_literal_catalog_ids(tmp_path, monkeypatch):
     from deerflow.capabilities.runtime import selected_mcp_server_names
     from deerflow.config.app_config import AppConfig

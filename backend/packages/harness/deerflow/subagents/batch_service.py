@@ -579,6 +579,7 @@ class SubagentBatchService:
                 get_available_tools,
                 groups=spec.get("tool_groups"),
                 mcp_plugins=spec.get("mcp_plugins"),
+                mcp_deployment_only=spec.get("mcp_deployment_only") is True,
                 model_name=effective_model,
                 subagent_enabled=False,
                 include_upload_tool=False,

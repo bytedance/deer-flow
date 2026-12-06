@@ -60,6 +60,7 @@ class SubagentConfig:
     timeout_seconds: int = 900
     prompt_overlay: PromptOverlay = field(default_factory=PromptOverlay)
     mcp_plugins: list[str] | None = None
+    mcp_deployment_only: bool = False
 
 
 def _default_model_name(app_config: "AppConfig") -> str:

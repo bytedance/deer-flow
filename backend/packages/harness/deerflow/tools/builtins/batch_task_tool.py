@@ -266,6 +266,7 @@ async def batch_task(
     config_snapshot = asdict(config)
     # Older workers unpack this mapping directly into SubagentConfig.
     config_snapshot.pop("mcp_plugins")
+    config_snapshot.pop("mcp_deployment_only")
     config_snapshot["prompt_overlay"] = config.prompt_overlay.model_dump()
     execution_spec = {
         "subagent_config": config_snapshot,
@@ -280,6 +281,8 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    if config.mcp_deployment_only:
+        execution_spec["mcp_deployment_only"] = True
     if THREAD_INCARNATION_CONTEXT_KEY in context:
         execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = context[THREAD_INCARNATION_CONTEXT_KEY]
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:

@@ -503,8 +503,10 @@ still matches exact tool names, including selected MCP tools, and
 shared MCP cache expose the same tool name, selecting only one retains its
 version of that tool. The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
-When a worker recovers a batch that inherits a personal MCP installation, it
-discovers the connection from the batch owner's current personal catalog.
+A selection saved on a managed definition uses the deployment catalog.
+It keeps that scope when a worker retries a batch. An inherited or YAML
+selection can include the run owner's personal installations. Batch recovery
+uses the owner's current personal catalog for those selections.
 
 Managed updates apply the supplied fields to the current stored definition.
 Concurrent updates to different fields preserve both changes when every
@@ -521,7 +523,9 @@ When Gateway versions share a batch store, drain and stop older workers
 before enabling personal MCP selections in durable batches. An older worker
 can claim a batch but will miss the submitting owner's personal tools on
 recovery. Keep older workers drained until batches that need those tools
-finish, including before a rollback.
+finish, including before a rollback. Drain older workers before relying on
+deployment-only scope for durable managed bindings as well. Older workers can
+read the snapshot but do not preserve the new catalog scope.
 
 During a rolling upgrade, leave managed bindings set to inherit until every
 Gateway that reads the shared catalog supports independent bindings. A saved

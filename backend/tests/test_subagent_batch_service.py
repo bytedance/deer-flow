@@ -1336,8 +1336,8 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("personal", [False, True], ids=["deployment", "personal-owner"])
-async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, personal):
+@pytest.mark.parametrize("catalog", ["deployment", "personal-owner", "managed-collision", "managed-removed"])
+async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monkeypatch, tmp_path, real_subagents, catalog):
     import json
     import sys
     from collections import Counter
@@ -1356,10 +1356,14 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     from deerflow.mcp.cache import reset_mcp_tools_cache
     from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.managed_subagents import ManagedSubagentDefinition, get_managed_subagent_store
     from deerflow.persistence.subagent_batches import SubagentBatchRepository
     from deerflow.tools.builtins.batch_task_tool import BatchTaskItem, bind_batch_tools
 
+    managed = catalog.startswith("managed-")
+    removed = catalog == "managed-removed"
     calls = tmp_path / "calls.txt"
+    personal_calls = tmp_path / "personal-calls.txt" if managed else calls
     server = tmp_path / "echo.py"
     server.write_text(
         "from mcp.server.fastmcp import FastMCP\n"
@@ -1378,7 +1382,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     extensions = tmp_path / "extensions_config.json"
     connection = {"enabled": True, "command": sys.executable, "args": [str(server), str(calls)]}
     extensions.write_text(
-        json.dumps({"mcpServers": {} if personal else {"fixture": connection}}),
+        json.dumps({"mcpServers": {} if catalog == "personal-owner" else {"fixture": connection}}),
         encoding="utf-8",
     )
     working_config = tmp_path / "config.yaml"
@@ -1391,15 +1395,15 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(working_config))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     app_config = AppConfig.from_file(str(working_config))
-    echo_name = "fixture_echo"
-    if personal:
-        for owner, output in (("user-1", calls), ("default", tmp_path / "other-owner-calls.txt")):
+    echo_names = ["fixture_echo"]
+    if catalog != "deployment":
+        for owner, output in (("user-1", personal_calls), ("default", tmp_path / "other-owner-calls.txt")):
             path = user_mcp_config_path(owner)
             path.parent.mkdir(parents=True)
             definition = {**connection, "args": [str(server), str(output)], "capability": {"id": installation_id("fixture", {})}}
             path.write_text(json.dumps({"mcpServers": {"fixture": definition}}), encoding="utf-8")
             if owner == "user-1":
-                echo_name = personal_server_name(owner, "fixture", definition) + "_echo"
+                echo_names.append(personal_server_name(owner, "fixture", definition) + "_echo")
 
         async def allow_fixture_owner(owner):
             return owner in {"user-1", "default"}
@@ -1407,10 +1411,11 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", allow_fixture_owner)
 
     class OfflineEchoModel(FakeToolCallingModel):
-        _has_echo: bool = PrivateAttr(default=False)
+        _echo_name: str | None = PrivateAttr(default=None)
 
         def bind_tools(self, tools, **kwargs):
-            self._has_echo = any(getattr(tool, "name", None) == echo_name for tool in tools)
+            bound = {tool.name for tool in tools}
+            self._echo_name = next((name for name in echo_names if name in bound), None)
             return self
 
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -1420,10 +1425,10 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                 assert result.status == "success"
                 (block,) = result.content
                 answer = AIMessage(content=block["text"])
-            elif self._has_echo:
+            elif self._echo_name is not None:
                 prompt = next(message.content for message in messages if isinstance(message, HumanMessage))
                 token = next(line.removeprefix("MCP echo: ") for line in prompt.splitlines() if line.startswith("MCP echo: "))
-                answer = AIMessage(content="", tool_calls=[{"name": echo_name, "args": {"text": token}, "id": "echo-call", "type": "tool_call"}])
+                answer = AIMessage(content="", tool_calls=[{"name": self._echo_name, "args": {"text": token}, "id": "echo-call", "type": "tool_call"}])
             else:
                 answer = AIMessage(content="No MCP tool")
             return ChatResult(generations=[ChatGeneration(message=answer)])
@@ -1447,10 +1452,15 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         expected_calls = [legacy_token]
         batch_tool, *_ = bind_batch_tools(service, app_config=app_config)
         chosen = installation_id("fixture", {})
+        if managed:
+            await asyncio.to_thread(
+                get_managed_subagent_store(app_config).create,
+                ManagedSubagentDefinition(name="mcp-planner", description="Plan.", system_prompt="Use the available tool.", mcp_plugins=[chosen]),
+            )
         submissions = [
-            ("independent", [chosen, "removed-id", chosen], [], True),
+            ("independent", [chosen, "removed-id", chosen], [], not removed),
             ("empty", [], [chosen], False),
-            ("inherit", None, [chosen], True),
+            ("inherit", None, [chosen], catalog != "managed-collision"),
             ("removed", ["removed-id"], [chosen], False),
         ]
         for key, child, parent, should_call in submissions:
@@ -1464,7 +1474,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                 ),
                 title="Echo batch",
                 items=[BatchTaskItem(key=key, prompt=f"MCP echo: {token}")],
-                subagent_type="general-purpose",
+                subagent_type="mcp-planner" if managed and key == "independent" else "general-purpose",
                 tool_call_id=f"mcp-call-{key}",
             )
             (message,) = command.update["messages"]
@@ -1474,6 +1484,8 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                 expected_calls.append(token)
 
         app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=["removed-id"])
+        if removed:
+            extensions.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
         claim_time = datetime.now(UTC) - timedelta(seconds=2)
         claimed = await repository.claim_items(now=claim_time, lease_owner="lost-worker", lease_seconds=1, limit=len(expected_by_batch))
         assert {item["batch"]["id"] for item in claimed} == expected_by_batch.keys()
@@ -1488,7 +1500,11 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             batch = await repository.get_batch(batch_id, user_id="user-1")
             assert (item["status"], item["attempt"], item["result"], item["error"]) == ("succeeded", 2, expected, None)
             assert batch["status"] == "completed"
-        assert Counter(calls.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
+        expected_log = personal_calls if removed else calls
+        assert Counter(expected_log.read_text(encoding="utf-8").splitlines()) == Counter(expected_calls)
+        if managed:
+            unused_log = calls if removed else personal_calls
+            assert not unused_log.exists()
         assert not (tmp_path / "other-owner-calls.txt").exists()
     finally:
         await service.stop()

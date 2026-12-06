@@ -167,6 +167,7 @@ def get_available_tools(
     subagent_enabled: bool = False,
     *,
     mcp_plugins: list[str] | None = None,
+    mcp_deployment_only: bool = False,
     include_upload_tool: bool = True,
     include_conversation_reader: bool = False,
     scheduler_capability: SchedulerRunCapability | None = None,
@@ -186,6 +187,7 @@ def get_available_tools(
     Args:
         groups: Optional list of tool groups to filter by.
         include_mcp: Whether to include tools from MCP servers (default: True).
+        mcp_deployment_only: Resolve MCP bindings against deployment installations only.
         model_name: Optional model name to determine if vision tools should be included.
         chat_model: Constructed model whose effective output cap supplies write_file
             guidance. When supplied, an absent cap omits the hint; only callers
@@ -339,15 +341,16 @@ def get_available_tools(
                     # MCP pays no config-hashing or discovery cost, while one that
                     # did still checks the existing cache for staleness.
                     refresh_mcp_cache_if_active()
-                from deerflow.mcp.user_tools import get_user_mcp_tools
+                personal_tools, personal_config = [], ExtensionsConfig()
+                if not mcp_deployment_only:
+                    from deerflow.mcp.user_tools import get_user_mcp_tools
 
-                try:
-                    personal_tools, personal_config = get_user_mcp_tools() if mcp_user_id is None else get_user_mcp_tools(owner=mcp_user_id)
-                except Exception as exc:
-                    # Invalid personal credentials must neither be logged nor
-                    # bypass explicit selection of the platform tools.
-                    logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
-                    personal_tools, personal_config = [], ExtensionsConfig()
+                    try:
+                        personal_tools, personal_config = get_user_mcp_tools() if mcp_user_id is None else get_user_mcp_tools(owner=mcp_user_id)
+                    except Exception as exc:
+                        # Invalid personal credentials must neither be logged nor
+                        # bypass explicit selection of the platform tools.
+                        logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                 if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
                     from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
