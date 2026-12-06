@@ -29,6 +29,8 @@ spec:
         # Restart the Gateway to reload its Secret-backed URLs when a bundled Service is renamed.
         {{- if .Values.postgresql.enabled }}
         deerflow.tech/postgres-service: {{ include "deer-flow.postgresFullname" . | quote }}
+        {{- else if and .Values.postgresql.external.databaseUrl (not (include "deer-flow.databaseUserSecret" .)) }}
+        deerflow.tech/postgres-revision: {{ include "deer-flow.externalPostgresRevision" . | quote }}
         {{- end }}
         {{- if .Values.redis.enabled }}
         deerflow.tech/redis-service: {{ include "deer-flow.redisFullname" . | quote }}

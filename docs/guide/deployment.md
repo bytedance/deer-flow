@@ -595,6 +595,10 @@ the controller revision hash. The rendered Service name is the host in the
 chart-generated connection URL. When a bundled Service is renamed, Helm also
 updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
 
+With bundled PostgreSQL disabled, `helm upgrade` compares `postgresql.external.databaseUrl` with the installed chart-managed Secret. A change rolls the Gateway using the Helm release revision.
+For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision` to a non-secret string. Whenever this setting is in use, bump it with every URL or password change.
+If you manage the Secret yourself, restart the Gateway after updating its `database-url` key.
+
 Before upgrading a persistent installation, compare the StatefulSet names in
 `helm get manifest` with those in `helm template` for the same release, namespace
 and values. If the release was uninstalled, its data PVCs are retained by default.

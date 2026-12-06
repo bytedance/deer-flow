@@ -237,6 +237,21 @@ imagePullSecrets:
 {{- include "deer-flow.databaseUserSecret" . | default (printf "%s-postgres" (include "deer-flow.fullname" .)) -}}
 {{- end -}}
 
+{{/* Reuse the installed rollout marker while the Secret holds the desired DSN.
+     Offline renderers can supply their own non-secret revision. */}}
+{{- define "deer-flow.externalPostgresRevision" -}}
+{{- with .Values.postgresql.external.rolloutRevision -}}
+{{- printf "manual-%s" . -}}
+{{- else -}}
+{{- $secret := lookup "v1" "Secret" (include "deer-flow.namespace" .) (include "deer-flow.databaseUrlSecret" .) -}}
+{{- $revision := printf "helm-%d" .Release.Revision -}}
+{{- if eq (dig "data" "database-url" "" $secret) (.Values.postgresql.external.databaseUrl | b64enc) -}}
+{{- $revision = dig "metadata" "annotations" "deerflow.tech/postgres-revision" $revision $secret -}}
+{{- end -}}
+{{- $revision -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the redis StatefulSet/Service. */}}
 {{- define "deer-flow.redisFullname" -}}
 {{- include "deer-flow.bundledServiceName" (dict "root" . "component" "redis") -}}
