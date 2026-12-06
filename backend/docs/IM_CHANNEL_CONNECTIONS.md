@@ -792,9 +792,11 @@ imports an existing `{DEER_FLOW_HOME}/channels/runtime-config.json` (a
 provider already in the table keeps its row) and then deletes the plaintext
 file, so a downgrade to a build without the table must re-enter UI-configured
 bots. For a symlinked config, the import removes the plaintext destination
-and preserves the configured symlink. The import holds the JSON writer lock
-from the snapshot read through cleanup. If another program replaces the file
-without using that lock, cleanup keeps changes it detects. Review the file
+and preserves the configured symlink. After acquiring the JSON writer lock,
+the importer checks which destination the link selects and retries on the new
+destination if it changed. The import holds that lock through cleanup. If
+another program changes the selection after the SQL commit or replaces the
+imported file without using the lock, cleanup keeps the affected file. Review it
 before restarting the Gateway since existing SQL rows take precedence on
 later imports. A readable legacy file that cannot be locked can seed SQL and
 stays on disk for manual cleanup. If the legacy path cannot be resolved or
@@ -810,15 +812,22 @@ its transport or revoking its connections. A failed publication returns `503`
 before those operations run. If a later transport or repository step fails, the
 Gateway attempts to restore the previous provider settings while it still owns
 the published revision. A competing file update takes precedence. If recovery
-fails, check the Gateway logs, repair the storage or transport, and retry the
-intended operation. A Gateway crash between the file write and the live
+restores the active settings but encounters a conflict on a retired file, the
+Gateway reconciles the active transport and reports the retired file conflict
+with `503`. If the selected snapshot cannot be read during recovery, the Store
+keeps its last cached settings. Check the Gateway logs, repair the storage or
+transport, and retry the intended operation. A Gateway crash between the file write and the live
 operations can leave the file ahead of the transport or connection records.
 
 For a symlinked runtime config, keep its destination directory writable. An update checks the destination
 after acquiring its sidecar lock and again before acknowledging the operation.
 If the link changed, the update reloads the live file under its own lock and
-applies the provider change there. A newly selected file that is unreadable
-or invalid is preserved and the update fails.
+applies the provider change there, including resolving masked fields against
+that file. If the selection changes while the transport operation runs, the
+Gateway checks the effective configuration and reports a conflict with `503`
+when the active settings differ. A completed connection revocation stays in
+effect. A newly selected file that is unreadable or invalid is preserved and
+the update fails.
 Every provider entry must be a JSON object. A malformed entry prevents saves,
 disconnects and removals until the file is repaired.
 

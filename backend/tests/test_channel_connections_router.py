@@ -1017,15 +1017,30 @@ class _RuntimeConfigTransport:
         self.is_running = False
 
 
-@pytest.mark.parametrize(("failure", "status"), [("start", 400), ("stop", 400), ("revoke", 500), ("revoke-after-rotation", 500), ("readback", 500)])
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        ("start", 400),
+        ("start-recovery", 400),
+        ("stop", 400),
+        ("revoke", 500),
+        ("revoke-after-rotation", 500),
+        ("revoke-retired-conflict", 503),
+        ("revoke-active-conflict", 503),
+        ("revoke-both-conflict", 503),
+        ("revoke-unreadable", 503),
+        ("readback", 500),
+    ],
+)
 def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, monkeypatch, failure, status):
     import anyio
 
     path = tmp_path / "runtime-config.json"
     before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
     newer = {"enabled": True, "bot_token": "xoxb-new", "app_token": "xapp-new"}
+    peer = {"enabled": True, "bot_token": "xoxb-peer", "app_token": "xapp-peer"}
     first, second = tmp_path / "first.json", tmp_path / "second.json"
-    if failure == "revoke-after-rotation":
+    if failure == "revoke-after-rotation" or failure.endswith("-conflict"):
         symlink_or_skip(path, first)
         ChannelRuntimeConfigStore(second).set_provider_config("slack", newer)
     store = ChannelRuntimeConfigStore(path)
@@ -1037,16 +1052,56 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
     monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
 
     def rotate():
-        path.unlink()
-        symlink_or_skip(path, second)
+        replacement = path.with_suffix(".next")
+        symlink_or_skip(replacement, second)
+        replacement.replace(path)
+
+    publications = []
+    if failure.endswith("-conflict"):
+        save = store._save
+
+        def rotate_after_publication(target, data):
+            revision = save(target, data)
+            if len(publications) < 2:
+                assert data["slack"]["_runtime_disabled"] is True
+                publications.append(target)
+                if target == first:
+                    rotate()
+            return revision
+
+        monkeypatch.setattr(store, "_save", rotate_after_publication)
 
     async def fail_revoke(**_kwargs):
+        assert service.get_channel("slack") is None
         if failure == "revoke-after-rotation":
             await asyncio.to_thread(rotate)
+        if failure == "revoke-unreadable":
+            await asyncio.to_thread(path.write_text, "{", encoding="utf-8")
+        if failure.endswith("-conflict"):
+            assert publications == [first, second]
+            for target, conflict in [(first, "retired"), (second, "active")]:
+                if failure in {f"revoke-{conflict}-conflict", "revoke-both-conflict"}:
+                    await asyncio.to_thread(ChannelRuntimeConfigStore(target).set_provider_config, "slack", peer)
         raise RuntimeError("fixture repository unavailable")
 
     revoke = AsyncMock(side_effect=fail_revoke)
     readback_failed = threading.Event()
+    previous_start_rejected = False
+
+    if failure == "start-recovery":
+        start = _RuntimeConfigTransport.start
+        old_starts = 0
+
+        async def fail_first_restart(transport):
+            nonlocal old_starts, previous_start_rejected
+            if transport.token == before["bot_token"]:
+                old_starts += 1
+                if old_starts == 2:
+                    previous_start_rejected = True
+                    return
+            await start(transport)
+
+        monkeypatch.setattr(_RuntimeConfigTransport, "start", fail_first_restart)
 
     async def seed_connection():
         await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="original-user", status="connected")
@@ -1072,8 +1127,8 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
             assert original is not None and original.is_running
             original.fail_stop = failure == "stop"
             try:
-                if failure in {"start", "readback"}:
-                    token = "reject-start" if failure == "start" else "xoxb-new"
+                if failure.startswith("start") or failure == "readback":
+                    token = "reject-start" if failure.startswith("start") else "xoxb-new"
                     response = client.post("/api/channels/slack/runtime-config", json={"values": {"bot_token": token, "app_token": "xapp-new"}})
                 else:
                     response = client.delete("/api/channels/slack/runtime-config")
@@ -1082,21 +1137,100 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
                     revoke.assert_awaited_once_with(provider="slack")
                 if failure == "readback":
                     assert readback_failed.is_set()
-                expected = newer if failure in {"readback", "revoke-after-rotation"} else before
-                if failure == "revoke-after-rotation":
+                if failure == "start-recovery":
+                    assert previous_start_rejected
+                if failure in {"revoke-active-conflict", "revoke-both-conflict"}:
+                    expected = peer
+                elif failure in {"readback", "revoke-after-rotation", "revoke-retired-conflict"}:
+                    expected = newer
+                else:
+                    expected = before
+                if failure == "revoke-after-rotation" or failure.endswith("-conflict"):
                     assert path.readlink() == second
-                    assert ChannelRuntimeConfigStore(first).get_provider_config("slack") == before
+                    retired = peer if failure in {"revoke-retired-conflict", "revoke-both-conflict"} else before
+                    assert ChannelRuntimeConfigStore(first).get_provider_config("slack") == retired
                 active = service.get_channel("slack")
-                assert active is not None and active.is_running and active.token == expected["bot_token"]
-                assert service.get_channel_config("slack") == expected
-                assert store.get_provider_config("slack") == json.loads(path.read_bytes())["slack"] == expected
+                if failure in {"revoke-active-conflict", "revoke-both-conflict", "revoke-unreadable"}:
+                    assert active is None
+                else:
+                    assert active is not None and active.is_running and active.token == expected["bot_token"]
+                    assert service.get_channel_config("slack") == expected
+                assert store.get_provider_config("slack") == expected
+                if failure == "revoke-unreadable":
+                    assert path.read_text(encoding="utf-8") == "{"
+                else:
+                    assert json.loads(path.read_bytes())["slack"] == expected
                 assert client.portal.call(repo.list_connections, str(_user().id))[0]["status"] == "connected"
+                if failure in {"revoke-active-conflict", "revoke-both-conflict", "revoke-unreadable"}:
+                    response = client.post("/api/channels/slack/runtime-config", json={"values": {"bot_token": "xoxb-next", "app_token": "xapp-next"}})
+                    assert response.status_code == 200
+                    active = service.get_channel("slack")
+                    assert active is not None and active.is_running and active.token == "xoxb-next"
+                    assert ChannelRuntimeConfigStore(path).get_provider_config("slack") == service.get_channel_config("slack")
+                    assert client.portal.call(repo.list_connections, str(_user().id))[0]["status"] == "connected"
                 assert not list(tmp_path.glob("*.tmp"))
             finally:
                 original.fail_stop = False
                 client.portal.call(service.stop)
     finally:
         anyio.run(close_engine)
+
+
+@pytest.mark.parametrize("rotation", ["before-post", "during-start", "missing-masked-value"])
+def test_runtime_config_post_uses_the_selected_file_through_transport_start(tmp_path, monkeypatch, rotation):
+    path, first, second = (tmp_path / name for name in ("runtime.json", "first.json", "second.json"))
+    before = {"enabled": True, "bot_token": "xoxb-first", "app_token": "xapp-first", "allowed_users": ["first"]}
+    selected = {"enabled": True, "bot_token": "xoxb-second", "allowed_users": ["second"]}
+    if rotation != "missing-masked-value":
+        selected["app_token"] = "xapp-second"
+    ChannelRuntimeConfigStore(first).set_provider_config("slack", before)
+    ChannelRuntimeConfigStore(second).set_provider_config("slack", selected)
+    symlink_or_skip(path, first)
+    replacement = path.with_suffix(".next")
+    symlink_or_skip(replacement, second)
+    store = ChannelRuntimeConfigStore(path)
+    service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    start = _RuntimeConfigTransport.start
+
+    async def start_with_rotation(transport):
+        if transport.token == "xoxb-edit":
+            await asyncio.to_thread(replacement.replace, path)
+        await start(transport)
+
+    if rotation == "during-start":
+        monkeypatch.setattr(_RuntimeConfigTransport, "start", start_with_rotation)
+
+    app = _make_app(_enabled_connections_config(), None, runtime_config_store=store)
+    with TestClient(app) as client:
+        client.portal.call(service.start)
+        try:
+            if rotation != "during-start":
+                replacement.replace(path)
+            response = client.post(
+                "/api/channels/slack/runtime-config",
+                json={"values": {"bot_token": "xoxb-edit", "app_token": channel_connections._MASKED_CREDENTIAL_VALUE}},
+            )
+            if rotation == "during-start":
+                assert response.status_code == 503
+                assert json.loads(first.read_bytes())["slack"] == {**before, "bot_token": "xoxb-edit"}
+                expected = live_expected = selected
+            else:
+                assert json.loads(first.read_bytes())["slack"] == before
+                if rotation == "missing-masked-value":
+                    assert response.status_code == 400
+                    expected, live_expected = selected, before
+                else:
+                    assert response.status_code == 200
+                    expected = live_expected = {**selected, "bot_token": "xoxb-edit"}
+            assert path.resolve() == second
+            assert ChannelRuntimeConfigStore(path).get_provider_config("slack") == expected
+            assert service.get_channel_config("slack") == live_expected
+            active = service.get_channel("slack")
+            assert active is not None and active.is_running and active.token == live_expected["bot_token"]
+        finally:
+            client.portal.call(service.stop)
 
 
 @pytest.mark.asyncio

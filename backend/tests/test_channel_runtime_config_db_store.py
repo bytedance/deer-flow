@@ -15,6 +15,9 @@ import asyncio
 import json
 import logging
 import os
+import selectors
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -25,6 +28,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 from support.symlinks import symlink_or_skip
 
+from app.channels import runtime_config_store
 from app.channels.runtime_config_store import (
     RUNTIME_CHANNEL_DISABLED_FLAG,
     ChannelRuntimeConfigEncryptionUnavailable,
@@ -40,6 +44,7 @@ from deerflow.persistence.base import Base
 from deerflow.persistence.channel_runtime_configs import ChannelRuntimeConfigRow, SqlChannelRuntimeConfigRepository
 from deerflow.persistence.engine import close_engine, init_engine_from_config
 from deerflow.persistence.postgres_schema import dsn_with_search_path
+from deerflow.utils.file_lock import advisory_lock_path, legacy_advisory_lock_path
 
 SLACK = {"enabled": True, "bot_token": "xoxb-secret-token", "app_token": "xapp-secret-token"}
 TOMBSTONE = {"enabled": False, RUNTIME_CHANNEL_DISABLED_FLAG: True}
@@ -363,6 +368,129 @@ def test_sql_migration_holds_the_legacy_writer_lock_until_cleanup(session_factor
     assert checked
     assert store.load_all() == {"slack": SLACK}
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotation", ["current-lock", "legacy-lock", "lock-error", "after-read", "after-commit"])
+async def test_channel_startup_import_respects_legacy_destination_rotation(tmp_path, monkeypatch, rotation):
+    monkeypatch.setattr(paths, "_paths", paths.Paths(base_dir=tmp_path / "home"))
+    config = _app_config(tmp_path, "sqlite")
+    config.channel_connections.enabled = True
+    config.channel_connections.slack.enabled = True
+    config.channel_connections.telegram.enabled = True
+    configured = tmp_path / "home" / "channels" / "runtime-config.json"
+    first, second = configured.with_name("First.json"), configured.with_name("second.json")
+    stale = {**SLACK, "bot_token": "from-retired-file"}
+    telegram = {"enabled": True, "bot_token": "second-file-only"}
+    _write_legacy(first, {"slack": stale})
+    _write_legacy(second, {"slack": SLACK, "telegram": telegram})
+    original = first.read_bytes()
+    symlink_or_skip(configured, first)
+    replacement = configured.with_suffix(".next")
+    symlink_or_skip(replacement, second)
+    rotated = False
+
+    def rotate():
+        nonlocal rotated
+        replacement.replace(configured)
+        rotated = True
+
+    lock_holder = None
+    cipher = _cipher()
+    await init_engine_from_config(config.database)
+    try:
+        if rotation in {"current-lock", "legacy-lock"}:
+            if os.name != "posix":
+                pytest.skip("exercises POSIX locking across processes")
+            import fcntl
+
+            lock = advisory_lock_path(first)
+            if rotation == "legacy-lock":
+                lock = legacy_advisory_lock_path(first, lock)
+                if lock is None:
+                    pytest.skip("requires a distinct legacy sidecar")
+            lock_holder = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import fcntl, sys\nwith open(sys.argv[1], 'a+b') as lock:\n    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)\n    print('locked', flush=True)\n    sys.stdin.readline()\n",
+                    str(lock),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            with selectors.DefaultSelector() as selector:
+                selector.register(lock_holder.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=10)
+                assert lock_holder.stdout.readline() == "locked\n"
+            flock = fcntl.flock
+
+            def observe_contention(fd, operation):
+                if operation == fcntl.LOCK_EX and not rotated and os.path.samestat(os.fstat(fd), lock.stat()):
+                    with pytest.raises(BlockingIOError):
+                        flock(fd, operation | fcntl.LOCK_NB)
+                    rotate()
+                    lock_holder.communicate(input="\n", timeout=10)
+                    assert lock_holder.returncode == 0
+                return flock(fd, operation)
+
+            monkeypatch.setattr(fcntl, "flock", observe_contention)
+        elif rotation == "lock-error":
+            lock_store = runtime_config_store._runtime_config_file_lock
+
+            def deny_retired_lock(target):
+                if target == first:
+                    rotate()
+                    raise PermissionError("fixture cannot open retired sidecar")
+                return lock_store(target)
+
+            monkeypatch.setattr(runtime_config_store, "_runtime_config_file_lock", deny_retired_lock)
+        elif rotation == "after-read":
+            read = runtime_config_store._read_legacy_file
+
+            def rotate_after_read(target):
+                snapshot = read(target)
+                if target == first:
+                    assert snapshot[0] == {"slack": stale}
+                    rotate()
+                return snapshot
+
+            monkeypatch.setattr(runtime_config_store, "_read_legacy_file", rotate_after_read)
+        else:
+            insert_missing = SqlChannelRuntimeConfigRepository.insert_missing
+
+            def rotate_after_commit(repo, *args, **kwargs):
+                inserted = insert_missing(repo, *args, **kwargs)
+                if not rotated:
+                    assert inserted == 1
+                    rotate()
+                return inserted
+
+            monkeypatch.setattr(SqlChannelRuntimeConfigRepository, "insert_missing", rotate_after_commit)
+
+        expected = {"slack": stale} if rotation == "after-commit" else {"slack": SLACK, "telegram": telegram}
+        service = await asyncio.to_thread(ChannelService.from_app_config, config, credentials_cipher=cipher)
+        assert rotated and configured.readlink() == second
+        assert service.get_channel_config("slack") == expected["slack"]
+        assert service.runtime_config_store.load_all() == expected
+        assert first.read_bytes() == original
+        assert second.exists() == (rotation == "after-commit")
+
+        await close_engine()
+        await init_engine_from_config(config.database)
+        restarted = await asyncio.to_thread(ChannelService.from_app_config, config, credentials_cipher=cipher)
+        assert restarted.runtime_config_store.load_all() == {**expected, "telegram": telegram}
+        assert restarted.get_channel_config("slack") == expected["slack"]
+        assert restarted.runtime_config_store.versions() == {"slack": 1, "telegram": 1}
+        assert first.read_bytes() == original and not second.exists()
+        assert configured.is_symlink() and configured.readlink() == second
+    finally:
+        if lock_holder is not None:
+            if lock_holder.poll() is None:
+                lock_holder.kill()
+            lock_holder.communicate(timeout=10)
+        await close_engine()
 
 
 def test_a_corrupt_legacy_file_is_kept(session_factory, tmp_path):

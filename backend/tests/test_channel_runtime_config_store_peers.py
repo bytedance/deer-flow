@@ -95,7 +95,7 @@ def test_failed_live_update_does_not_undo_a_newer_destination(tmp_path, change):
     symlink_or_skip(configured, target)
     store = ChannelRuntimeConfigStore(configured)
     store.set_provider_config("telegram", TELEGRAM)
-    undo = store.publish_for_live_update("slack", SLACK)
+    publication = store.publish_for_live_update("slack", lambda _: SLACK)
 
     newer = {"enabled": True, "bot_token": "peer-update"}
     if change == "peer":
@@ -106,7 +106,8 @@ def test_failed_live_update_does_not_undo_a_newer_destination(tmp_path, change):
         configured.unlink()
         symlink_or_skip(configured, new_target)
 
-    assert undo() == (change == "rotation")
+    recovery = publication.restore()
+    assert recovery.all_restored == recovery.active_restored == (change == "rotation")
     assert ChannelRuntimeConfigStore(configured).get_provider_config("slack") == store.get_provider_config("slack") == newer
     assert ChannelRuntimeConfigStore(target).get_provider_config("telegram") == TELEGRAM
 
@@ -138,10 +139,11 @@ def test_failed_live_update_restores_all_untouched_publications_after_link_rotat
     monkeypatch.setattr(store, "_save", rotate_after_save)
     if rotation == "second-write-fails":
         with pytest.raises(OSError, match="second destination unavailable"):
-            store.publish_for_live_update("slack", SLACK)
+            store.publish_for_live_update("slack", lambda _: SLACK)
     else:
-        undo = store.publish_for_live_update("slack", SLACK)
-        assert undo()
+        publication = store.publish_for_live_update("slack", lambda _: SLACK)
+        recovery = publication.restore()
+        assert recovery.all_restored and recovery.active_restored
     assert attempts[:2] == [first, second]
     assert configured.readlink() == (first if rotation == "back" else second)
     assert store.load_all() == {"telegram": TELEGRAM}

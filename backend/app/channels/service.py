@@ -662,10 +662,12 @@ class ChannelService:
     def runtime_config_store(self) -> RuntimeConfigStore | None:
         return self._runtime_config_store
 
-    async def configure_channel(self, name: str, config: dict[str, Any]) -> bool:
+    async def configure_channel(self, name: str, config: dict[str, Any], *, reconcile: bool = False) -> bool:
         """Apply runtime config for a channel and restart it if the service is running."""
         async with self._channel_lock(name):
             previous = self._config.get(name)
+            if reconcile and previous == config and (not self._running or self._transport_running(name)):
+                return True
             previous_channel = self._channels.get(name)
             accepted = False
             self._bump_config_epoch(name)
