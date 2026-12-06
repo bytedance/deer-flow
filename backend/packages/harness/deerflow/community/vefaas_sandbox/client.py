@@ -371,12 +371,21 @@ def _classify_api_error(action: str, error_code: str, error_msg: str) -> type[Ve
         return VeFaaSSnapshotNotFoundError
     if error_code == "ResourceNotFound":
         msg_lower = error_msg.lower()
-        if "snapshot" in msg_lower:
-            return VeFaaSSnapshotNotFoundError
-        if "sandbox" in msg_lower:
-            return VeFaaSSandboxNotFoundError
+        # Reject function-level not-found messages before matching resource keywords
+        # (e.g. "function sandbox-app not found" must fail closed as VeFaaSApiError
+        # rather than proving sandbox/snapshot absence).
         if "function" in msg_lower:
             return VeFaaSApiError
+        has_snapshot = "snapshot" in msg_lower
+        has_sandbox = "sandbox" in msg_lower
+        if has_snapshot and has_sandbox:
+            if "sandbox snapshot" in msg_lower:
+                return VeFaaSSnapshotNotFoundError
+            return VeFaaSApiError
+        if has_snapshot:
+            return VeFaaSSnapshotNotFoundError
+        if has_sandbox:
+            return VeFaaSSandboxNotFoundError
         if action in _SNAPSHOT_RESOURCE_ACTIONS:
             return VeFaaSSnapshotNotFoundError
         if action in _SANDBOX_RESOURCE_ACTIONS:

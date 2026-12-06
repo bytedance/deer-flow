@@ -260,8 +260,9 @@ class TestVeFaaSClient:
                 httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
             )
 
-        # Sandbox actions -> VeFaaSSandboxNotFoundError (both explicit and generic message).
-        for action in ("DescribeSandbox", "KillSandbox"):
+        # All five sandbox resource actions -> VeFaaSSandboxNotFoundError
+        # (both explicit and generic message), pinning describe/kill/pause/resume/timeout absence paths.
+        for action in ("DescribeSandbox", "KillSandbox", "PauseSandbox", "ResumeSandbox", "SetSandboxTimeout"):
             for message in ("sandbox sb-1 not found", "resource not found"):
                 client = make_client(message)
                 try:
@@ -270,11 +271,17 @@ class TestVeFaaSClient:
                 finally:
                     client.close()
 
-        # Higher-level helpers treat ResourceNotFound on sandbox actions as authoritative absence.
+        # Higher-level sandbox helpers treat ResourceNotFound as authoritative absence.
         sb_client = make_client("sandbox not found")
         try:
             assert sb_client.describe_sandbox("fn-1", "sb-1") is None
             sb_client.kill_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.pause_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.resume_sandbox("fn-1", "sb-1")
+            with pytest.raises(VeFaaSSandboxNotFoundError):
+                sb_client.set_sandbox_timeout("fn-1", "sb-1", timeout_minutes=60)
         finally:
             sb_client.close()
 
@@ -305,12 +312,19 @@ class TestVeFaaSClient:
         finally:
             missing_sb_snap_client.close()
 
-        # Unrelated actions (or function-level ResourceNotFound) stay generic VeFaaSApiError and fail closed.
+        # Unrelated actions, function-level ResourceNotFound (even when function names contain
+        # "sandbox"/"snapshot"), and ambiguous messages must fail closed as generic VeFaaSApiError.
         for action, message in (
             ("GetFunction", "resource not found"),
             ("GetSandboxImagePrecacheTicket", "ticket not found"),
             ("DescribeSandbox", "function fn-missing not found"),
+            ("DescribeSandbox", "function sandbox-app not found"),
+            ("PauseSandbox", "function sandbox-app not found"),
+            ("ResumeSandbox", "function fn-missing not found"),
+            ("SetSandboxTimeout", "function sandbox-app not found"),
             ("DescribeSandboxSnapshot", "function fn-missing not found"),
+            ("DescribeSandboxSnapshot", "function snapshot-app not found"),
+            ("DescribeSandbox", "ambiguous sandbox or snapshot missing"),
         ):
             generic_client = make_client(message)
             try:
@@ -355,8 +369,22 @@ class TestVeFaaSConfigValidation:
                 _install_provider(
                     monkeypatch,
                     tmp_path,
-                    sandbox_overrides={"vefaas": {"command": bad_command}},
+                    sandbox_overrides={"port": 8080, "vefaas": {"command": bad_command}},
                 )
+
+    def test_rejects_command_or_image_without_port(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="sandbox.port is required"):
+            _install_provider(
+                monkeypatch,
+                tmp_path / "cmd-no-port",
+                sandbox_overrides={"vefaas": {"command": "exec /opt/gem/run.sh"}},
+            )
+        with pytest.raises(ValueError, match="sandbox.port is required"):
+            _install_provider(
+                monkeypatch,
+                tmp_path / "img-no-port",
+                sandbox_overrides={"image": "cr.example.com/vefaas/all-in-one-sandbox:1.11.0"},
+            )
 
 
 # ── 4. Provider Lifecycle, Skills Sync, TOS Mount & Ownership ────────────
@@ -545,18 +573,33 @@ class TestVeFaaSSandboxProviderLifecycle:
         finally:
             provider_all.shutdown()
 
-        # 2. Standalone command (no image or port configured).
-        provider_only, server_only, _ = _install_provider(
+        # 2. Command with required port (without image override).
+        provider_cmd_port, server_cmd_port, _ = _install_provider(
             monkeypatch,
-            tmp_path / "only",
-            sandbox_overrides={"vefaas": {"command": cmd}},
+            tmp_path / "cmd-port",
+            sandbox_overrides={"port": 8080, "vefaas": {"command": cmd}},
         )
         try:
-            provider_only.acquire("t-cmd-only", user_id="u1")
-            create_payload = next(p for a, p, _ in server_only.requests if a == "CreateSandbox")
-            assert create_payload["InstanceImageInfo"] == {"Command": cmd}
+            provider_cmd_port.acquire("t-cmd-port", user_id="u1")
+            create_payload = next(p for a, p, _ in server_cmd_port.requests if a == "CreateSandbox")
+            assert create_payload["InstanceImageInfo"] == {"Port": 8080, "Command": cmd}
         finally:
-            provider_only.shutdown()
+            provider_cmd_port.shutdown()
+
+        # 2b. Fixture itself rejects an incomplete InstanceImageInfo lacking Port (matching veFaaS contract).
+        strict_server = _FakeVeFaaSServer()
+        strict_client = VeFaaSClient(
+            endpoint="https://vefaas.ap-southeast-1.byteplusapi.com",
+            region="ap-southeast-1",
+            access_key="ak",
+            secret_key="sk",
+            httpx_client=httpx.Client(transport=httpx.MockTransport(strict_server.handler)),
+        )
+        try:
+            with pytest.raises(VeFaaSApiError, match="InstanceImageInfo.Port is required"):
+                strict_client.create_sandbox("fn-1", instance_image_info={"Command": cmd})
+        finally:
+            strict_client.close()
 
         # 3. Unset command omits Command (and omits InstanceImageInfo when image/port are also unset).
         provider_none, server_none, _ = _install_provider(monkeypatch, tmp_path / "none")

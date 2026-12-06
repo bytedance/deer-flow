@@ -507,6 +507,11 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         else:
             raise ValueError("sandbox.command must be a non-empty string")
 
+        image = getattr(sandbox_config, "image", None)
+        port = getattr(sandbox_config, "port", None)
+        if (command or image) and port is None:
+            raise ValueError("sandbox.port is required when sandbox.vefaas.command or sandbox.image is set (veFaaS CreateSandbox requires InstanceImageInfo.Port whenever InstanceImageInfo is supplied)")
+
         return {
             "region": region,
             "endpoint": endpoint,
@@ -523,8 +528,8 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             "ready_timeout": self._positive_float("ready_timeout", opt("ready_timeout"), DEFAULT_READY_TIMEOUT),
             "request_timeout": self._positive_float("request_timeout", opt("request_timeout"), DEFAULT_REQUEST_TIMEOUT),
             "allow_insecure_http": allow_insecure_http,
-            "image": getattr(sandbox_config, "image", None),
-            "port": getattr(sandbox_config, "port", None),
+            "image": image,
+            "port": port,
             "command": command,
             "tos_mount": tos_mount_cfg,
             "metadata": dict(raw_metadata),
