@@ -8,10 +8,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
-from app.gateway.capabilities import list_installations
 from app.gateway.deps import is_admin_user, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
-from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.capabilities.runtime import installation_id, unambiguous_mcp_installation_ids
+from deerflow.config.app_config import get_app_config
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.persistence.managed_subagents import (
     ManagedSubagentDefinition,
     ManagedSubagentExistsError,
@@ -92,18 +93,26 @@ def _validate_model(model: str, app_config) -> None:
         raise HTTPException(status_code=422, detail=f"Unknown model '{model}'. Use 'inherit' or a configured model name.")
 
 
-async def _validate_mcp_plugins(selection: list[str] | None, request: Request, app_config: AppConfig) -> None:
+async def _validate_mcp_plugins(selection: list[str] | None) -> None:
     if not selection:
         return
-    # Managed definitions are deployment-wide. Personal installations stay
-    # in the caller's own catalog, even when the caller is an administrator.
-    installations = await list_installations("mcp", request, app_config)
-    selectable = {item.id: item for item in installations.items if item.selectable}
+    # Use the deployment runtime's parsed config, including environment-backed
+    # values. The admin editing projection retains the unresolved JSON.
+    try:
+        config = await asyncio.to_thread(ExtensionsConfig.from_file)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid deployment MCP configuration") from None
+    ids = unambiguous_mcp_installation_ids(config)
+    selectable = {}
+    for name, server in config.mcp_servers.items():
+        identity = installation_id(name, server.model_dump())
+        if identity in ids[name]:
+            selectable[identity] = server
     requested = set(selection)
     unknown = sorted(requested - selectable.keys())
     if unknown:
         raise HTTPException(status_code=422, detail=f"Unknown or ambiguous MCP installation IDs: {', '.join(unknown)}")
-    unsupported = [f"{installation_id} ({reason})" for installation_id in sorted(requested) if (reason := selectable[installation_id].subagent_unsupported_reason) is not None]
+    unsupported = [f"{identity} (browser OAuth is available only to the lead agent)" for identity in sorted(requested) if selectable[identity].uses_browser_oauth]
     if unsupported:
         raise HTTPException(status_code=422, detail=f"MCP installations unavailable to subagents: {', '.join(unsupported)}")
 
@@ -124,7 +133,7 @@ def _explicit_overrides(name: str, app_config) -> dict[str, Any]:
         if field not in override.model_fields_set:
             continue
         value = getattr(override, field)
-        if value is not None:
+        if value is not None or field == "mcp_plugins":
             result[field] = value
     return result
 
@@ -210,7 +219,7 @@ async def create_managed_subagent(request: Request, body: ManagedSubagentCreateR
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
     app_config = await asyncio.to_thread(get_app_config)
     _validate_model(definition.model, app_config)
-    await _validate_mcp_plugins(definition.mcp_plugins, request, app_config)
+    await _validate_mcp_plugins(definition.mcp_plugins)
     if definition.name in BUILTIN_SUBAGENTS or definition.name in app_config.subagents.custom_agents:
         raise HTTPException(status_code=409, detail=f"Subagent name '{definition.name}' is reserved by a built-in or config.yaml definition.")
     store = get_managed_subagent_store(app_config)
@@ -247,7 +256,7 @@ async def update_managed_subagent(name: str, request: Request, body: ManagedSuba
         if changes.get("mcp_plugins"):
             # Preserve the missing-definition response before looking up installations.
             await asyncio.to_thread(store.get, name)
-            await _validate_mcp_plugins(body.mcp_plugins, request, app_config)
+            await _validate_mcp_plugins(body.mcp_plugins)
         updated = await run_drained_write("Update managed subagent", store.update_with, (FileNotFoundError, HTTPException), name, apply_changes)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Managed subagent '{name}' not found")

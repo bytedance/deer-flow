@@ -357,7 +357,7 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
 
     path = tmp_path / "extensions_config.json"
     servers = {
-        "legacy": {"enabled": True, "command": "fixture"},
+        "legacy": {"enabled": "$TEST_MANAGED_MCP_ENABLED", "command": "fixture"},
         "declared": {"enabled": True, "command": "fixture", "capability": {"id": "$TEST_MCP_INSTALLATION_ID"}},
         "disabled": {"enabled": False, "command": "fixture", "capability": {"id": "disabled-id", "plugin_id": "manifest-id"}},
         "first": {"enabled": True, "command": "fixture", "capability": {"id": "ambiguous-id"}},
@@ -378,6 +378,7 @@ async def test_managed_mcp_binding_http_transitions_and_validation(tmp_path, mon
         "capability": {"id": "browser-off-id"},
         "user_oauth": {**servers["browser"]["user_oauth"], "enabled": "$TEST_BROWSER_OAUTH_ENABLED"},
     }
+    monkeypatch.setenv("TEST_MANAGED_MCP_ENABLED", "true")
     monkeypatch.setenv("TEST_BROWSER_OAUTH_ENABLED", "false")
     monkeypatch.setenv("TEST_MCP_INSTALLATION_ID", "ordinary-fixture-id")
     document = {map_key if map_key != "both" else "mcpServers": servers}

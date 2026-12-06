@@ -148,7 +148,7 @@ def get_subagent_config(name: str, *, app_config: Any | None = None) -> Subagent
         overlay = agent_override.prompt_overlay
         if overlay.prepend or overlay.append:
             overrides["prompt_overlay"] = overlay
-        if agent_override.mcp_plugins is not None:
+        if "mcp_plugins" in agent_override.model_fields_set:
             overrides["mcp_plugins"] = agent_override.mcp_plugins
 
     # Timeout: per-agent override > global default (builtins only) > config's own value

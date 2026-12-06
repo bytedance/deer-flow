@@ -19,7 +19,6 @@ from deerflow.community.cua.status import computer_setup_status
 from deerflow.computer.policy import local_driver_refusal
 from deerflow.config.app_config import AppConfig
 from deerflow.config.computer_use_config import ComputerUseConfig
-from deerflow.config.extensions_config import ExtensionsConfig, McpUserOAuthConfig
 from deerflow.integrations.lark_cli import get_lark_integration_status
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.file_io import await_drained
@@ -34,7 +33,6 @@ class CapabilityInstallation(BaseModel):
     name: str
     description: str = ""
     selectable: bool = True
-    subagent_unsupported_reason: str | None = Field(default=None, exclude=True)
     installed: bool = True
     enabled: bool | None = None
     version: str | None = None
@@ -128,20 +126,10 @@ class MCPAdapter:
             # Public discovery projects explicit safe fields, never connection
             # URLs, commands, env, OAuth configuration, or another user's IDs.
             identity = installation_id(name, raw)
-            subagent_unsupported_reason = None
-            if raw.get("user_oauth") is not None:
-                try:
-                    oauth = McpUserOAuthConfig.model_validate(ExtensionsConfig.resolve_env_variables(raw["user_oauth"]))
-                except ValidationError:
-                    subagent_unsupported_reason = "invalid browser OAuth configuration"
-                else:
-                    if oauth.enabled:
-                        subagent_unsupported_reason = "browser OAuth is available only to the lead agent"
             result.append(
                 CapabilityInstallation(
                     id=f"ambiguous:{installation_id(name, {})}" if identity in ambiguous else identity,
                     selectable=identity not in ambiguous,
-                    subagent_unsupported_reason=subagent_unsupported_reason,
                     health="ambiguous" if identity in ambiguous else "unknown",
                     plugin_id=metadata.get("plugin_id") if isinstance(metadata.get("plugin_id"), str) else None,
                     adapter="mcp",

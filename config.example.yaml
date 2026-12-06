@@ -2254,7 +2254,7 @@ subagent_runtime:
 #       # model: qwen3:32b     # Use a specific model (default: inherit from lead agent)
 #       # thinking_enabled: true  # Enable thinking/reasoning for this subagent (default: false)
 #       # reasoning_effort: medium # Use an effort value or alias supported by this model
-#       # mcp_plugins: []       # Override MCP selection; null or omitted keeps the definition
+#       # mcp_plugins: []       # Override MCP selection; omit to keep the definition, null inherits lead
 #       # skills:               # Skill discovery/activation allowlist (default: all enabled)
 #       #   - web-search
 #       #   - data-analysis

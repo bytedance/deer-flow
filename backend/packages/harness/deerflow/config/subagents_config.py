@@ -112,7 +112,7 @@ class SubagentOverrideConfig(BaseModel):
     )
     mcp_plugins: list[str] | None = Field(
         default=None,
-        description="MCP installation selection (None leaves the underlying selection unchanged, [] selects none)",
+        description="MCP installation override (omitted keeps the definition, null inherits the lead, [] selects none)",
     )
     reasoning_effort: str | None = Field(
         default=None,
@@ -347,7 +347,7 @@ def load_subagents_config_from_dict(config_dict: dict) -> None:
     """Load subagents configuration from a dictionary."""
     global _subagents_config
     # The app-config reload path (app_config.py) round-trips via
-    # ``config.subagents.model_dump()``, which serializes a default
+    # a full dump, which can serialize a default
     # ``token_budget`` into the dict. Re-constructing from that dict would make
     # ``model_fields_set`` contain ``token_budget`` and flip
     # ``_token_budget_is_default`` to False — breaking the

@@ -487,9 +487,13 @@ agent. Use the installation IDs from Capability Center. Browser OAuth tools
 are available only to the lead agent. Omit those installation IDs from YAML
 subagent bindings and overrides. Managed subagent writes reject them.
 
-Under `subagents.agents.<name>` in `config.yaml`, a list takes precedence over
-the built-in, custom, or managed definition, including an empty list. Omitting
-the override or setting it to `null` keeps the definition's selection.
+Under `subagents.agents.<name>` in `config.yaml`, omit `mcp_plugins` to keep the
+built-in, custom, or managed definition's selection. Set it to `null` to inherit
+the lead agent's selection, or supply a list to override it, including `[]` to
+disable MCP tools. A legacy ID beginning with `$` can be copied literally from
+the deployment catalog. Other values beginning with `$` use their YAML
+environment variable when it is set. An unresolved ID stays in the selection
+and provides tools only when it matches a configured installation.
 
 Both `task` and `batch_task` use the effective selection. A durable batch saves
 it at submission and uses it again on retry. An existing `tools` allowlist

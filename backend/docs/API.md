@@ -195,7 +195,7 @@ ambiguous installation IDs return HTTP 422 when submitted. Browser OAuth
 installations are lead-only and also return HTTP 422 when selected. Unrelated
 updates retain existing references, including removed installations.
 `GET /api/subagents` reports each definition's selection as `mcp_plugins` and
-any configured list override in `config_overrides.mcp_plugins`.
+any explicit override in `config_overrides.mcp_plugins`, including `null` for lead inheritance.
 
 `subagents:write` is the only scope that carries admin capability, and only on
 the three managed-subagent write routes: an admin's token holding it still
