@@ -108,7 +108,7 @@ async def bind_admitted_wakeup(session, thread_id, owner, key, run_id, *, parent
         raise ConflictError("Background task update attempt changed")
     if (previous_id := entry.get("run_id")) is not None:
         previous = await session.get(RunRow, previous_id)
-        if previous_id != parent_run_id or previous is None or previous.status != "error":
+        if previous_id != parent_run_id or not _can_retry_unstarted_wakeup(previous):
             raise ConflictError("Background task update already has a run")
     state = task.wakeup_state
     linked = {"epoch": execution.epoch, "run_id": run_id, "attempt": attempt}
@@ -135,6 +135,12 @@ def _wakeup_entry(task, event_key):
 
 def _next_wakeup_attempt(entry):
     return entry.get("attempt", -1) + 1
+
+
+def _can_retry_unstarted_wakeup(run: RunRow | None) -> bool:
+    # A linked event survived the run's terminal transition because start_run
+    # did not consume it. A durable user cancellation takes precedence.
+    return run is not None and run.cancel_action is None and (run.status == "error" or (run.status == "interrupted" and run.stop_reason == WORKER_SHUTDOWN))
 
 
 def _wakeup_pending(task, event_key):
@@ -389,7 +395,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 run = await session.get(RunRow, run_id)
                 if run is not None and run.status in ("pending", "running"):
                     return None
-                if run is not None and run.status == "error":
+                if _can_retry_unstarted_wakeup(run):
                     parent = await latest_wakeup_parent_run(session, task.parent_thread_id, owner)
                     if parent is not None and parent.run_id == run_id:
                         return _next_wakeup_attempt(entry)

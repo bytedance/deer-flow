@@ -2930,23 +2930,16 @@ async def test_worker_tool_wakes_parent_once_after_busy_turn_and_reopens(worker_
         set_coordination_task_runtime(None)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("parent_advanced", [False, True])
-async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, monkeypatch, parent_advanced):
+@pytest_asyncio.fixture
+async def completed_background_worker(worker_gateway):
     import asyncio
-    import json
     from uuid import uuid4
 
     from langchain_core.messages import AIMessage
     from langchain_core.outputs import ChatGeneration, LLMResult
 
-    from app.gateway.coordination_workers import CoordinationWorkers
     from deerflow.coordination_runtime import BackgroundTaskRequest
-    from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
-    from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
-    from deerflow.persistence.run import RunRepository
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
-    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunManager
 
     _, runs, state, entered, owner = worker_gateway
     service = state.coordination_workers
@@ -2974,6 +2967,26 @@ async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, mon
     source_run = await state.run_manager.get(source.run_id, user_id=owner)
     state.release_worker.set()
     await asyncio.wait_for(asyncio.shield(source_run.task), 30)
+    return parent, source.run_id, finished
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_advanced", [False, True])
+async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, completed_background_worker, monkeypatch, parent_advanced):
+    import asyncio
+    import json
+
+    from app.gateway.coordination_workers import CoordinationWorkers
+    from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
+    from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
+    from deerflow.persistence.run import RunRepository
+    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, RunManager
+
+    _, runs, state, _, owner = worker_gateway
+    parent, source_id, finished = completed_background_worker
+    task_id = finished["task"]["id"]
+    service = state.coordination_workers
+    sessions = service.repo._sessions
 
     class GatewayStopped(RuntimeError):
         pass
@@ -3000,7 +3013,7 @@ async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, mon
         dispatcher.assert_not_awaited()
     ((_, _, pending),) = await service.repo.wakeup_page("")
     assert pending["events"] == {f"{finished['execution']['id']}:completed": {"epoch": 0, "run_id": first["run_id"], "attempt": 0}}
-    assert [row["run_id"] for row in await state.run_store.list_by_thread(parent, user_id=owner)] == [first["run_id"], source.run_id]
+    assert [row["run_id"] for row in await state.run_store.list_by_thread(parent, user_id=owner)] == [first["run_id"], source_id]
 
     await service.close()
     state.run_store = RunRepository(sessions)
@@ -3014,7 +3027,7 @@ async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, mon
         newer_run = await state.run_manager.get(newer.run_id, user_id=owner)
         await asyncio.wait_for(asyncio.shield(newer_run.task), 30)
         await service.recover_wakeups()
-        assert [row["run_id"] for row in await state.run_store.list_by_thread(parent, user_id=owner)] == [newer.run_id, first["run_id"], source.run_id]
+        assert [row["run_id"] for row in await state.run_store.list_by_thread(parent, user_id=owner)] == [newer.run_id, first["run_id"], source_id]
         assert await service.repo.wakeup_page("") == []
         return
 
@@ -3048,6 +3061,111 @@ async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, mon
     assert [(event["task_id"], event["event"], event["result_summary"]) for event in delivered] == [(task_id, "completed", "Report is ready")]
     checkpoint = await runs.get_state(thread_id=parent)
     assert sum("answer:A background worker posted an update." in message["content"] for message in checkpoint["values"]["messages"]) == 1
+    assert await service.repo.wakeup_page("") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pause_at", "cancel"),
+    [
+        pytest.param("try_start", False, id="shutdown-pending"),
+        pytest.param("worker_entry", False, id="shutdown-before-worker-entry"),
+        pytest.param("agent", False, id="shutdown-running"),
+        pytest.param("try_start", True, id="user-cancel-pending"),
+        pytest.param("agent", True, id="user-cancel-running"),
+    ],
+)
+async def test_worker_wakeup_recovers_only_unstarted_shutdown(worker_gateway, completed_background_worker, monkeypatch, pause_at, cancel):
+    import asyncio
+
+    from app.gateway import services
+    from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN, wakeup_run_key
+    from deerflow.persistence.run import RunRepository
+    from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR
+
+    client, _, state, _, owner = worker_gateway
+    parent, source_id, finished = completed_background_worker
+    service = state.coordination_workers
+    manager = state.run_manager
+    task_id = finished["task"]["id"]
+    event_key = f"{finished['execution']['id']}:completed"
+    parked, release = asyncio.Event(), asyncio.Event()
+    try_start = manager.try_start
+    run_agent = services.run_agent
+    started = pause_at == "agent"
+    deliveries = []
+
+    async def pause_before_start(run_id):
+        parked.set()
+        await release.wait()
+        return await try_start(run_id)
+
+    async def pause_before_worker_entry(*args, **kwargs):
+        if not release.is_set():
+            parked.set()
+            await release.wait()
+        await run_agent(*args, **kwargs)
+
+    async def deliver_update(prompt, _runtime):
+        assert prompt.startswith("A background worker posted an update.")
+        deliveries.append(prompt)
+        if started:
+            parked.set()
+            await release.wait()
+
+    if pause_at == "try_start":
+        monkeypatch.setattr(manager, "try_start", pause_before_start)
+    elif pause_at == "worker_entry":
+        monkeypatch.setattr(services, "run_agent", pause_before_worker_entry)
+    state.present_worker_report = deliver_update
+    try:
+        await service.recover_wakeups()
+        await asyncio.wait_for(parked.wait(), 30)
+        first, source = await state.run_store.list_by_thread(parent, user_id=owner)
+        assert source["run_id"] == source_id
+        first_id = first["run_id"]
+        assert first["status"] == ("running" if started else "pending")
+        if started:
+            assert await service.repo.wakeup_page("") == []
+        else:
+            ((_, _, pending),) = await service.repo.wakeup_page("")
+            assert pending["events"] == {event_key: {"epoch": 0, "run_id": first_id, "attempt": 0}}
+        if cancel:
+            response = await client.post(f"/api/threads/{parent}/runs/{first_id}/cancel")
+            assert response.status_code == 202, response.text
+        await service.close()
+        await manager.shutdown()
+    finally:
+        release.set()
+
+    sessions = service.repo._sessions
+    await sessions.kw["bind"].dispose()
+    state.run_store = RunRepository(sessions)
+    await _restart_coordination(state)
+    service = state.coordination_workers
+    assert await state.run_manager.reconcile_orphaned_inflight_runs(error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON) == []
+    interrupted = await state.run_store.get(first_id, user_id=owner)
+    assert interrupted["status"] == "interrupted"
+    await service.recover_wakeups()
+    if not (started or cancel):
+        recent = await state.run_store.list_by_thread(parent, user_id=owner)
+        assert len(recent) == 3
+        retry = recent[0]
+        assert retry["run_id"] != first_id
+        assert retry["idempotency_key"] == wakeup_run_key(task_id, event_key, 1)
+        run = await state.run_manager.get(retry["run_id"], user_id=owner)
+        await asyncio.wait_for(asyncio.shield(run.task), 30)
+        assert (await state.run_store.get(run.run_id, user_id=owner))["status"] == "success"
+        assert interrupted["stop_reason"] == WORKER_SHUTDOWN
+        assert len(deliveries) == 1
+        expected_ids = [run.run_id, first_id, source_id]
+    else:
+        if cancel:
+            assert interrupted["stop_reason"] is None
+        assert len(deliveries) == int(started)
+        expected_ids = [first_id, source_id]
+    await service.recover_wakeups()
+    assert [row["run_id"] for row in await state.run_store.list_by_thread(parent, user_id=owner)] == expected_ids
     assert await service.repo.wakeup_page("") == []
 
 

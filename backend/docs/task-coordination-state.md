@@ -165,10 +165,11 @@ explicit response. Recovery also continues work already fenced for cancellation.
 
 A background worker's update is linked to its parent Run in the admission
 transaction. The parent worker acknowledges delivery when it durably transitions
-the Run from pending to running. If that Run fails before starting, recovery can
-admit a new attempt while the update is current and the failed Run is still the
-latest Run on the parent conversation. A live attempt holds its place, and a Run
-that reached the delivery transition is never replayed.
+the Run from pending to running. Recovery can admit a new attempt after a failure
+or Gateway shutdown before that transition, while the update is current and the
+previous attempt is still the latest Run on the parent conversation. A live
+attempt holds its place. User cancellation and the delivery transition both
+retire the update.
 
 The task view reports `authorization_required` when an open task lacks a
 valid grant or its current permissions no longer cover the work. Recovery

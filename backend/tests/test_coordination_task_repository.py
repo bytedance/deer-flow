@@ -5,6 +5,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -29,6 +31,7 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
+HEAD = "0067_coordination_parent_thread"
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -388,7 +391,12 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     scheduled_task_subagents_revision = "0063_scheduled_task_subagents"
     batch_item_retry_revision = "0065_batch_item_retry_generation"
     task_list_index_revision = "0066_coord_task_list_index"
-    revision = "0067_coordination_parent_thread"
+    script = ScriptDirectory.from_config(config)
+    assert script.get_current_head() == HEAD
+    assert bootstrap._get_head_revision() == HEAD
+    assert script.get_revision(HEAD).down_revision == task_list_index_revision
+    assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
+    revision = HEAD
     await asyncio.to_thread(command.upgrade, config, "0055_thread_shares")
     await asyncio.to_thread(command.upgrade, config, previous)
     async with engine.begin() as conn:
@@ -401,7 +409,10 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     repo = CoordinationTaskRepository(async_sessionmaker(engine))
     await asyncio.to_thread(command.upgrade, config, run_settings_revision)
     await asyncio.to_thread(command.upgrade, config, scheduled_task_subagents_revision)
-    await asyncio.to_thread(command.upgrade, config, revision)
+    await asyncio.to_thread(command.upgrade, config, batch_item_retry_revision)
+    await asyncio.to_thread(command.upgrade, config, task_list_index_revision)
+    await _assert_task_list_index(engine)
+    await asyncio.to_thread(command.upgrade, config, "head")
     await _assert_task_list_index(engine)
     async with engine.connect() as conn:
 
@@ -1072,13 +1083,18 @@ async def test_worker_reopens_with_new_inputs_and_retains_its_thread(repo):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parent_advanced", [False, True])
-async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, parent_advanced):
-    from deerflow.persistence.coordination.workers import WAKEUP_PARENT_RUN_METADATA, wakeup_run_key
+@pytest.mark.parametrize(
+    ("outcome", "parent_advanced"),
+    [("crash", False), ("crash", True), ("shutdown", False), ("shutdown", True), ("cancel", False), ("shutdown-with-cancel", False), ("remote-cancel", False)],
+)
+async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, outcome, parent_advanced):
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.persistence.coordination.workers import WAKEUP_PARENT_RUN_METADATA, WORKER_SHUTDOWN, wakeup_run_key
     from deerflow.persistence.run import RunRepository
     from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, make_origin
-    from deerflow.runtime.runs.manager import ConflictError
+    from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, RunManager
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     workers = CoordinationWorkerRepository(repo._sessions)
     runs = RunRepository(repo._sessions)
@@ -1105,7 +1121,30 @@ async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, parent
     await workers.suppress_wakeup("alice", task_id, event_key, 0)
     assert await workers.wakeup_page("")
     assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
-    assert await runs.update_status("first", "error", error="Failed to attach run worker")
+    if outcome == "crash":
+        assert await runs.update_status("first", "error", error="Failed to attach run worker")
+    elif outcome == "cancel":
+        assert await runs.update_status("first", "interrupted")
+    elif outcome == "remote-cancel":
+        manager = RunManager(store=runs, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+        token = set_current_user(SimpleNamespace(id="alice"))
+        try:
+            assert await manager.cancel("first") == CancelOutcome.taken_over
+        finally:
+            reset_current_user(token)
+    else:
+        if outcome == "shutdown-with-cancel":
+            # A peer can persist cancellation before the owner observes it.
+            assert await runs.request_cancel("first", action="interrupt") == "interrupt"
+        assert await runs.update_status("first", "interrupted", stop_reason=WORKER_SHUTDOWN)
+
+    if outcome in ("cancel", "shutdown-with-cancel", "remote-cancel"):
+        with pytest.raises(ConflictError, match="already has a run"):
+            await admit("retry", 1, "first")
+        assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
+        assert await workers.wakeup_page("") == []
+        return
+
     assert await workers.reconcile_wakeup("alice", task_id, event_key) == 1
 
     if parent_advanced:
@@ -1121,7 +1160,10 @@ async def test_wakeup_attempt_is_fenced_through_admission_and_start(repo, parent
             await admit("wrong-attempt", 2, "first")
         await admit("retry", 1, "first")
         assert await runs.start_run("retry")
-        assert await runs.update_status("retry", "error", error="Stopped after starting")
+        if outcome == "shutdown":
+            assert await runs.update_status("retry", "interrupted", stop_reason=WORKER_SHUTDOWN)
+        else:
+            assert await runs.update_status("retry", "error", error="Stopped after starting")
         assert await workers.reconcile_wakeup("alice", task_id, event_key) is None
     assert await workers.wakeup_page("") == []
 

@@ -53,9 +53,11 @@ NULLABLE = {"access_token_enc", "token_request_fingerprint", "token_type", "acce
 pytestmark = pytest.mark.asyncio
 
 
-async def test_0047_remains_in_the_single_migration_chain():
+async def test_0047_remains_in_the_single_migration_chain(monkeypatch):
     script = ScriptDirectory(str(bootstrap._MIGRATIONS_DIR))
-    assert script.get_heads() == [HEAD]
+    assert script.get_current_head() == HEAD
+    monkeypatch.setattr(bootstrap, "_HEAD_REVISION", None)
+    assert bootstrap._get_head_revision() == HEAD
     assert script.get_revision(HEAD).down_revision == COORD_TASK_LIST_INDEX_REVISION
     assert script.get_revision(COORD_TASK_LIST_INDEX_REVISION).down_revision == BATCH_ITEM_RETRY_REVISION
     assert script.get_revision(BATCH_ITEM_RETRY_REVISION).down_revision == COORDINATION_CHANNEL_ORIGIN_REVISION
