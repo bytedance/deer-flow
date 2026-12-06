@@ -19,8 +19,10 @@ dependency-free style.
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
+from collections import defaultdict
 from collections.abc import Iterator
 from itertools import islice
 from typing import Any
@@ -233,24 +235,94 @@ def iter_diversify(scored: list[tuple[float, dict[str, Any]]], *, similarity_wei
     if similarity_weight <= 0.0:
         yield from (fact for _, fact in scored)
         return
+    n = len(scored)
+    if n == 0:
+        return
+    scores = [score for score, _ in scored]
+    if not math.isfinite(similarity_weight) or any(math.isnan(score) for score in scores):
+        token_sets = [set(tokenize(fact["content"])) if isinstance(fact.get("content"), str) else set() for _, fact in scored]
+        remaining = list(range(n))
+        penalties = [0.0] * n
+        while remaining:
+            best_index = 0
+            best_adjusted = -math.inf
+            for index, fact_index in enumerate(remaining):
+                adjusted = scores[fact_index] - similarity_weight * penalties[fact_index]
+                if adjusted > best_adjusted:
+                    best_adjusted = adjusted
+                    best_index = index
+            picked_index = remaining.pop(best_index)
+            yield scored[picked_index][1]
+            picked_tokens = token_sets[picked_index]
+            for fact_index in remaining:
+                tokens = token_sets[fact_index]
+                similarity = len(tokens & picked_tokens) / len(tokens | picked_tokens) if tokens and picked_tokens else 0.0
+                penalties[fact_index] = max(penalties[fact_index], similarity)
+        return
+
+    # Yield the highest-scoring fact before tokenizing or indexing the corpus so
+    # single-item callers avoid all tokenization and index setup work.
+    first_index = 0
+    best_score = -math.inf
+    for idx, score in enumerate(scores):
+        if score > best_score:
+            best_score = score
+            first_index = idx
+    yield scored[first_index][1]
+    if n == 1:
+        return
+
     token_sets = [set(tokenize(fact["content"])) if isinstance(fact.get("content"), str) else set() for _, fact in scored]
-    remaining = list(range(len(scored)))
-    penalties = [0.0] * len(scored)
-    while remaining:
-        best_index = 0
-        best_adjusted = -math.inf
-        for index, fact_index in enumerate(remaining):
-            adjusted = scored[fact_index][0] - similarity_weight * penalties[fact_index]
-            if adjusted > best_adjusted:
-                best_adjusted = adjusted
-                best_index = index
-        picked_index = remaining.pop(best_index)
-        yield scored[picked_index][1]
+    token_lens = [len(ts) for ts in token_sets]
+    postings: dict[str, list[int]] = defaultdict(list)
+    for idx, ts in enumerate(token_sets):
+        if idx != first_index:
+            for tok in ts:
+                postings[tok].append(idx)
+
+    selected = [False] * n
+    selected[first_index] = True
+    penalties = [0.0] * n
+    # Adjusted scores only decrease as penalties grow, so a lazy max-heap yields
+    # exact greedy MMR picks while breaking ties by earliest input index.
+    heap = [(-scores[idx], idx) for idx in range(n) if idx != first_index]
+    heapq.heapify(heap)
+    picked_index = first_index
+
+    while heap:
         picked_tokens = token_sets[picked_index]
-        for fact_index in remaining:
-            tokens = token_sets[fact_index]
-            similarity = len(tokens & picked_tokens) / len(tokens | picked_tokens) if tokens and picked_tokens else 0.0
-            penalties[fact_index] = max(penalties[fact_index], similarity)
+        picked_len = token_lens[picked_index]
+        if picked_len:
+            overlaps: dict[int, int] = {}
+            for tok in picked_tokens:
+                plist = postings.get(tok)
+                if not plist:
+                    continue
+                live: list[int] = []
+                for idx in plist:
+                    if not selected[idx]:
+                        overlaps[idx] = overlaps.get(idx, 0) + 1
+                        live.append(idx)
+                if len(live) != len(plist):
+                    if live:
+                        postings[tok] = live
+                    else:
+                        del postings[tok]
+            for idx, inter in overlaps.items():
+                similarity = inter / (token_lens[idx] + picked_len - inter)
+                if similarity > penalties[idx]:
+                    penalties[idx] = similarity
+
+        while True:
+            neg_stale, idx = heapq.heappop(heap)
+            cur_adjusted = scores[idx] - similarity_weight * penalties[idx]
+            if -cur_adjusted == neg_stale:
+                picked_index = idx
+                break
+            heapq.heappush(heap, (-cur_adjusted, idx))
+
+        selected[picked_index] = True
+        yield scored[picked_index][1]
 
 
 def order_facts_for_query(
