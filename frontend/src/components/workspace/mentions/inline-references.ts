@@ -94,25 +94,48 @@ export function readableReferences(text: string) {
   return value + text.slice(cursor);
 }
 
+const referenceLabelEnd = "(?![\\p{L}\\p{M}\\p{N}_-])";
+const escapeRegex = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 function polishReferenceParts(text: string) {
-  const references = inlineReferences(text);
+  const parts = [...readableReferenceSpans(text)];
+  if (!parts.length) return [];
   const identities = new Map<string, string>();
-  const collisions = new Set<string>();
-  for (const { kind, id, label } of references) {
+  const protectedLabels = new Set<string>();
+  const labelsAt = new Map<number, string>();
+  for (const {
+    reference: { kind, id, label },
+    span,
+  } of parts) {
     const identity = `${kind}:${id}`;
     const first = identities.get(label);
+    labelsAt.set(span.start, label);
     if (first === undefined) identities.set(label, identity);
-    else if (first !== identity) collisions.add(label);
+    if (kind === "worker" || (first !== undefined && first !== identity)) {
+      protectedLabels.add(label);
+    }
+  }
+  const readable = readableReferences(text);
+  for (const label of identities.keys()) {
+    if (protectedLabels.has(label)) continue;
+    const matches = readable.matchAll(
+      new RegExp(`(?=@${escapeRegex(label)}${referenceLabelEnd})`, "gu"),
+    );
+    for (const { index } of matches) {
+      // A longer selected label is handled by longest-first restoration.
+      if (!labelsAt.get(index)?.startsWith(label)) {
+        protectedLabels.add(label);
+        break;
+      }
+    }
   }
   let prefix = "DEERFLOW_REF_";
-  if (collisions.size) {
-    const readable = readableReferences(text);
-    while (readable.includes(prefix)) prefix += "_";
-  }
+  while (readable.includes(prefix)) prefix += "_";
   let index = 0;
-  return references.map((reference) => ({
+  return parts.map(({ reference }) => ({
     reference,
-    placeholder: collisions.has(reference.label)
+    placeholder: protectedLabels.has(reference.label)
       ? `[[${prefix}${++index}]]`
       : null,
   }));
@@ -141,14 +164,12 @@ export function restoreReferenceLabels(original: string, rewritten: string) {
       placeholders.set(placeholder, reference);
     }
   }
-  const escape = (label: string) =>
-    label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const labels = [...new Set(remaining.map((ref) => ref.label))]
     .sort((a, b) => b.length - a.length)
-    .map(escape);
-  const alternatives = [...placeholders.keys()].map(escape);
+    .map(escapeRegex);
+  const alternatives = [...placeholders.keys()].map(escapeRegex);
   if (labels.length)
-    alternatives.push(`@(?:${labels.join("|")})(?![\\p{L}\\p{M}\\p{N}_-])`);
+    alternatives.push(`@(?:${labels.join("|")})${referenceLabelEnd}`);
   if (!alternatives.length) return rewritten;
 
   const restored = rewritten.replace(

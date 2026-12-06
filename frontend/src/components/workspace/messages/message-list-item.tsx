@@ -42,6 +42,7 @@ import {
 import { readConversationReferences } from "@/core/conversation-references";
 import {
   buildWorkerReferenceMetadata,
+  keepEditedWorkerMentionsAsText,
   readWorkerReferences,
   removeEditedWorkerReference,
   selectableWorkerReferences,
@@ -248,7 +249,7 @@ function EditWorkerReferences({
               size="sm"
               variant="ghost"
               disabled={disabled}
-              onClick={() => onChange({ ...edit, ambiguous: [] })}
+              onClick={() => onChange(keepEditedWorkerMentionsAsText(edit))}
             >
               {t.inputBox.keepWorkerMentionsAsText}
             </Button>

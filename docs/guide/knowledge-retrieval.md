@@ -369,6 +369,8 @@ The Web UI composer supports `@` references at the cursor or through the `@` but
 
 In the main conversation, search background workers by title or status and select up to eight per message. **Reference in main chat** in the worker panel or Session Relations adds the same reference at the cursor. Send drafts with worker references after the current run finishes. Click a worker chip on a sent message to reopen the worker panel. The Lead Agent receives the worker's current status and available results after the server verifies that the worker belongs to the conversation. When you edit and rerun the latest message, removing a worker mention or its chip removes that worker's result from the request. If an edit leaves an ambiguous mention for workers with the same title, select the intended worker or keep the remaining mention as plain text.
 
+Input Polish keeps selected workers attached to their clauses when it reorders a draft that also contains identical plain text. When you rewrite a sent message, a selected worker stays attached if its mention has one unambiguous match in the new text. If you choose to keep an ambiguous mention as plain text, that choice still applies when you undo later text edits.
+
 After picking an inline reference, typing continues immediately after it. Moving the cursor keeps the position you chose, including when editing text beside a reference.
 
 The Web UI composer supports optional voice input. The microphone appears beside Send only when the operator configures `voice_input` in `config.yaml`. Omitting the section or setting it to `null` hides the microphone and disables its shortcut. It is independent of chat models and does not need a built-in speech model or a browser speech-recognition service.

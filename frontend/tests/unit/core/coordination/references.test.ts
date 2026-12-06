@@ -8,6 +8,7 @@ import {
 } from "@/components/workspace/mentions/inline-references";
 import {
   buildWorkerReferenceMetadata,
+  keepEditedWorkerMentionsAsText,
   readWorkerReferences,
   removeEditedWorkerReference,
   selectableWorkerReferences,
@@ -178,6 +179,193 @@ describe("worker references", () => {
     expect(
       updateWorkerReferenceEdit(edited, "Compare workers", refs).ambiguous,
     ).toEqual([]);
+  });
+
+  it.each(["", "🦌 "])(
+    "relocates the lone worker inside a rewrite with prefix %j",
+    (prefix) => {
+      const refs = [
+        {
+          taskId: "build",
+          title: "Build",
+          mentionSpans: [{ start: prefix.length + 4, end: prefix.length + 10 }],
+        },
+      ];
+      const initial = startWorkerReferenceEdit(
+        `${prefix}Ask @Build to add tests`,
+        refs,
+      );
+      const edited = updateWorkerReferenceEdit(
+        initial,
+        `${prefix}Please ask @Build to add unit tests`,
+        refs,
+      );
+      expect(edited.references).toEqual([
+        {
+          ...refs[0],
+          mentionSpans: [
+            { start: prefix.length + 11, end: prefix.length + 17 },
+          ],
+        },
+      ]);
+      expect(edited.ambiguous).toEqual([]);
+    },
+  );
+
+  it("rescans with the longest original title and respects a removed worker", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 8, end: 14 }],
+      },
+      {
+        taskId: "report",
+        title: "Build report",
+        mentionSpans: [{ start: 20, end: 33 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit(
+      "Compare @Build with @Build report",
+      original,
+    );
+    const text = "Please summarize @Build report today";
+    expect(
+      updateWorkerReferenceEdit(initial, text, original).references,
+    ).toEqual([{ ...original[1], mentionSpans: [{ start: 17, end: 30 }] }]);
+    const removed = removeEditedWorkerReference(initial, "report");
+    const edited = updateWorkerReferenceEdit(removed, text, original);
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual([]);
+  });
+
+  it("keeps an anchored authored mention from being claimed by a longer title", () => {
+    const original = [
+      {
+        taskId: "build",
+        title: "Build",
+        mentionSpans: [{ start: 4, end: 10 }],
+      },
+      {
+        taskId: "report",
+        title: "Build report",
+        mentionSpans: [{ start: 28, end: 41 }],
+      },
+    ];
+    const initial = startWorkerReferenceEdit(
+      "Ask @Build report, then ask @Build report.",
+      original,
+    );
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      "Ask @Build report once",
+      original,
+    );
+    expect(edited.references).toEqual([original[0]]);
+    expect(edited.ambiguous).toEqual([]);
+  });
+
+  it.each(["@Builder", "@Build-123", "@Build_2"])(
+    "does not relocate a worker inside %s",
+    (word) => {
+      const original = [
+        {
+          taskId: "build",
+          title: "Build",
+          mentionSpans: [{ start: 4, end: 10 }],
+        },
+      ];
+      const initial = startWorkerReferenceEdit(
+        "Ask @Build to add tests",
+        original,
+      );
+      const edited = updateWorkerReferenceEdit(
+        initial,
+        `Please ask ${word} to add unit tests`,
+        original,
+      );
+      expect(edited.references).toEqual([]);
+      expect(edited.ambiguous).toEqual([]);
+      expect(selectableWorkerReferences(edited, original)).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "Ask @Build to add tests",
+      "Quote @Build, then ask @Build to add unit tests",
+    ],
+    ["Ask @Build to add tests, then quote @Build", "Quote @Build"],
+  ])(
+    "requires reselection when %j is rewritten to %j with a competing plain label",
+    (before, after) => {
+      const original = [
+        {
+          taskId: "build",
+          title: "Build",
+          mentionSpans: [{ start: 4, end: 10 }],
+        },
+      ];
+      const initial = startWorkerReferenceEdit(before, original);
+      const edited = updateWorkerReferenceEdit(initial, after, original);
+      expect(edited.references).toEqual([]);
+      expect(edited.ambiguous).toEqual([{ taskId: "build", title: "Build" }]);
+    },
+  );
+
+  it("remembers a plain-text decision during undo and allows explicit reselection", () => {
+    const original = [
+      {
+        taskId: "first",
+        title: "Build",
+        mentionSpans: [{ start: 8, end: 14 }],
+      },
+      {
+        taskId: "second",
+        title: "Build",
+        mentionSpans: [{ start: 20, end: 26 }],
+      },
+    ];
+    const originalText = "Compare @Build with @Build";
+    const text = "Only summarize @Build";
+    const initial = startWorkerReferenceEdit(originalText, original);
+    const edited = updateWorkerReferenceEdit(initial, text, original);
+    expect(edited.ambiguous.map((ref) => ref.taskId)).toEqual([
+      "first",
+      "second",
+    ]);
+    const plain = keepEditedWorkerMentionsAsText(edited);
+    const longer = updateWorkerReferenceEdit(
+      plain,
+      "Only summarize @Build please",
+      original,
+    );
+    const undone = updateWorkerReferenceEdit(longer, text, original);
+    expect(undone.ambiguous).toEqual([]);
+    expect(undone.references).toEqual([]);
+    expect(
+      updateWorkerReferenceEdit(undone, originalText, original).references,
+    ).toEqual([]);
+
+    const option = selectableWorkerReferences(undone, original).find(
+      ({ reference }) => reference.taskId === "second",
+    )!;
+    const reselected = selectEditedWorkerReference(
+      undone,
+      option.reference,
+      option.span,
+      original,
+    );
+    const withoutMention = updateWorkerReferenceEdit(
+      reselected,
+      "Only summarize",
+      original,
+    );
+    const restored = updateWorkerReferenceEdit(withoutMention, text, original);
+    expect(restored.ambiguous).toEqual([]);
+    expect(restored.references).toEqual([
+      { ...original[1], mentionSpans: [{ start: 15, end: 21 }] },
+    ]);
   });
 
   it("restores an exact worker span when undo returns to an earlier draft", () => {

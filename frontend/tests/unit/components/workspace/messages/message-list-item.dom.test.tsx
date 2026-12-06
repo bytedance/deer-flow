@@ -364,10 +364,14 @@ describe("MessageListItem edit lock while a goal is set", () => {
 });
 
 describe("MessageListItem worker references during edit replay", () => {
-  function editWorkers(secondTitle?: string) {
+  function editWorkers(
+    secondTitle?: string,
+    singleWorkerText = "Review @Build",
+  ) {
     const text = secondTitle
       ? `Compare @Build with @${secondTitle}`
-      : "Review @Build";
+      : singleWorkerText;
+    const firstStart = text.indexOf("@Build");
     const onEditAndRegenerate = rs.fn(async () => true);
     render(
       withI18n(
@@ -380,9 +384,7 @@ describe("MessageListItem worker references during edit replay", () => {
                 {
                   task_id: "task-1",
                   title: "Build",
-                  mention_spans: [
-                    secondTitle ? { start: 8, end: 14 } : { start: 7, end: 13 },
-                  ],
+                  mention_spans: [{ start: firstStart, end: firstStart + 6 }],
                 },
                 ...(secondTitle
                   ? [
@@ -461,6 +463,74 @@ describe("MessageListItem worker references during edit replay", () => {
         mention_spans: [{ start: 15, end: 21 }],
       },
     ]);
+  });
+
+  it.each([false, true])(
+    "reruns a whole-draft rewrite with the surviving worker only if still selected (removed %s)",
+    async (removed) => {
+      const { editor, submit, onEditAndRegenerate } = editWorkers(
+        undefined,
+        "Ask @Build to add tests",
+      );
+      if (removed) {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Remove reference to Build" }),
+        );
+      }
+      const text = "Please ask @Build to add unit tests";
+      fireEvent.change(editor, { target: { value: text } });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(submit.disabled).toBe(false);
+      await act(async () => fireEvent.click(submit));
+      expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
+        text,
+        removed
+          ? []
+          : [
+              {
+                task_id: "task-1",
+                title: "Build",
+                mention_spans: [{ start: 11, end: 17 }],
+              },
+            ],
+      );
+    },
+  );
+
+  it("reruns with no reference when the rewritten label is part of a longer word", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers(
+      undefined,
+      "Ask @Build to add tests",
+    );
+    const text = "Please ask @Builder to add unit tests";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, []);
+  });
+
+  it("keeps an ambiguous mention as text when undo returns to that draft", async () => {
+    const { editor, submit, onEditAndRegenerate } = editWorkers("Build");
+    const text = "Only summarize @Build";
+    fireEvent.change(editor, { target: { value: text } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: enUS.inputBox.keepWorkerMentionsAsText,
+      }),
+    );
+    fireEvent.change(editor, {
+      target: { value: "Only summarize @Build please" },
+    });
+    fireEvent.input(editor, {
+      target: { value: text },
+      inputType: "historyUndo",
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(submit.disabled).toBe(false);
+    await act(async () => fireEvent.click(submit));
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(text, []);
   });
 
   it("restores the worker and submits it when undo restores the original draft", async () => {

@@ -222,6 +222,20 @@ export type WorkerReferenceEdit = WorkerReferenceEditSnapshot & {
   history: Map<string, WorkerReferenceEditSnapshot>;
 };
 
+function rememberWorkerReferenceEdit(
+  state: WorkerReferenceEdit,
+): WorkerReferenceEdit {
+  const { text, references, ambiguous } = state;
+  const history = new Map(state.history);
+  if (!history.has(text) && history.size >= MAX_EDIT_SNAPSHOTS) {
+    // Keep the original draft available even after a long editing session.
+    const [, oldestEdit] = history.keys();
+    if (oldestEdit !== undefined) history.delete(oldestEdit);
+  }
+  history.set(text, { references, ambiguous });
+  return { ...state, history };
+}
+
 export function startWorkerReferenceEdit(
   text: string,
   original: readonly WorkerReference[],
@@ -324,10 +338,8 @@ export function updateWorkerReferenceEdit(
   const delta = text.length - before.length;
   const references: WorkerReference[] = [];
   const ambiguous: WorkerReference[] = [];
-  for (const [title, group] of groupWorkers([
-    ...state.references,
-    ...state.ambiguous,
-  ])) {
+  const groups = groupWorkers([...state.references, ...state.ambiguous]);
+  const placements = [...groups].map(([title, group]) => {
     // Two deletions can yield the same text when the shared ends overlap.
     const sameTitle = group.length > 1;
     const stablePrefix = sameTitle ? Math.min(prefix, limit - suffix) : prefix;
@@ -376,33 +388,42 @@ export function updateWorkerReferenceEdit(
         );
       else missing.push(withMentionSpans(ref, []));
     }
+    return { title, group, previous, current, placed, missing };
+  });
+  // An authored span may overlap a longer scanned title from another group.
+  const claimed = placements.flatMap(({ placed }) => placed);
+  for (const {
+    title,
+    group,
+    previous,
+    current,
+    placed,
+    missing,
+  } of placements) {
     references.push(...placed);
     const hadSpans = group.some((ref) => ref.mentionSpans);
     const pending = state.ambiguous.some((ref) => ref.title === title);
-    const free = unclaimedSpans(current, placed);
+    const free = unclaimedSpans(current, claimed);
     if (!hadSpans && !previous.length && !pending) {
       references.push(
         ...missing.filter((ref) => state.detachedTaskIds.has(ref.taskId)),
       );
     } else if (free.length && missing.length) {
-      if (
-        pending ||
-        (group.length > 1 && (hadSpans || free.length < missing.length))
-      ) {
+      const competingMatches =
+        hadSpans &&
+        (group.length > 1 ||
+          free.length > 1 ||
+          unclaimedSpans(previous, state.references).length > 0);
+      if (pending || free.length < missing.length || competingMatches) {
         ambiguous.push(...missing);
-      } else if (!hadSpans) {
+      } else if (hadSpans) {
+        references.push(withMentionSpans(missing[0]!, free));
+      } else {
         references.push(...missing);
       }
     }
   }
-  const history = new Map(state.history);
-  if (history.size >= MAX_EDIT_SNAPSHOTS) {
-    // Keep the original draft available even after a long editing session.
-    const [, oldestEdit] = history.keys();
-    if (oldestEdit !== undefined) history.delete(oldestEdit);
-  }
-  history.set(text, { references, ambiguous });
-  return { ...state, text, references, ambiguous, history };
+  return rememberWorkerReferenceEdit({ ...state, text, references, ambiguous });
 }
 
 export function selectableWorkerReferences(
@@ -449,6 +470,19 @@ export function removeEditedWorkerReference(
   };
 }
 
+export function keepEditedWorkerMentionsAsText(
+  state: WorkerReferenceEdit,
+): WorkerReferenceEdit {
+  return rememberWorkerReferenceEdit({
+    ...state,
+    ambiguous: [],
+    explicitlyRemovedTaskIds: new Set([
+      ...state.explicitlyRemovedTaskIds,
+      ...state.ambiguous.map((ref) => ref.taskId),
+    ]),
+  });
+}
+
 export function selectEditedWorkerReference(
   state: WorkerReferenceEdit,
   reference: WorkerReference,
@@ -471,12 +505,5 @@ export function selectEditedWorkerReference(
       (option) => option.span && option.reference.taskId === ref.taskId,
     ),
   );
-  return {
-    ...next,
-    ambiguous,
-    history: new Map(state.history).set(state.text, {
-      references: next.references,
-      ambiguous,
-    }),
-  };
+  return rememberWorkerReferenceEdit({ ...next, ambiguous });
 }

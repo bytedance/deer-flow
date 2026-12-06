@@ -1309,9 +1309,11 @@ describe("background worker mentions", () => {
     );
   });
 
-  it("retains worker identity if Input Polish drops the readable label", async () => {
+  it("keeps the original draft if Input Polish drops a single worker placeholder", async () => {
     const token = referenceToken("worker", "review", "Review稿 🦌");
-    saveDraft("polish-worker", `Continue ${token} now`);
+    const draft = `Continue ${token} now`;
+    saveDraft("polish-worker", draft);
+    const failed = rs.spyOn(toast, "error");
     polish.mockResolvedValue({
       rewritten_text: "Continue the review.",
       changed: true,
@@ -1320,17 +1322,59 @@ describe("background worker mentions", () => {
       worker("review", "Review稿 🦌"),
     ]);
     fireEvent.click(screen.getByTestId("polish-input-button"));
-    await waitFor(() => {
-      expect(screen.getByRole("textbox").textContent).toBe(
-        "⬡Review稿 🦌 Continue the review.",
-      );
-    });
-    expect(screen.getByTestId("worker-reference-chip").dataset.reference).toBe(
-      token,
+    await waitFor(() =>
+      expect(failed).toHaveBeenCalledWith(
+        enUS.inputBox.inputPolishReferenceMismatch,
+      ),
     );
+    expect(readReferenceEditor(screen.getByRole("textbox"))).toBe(draft);
     expect(polish).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "Continue @Review稿 🦌 now" }),
+      expect.objectContaining({ text: "Continue [[DEERFLOW_REF_1]] now" }),
       expect.anything(),
+    );
+  });
+
+  it("sends the selected worker in its report clause when polish moves identical plain text first", async () => {
+    const token = referenceToken("worker", "report", "Build");
+    const draft = `Ask ${token} for its report, then quote the text @Build.`;
+    saveDraft("polish-literal-worker", draft);
+    polish.mockImplementation(async ({ text }: { text: string }) => {
+      const selection = text.slice("Ask ".length, text.indexOf(" for its"));
+      return {
+        rewritten_text: `Quote the text @Build, then ask ${selection} for its report.`,
+        changed: true,
+      };
+    });
+    const submit = rs.fn();
+    const { container } = renderComposer(
+      "polish-literal-worker",
+      submit,
+      rs.fn(),
+      {},
+      false,
+      [worker("report", "Build")],
+    );
+    fireEvent.click(screen.getByTestId("polish-input-button"));
+    const editor = screen.getByRole("textbox");
+    await waitFor(() =>
+      expect(readReferenceEditor(editor)).toBe(
+        `Quote the text @Build, then ask ${token} for its report.`,
+      ),
+    );
+    fireEvent.submit(container.querySelector("form")!);
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit.mock.calls[0]![0].text).toBe(
+      "Quote the text @Build, then ask @Build for its report.",
+    );
+    expect(submit.mock.calls[0]![1].additionalKwargs.worker_references).toEqual(
+      [
+        {
+          task_id: "report",
+          title: "Build",
+          worker_thread_id: "coord-worker-report",
+          mention_spans: [{ start: 32, end: 38 }],
+        },
+      ],
     );
   });
 });
