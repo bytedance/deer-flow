@@ -121,6 +121,7 @@ import { useSuggestionsConfig } from "@/core/suggestions/hooks";
 import {
   moveSuggestionTemplatePlaceholder,
   moveSuggestionTemplatePlaceholderThroughEdits,
+  SuggestionTemplateEditHistory,
   type SuggestionTemplatePlaceholder,
 } from "@/core/suggestions/placeholders";
 import type { AgentThreadContext, GoalState } from "@/core/threads";
@@ -523,12 +524,10 @@ export function InputBox({
     draft: string;
     placeholder: SuggestionTemplatePlaceholder;
   } | null>(null);
-  const suggestionPlaceholderUndoRef = useRef<
-    | (NonNullable<typeof suggestionPlaceholderRef.current> & {
-        identicalReplacement?: { start: number; end: number };
-      })
-    | null
-  >(null);
+  const suggestionEditHistoryRef = useRef<{
+    editor: HTMLElement;
+    history: SuggestionTemplateEditHistory;
+  } | null>(null);
   const unfinishedSuggestionSubmissions = useRef(new WeakSet<Event>());
   const beforeSuggestionEditRef = useRef<
     { start: number; end: number } | undefined
@@ -536,7 +535,7 @@ export function InputBox({
   const setSuggestionPlaceholder = useCallback(
     (draft: string, placeholder?: SuggestionTemplatePlaceholder) => {
       beforeSuggestionEditRef.current = undefined;
-      suggestionPlaceholderUndoRef.current = null;
+      suggestionEditHistoryRef.current = null;
       suggestionPlaceholderRef.current = placeholder
         ? { draft, placeholder }
         : null;
@@ -577,6 +576,9 @@ export function InputBox({
   );
   const updateSuggestionPlaceholder = useCallback(
     (text: string, selection?: { start: number; end: number }) => {
+      if (suggestionEditHistoryRef.current?.history.draft !== text) {
+        suggestionEditHistoryRef.current = null;
+      }
       const tracked = suggestionPlaceholderRef.current;
       if (!tracked || (tracked.draft === text && !selection)) return;
       const placeholder = moveSuggestionTemplatePlaceholder(
@@ -588,12 +590,6 @@ export function InputBox({
       suggestionPlaceholderRef.current = placeholder
         ? { draft: text, placeholder }
         : null;
-      if (!placeholder) {
-        suggestionPlaceholderUndoRef.current = {
-          ...tracked,
-          identicalReplacement: tracked.draft === text ? selection : undefined,
-        };
-      }
     },
     [],
   );
@@ -615,7 +611,11 @@ export function InputBox({
     const root = promptRootRef.current;
     if (!root) return;
     const captureSelection = (event: Event) => {
-      if (!suggestionPlaceholderRef.current) return;
+      if (
+        !suggestionPlaceholderRef.current &&
+        !suggestionEditHistoryRef.current
+      )
+        return;
       beforeSuggestionEditRef.current = composerSelection(event.target);
     };
     root.addEventListener("beforeinput", captureSelection);
@@ -3140,87 +3140,91 @@ export function InputBox({
 
   const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {
     const tracked = suggestionPlaceholderRef.current;
+    let entry = suggestionEditHistoryRef.current;
+    let selection = beforeSuggestionEditRef.current;
+    beforeSuggestionEditRef.current = undefined;
+    if (!tracked && !entry) return;
+
+    const textarea = textareaRef.current;
+    const inlineEditor = inlineSkillTextRef.current;
+    const editor = event.target;
+    if (
+      !(editor instanceof HTMLElement) ||
+      (editor !== textarea && editor !== inlineEditor)
+    )
+      return;
+    const text =
+      editor === textarea ? textarea.value : readReferenceEditor(editor);
+    if (entry?.editor !== editor) {
+      if (!tracked) {
+        suggestionEditHistoryRef.current = null;
+        return;
+      }
+      entry = {
+        editor,
+        history: new SuggestionTemplateEditHistory(tracked.draft),
+      };
+      suggestionEditHistoryRef.current = entry;
+    }
+
     const inputType =
       event.nativeEvent instanceof InputEvent
         ? event.nativeEvent.inputType
         : undefined;
-    const removal = suggestionPlaceholderUndoRef.current;
-    const undo = inputType === "historyUndo" ? removal : null;
-    const isHistoryEdit =
-      inputType === "historyUndo" || inputType === "historyRedo";
-    let selection = beforeSuggestionEditRef.current;
-    beforeSuggestionEditRef.current = undefined;
-    if (!tracked && !undo) return;
-    const textarea = textareaRef.current;
-    const inlineEditor = inlineSkillTextRef.current;
-    let text: string;
-    let caret: number | null;
-    if (textarea && event.target === textarea) {
-      text = textarea.value;
-      caret = textarea.selectionStart;
-    } else if (inlineEditor && event.target === inlineEditor) {
-      text = readReferenceEditor(inlineEditor);
-      caret = referenceCaret(inlineEditor);
+    const undo = inputType === "historyUndo";
+    const before = entry.history.draft;
+    const delta = text.length - before.length;
+    let placeholder = tracked?.placeholder;
+    if (undo || inputType === "historyRedo") {
+      const historySelection = composerSelection(editor);
+      const restored = entry.history.restore(text, undo, historySelection);
+      if (restored) {
+        placeholder = restored.placeholder;
+      } else {
+        // After a programmatic change the browser may still restore an older
+        // edit. Move any current field through the observed text change.
+        suggestionEditHistoryRef.current = null;
+        if (placeholder) {
+          const start =
+            historySelection &&
+            (delta > 0 ? historySelection.end - delta : historySelection.start);
+          selection =
+            start !== undefined && start >= 0 && delta !== 0
+              ? { start, end: start + Math.max(0, -delta) }
+              : undefined;
+          placeholder = moveSuggestionTemplatePlaceholder(
+            placeholder,
+            before,
+            text,
+            selection,
+          );
+        }
+      }
     } else {
-      return;
+      if (selection && selection.start === selection.end && delta < 0) {
+        const caret =
+          editor === textarea
+            ? textarea.selectionStart
+            : referenceCaret(editor);
+        if (caret !== null) selection = { start: caret, end: caret - delta };
+      }
+      placeholder = entry.history.record(text, placeholder, selection);
     }
-    const historySelection = isHistoryEdit
-      ? composerSelection(event.target)
-      : undefined;
-    const identicalReplacement = removal?.identicalReplacement;
-    if (
-      undo?.draft === text &&
-      (!identicalReplacement ||
-        (historySelection?.start === identicalReplacement.start &&
-          historySelection.end === identicalReplacement.end))
-    ) {
-      suggestionPlaceholderRef.current = undo;
-      // Same-text undo can skip onChange. The restored template is a new
-      // draft even if an earlier send still owns the same text.
+
+    suggestionPlaceholderRef.current = placeholder
+      ? { draft: text, placeholder }
+      : null;
+    if (undo && placeholder) {
+      // A restored template is a new draft even when an earlier send used
+      // the same text.
       acceptedDraftRef.current = null;
       pendingDraftSubmissionRef.current = null;
-      scheduleDraftSave({ text, skillName: null });
-      return;
     }
-    if (!tracked) return;
-    const delta = text.length - tracked.draft.length;
-    if (isHistoryEdit) {
-      // The browser restores the selection for the historical edit. The
-      // selection before undo or redo may belong to an unrelated location.
-      selection = undefined;
-      if (historySelection && delta !== 0) {
-        const start =
-          delta > 0 ? historySelection.end - delta : historySelection.start;
-        if (start >= 0) selection = { start, end: start + Math.max(0, -delta) };
-      } else if (
-        inputType === "historyRedo" &&
-        text === tracked.draft &&
-        removal?.draft === text &&
-        removal.placeholder.start === tracked.placeholder.start &&
-        removal.placeholder.end === tracked.placeholder.end &&
-        identicalReplacement &&
-        historySelection?.start === identicalReplacement.end &&
-        historySelection.end === identicalReplacement.end
-      ) {
-        // Redo can return to the same draft and field after earlier edits.
-        selection = identicalReplacement;
-      }
-    } else if (
-      caret !== null &&
-      selection &&
-      selection.start === selection.end &&
-      delta < 0
+    if (
+      (undo && placeholder) ||
+      (text === before && placeholder !== tracked?.placeholder)
     ) {
-      // Backspace and Delete start with a collapsed selection. The new caret
-      // identifies the start of the removed range.
-      selection = {
-        start: caret,
-        end: caret - delta,
-      };
-    }
-    updateSuggestionPlaceholder(text, selection);
-    if (text === tracked.draft && !suggestionPlaceholderRef.current) {
-      // Replacing a selected token with identical text can skip onChange.
+      // A same-text edit can skip the normal draft save in onChange.
       scheduleDraftSave({ text, skillName: null });
     }
   };

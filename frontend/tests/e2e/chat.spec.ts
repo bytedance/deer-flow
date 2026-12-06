@@ -1339,6 +1339,75 @@ test.describe("Chat workspace", () => {
     );
   });
 
+  test("restores the unfinished inline field after undoing consecutive deletions", async ({
+    page,
+  }) => {
+    let streamCalled = false;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalled = true;
+    });
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    await editor.press("ArrowRight");
+    await editor.press("ArrowRight");
+    await editor.press("Backspace");
+    await editor.press("Backspace");
+    await expect(editor).toContainText("[topic and");
+
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText("[topic], and");
+    await editor.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+    expect(streamCalled).toBe(false);
+  });
+
+  test("keeps a manual field sendable after undoing an unrelated edit", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const start = RESEARCH_PROMPT.indexOf("[topic]");
+    await selectTextareaRange(textarea, start, start + "[topic]".length);
+    await page.keyboard.insertText("gardening");
+    await selectTextareaRange(textarea, start, start + "gardening".length);
+    await page.keyboard.insertText("[topic]");
+
+    await pressEditingShortcut(textarea, "end");
+    await page.keyboard.insertText(" Include sources.");
+    await pressEditingShortcut(textarea, "undo");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(RESEARCH_PROMPT);
+  });
+
+  for (const replacement of ["[topic] details", "details [topic]"]) {
+    test(`keeps a longer manual replacement sendable after redo (${replacement})`, async ({
+      page,
+    }) => {
+      await page.goto("/workspace/chats/new");
+      const textarea = await chooseResearchPrompt(page);
+      const start = RESEARCH_PROMPT.indexOf("[topic]");
+      const filled = RESEARCH_PROMPT.replace("[topic]", replacement);
+      await selectTextareaRange(textarea, start, start + "[topic]".length);
+      await page.keyboard.insertText(replacement);
+      await expect(textarea).toHaveValue(filled);
+
+      await pressEditingShortcut(textarea, "undo");
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+
+      await pressEditingShortcut(textarea, "redo");
+      await expect(textarea).toHaveValue(filled);
+      const message = await sendComposerMessage(page, textarea);
+      expect(textFromMessageContent(message.content)).toBe(filled);
+    });
+  }
+
   test("sends an identical manual field after undoing and redoing multiple edits", async ({
     page,
   }) => {
