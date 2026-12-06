@@ -425,6 +425,14 @@ _compat_start_sleeper() {
         builtin command sleep "$left" &
         _watch_sleep=$!
         _compat_note_pid sleep "$_watch_sleep"
+        # Test-only. Unset in production. Holds this publish so a fast probe
+        # can exit while the parent is still opening the fifo.
+        if [ -n "${DEER_FLOW_WAIT_PORT_DELAY_FIFO:-}" ]; then
+            : > "$DEER_FLOW_WAIT_PORT_DELAY_FIFO"
+            while [ -e "$DEER_FLOW_WAIT_PORT_DELAY_FIFO" ]; do
+                builtin command sleep 1
+            done
+        fi
         printf '%s\n' "$_watch_sleep" > "$_compat_sleep_fifo"
         wait "$_watch_sleep"
         _watch_sleep=
@@ -449,7 +457,35 @@ _compat_start_sleeper() {
             _compat_hold_sleep=
         done
     fi
-    IFS= read -r _compat_sleep_pid < "$_compat_sleep_fifo" || _compat_sleep_pid=
+    # A read-only open waits for the sleeper's write end. On Bash 3.2 the probe
+    # exiting interrupts that open, and the shell reports "Interrupted system
+    # call" even though this sleeper is still going to publish its pid. Retry
+    # only that interruption, and keep the message off the caller's stderr.
+    _compat_fifo_err=${_compat_sleep_fifo}.err
+    _compat_sleep_pid=
+    while true; do
+        _compat_read_status=1
+        {
+            IFS= read -r _compat_sleep_pid < "$_compat_sleep_fifo"
+            _compat_read_status=$?
+        } 2>"$_compat_fifo_err"
+        case "$_compat_sleep_pid" in
+            ''|*[!0-9]*) _compat_sleep_pid= ;;
+            *) break ;;
+        esac
+        if ! kill -0 "$_compat_sleeper_pid" 2>/dev/null; then
+            break
+        fi
+        if [ "$_compat_read_status" -eq 0 ]; then
+            break
+        fi
+        _compat_fifo_text=$(cat "$_compat_fifo_err" 2>/dev/null || printf '%s' '')
+        case "$_compat_fifo_text" in
+            *"Interrupted system call"*) ;;
+            *) break ;;
+        esac
+    done
+    rm -f "$_compat_fifo_err"
     case "$_compat_sleep_pid" in
         ''|*[!0-9]*)
             _compat_reap_sleeper "$_compat_sleeper_pid" ""

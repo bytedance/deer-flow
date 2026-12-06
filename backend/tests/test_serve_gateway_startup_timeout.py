@@ -314,6 +314,22 @@ def test_windows_netstat_matches_only_the_listening_port(tmp_path: Path, port: s
     assert result.returncode == expected, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    ("script", "args"),
+    [
+        ("port-listening.sh", ["8001"]),
+        ("port-listening.sh", ["08001"]),
+        ("wait-for-port.sh", ["8001", "5", "Gateway"]),
+        ("wait-for-port.sh", ["08001", "5", "Gateway"]),
+    ],
+)
+def test_windows_netstat_accepts_a_leading_zero_port(tmp_path: Path, script: str, args: list[str]) -> None:
+    """08001 is the same listener as 8001. Direct helper and wait both see it."""
+    listening = "  TCP    127.0.0.1:8001         0.0.0.0:0              LISTENING       9\n"
+    result = _run_port_probe(tmp_path, script, args, uname_s="MINGW64_NT-10.0", netstat_flag="-ano", netstat_stdout=listening)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_windows_netstat_does_not_treat_a_longer_port_as_8001(tmp_path: Path) -> None:
     nearby_only = "\n".join(
         (
@@ -1105,6 +1121,88 @@ netstat() {{
     finally:
         for pid in run.pids:
             _kill_pid(bash, pid)
+        for _kind, pid in _logged_pids(tmp_path):
+            _kill_pid(bash, pid)
+
+
+def test_compat_ready_listener_survives_a_delayed_fifo_publish(tmp_path: Path) -> None:
+    """A fast probe must not cancel the deadline fifo open.
+
+    The delay is test-only. The sleeper withholds the sleep pid until the
+    probe has exited. This runs the compat function on the installed bash,
+    which is not Bash 3.2 and not macOS.
+    """
+    bash = require_script_bash()
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("port-listening.sh", "wait-for-port.sh", "wait-for-port-bash4.sh"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
+    _force_compat_copy(scripts / "wait-for-port.sh")
+    delay = tmp_path / "delay"
+    pid_log = tmp_path / "wait-pids.txt"
+    launch = r"""
+command() {
+    if [ "$1" = -v ] && { [ "$2" = lsof ] || [ "$2" = ss ]; }; then
+        return 1
+    fi
+    builtin command "$@"
+}
+netstat() {
+    printf '%s\n' '  TCP    127.0.0.1:8001         0.0.0.0:0              LISTENING       9'
+    return 0
+}
+export -f command netstat
+"$TEST_BASH" "$TEST_SCRIPT" 8001 30 Gateway
+"""
+    env = {key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "ENV"}}
+    env.update(
+        OSTYPE="msys",
+        TEST_BASH=bash,
+        TEST_SCRIPT=(scripts / "wait-for-port.sh").as_posix(),
+        DEER_FLOW_WAIT_PORT_PID_LOG=pid_log.as_posix(),
+        DEER_FLOW_WAIT_PORT_DELAY_FIFO=delay.as_posix(),
+    )
+    proc = subprocess.Popen(
+        [bash, "-c", launch, "delay-fifo"],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    deadline = time.monotonic() + 8
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            probes = [pid for kind, pid in _logged_pids(tmp_path) if kind == "probe"]
+            if delay.exists() and probes and _process_state(bash, probes[-1]) == "gone":
+                time.sleep(0.4)
+                if proc.poll() is not None:
+                    break
+                delay.unlink(missing_ok=True)
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"fifo delay did not open delay={delay.exists()} pids={_logged_pids(tmp_path)}")
+        try:
+            stdout, stderr = proc.communicate(timeout=12)
+        except subprocess.TimeoutExpired:
+            pytest.fail("wait stayed blocked after the sleeper was allowed to publish")
+        combined = stdout + stderr
+        assert proc.returncode == 0, combined
+        assert "Interrupted system call" not in combined
+        assert "cannot arm the deadline sleeper" not in combined
+    finally:
+        if delay.exists():
+            delay.unlink(missing_ok=True)
+        if proc.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+            else:
+                proc.kill()
+            proc.wait(timeout=5)
         for _kind, pid in _logged_pids(tmp_path):
             _kill_pid(bash, pid)
 

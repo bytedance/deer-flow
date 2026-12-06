@@ -67,6 +67,11 @@ port_is_listening() {
         return 1
     fi
 
+    # 08001 passes the range check, and $((08001)) is an octal error. Decimal
+    # form is what netstat prints, and what lsof and ss are asked for. Callers
+    # such as wait-for-port.sh pass the original spelling through.
+    port=$((10#$port))
+
     # A miss is not final. lsof can be installed and still fail to see another
     # user's listener, while ss or netstat can see it.
     if command -v lsof >/dev/null 2>&1; then
