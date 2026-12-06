@@ -175,7 +175,7 @@ async def _release_when_terminal(
             logger.warning("Abandoned batch execution %s still %s after %.0fs; removing it from the registry", execution_id, result.status.value, max_wait_seconds)
             force_cleanup_background_task(execution_id)
             return
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(min(poll_seconds, deadline - loop.time()))
 
 
 async def _release_pin_after_teardown(result: Any, view_pin: ThreadSkillViewPin, *, poll_seconds: float, max_wait_seconds: float) -> None:
@@ -193,7 +193,7 @@ async def _release_pin_after_teardown(result: Any, view_pin: ThreadSkillViewPin,
         if loop.time() >= deadline:
             logger.warning("Batch execution teardown still running after %.0fs; its skill view pin of %s expires on its own", max_wait_seconds, view_pin.holder)
             return
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(min(poll_seconds, deadline - loop.time()))
     await run_file_io(view_pin.release)
 
 
@@ -279,6 +279,12 @@ def pin_parent_sandbox_skill_view(
         return None
 
 
+def _lifecycle_poll_seconds(config: SubagentBatchesConfig) -> float:
+    # The poll interval may exceed the lease (60 s vs 10 s), so lifecycle
+    # waits poll at least three times per lease period.
+    return min(config.poll_interval_seconds, max(1.0, config.lease_seconds / 3))
+
+
 def _pin_refresh_seconds(lease_seconds: float) -> float:
     # Like the lease heartbeat; the pin's TTL is two lease periods.
     return max(1.0, lease_seconds / 3)
@@ -319,14 +325,18 @@ async def _release_view_pin(pin: ThreadSkillViewPin) -> None:
 _abandoned_pin_releases: set[asyncio.Future[None]] = set()
 
 
+def _release_pin_in_background(pin: ThreadSkillViewPin) -> None:
+    release = asyncio.ensure_future(run_file_io(pin.release))
+    _abandoned_pin_releases.add(release)
+    release.add_done_callback(_abandoned_pin_releases.discard)
+
+
 def _release_abandoned_pin(pinning: asyncio.Future[ThreadSkillViewPin | None]) -> None:
     # The worker was cancelled while the pin was being taken; drop the pin
     # nobody will use once it exists.
     if pinning.cancelled() or pinning.exception() is not None or (pin := pinning.result()) is None:
         return
-    release = asyncio.ensure_future(run_file_io(pin.release))
-    _abandoned_pin_releases.add(release)
-    release.add_done_callback(_abandoned_pin_releases.discard)
+    _release_pin_in_background(pin)
 
 
 async def _pin_for_item(**kwargs: Any) -> ThreadSkillViewPin | None:
@@ -776,6 +786,13 @@ class SubagentBatchService:
                     item_id,
                 )
                 return
+            if view_pin is not None and not view_pin.is_live():
+                # The pin lapsed while the renewal was pending, so another run
+                # may already rebuild the view: launch on the item's own view.
+                # Released in the background to keep the launch await-free.
+                logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
+                _release_pin_in_background(view_pin)
+                view_pin = None
             executor_kwargs = {}
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
@@ -811,7 +828,7 @@ class SubagentBatchService:
             execution_id = executor.execute_async(prompt, task_id=item_id)
             self._execution_ids[item_id] = execution_id
             marked_running = False
-            status_poll_every = min(self._config.poll_interval_seconds, max(1.0, self._config.lease_seconds / 3))
+            status_poll_every = _lifecycle_poll_seconds(self._config)
             cleanup_deadline: float | None = None
             loop = asyncio.get_running_loop()
             if view_pin is not None:
@@ -976,7 +993,7 @@ class SubagentBatchService:
             if view_pin is None or execution_done is None or execution_done.is_set():
                 return True
             _schedule_release(
-                _release_pin_after_teardown(result, view_pin, poll_seconds=self._config.poll_interval_seconds, max_wait_seconds=self._config.lease_seconds),
+                _release_pin_after_teardown(result, view_pin, poll_seconds=_lifecycle_poll_seconds(self._config), max_wait_seconds=self._config.lease_seconds),
                 execution_id=execution_id,
             )
             return False
@@ -984,7 +1001,7 @@ class SubagentBatchService:
         _schedule_release(
             _release_when_terminal(
                 execution_id,
-                poll_seconds=self._config.poll_interval_seconds,
+                poll_seconds=_lifecycle_poll_seconds(self._config),
                 max_wait_seconds=self._config.lease_seconds,
                 view_pin=view_pin,
             ),

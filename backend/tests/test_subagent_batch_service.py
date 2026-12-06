@@ -1336,6 +1336,9 @@ class _FakeViewPin:
         self.skills = ("my-skill",)
         self.holder = "batch batch-1"
         self.refresh_ok = refresh_ok
+        # Expiry is separate from refresh: a revoked skill fails the refresh
+        # of a pin that has not expired.
+        self.live = True
         self.on_release = on_release
         self.refreshes = 0
         self.released = 0
@@ -1350,7 +1353,7 @@ class _FakeViewPin:
         return self.refresh_ok
 
     def is_live(self) -> bool:
-        return self.refresh_ok
+        return self.live
 
     def release(self) -> None:
         self.released += 1
@@ -1501,6 +1504,29 @@ async def test_lost_view_pin_cancels_the_running_item(monkeypatch) -> None:
     assert state.cancelled == ["execution-1"]
     assert state.repository.finalized["succeeded"] is False
     assert pin.released == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_during_the_last_renewal_launches_isolated(monkeypatch) -> None:
+    # The renewal confirms the item's lease, not the pin: another run may
+    # rebuild the view once the pin has expired.
+    pin = _FakeViewPin()
+    service, state = _view_pin_service(monkeypatch, pin=pin)
+    renew = state.repository.renew_item_lease
+
+    async def renew_while_the_pin_expires(*args, **kwargs):
+        pin.live = False
+        return await renew(*args, **kwargs)
+
+    state.repository.renew_item_lease = renew_while_the_pin_expires
+
+    await _run_items(service)
+
+    assert state.launched == ["item-1"]
+    assert "parent_sandbox_skills" not in state.executor_kwargs
+    assert pin.refreshes == 0  # no heartbeat for a pin the item does not use
+    await _wait_until(lambda: pin.released == 1)
+    assert state.repository.finalized["succeeded"] is True
 
 
 @pytest.mark.asyncio
@@ -1659,6 +1685,28 @@ async def test_an_abandoned_execution_keeps_its_view_pin_until_teardown_ends(mon
     stubborn = _FakeViewPin()
     await service_module._release_pin_after_teardown(stuck, stubborn, poll_seconds=0.01, max_wait_seconds=0.05)
     assert stubborn.released == 0
+
+
+@pytest.mark.asyncio
+async def test_release_waits_poll_within_their_deadline(monkeypatch) -> None:
+    # The poll interval (up to 60 s) may exceed the whole wait (one lease).
+    execution_done = threading.Event()
+    torn_down = SimpleNamespace(status=FakeStatus.TIMED_OUT, execution_done_event=execution_done)
+    pin = _FakeViewPin()
+    threading.Timer(0.05, execution_done.set).start()
+    await asyncio.wait_for(service_module._release_pin_after_teardown(torn_down, pin, poll_seconds=60, max_wait_seconds=0.3), timeout=2)
+    assert pin.released == 1
+
+    registry = _Registry()
+    registry.results["execution-1"] = SimpleNamespace(status=FakeStatus.RUNNING)
+    _install_registry(monkeypatch, registry)
+    await asyncio.wait_for(service_module._release_when_terminal("execution-1", poll_seconds=60, max_wait_seconds=0.3), timeout=2)
+    assert registry.forced == ["execution-1"]
+
+
+def test_lifecycle_waits_poll_at_least_three_times_per_lease() -> None:
+    assert service_module._lifecycle_poll_seconds(SubagentBatchesConfig(poll_interval_seconds=60, lease_seconds=10)) == pytest.approx(10 / 3)
+    assert service_module._lifecycle_poll_seconds(SubagentBatchesConfig(poll_interval_seconds=0.5, lease_seconds=10)) == 0.5
 
 
 @pytest.mark.asyncio
