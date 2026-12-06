@@ -15,13 +15,17 @@ from threading import Barrier, Event
 
 import pytest
 import support_bundle
+from dotenv import main as dotenv_main
 from support.shell import require_script_bash
 
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_paths(monkeypatch):
-    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE"):
+    for name in ("DEER_FLOW_HOME", "DEER_FLOW_PROJECT_ROOT", "DEER_FLOW_ENV_FILE", "DEER_FLOW_CONFIG_PATH", "PYTHON_DOTENV_DISABLED"):
         monkeypatch.delenv(name, raising=False)
+    # Harness reimports must not discover the developer's checkout .env.
+    # Explicit dotenv files and streams supplied by tests still load normally.
+    monkeypatch.setattr(dotenv_main, "find_dotenv", lambda *args, **kwargs: "")
 
 
 @pytest.fixture(autouse=True)
@@ -700,8 +704,12 @@ channels:
 
 
 def test_create_support_bundle_writes_ai_triage_entrypoints(tmp_path, monkeypatch):
+    from deerflow.config import app_config
+
     project_root = tmp_path / "project"
     project_root.mkdir()
+    # Missing-config triage must not fall back to the developer's config.yaml.
+    monkeypatch.setattr(app_config, "_legacy_config_candidates", lambda: ())
 
     monkeypatch.setattr(
         support_bundle,
@@ -1794,9 +1802,12 @@ def test_config_path_rejects_a_non_regular_selector(tmp_path, monkeypatch):
     backend = project_root / "backend"
     backend.mkdir(parents=True)
     (project_root / "config.yaml").write_text("models:\n  - name: checkout\n", encoding="utf-8")
-    fifo = backend / "pipe.env"
-    os.mkfifo(fifo)
-    (project_root / ".env").write_text("DEER_FLOW_ENV_FILE=pipe.env\n", encoding="utf-8")
+    selector = backend / "non-regular.env"
+    if os.name == "posix":
+        os.mkfifo(selector)
+    else:
+        selector.mkdir()
+    (project_root / ".env").write_text(f"DEER_FLOW_ENV_FILE={selector.name}\n", encoding="utf-8")
     monkeypatch.delenv("DEER_FLOW_CONFIG_PATH", raising=False)
     monkeypatch.delenv("DEER_FLOW_ENV_FILE", raising=False)
     monkeypatch.delitem(sys.modules, "deerflow.config.app_config", raising=False)
