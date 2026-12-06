@@ -412,7 +412,7 @@ class TestBeforeAgent:
         (uploads_dir / "data.csv").write_bytes(b"a,b")
 
         msg = _human(
-            [{"type": "text", "text": "/data-analysis analyze data.csv"}],
+            [{"type": "text", "text": "/data-analysis analyze data.csv"}, {"type": "text-plain", "mime_type": "text/plain", "text": "column descriptions"}],
             files=[{"filename": "data.csv", "size": 3, "path": "/mnt/user-data/uploads/data.csv"}],
         )
         result = mw.before_agent(self._state(msg), _runtime())

@@ -115,9 +115,11 @@ def test_restore_original_human_message_restores_string_without_mutating_model_c
 def test_restore_original_human_message_preserves_mixed_non_text_blocks_in_order():
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
     file_block = {"type": "file", "file_id": "file-1"}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "document body"}
     wrapped = HumanMessage(
         content=[
             image,
+            document,
             {"type": "text", "text": "--- BEGIN USER INPUT ---\ncompare\n--- END USER INPUT ---"},
             file_block,
         ],
@@ -126,9 +128,9 @@ def test_restore_original_human_message_preserves_mixed_non_text_blocks_in_order
 
     restored = restore_original_human_message(wrapped)
 
-    assert restored.content == [image, {"type": "text", "text": "compare"}, file_block]
+    assert restored.content == [image, document, {"type": "text", "text": "compare"}, file_block]
     assert restored.additional_kwargs == {"metadata": {"source": "user"}}
-    assert wrapped.content[1]["text"].startswith("--- BEGIN USER INPUT ---")
+    assert wrapped.content[2]["text"].startswith("--- BEGIN USER INPUT ---")
 
     assert restored.content[0] is not wrapped.content[0]
     assert restored.content[0]["image_url"] is not wrapped.content[0]["image_url"]

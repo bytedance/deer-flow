@@ -675,6 +675,29 @@ export function getAssistantTurnCopyData(
   return copyData;
 }
 
+function promptBlockText(block: string | { type?: string; text?: unknown }) {
+  if (typeof block === "string") return block;
+  if (
+    block.type == null ||
+    block.type === "text" ||
+    block.type === "input_text"
+  ) {
+    return typeof block.text === "string" ? block.text : "";
+  }
+  return "";
+}
+
+export function getMessageEditText(message: Message): string {
+  // Match the Gateway's newline join of prompt blocks, excluding document bodies.
+  const content = message.content;
+  const text =
+    modelControlDisplayText(message) ??
+    (Array.isArray(content)
+      ? content.map(promptBlockText).filter(Boolean).join("\n")
+      : content);
+  return stripUploadedFilesTag(text ?? "");
+}
+
 export function getMessageCopyData(message: Message) {
   const content = extractContentFromMessage(message);
   if (message.type === "human") {

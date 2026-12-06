@@ -38,7 +38,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.message_utils import requires_input_sanitization
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, message_content_to_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text
 
 logger = logging.getLogger(__name__)
 
@@ -467,7 +467,7 @@ class InputSanitizationMiddleware(AgentMiddleware[AgentState]):
                     ORIGINAL_USER_CONTENT_KEY,
                     type(original_user_content).__name__,
                 )
-            preserved_kwargs[ORIGINAL_USER_CONTENT_KEY] = message_content_to_text(content)
+            preserved_kwargs[ORIGINAL_USER_CONTENT_KEY] = get_original_user_content_text(content)
         logger.debug(
             "InputSanitizationMiddleware: original=%r -> processed=%r",
             content if isinstance(content, str) else "[content-blocks]",

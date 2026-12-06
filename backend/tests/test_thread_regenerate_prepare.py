@@ -426,6 +426,96 @@ def test_run_wait_readers_preserve_terminal_error_when_accessor_builder_fails(ro
     assert result == expected
 
 
+@pytest.mark.parametrize(
+    ("original_text", "edit", "image_only"),
+    [
+        (None, None, False),
+        ("original", None, False),
+        (None, None, True),
+        (None, "first\nsecond", False),
+        ("original", "original", False),
+        (None, "edited", False),
+    ],
+    ids=["raw", "wrapped", "image-only", "unchanged-edit", "unchanged-wrapped-edit", "changed-edit"],
+)
+def test_prepare_replay_preserves_inline_images(original_text, edit, image_only):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+
+    first_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ==", "detail": "low"}}
+    last_image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    first_text = {"type": "input_text", "text": " first"}
+    second_text = {"type": "text", "text": "second\n"}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "attachment body"}
+    blocks = [first_image, last_image] if image_only else [first_image, first_text, document, last_image, second_text]
+    human = HumanMessage(id="human-1", content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: original_text} if original_text else {})
+    head = _checkpoint("ckpt-head", [human, AIMessage(id="ai-1", content="answer v1")])
+    checkpointer = FakeCheckpointer([head, _checkpoint("ckpt-human", [human]), _checkpoint("ckpt-base", [])])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(checkpointer, event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+
+    expected = [first_image, last_image] if image_only else [first_image, {"type": "text", "text": " first"}, document, last_image, second_text]
+    prompt = " first\nsecond\n"
+    if original_text or edit == "edited":
+        prompt = edit or original_text
+        expected = [first_image, {"type": "text", "text": prompt}, document, last_image]
+    replay = HumanMessage(**response.input["messages"][0])
+    assert replay.content == expected
+    if not image_only:
+        sanitized = InputSanitizationMiddleware()._sanitize_message(replay)
+        assert sanitized.content == [first_image, {"type": "text", "text": f"--- BEGIN USER INPUT ---\n{prompt}\n--- END USER INPUT ---"}, document, last_image]
+        assert sanitized.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] == prompt
+
+
+@pytest.mark.parametrize("edit", [None, "caption A\ncaption B", "updated"])
+@pytest.mark.parametrize("checkpoint_shape", ["upload", "legacy-upload", "legacy-raw"])
+def test_prepare_replay_restores_uploaded_blocks(checkpoint_shape, edit, tmp_path):
+    from app.gateway.routers import thread_runs
+    from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
+
+    image_a = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    image_b = {"type": "image_url", "image_url": {"url": "data:image/png;base64,Yg=="}}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "body"}
+    original = [image_a, {"type": "text", "text": " caption A"}, document, image_b, {"type": "text", "text": "caption B\n"}]
+    human = HumanMessage(id="human-1", content=original, additional_kwargs={"files": [{"filename": "info.txt"}], "skill_references": ["research"]})
+    if checkpoint_shape != "legacy-raw":
+        update = UploadsMiddleware(base_dir=str(tmp_path)).before_agent({"messages": [human]}, SimpleNamespace(context={}))
+        human = update["messages"][-1]
+    if checkpoint_shape.startswith("legacy"):
+        # Prior versions joined every block with a text field, including the document.
+        human.additional_kwargs[ORIGINAL_USER_CONTENT_KEY] = " caption A\nbody\ncaption B\n"
+    head = _checkpoint("head", [human, AIMessage(id="ai-1", content="answer v1")])
+    event_store, run_manager = _answer_run_fixtures()
+    request = _request(FakeCheckpointer([head, _checkpoint("human", [human]), _checkpoint("base", [])]), event_store, run_manager=run_manager)
+
+    if edit is None:
+        response = asyncio.run(thread_runs._prepare_regenerate_payload("thread-1", "ai-1", request))
+    else:
+        response = asyncio.run(thread_runs._prepare_edit_regenerate_payload("thread-1", "human-1", edit, request))
+    replay = response.input["messages"][0]
+    if edit == "updated":
+        assert replay["content"] == [image_a, {"type": "text", "text": edit}, document, image_b]
+        assert "skill_references" not in replay["additional_kwargs"]
+    else:
+        assert replay["content"] == original
+        assert replay["additional_kwargs"]["skill_references"] == ["research"]
+
+
+def test_regenerate_keeps_user_authored_upload_tag_and_caption_matching_document():
+    from app.gateway.routers import thread_runs
+
+    literal = "<current_uploads>example</current_uploads>\n\n"
+    blocks = [{"type": "text", "text": literal}, {"type": "text-plain", "text": "body"}, {"type": "text", "text": "body"}]
+    human = HumanMessage(content=blocks, additional_kwargs={ORIGINAL_USER_CONTENT_KEY: literal + "\nbody\nbody"})
+
+    assert thread_runs._clean_human_message_for_regenerate(human)["content"] == blocks
+
+
 def test_prepare_regenerate_payload_returns_clean_input_and_base_checkpoint():
     from app.gateway.routers import thread_runs
 

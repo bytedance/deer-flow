@@ -95,6 +95,14 @@ def strip_injected_user_message_id_suffix(message_id: str | None) -> str | None:
     return message_id
 
 
+def _content_block_text(block: Any) -> str | None:
+    if isinstance(block, str):
+        return block
+    if isinstance(block, Mapping) and isinstance(text := block.get("text"), str):
+        return text
+    return None
+
+
 def message_content_to_text(content: Any) -> str:
     """Extract text from LangChain message content shapes."""
     if content is None:
@@ -105,15 +113,7 @@ def message_content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "\n".join(part for part in parts if part)
+        return "\n".join(text for block in content if (text := _content_block_text(block)))
     return str(content)
 
 
@@ -160,12 +160,36 @@ def message_to_text(message: Any, *, text_attribute_fallback: bool = False) -> s
     return ""
 
 
-def get_original_user_content_text(content: Any, additional_kwargs: Mapping[str, Any] | None) -> str:
+def prompt_block_text(block: Any) -> str | None:
+    """Read user prompt text, excluding attachments such as text-plain documents."""
+    if isinstance(block, Mapping) and block.get("type") not in (None, "text", "input_text"):
+        return None
+    return _content_block_text(block)
+
+
+def get_original_user_content_text(content: Any, additional_kwargs: Mapping[str, Any] | None = None) -> str:
     """Return pre-middleware user text when available, otherwise content text."""
     original_content = (additional_kwargs or {}).get(ORIGINAL_USER_CONTENT_KEY)
     if isinstance(original_content, str):
         return original_content
+    if isinstance(content, list):
+        return "\n".join(text for block in content if (text := prompt_block_text(block)))
     return message_content_to_text(content)
+
+
+def replace_content_blocks_text(blocks: list, text: str) -> list:
+    """Replace all text at its first position and retain non-text blocks in order."""
+    result = []
+    replaced = False
+    for block in blocks:
+        if prompt_block_text(block) is None:
+            result.append(block)
+        elif not replaced:
+            result.append(text if isinstance(block, str) else {**block, "text": text})
+            replaced = True
+    if not replaced:
+        result.insert(0, {"type": "text", "text": text})
+    return result
 
 
 def restore_original_human_message(message: HumanMessage) -> HumanMessage:
@@ -189,28 +213,7 @@ def restore_original_human_message(message: HumanMessage) -> HumanMessage:
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
 
     content = message.content
-    if isinstance(content, str):
-        restored_content: str | list = original_content
-    elif isinstance(content, list):
-        restored_content = []
-        restored_text = False
-        for block in content:
-            is_string_text = isinstance(block, str)
-            is_mapping_text = isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str)
-            if not is_string_text and not is_mapping_text:
-                restored_content.append(block)
-                continue
-            if restored_text:
-                continue
-            if is_mapping_text:
-                restored_content.append({**block, "text": original_content})
-            else:
-                restored_content.append(original_content)
-            restored_text = True
-        if not restored_text:
-            restored_content.insert(0, {"type": "text", "text": original_content})
-    else:
-        restored_content = original_content
+    restored_content = replace_content_blocks_text(content, original_content) if isinstance(content, list) else original_content
 
     return message.model_copy(
         update={

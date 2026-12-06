@@ -91,7 +91,7 @@ from deerflow.runtime.secret_context import redact_config_secrets, redact_metada
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_content_to_text, message_to_text, prompt_block_text, replace_content_blocks_text
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -634,9 +634,46 @@ def _checkpoint_response(checkpoint_tuple: Any) -> dict[str, Any]:
     }
 
 
+def _replay_source(message: Any) -> tuple[Any, str]:
+    """Resolve the checkpoint content and original editable text together."""
+    content = _message_content(message)
+    marker = _message_additional_kwargs(message).get(ORIGINAL_USER_CONTENT_KEY)
+    if not isinstance(marker, str):
+        return content, get_original_user_content_text(content)
+    if isinstance(content, list):
+        # UploadsMiddleware prepends a standalone block. Confirm its provenance
+        # against the saved text so a user-authored lookalike survives replay.
+        first = prompt_block_text(content[0]) if content else None
+        if first and first.startswith("<current_uploads>") and first.rstrip().endswith("</current_uploads>"):
+            remaining = content[1:]
+            prompt = get_original_user_content_text(remaining)
+            if marker == prompt or marker == message_content_to_text(remaining):
+                return remaining, prompt
+        # Older markers included text-plain document bodies. The original
+        # blocks still distinguish those attachments from editable captions.
+        prompt = get_original_user_content_text(content)
+        if marker == prompt or marker == message_content_to_text(content):
+            return content, prompt
+    return content, marker
+
+
+def _replay_content(content: Any, text: str, *, unchanged_edit: bool = False) -> list:
+    if not isinstance(content, list):
+        return [{"type": "text", "text": text}]
+    current_text = get_original_user_content_text(content)
+    if (current_text.strip() if unchanged_edit else current_text) != text:
+        content = replace_content_blocks_text(content, text)
+    blocks = deepcopy(content)
+    # InputSanitizationMiddleware frames bare strings and canonical text blocks.
+    for block in blocks:
+        if isinstance(block, dict) and prompt_block_text(block) is not None:
+            block["type"] = "text"
+    return blocks
+
+
 def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     additional_kwargs = _message_additional_kwargs(message)
-    content = get_original_user_content_text(_message_content(message), additional_kwargs)
+    content, text = _replay_source(message)
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
     # Conversation attachments and their display chips belong to each send.
     additional_kwargs.pop("conversation_references", None)
@@ -649,7 +686,7 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
 
     clean_message: dict[str, Any] = {
         "type": "human",
-        "content": [{"type": "text", "text": content}],
+        "content": _replay_content(content, text),
         "additional_kwargs": additional_kwargs,
     }
     # Replay the id the client originally sent. The dynamic-context reminder
@@ -670,7 +707,7 @@ def _clean_human_message_for_edit(
     message: Any,
     *,
     replacement_id: str,
-    replacement_text: str,
+    content: list,
     preserve_unchanged_context: bool,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
@@ -682,7 +719,7 @@ def _clean_human_message_for_edit(
     clean_message: dict[str, Any] = {
         "type": "human",
         "id": replacement_id,
-        "content": [{"type": "text", "text": replacement_text}],
+        "content": content,
         "additional_kwargs": additional_kwargs,
     }
     name = _message_name(message)
@@ -1161,13 +1198,14 @@ async def _prepare_edit_regenerate_payload(
         "edit_message_id": replacement_human_message_id,
         "edit_version_group_id": edit_version_group_id,
     }
-    is_unchanged_text = get_original_user_content_text(_message_content(source_human), _message_additional_kwargs(source_human)).strip() == normalized_text
+    source_content, original_text = _replay_source(source_human)
+    is_unchanged_text = original_text.strip() == normalized_text
     edit_input: dict[str, Any] = {
         "messages": [
             _clean_human_message_for_edit(
                 source_human,
                 replacement_id=replacement_human_message_id,
-                replacement_text=normalized_text,
+                content=_replay_content(source_content, normalized_text, unchanged_edit=is_unchanged_text),
                 preserve_unchanged_context=is_unchanged_text,
             )
         ]
