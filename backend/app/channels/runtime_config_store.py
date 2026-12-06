@@ -37,7 +37,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from app.channels.credential_staging import cleanup_stale_credential_staging, credential_staging_prefix
-from deerflow.config.file_signature import ConfigSignature, read_config_with_signature
 from deerflow.utils.file_lock import advisory_lock_path, initialize_windows_lock_byte, legacy_advisory_lock_path, retry_until_locked
 
 if TYPE_CHECKING:
@@ -564,7 +563,7 @@ class SqlChannelRuntimeConfigStore:
             return None
         if snapshot is None:
             return 0
-        entries, signature = snapshot
+        entries, revision = snapshot
         rows: list[StoredChannelRuntimeConfig] = []
         skipped = 0
         for provider, config in entries.items():
@@ -586,7 +585,7 @@ class SqlChannelRuntimeConfigStore:
         if inserted is None:
             return None
         # The SQL insert already happened. A late rotation only affects cleanup.
-        removed = remove and _remove_legacy_file(path, signature, still_selected=still_selected)
+        removed = remove and _remove_legacy_file(path, revision, still_selected=still_selected)
         logger.info(
             "Imported %d of %d channel runtime configs from %s into channel_runtime_configs%s",
             inserted,
@@ -627,11 +626,25 @@ class SqlChannelRuntimeConfigStore:
             logger.error(message, row.provider)
 
 
-def _read_legacy_file(path: Path) -> tuple[dict[str, Any], ConfigSignature] | None:
+@dataclass(frozen=True)
+class _LegacyConfigRevision:
+    content: bytes
+    stat: os.stat_result
+
+    @classmethod
+    def read(cls, path: Path) -> _LegacyConfigRevision:
+        with path.open("rb") as stream:
+            return cls(stream.read(), os.fstat(stream.fileno()))
+
+    def matches(self, other: _LegacyConfigRevision) -> bool:
+        return os.path.samestat(self.stat, other.stat) and self.stat.st_mtime_ns == other.stat.st_mtime_ns and self.content == other.content
+
+
+def _read_legacy_file(path: Path) -> tuple[dict[str, Any], _LegacyConfigRevision] | None:
     """Parse ``runtime-config.json``; ``None`` when it is missing, unreadable or not an object (kept in place)."""
     try:
-        content, signature = read_config_with_signature(path)
-        raw = content.decode("utf-8")
+        revision = _LegacyConfigRevision.read(path)
+        raw = revision.content.decode("utf-8")
     except FileNotFoundError:
         return None
     except UnicodeDecodeError:
@@ -647,14 +660,13 @@ def _read_legacy_file(path: Path) -> tuple[dict[str, Any], ConfigSignature] | No
     if not isinstance(data, dict):
         logger.warning("Corrupt channel runtime config %s; skipping the import (file kept)", path)
         return None
-    return data, signature
+    return data, revision
 
 
-def _remove_legacy_file(path: Path, imported_signature: ConfigSignature, *, still_selected: Callable[[], bool]) -> bool:
+def _remove_legacy_file(path: Path, imported_revision: _LegacyConfigRevision, *, still_selected: Callable[[], bool]) -> bool:
     """Delete the imported revision while the caller still holds the writer lock."""
     try:
-        _, current_signature = read_config_with_signature(path)
-        if current_signature != imported_signature:
+        if not imported_revision.matches(_LegacyConfigRevision.read(path)):
             logger.warning("Channel runtime config %s changed during import; keeping the new file for review", path)
             return False
         if not still_selected():

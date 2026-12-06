@@ -295,7 +295,8 @@ def test_symlinked_legacy_store_cleans_both_credential_staging_locations(session
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory, tmp_path, monkeypatch, linked):
+@pytest.mark.parametrize("same_contents", [False, True], ids=["changed-content", "same-content-new-file"])
+def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory, tmp_path, monkeypatch, linked, same_contents):
     entry = tmp_path / "runtime-config.json"
     target = tmp_path / "actual-config.json" if linked else entry
     _write_legacy(target, {"slack": SLACK})
@@ -303,7 +304,13 @@ def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory,
         symlink_or_skip(entry, target)
     telegram = {"enabled": True, "bot_token": "fixture-telegram"}
     pending = tmp_path / "replacement.json"
-    _write_legacy(pending, {"telegram": telegram})
+    replacement_data = {"slack": SLACK} if same_contents else {"telegram": telegram}
+    _write_legacy(pending, replacement_data)
+    if same_contents:
+        timestamp = target.stat().st_mtime_ns
+        os.utime(pending, ns=(timestamp, timestamp))
+        assert pending.read_bytes() == target.read_bytes()
+        assert not target.samefile(pending)
     store = _store(session_factory, cipher=_cipher(), legacy_path=entry)
     insert = store._repo.insert_missing
 
@@ -316,11 +323,11 @@ def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory,
         patch.setattr(store._repo, "insert_missing", publish_after_commit)
         assert store.import_legacy_json() == 1
     assert not pending.exists()
-    assert json.loads(target.read_text(encoding="utf-8")) == {"telegram": telegram}
+    assert json.loads(target.read_text(encoding="utf-8")) == replacement_data
     assert store.load_all() == {"slack": SLACK}
 
-    assert store.import_legacy_json() == 1
-    assert store.load_all() == {"slack": SLACK, "telegram": telegram}
+    assert store.import_legacy_json() == (0 if same_contents else 1)
+    assert store.load_all() == {"slack": SLACK, **replacement_data}
     assert not target.exists()
     if linked:
         assert entry.readlink() == target
