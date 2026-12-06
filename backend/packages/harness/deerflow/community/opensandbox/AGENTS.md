@@ -8,7 +8,31 @@ cd backend && python -m pytest tests -q -k "opensandbox"
 
 Validate `use_server_proxy` and `secure_access` at provider startup. Accept
 booleans, default missing or null values to `false`, and reject strings and
-other types before creating an SDK connection.
+other types before creating an SDK connection. Validate `resource` and
+`resource_requests` the same way: a mapping of non-blank string names to
+non-blank string or finite positive numeric quantities, or missing/null/empty
+for the SDK default. `thread_workspace` is missing/null (off) or a mapping with
+only `size` (required, positive quantity), `storage_class` and `claim_prefix`;
+reject anything else at startup. String quantities must parse as positive
+Kubernetes quantities. The claim name derives from the sandbox scope token,
+never from the raw thread id, so users never share a workspace. Tag each
+workspace sandbox with its claim (`deer_flow_workspace` metadata) and terminate
+earlier holders of the claim before a create; the Gateway's uploads directory is
+authoritative for `uploads`. Test the create request through the real SDK and an
+offline HTTPX transport (`_FakeOpenSandboxServer`).
+
+## Deletion
+
+Every remote upload copy (Gateway or channel) and the upload DELETE hold the
+thread's upload copy lock, so a replacement can reuse the filename safely.
+Upload deletion waits for the scope's in-flight acquire. With a workspace it
+is recorded on the host; the next remote removes only recorded names the
+Gateway no longer has, so a lost uploads directory erases nothing. A remote
+that cannot delete its copy is retired, never reused. Delete retained
+workspace files before local thread data and raise on cleanup failure so the
+user can retry. Remotes leaving the registry stay counted against the hard cap
+until their deletion is confirmed. Only a configured thread workspace can
+require provider startup for a cold deletion.
 
 ## Command deadlines
 
@@ -17,6 +41,12 @@ other types before creating an SDK connection.
   numeric exits stay unchanged, and a signal-only `-1` does not prove a deadline.
 - **Deadline tests use execution results.** A `TimeoutError` that only a fake
   raises does not test the contract.
+
+## Agent skill views
+
+Keep eager skill synchronization when the thread's remote is active or its
+acquire is in flight. Read the registry and scope serializer together so the
+remote cannot be published between the two checks.
 
 ## Output synchronization
 

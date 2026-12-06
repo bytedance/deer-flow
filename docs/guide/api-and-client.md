@@ -24,15 +24,33 @@ Content-Type: application/json
 {}
 ```
 
-Each token runs with its owning user's identity (owner filtering and per-user
-memory keep working), carries a scope set that can only narrow that user's
-permissions, and is admitted only to the thread/run lifecycle routes — every
-other route answers `403` to PAT callers, and a PAT never carries admin
-capability. Tokens can be listed and revoked at any time; revocation is
-immediate. PATs require a database backend (SQLite/PostgreSQL). Full
-reference: [API Reference — Personal Access Tokens](../../backend/docs/API.md#personal-access-tokens).
+Each token uses its owner's identity, and its scopes can narrow the owner's
+permissions. The Gateway admits PATs only to allowlisted routes, including
+thread, run, and project operations. A valid PAT can call
+`GET /api/v1/auth/me` to confirm its identity. PATs require SQLite or
+PostgreSQL. Revocation takes effect on the next request.
+[PAT API reference](../../backend/docs/API.md#personal-access-tokens)
+
+A CI pipeline can deploy agents, schedules, and managed subagents with their
+respective scopes. Set `agents_api.enabled` to `true` in `config.yaml` to use
+the agent management API. The PAT exception for admin operations applies only to
+managed-subagent writes and requires `subagents:write` from an admin token owner.
+[Deployment routes and required scopes](../../backend/docs/API.md#agent-configuration-by-pat)
 
 ## Embedded Python Client
+
+For a named agent, `DeerFlowClient` uses the saved `model` before the global
+default. An explicit constructor or per-call `model_name` takes precedence.
+An empty or removed saved model falls back to the global default, matching the Gateway.
+The agent's `model_settings` sampling overrides apply to the selected model,
+as they do through the Gateway. Call `client.reset_agent()` after editing the
+saved model configuration.
+The saved `reasoning_effort` is also honored. Pass `reasoning_effort="low"`,
+`"medium"`, or `"high"` to `chat()` or `stream()` to override it for one call;
+an explicit `None` uses the model profile's default effort instead. Concurrent
+calls on different threads keep their own effective reasoning effort.
+The [`write_file` budget hint](sandbox.md#sandbox--file-system) reflects the
+effective model's output token limit after agent and thinking-mode overrides.
 
 User messages are framed as untrusted input. Reserved XML-like tags are escaped
 for model context only when present; tag-free URLs and shell commands retain
@@ -52,6 +70,12 @@ delegations: `null` inherits all enabled MCP plugins, `[]` selects none, and
 installation IDs select only those plugins. Call `client.reset_agent()` after
 editing the saved agent configuration to refresh the selection.
 
+The named agent's `tool_groups` also selects configured and extension tools for
+the embedded lead agent and its delegations. `null` inherits all groups, `[]`
+selects no groups, and a list selects those groups. Built-in tools and MCP plugin
+selection retain their own policies. Call `client.reset_agent()` after changing
+the saved group selection.
+
 `DeerFlowClient.stream()` includes `summary_text` in each `values` event. This is the current compacted context summary, or `None` when absent. Consumers can record changes without reading checkpoint internals; repeated snapshots may carry the same summary, and an initial snapshot may already contain one from an earlier turn.
 
 DeerFlow can be used as an embedded Python library without running the full HTTP services. The `DeerFlowClient` provides direct in-process access to all agent and Gateway capabilities, returning the same response schemas as the HTTP Gateway API.
@@ -60,6 +84,27 @@ The HTTP Gateway exposes `DELETE /api/threads/{thread_id}` to remove a thread's
 files, checkpoints, and metadata. If checkpoint deletion fails, the Gateway
 returns 500 and retains the owner record for retry.
 [Thread cleanup API](../../backend/docs/API.md#thread-cleanup)
+
+User-scoped attachment directories distinguish thread ID casing on every filesystem.
+Lowercase IDs keep their directory name. IDs containing uppercase letters use
+`~` followed by the hex-encoded ID. Clients use the original ID in requests and links.
+
+Stop Gateway workers and sandboxes before upgrading. On startup with a persistent database, the Gateway moves
+directories whose spelling and owner match the thread records. It logs and preserves
+unmatched or shared files under `users/<owner>/threads/.attachment-recovery/` for
+manual recovery. The check uses the source filesystem’s case behavior, so perform
+the upgrade before transferring old data to a volume with different case behavior.
+Restart sandboxes after migration to refresh their mounts.
+
+With `database.backend: memory`, the Gateway skips the upgrade because it has no
+persisted ownership records. To migrate these files offline, or for standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
+with writers stopped. Use `upgrade_user_thread_root(data_root, rows)` with all original
+`(thread_id, owner)` pairs for a user data volume. For a provisioner hostPath, including
+`THREADS_HOST_PATH`, use `upgrade_thread_bucket(host_path, thread_ids, user_data_only=True)`
+with all thread IDs on the volume. It moves the sandbox’s `user-data` subtree and records completion
+on that volume so later runs leave new attachments in place. If the hostPath also serves
+as the legacy thread root, run the hostPath upgrade before running
+`migrate_user_isolation.py`. The importer skips that tree once the hostPath upgrade begins.
 
 An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits

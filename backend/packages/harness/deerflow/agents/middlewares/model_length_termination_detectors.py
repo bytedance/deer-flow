@@ -13,6 +13,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from langchain_core.messages import AIMessage
 
+from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
+
 
 @dataclass(frozen=True)
 class ModelLengthTermination:
@@ -87,6 +89,18 @@ class OpenAIResponsesLengthDetector:
         return None
 
 
+class OllamaLengthDetector:
+    """Native Ollama ``done_reason == "length"`` signal."""
+
+    name = "ollama_length"
+
+    def detect(self, message: AIMessage) -> ModelLengthTermination | None:
+        value = _get_metadata_value(message, "done_reason")
+        if value != "length":
+            return None
+        return ModelLengthTermination(detector=self.name, reason_field="done_reason", reason_value=value)
+
+
 class AnthropicMaxTokensDetector:
     """Anthropic ``stop_reason == "max_tokens"`` signal."""
 
@@ -127,6 +141,26 @@ class GeminiMaxTokensDetector:
         )
 
 
+class StreamTruncatedToolCallDetector:
+    """Streamed tool-call reply that ended with no finish reason.
+
+    ``GuardedChatOpenAI`` sets the marker while consuming the stream; the
+    tool-call arguments may be cut off, so treat it like a length cap.
+    """
+
+    name = "stream_truncated_tool_call"
+
+    def detect(self, message: AIMessage) -> ModelLengthTermination | None:
+        metadata = getattr(message, "response_metadata", None)
+        if not isinstance(metadata, dict) or metadata.get(STREAM_TRUNCATED_METADATA_KEY) is not True:
+            return None
+        return ModelLengthTermination(
+            detector=self.name,
+            reason_field=STREAM_TRUNCATED_METADATA_KEY,
+            reason_value="true",
+        )
+
+
 def default_detectors() -> list[ModelLengthTerminationDetector]:
     """Built-in detector set used for provider length-cap signals."""
     return [
@@ -142,7 +176,9 @@ __all__ = [
     "GeminiMaxTokensDetector",
     "ModelLengthTermination",
     "ModelLengthTerminationDetector",
+    "OllamaLengthDetector",
     "OpenAICompatibleLengthDetector",
     "OpenAIResponsesLengthDetector",
+    "StreamTruncatedToolCallDetector",
     "default_detectors",
 ]

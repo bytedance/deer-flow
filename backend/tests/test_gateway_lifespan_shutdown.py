@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import threading
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
@@ -30,6 +31,33 @@ async def _langgraph_runtime_with_scheduler_repositories(app, _startup_config):
     app.state.scheduled_task_repo = object()
     app.state.scheduled_task_run_repo = object()
     yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("approval_config", "expected_warnings"),
+    [
+        pytest.param({}, 1, id="omitted"),
+        pytest.param({"hitl_approval": {"enabled": False}}, 1, id="disabled"),
+        pytest.param({"hitl_approval": {"enabled": True}}, 0, id="enabled"),
+    ],
+)
+async def test_lifespan_warns_once_when_tool_approval_is_disabled(approval_config, expected_warnings, caplog):
+    from app.gateway.app import lifespan
+    from deerflow.config.app_config import AppConfig
+
+    startup_config = AppConfig(
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        memory={"enabled": False},
+        **approval_config,
+    )
+    with ExitStack() as stack:
+        for patcher in _gateway_lifespan_patches(startup_config):
+            stack.enter_context(patcher)
+        stack.enter_context(caplog.at_level(logging.WARNING, logger="app.gateway.app"))
+        async with lifespan(FastAPI()):
+            warnings = [record for record in caplog.records if record.name == "app.gateway.app" and record.levelno == logging.WARNING and "hitl_approval is not enabled" in record.getMessage()]
+            assert len(warnings) == expected_warnings
 
 
 def test_enabled_scheduler_start_failure_aborts_gateway_lifespan():
@@ -628,7 +656,7 @@ async def test_lifespan_pins_batch_service_to_app_extensions(monkeypatch):
             assert app.state.subagent_batch_service._extensions is snapshot
 
 
-def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None):
+def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None, computer_manager=None):
     """Common patch set for driving the Gateway lifespan in a unit test."""
     channel_service = MagicMock()
     channel_service.get_status.return_value = {}
@@ -651,7 +679,111 @@ def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None
                 return_value=browser_manager,
             )
         )
+    if computer_manager is not None:
+        patches.append(
+            patch(
+                "deerflow.computer.get_computer_session_manager",
+                return_value=computer_manager,
+            )
+        )
     return patches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_mode", ["cluster", "standalone"])
+async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, redis_mode):
+    from app.gateway.app import lifespan
+    from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.sandbox import sandbox_provider
+
+    config = MagicMock()
+    config.log_level = "INFO"
+    config.memory.enabled = False
+    config.sandbox.ownership = SandboxOwnershipConfig(type="redis", redis_mode=redis_mode)
+    loop_thread = threading.get_ident()
+    construction_threads = []
+    provider = MagicMock()
+
+    def build_provider():
+        construction_threads.append(threading.get_ident())
+        return provider
+
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_provider", None)
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: config)
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_: build_provider)
+    pool = MagicMock(close_all=AsyncMock())
+    with ExitStack() as stack:
+        for patcher in _gateway_lifespan_patches(config, pool=pool):
+            stack.enter_context(patcher)
+        async with lifespan(FastAPI()):
+            if redis_mode == "cluster":
+                assert sandbox_provider.get_initialized_sandbox_provider() is provider
+                assert sandbox_provider.get_sandbox_provider() is provider
+                assert len(construction_threads) == 1
+                assert construction_threads[0] != loop_thread
+            else:
+                assert sandbox_provider.get_initialized_sandbox_provider() is None
+
+    assert provider.shutdown.call_count == (1 if redis_mode == "cluster" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX-only")
+@pytest.mark.parametrize("backend", ["aio", "e2b"])
+async def test_cluster_warmup_preserves_sighup_cleanup(monkeypatch, backend):
+    from redis import RedisCluster
+    from redis.cluster import NodesManager
+
+    from app.gateway.app import lifespan
+    from deerflow.community.aio_sandbox import AioSandboxProvider
+    from deerflow.community.e2b_sandbox import E2BSandboxProvider
+    from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.sandbox import sandbox_provider
+
+    config = MagicMock()
+    config.log_level = "INFO"
+    config.memory.enabled = False
+    config.sandbox.ownership = SandboxOwnershipConfig(type="redis", redis_mode="cluster", redis_url="redis://seed:7000/0")
+    discovery_threads = []
+
+    def discover(manager):
+        discovery_threads.append(threading.current_thread())
+        manager.default_node = next(iter(manager.startup_nodes.values()))
+
+    monkeypatch.setattr(NodesManager, "initialize", discover)
+    monkeypatch.setattr(RedisCluster, "command", lambda self: {})
+    cls = AioSandboxProvider if backend == "aio" else E2BSandboxProvider
+    monkeypatch.setattr(cls, "_load_config", lambda self: dict(ownership=config.sandbox.ownership, idle_timeout=0, replicas=1, overflow_policy="reject", reconciliation_max_seconds=1))
+    if backend == "aio":
+        monkeypatch.setattr(cls, "_create_backend", lambda self: MagicMock())
+        monkeypatch.setattr(cls, "_reconcile_orphans", lambda self: None)
+    else:
+        monkeypatch.setattr(cls, "_start_maintenance_threads", lambda self: None)
+    monkeypatch.setattr(sandbox_provider, "_default_sandbox_provider", None)
+    monkeypatch.setattr(sandbox_provider, "get_app_config", lambda: config)
+    monkeypatch.setattr(sandbox_provider, "resolve_class", lambda *_: cls)
+
+    forwarded = []
+
+    def previous(signum, frame):
+        forwarded.append(signum)
+
+    with ExitStack() as stack:
+        stack.callback(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, previous))
+        stop_handlers = [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)]
+        for patcher in _gateway_lifespan_patches(config, pool=MagicMock(close_all=AsyncMock())):
+            stack.enter_context(patcher)
+        async with lifespan(FastAPI()):
+            provider = sandbox_provider.get_sandbox_provider()
+            assert discovery_threads and threading.main_thread() not in discovery_threads
+            assert [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)] == stop_handlers
+            handler = signal.getsignal(signal.SIGHUP)
+            assert callable(handler) and handler is not previous
+            with patch.object(provider, "shutdown", wraps=provider.shutdown) as shutdown:
+                signal.raise_signal(signal.SIGHUP)
+                shutdown.assert_called_once_with()
+            assert forwarded == [signal.SIGHUP]
+        assert signal.getsignal(signal.SIGHUP) is previous
 
 
 def test_lifespan_closes_pooled_mcp_sessions_on_shutdown():
@@ -784,7 +916,135 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain():
                 await asyncio.gather(record.task, return_exceptions=True)
             await pool.close_all()
 
+
+def test_lifespan_closes_computer_sessions_and_isolates_mcp_and_computer_failures():
+    """Shutdown awaits computer session cleanup even when MCP close fails, and vice versa."""
+    from app.gateway.app import lifespan
+
+    async def run_case(*, pool_error: Exception | None, computer_error: Exception | None):
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+        pool = MagicMock(close_all=AsyncMock(side_effect=pool_error))
+        computer_manager = MagicMock(close_all=AsyncMock(side_effect=computer_error if computer_error is not None else [1]))
+        with ExitStack() as stack:
+            for patcher in _gateway_lifespan_patches(startup_config, pool=pool, computer_manager=computer_manager):
+                stack.enter_context(patcher)
+            async with lifespan(app):
+                pass
+        pool.close_all.assert_awaited_once()
+        computer_manager.close_all.assert_awaited_once()
+
+    asyncio.run(run_case(pool_error=None, computer_error=None))
+    asyncio.run(run_case(pool_error=RuntimeError("mcp boom"), computer_error=None))
+    asyncio.run(run_case(pool_error=None, computer_error=RuntimeError("computer boom")))
+
+
+def test_lifespan_closes_computer_sessions_created_during_run_drain():
+    """A Computer Use session opened while runs drain is still closed during shutdown."""
+    from app.gateway.app import lifespan
+    from deerflow.computer.fake import FakeComputerBackend
+    from deerflow.computer.session import ComputerScope, ComputerSessionKey, ComputerSessionManager
+    from deerflow.runtime import RunManager, RunStatus
+
+    async def scenario():
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+        manager = ComputerSessionManager()
+        backend = FakeComputerBackend(name="remote_cua", target_id="http://drain-box:3211")
+        run_manager = RunManager()
+        record = await run_manager.create("computer-shutdown-race")
+        await run_manager.set_status(record.run_id, RunStatus.running)
+        resume = asyncio.Event()
+        session_created = asyncio.Event()
+
+        async def active_run():
+            await resume.wait()
+            await manager.start(
+                ComputerSessionKey(user_id="u1", thread_id="t1", thread_incarnation="inc1"),
+                backend_factory=lambda _lease: backend,
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+            )
+            session_created.set()
+            await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def runtime(_app, _config):
+            record.task = asyncio.create_task(active_run())
+            try:
+                yield
+            finally:
+                await run_manager.shutdown(timeout=1.0)
+
+        async def shutdown_memory_backend(**_kwargs):
+            resume.set()
+            await asyncio.wait_for(session_created.wait(), timeout=5)
+
+        try:
+            with ExitStack() as stack:
+                for patcher in _gateway_lifespan_patches(startup_config, pool=MagicMock(close_all=AsyncMock()), computer_manager=manager):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
+                stack.enter_context(patch("app.gateway.app._shutdown_memory_backend", shutdown_memory_backend))
+                async with lifespan(app):
+                    pass
+
+            assert record.task is not None and record.task.done()
+            assert backend.closed is True
+            assert manager.peek(ComputerSessionKey(user_id="u1", thread_id="t1", thread_incarnation="inc1")) is None
+        finally:
+            resume.set()
+            if record.task is not None and not record.task.done():
+                record.task.cancel()
+                await asyncio.gather(record.task, return_exceptions=True)
+            await manager.close_all()
+
     asyncio.run(scenario())
+
+
+def test_lifespan_logs_mcp_close_failure_even_when_computer_close_times_out(caplog, monkeypatch):
+    """An immediate MCP close failure must still be logged if computer close exhausts the shared timeout."""
+    import app.gateway.app as gateway_app
+
+    monkeypatch.setattr(gateway_app, "_SHUTDOWN_HOOK_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario():
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+
+        hang = asyncio.Event()
+
+        async def _slow_computer_close():
+            await hang.wait()
+
+        pool = MagicMock(close_all=AsyncMock(side_effect=RuntimeError("mcp immediate boom")))
+        computer_manager = MagicMock(close_all=AsyncMock(side_effect=_slow_computer_close))
+        try:
+            with caplog.at_level("WARNING", logger="app.gateway.app"):
+                with ExitStack() as stack:
+                    for patcher in _gateway_lifespan_patches(startup_config, pool=pool, computer_manager=computer_manager):
+                        stack.enter_context(patcher)
+                    async with gateway_app.lifespan(app):
+                        pass
+        finally:
+            hang.set()
+
+    asyncio.run(scenario())
+
+    assert "Failed to close MCP sessions" in caplog.text
+    assert "mcp immediate boom" in caplog.text
+    assert "MCP and computer session shutdown exceeded" in caplog.text
 
 
 # ── notification delivery worker wiring (issue #4254) ───────────────────────
@@ -957,3 +1217,24 @@ def test_lifespan_detaches_the_outbox_when_the_delivery_worker_cannot_start() ->
 
     # Startup survives, and nothing keeps enqueueing rows that no worker would send.
     scheduled_service.detach_notification_outbox.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_delegated_restore_waits_for_agent_runs_host_installation(monkeypatch):
+    from app.gateway.deps import _agent_runs_host_after_install
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    installed = asyncio.Event()
+    # Extension services start before the AgentRuns host exists, so a restore
+    # issued during that window waits for the installation signal instead of
+    # failing the unattended recovery scan outright.
+    waiter = asyncio.create_task(_agent_runs_host_after_install(app, installed))
+    assert not waiter.done()
+    app.state.agent_runs_host = object()
+    installed.set()
+    assert await asyncio.wait_for(waiter, 1) is app.state.agent_runs_host
+    # A startup that never installs the host fails closed per record within
+    # the bounded budget; manual recovery stays available.
+    monkeypatch.setattr("app.gateway.deps._EXTENSION_RESTORE_READY_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(RuntimeError, match="Agent run host unavailable"):
+        await _agent_runs_host_after_install(SimpleNamespace(state=SimpleNamespace()), asyncio.Event())

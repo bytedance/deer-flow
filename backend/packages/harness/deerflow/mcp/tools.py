@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -19,7 +20,7 @@ from langgraph.config import get_config
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
-from deerflow.mcp.client import build_servers_config
+from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -30,7 +31,6 @@ from deerflow.mcp.session_pool import (
     StaleMCPBindingError,
     call_pooled_session_tool,
     get_session_pool,
-    normalized_connection_fingerprint,
 )
 from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, TaskSubmitRequest
 from deerflow.mcp.tasks.runtime import (
@@ -39,6 +39,7 @@ from deerflow.mcp.tasks.runtime import (
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
 )
+from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -48,7 +49,6 @@ from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
-
 # MCP tool names arrive verbatim from external (potentially hostile/compromised)
 # servers. A tool name is only ever a function identifier: the provider's
 # function-calling API validates it against this same charset at bind time. But
@@ -235,17 +235,16 @@ def _prepare_stdio_workspace(paths: Paths, *, thread_id: str, user_id: str) -> t
 
 
 def _result_has_text_content(call_tool_result: Any) -> bool:
-    """Return ``True`` when the MCP result carries any text content.
+    """Return ``True`` when text content can use the workspace snapshot.
 
-    The after-call snapshot diff only feeds bare-filename correlation in free
-    text. When the result has no text blocks there is nothing to rewrite, so the
-    caller can skip the second recursive walk entirely.
+    Include the JSON fallback for successful structured-only results. Other
+    non-text results can skip the second workspace walk.
     """
     from mcp.types import EmbeddedResource, TextContent, TextResourceContents
 
     content = getattr(call_tool_result, "content", None)
     if not content:
-        return False
+        return not getattr(call_tool_result, "isError", False) and bool(getattr(call_tool_result, "structuredContent", None))
     for item in content:
         if isinstance(item, TextContent):
             return True
@@ -316,6 +315,8 @@ def _rewrite_unique_bare_filenames(
     """
     candidates: dict[str, list[str]] = {}
     for path in changed_files:
+        if path.name not in text:
+            continue
         virtual_path = _local_uri_to_virtual_path(
             str(path),
             thread_id=thread_id,
@@ -473,6 +474,23 @@ def _extract_thread_id(runtime: Runtime | None) -> str:
         return "default"
 
 
+def _describe_non_text_result(blocks: list[dict[str, Any]]) -> str:
+    """Name the non-text blocks of an error result without their payloads.
+
+    The tool error reported to the model is built from the result's text
+    blocks. An error result that carries only images or files has none, and
+    stringifying the blocks instead would put their base64 payload into the
+    model-visible message (and into the checkpointed ToolMessage). Report the
+    block kinds and MIME types, which is all the model can act on anyway.
+    """
+    parts: list[str] = []
+    for block in blocks:
+        kind = block.get("type", "unknown")
+        mime_type = block.get("mime_type")
+        parts.append(f"{kind} ({mime_type})" if mime_type else str(kind))
+    return ", ".join(parts)
+
+
 def _convert_call_tool_result(
     call_tool_result: Any,
     *,
@@ -487,8 +505,8 @@ def _convert_call_tool_result(
     the private ``langchain_mcp_adapters.tools._convert_call_tool_result`` symbol.
 
     When ``thread_id`` and ``user_id`` are provided, local files referenced by
-    ``ResourceLink`` blocks or plain text (e.g. screenshots saved by Playwright
-    MCP) have their references translated from the host path to the
+    ``ResourceLink`` blocks, plain text, or string values in the JSON fallback
+    have their references translated from the host path to the
     ``/mnt/user-data/...`` virtual path so they can be resolved by the sandbox
     and artifact API. The files themselves are not copied — stdio servers run
     with their cwd/temp pinned inside the mounted tree, so they already live in
@@ -526,6 +544,9 @@ def _convert_call_tool_result(
         # langgraph is optional; if unavailable, continue with standard MCP content conversion.
         pass
 
+    if changed_files is not None:
+        changed_files = tuple(changed_files)
+
     def _resolve_link_url(uri: str) -> str:
         if thread_id is None or user_id is None:
             return uri
@@ -546,13 +567,32 @@ def _convert_call_tool_result(
             changed_files=changed_files,
         )
 
+    def _resolve_structured_paths(value: Any) -> Any:
+        # Resolve values before JSON encoding escapes Windows path separators.
+        if isinstance(value, str):
+            return _resolve_text(value)
+        if isinstance(value, list):
+            return [_resolve_structured_paths(item) for item in value]
+        if isinstance(value, dict):
+            return {key: _resolve_structured_paths(item) for key, item in value.items()}
+        return value
+
     # Convert MCP content blocks to LangChain content blocks.
     lc_content = []
+    empty_resource_notice_count = 0
     resource_links: list[dict[str, Any]] = []
+    is_error = bool(call_tool_result.isError)
+    # Empty binary payloads cannot become LangChain blocks (``create_file_block``
+    # rejects an empty base64 string). On an error result that would hide the
+    # server's diagnostics, so name the shape in the fallback message instead.
+    empty_binary_shapes: list[str] = []
     for item in call_tool_result.content:
         if isinstance(item, TextContent):
             lc_content.append(create_text_block(text=_resolve_text(item.text)))
         elif isinstance(item, ImageContent):
+            if is_error and not item.data:
+                empty_binary_shapes.append(f"image ({item.mimeType})")
+                continue
             lc_content.append(create_image_block(base64=item.data, mime_type=item.mimeType))
         elif isinstance(item, AudioContent):
             raise NotImplementedError(f"AudioContent conversion to LangChain content blocks is not yet supported. Received audio with mime type: {item.mimeType}")
@@ -601,6 +641,14 @@ def _convert_call_tool_result(
                 lc_content.append(create_text_block(text=_resolve_text(res.text)))
             elif isinstance(res, BlobResourceContents):
                 mime = res.mimeType or None
+                if not res.blob:
+                    if is_error:
+                        kind = "image" if mime and mime.startswith("image/") else "file"
+                        empty_binary_shapes.append(f"{kind} ({mime or 'application/octet-stream'})")
+                    else:
+                        lc_content.append(create_text_block(text=f"Empty resource ({mime or 'application/octet-stream'})."))
+                        empty_resource_notice_count += 1
+                    continue
                 if mime and mime.startswith("image/"):
                     lc_content.append(create_image_block(base64=res.blob, mime_type=mime))
                 else:
@@ -622,17 +670,52 @@ def _convert_call_tool_result(
 
     if call_tool_result.isError:
         error_parts = [item["text"] for item in lc_content if isinstance(item, dict) and item.get("type") == "text"]
-        raise ToolException("\n".join(error_parts) if error_parts else str(lc_content))
+        if error_parts:
+            raise ToolException("\n".join(error_parts))
+        # No text block to report: describe the payload shapes instead of
+        # stringifying the blocks, which would put image/file base64 into the
+        # model-visible error message.
+        described = _describe_non_text_result(lc_content)
+        if empty_binary_shapes:
+            described = ", ".join(filter(None, [described, ", ".join(empty_binary_shapes)]))
+        message = "MCP tool returned an error result without text content"
+        if described:
+            message += f" ({described}); the payload is not shown"
+        raise ToolException(message + ".")
 
     artifact = None
     if call_tool_result.structuredContent is not None:
-        artifact = {"structured_content": call_tool_result.structuredContent}
+        structured_content = call_tool_result.structuredContent
+        artifact = {"structured_content": structured_content}
+        # Generated notices must not suppress the structured-only result.
+        if len(lc_content) == empty_resource_notice_count:
+            projected = _resolve_structured_paths(structured_content) if thread_id is not None and user_id is not None else structured_content
+            lc_content.append(create_text_block(text=json.dumps(projected, ensure_ascii=False)))
     if resource_links:
         if artifact is None:
             artifact = {}
         artifact["resource_links"] = resource_links
 
     return lc_content, artifact
+
+
+async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any], Any]) -> Any:
+    """Add the JSON text fallback to a remote structured-only result.
+
+    HTTP and SSE tools use the adapter's conversion, which keeps
+    ``structuredContent`` only in the artifact, so a successful result with an
+    empty ``content`` list would reach the model as an empty tool result. This
+    gives it the same JSON text block that ``_convert_call_tool_result`` adds
+    for stdio. The block is part of the stored ``ToolMessage``, so the tool
+    output budget applies to it as it does to any other result.
+    """
+    from mcp.types import CallToolResult, TextContent
+
+    result = await handler(request)
+    if isinstance(result, CallToolResult) and not result.isError and not result.content and result.structuredContent is not None:
+        text = json.dumps(result.structuredContent, ensure_ascii=False)
+        return result.model_copy(update={"content": [TextContent(type="text", text=text)]})
+    return result
 
 
 def _resolve_session_init_timeout(server_cfg: Any) -> float | None:
@@ -664,6 +747,8 @@ def _make_session_pool_tool(
     *,
     pool: MCPSessionPool | None = None,
     binding: ServerBinding | None = None,
+    stdio_user_id: str | None = None,
+    stdio_user_auth_env_var: str | None = None,
 ) -> BaseTool:
     """Wrap an MCP tool so it reuses a persistent session from the pool.
 
@@ -684,10 +769,15 @@ def _make_session_pool_tool(
 
     if pool is None:
         pool = get_session_pool()
+    base_connection = dict(connection)
+    if stdio_user_id is not None:
+        if not stdio_user_auth_env_var:
+            raise ValueError(f"stdio MCP server '{server_name}' has no enabled user_auth environment mapping")
+        base_connection = without_env_var(connection, stdio_user_auth_env_var)
     if binding is None and isinstance(pool, MCPSessionPool):
         binding = pool.ensure_binding(
             server_name,
-            normalized_connection_fingerprint(connection),
+            stdio_binding_fingerprint(base_connection, stdio_user_auth_env_var if stdio_user_id is not None else None),
             domain=ownership_domain,
         )
     effective_domain = binding.domain if binding is not None else ownership_domain
@@ -696,6 +786,8 @@ def _make_session_pool_tool(
         deerflow_runtime: Runtime | None = None,
         **arguments: Any,
     ) -> Any:
+        from langchain_core.tools import ToolException
+
         thread_id = _extract_thread_id(deerflow_runtime)
         user_id = resolve_runtime_user_id(deerflow_runtime)
         # Scope the pooled session by user *and* thread. Filesystem isolation is
@@ -708,6 +800,21 @@ def _make_session_pool_tool(
             thread_incarnation=thread_incarnation,
         )
         session_connection = dict(connection)
+        if stdio_user_id is not None:
+            if user_id != stdio_user_id:
+                raise ToolException("This MCP tool catalog belongs to another user")
+            session_connection, credential_generation = await resolve_stdio_user_connection(
+                server_name,
+                user_id,
+                base_connection,
+                stdio_user_auth_env_var,
+            )
+            scope_key = mcp_session_scope_key(
+                user_id=user_id,
+                thread_id=thread_id,
+                thread_incarnation=thread_incarnation,
+                credential_generation=credential_generation,
+            )
         # cwd/temp pinning and the workspace snapshot only matter for stdio
         # servers, which run as local subprocesses writing to a real filesystem.
         # SSE/HTTP servers have no local cwd to pin, so skip the filesystem work
@@ -835,9 +942,8 @@ def _make_session_pool_tool(
                 **domain_kwargs,
             )
 
-        # The after-call snapshot diff only feeds bare-filename correlation in
-        # free text, so skip the second recursive walk when there is no text
-        # content to rewrite. Both the diff and the per-token path resolution
+        # The after-call snapshot diff correlates generated filenames in text,
+        # including the structured-result fallback. Both the diff and path resolution
         # inside _convert_call_tool_result touch the filesystem, so run them off
         # the event loop.
         changed_files: list[Path] | None = None
@@ -883,6 +989,7 @@ def _make_background_submit_tool(
     status_tool: str,
     cancel_tool: str,
     connection_scope: str,
+    agent_auth: bool = False,
 ) -> BaseTool:
     background_contract = f"Submitted as durable background task {task_name!r}; returns a DeerFlow task ID immediately and status polling is handled automatically."
 
@@ -897,6 +1004,9 @@ def _make_background_submit_tool(
         context = deerflow_runtime.context if deerflow_runtime is not None and deerflow_runtime.context else {}
         run_id = context.get("run_id")
         tool_call_id = getattr(deerflow_runtime, "tool_call_id", None) if deerflow_runtime is not None else None
+        from deerflow.mcp.agent_auth import task_agent_reference
+
+        agent_reference = task_agent_reference(deerflow_runtime, server_name, required=agent_auth)
         created = await submitter.submit(
             driver_name=ORDINARY_MCP_TASK_DRIVER,
             request=TaskSubmitRequest(
@@ -913,6 +1023,7 @@ def _make_background_submit_tool(
                     "status_tool": status_tool,
                     "cancel_tool": cancel_tool,
                     "connection_scope": connection_scope,
+                    **({"agent_auth": agent_reference} if agent_reference is not None else {}),
                 },
             ),
         )
@@ -989,6 +1100,7 @@ def _configure_task_tools_for_server(
                 status_tool=toolset.status_tool,
                 cancel_tool=toolset.cancel_tool,
                 connection_scope=connection_scope,
+                agent_auth=server_config.agent_auth,
             )
         )
     return configured
@@ -1097,8 +1209,9 @@ class _PreparedServerDiscovery:
     pool: MCPSessionPool
     bindings: dict[str, ServerBinding]
     ownership_domain: MCPPoolDomain
-    connection_scope: str
+    connection_scope: MCPPoolDomain
     personal_user_id: str | None = None
+    stdio_user_id: str | None = None
 
 
 def _prepare_server_client(
@@ -1109,6 +1222,7 @@ def _prepare_server_client(
     client_cls: Any,
     initial_oauth_header: str | None,
     oauth_token_manager: OAuthTokenManager,
+    connection_scope: MCPPoolDomain = "deployment",
 ) -> _PreparedServerClient:
     """Build the client/interceptors for one selected server."""
     server_cfg = extensions_config.mcp_servers.get(server_name)
@@ -1120,10 +1234,14 @@ def _prepare_server_client(
     )
     tool_interceptors = build_mcp_tool_interceptors(
         server_view,
+        connection_scope=connection_scope,
         oauth_builder=lambda config: build_oauth_tool_interceptor(config, token_manager=oauth_token_manager),
         resolver=resolve_variable,
         target_logger=logger,
     )
+    if transport != "stdio":
+        # Outermost, so it sees the result after every other interceptor.
+        tool_interceptors = [_structured_only_text_interceptor, *tool_interceptors]
     if initial_oauth_header and transport in ("sse", "http"):
         # Case-insensitive write: a static header spelled 'authorization'
         # must be replaced, not joined on the wire by a second field.
@@ -1218,6 +1336,7 @@ def _wrap_discovered_server_tools(
     binding: ServerBinding | None,
     ownership_domain: MCPPoolDomain,
     connection_scope: str,
+    stdio_user_id: str | None = None,
 ) -> ServerDiscoveryResult:
     """Validate, tag, wrap, and task-configure one successful discovery.
 
@@ -1258,6 +1377,8 @@ def _wrap_discovered_server_tools(
                     ownership_domain=ownership_domain,
                     pool=pool,
                     binding=binding,
+                    stdio_user_id=stdio_user_id if server_cfg and server_cfg.uses_user_scoped_stdio_auth else None,
+                    stdio_user_auth_env_var=(server_cfg.user_auth.env_var if server_cfg and server_cfg.user_auth else None),
                 )
             )
         else:
@@ -1336,10 +1457,11 @@ def _prepare_server_discovery(
     *,
     server_names: Collection[str] | None,
     personal_user_id: str | None,
+    stdio_user_id: str | None,
     session_pool: MCPSessionPool | None,
 ) -> _PreparedServerDiscovery | None:
     """Build selected connections and capture bindings before discovery."""
-    all_enabled = extensions_config.get_enabled_mcp_servers()
+    all_enabled = extensions_config.get_discoverable_mcp_servers()
     requested = set(all_enabled) if server_names is None else set(server_names) & set(all_enabled)
     selected_names = [name for name in all_enabled if name in requested]
     if not selected_names:
@@ -1365,6 +1487,23 @@ def _prepare_server_discovery(
         logger.info("No valid MCP connections for selected servers: %s", sorted(attempted_names))
         return None
 
+    for server_name, connection in list(connections.items()):
+        server_config = extensions_config.mcp_servers[server_name]
+        user_auth = server_config.user_auth
+        if connection.get("transport", "stdio") != "stdio" or not server_config.uses_user_scoped_stdio_auth:
+            continue
+        credential = user_auth.users.get(stdio_user_id, "") if stdio_user_id is not None else ""
+        if not user_auth.env_var or not credential:
+            logger.info("Skipping MCP server '%s': no caller credential for discovery", server_name)
+            del connections[server_name]
+            continue
+        environment = without_env_var(connection, user_auth.env_var)["env"]
+        environment[user_auth.env_var] = credential
+        connection["env"] = environment
+
+    selected_names = [name for name in selected_names if name in connections]
+    if not selected_names:
+        return None
     pool = session_pool
     if pool is None:
         pool = get_session_pool()
@@ -1372,9 +1511,11 @@ def _prepare_server_discovery(
     server_bindings: dict[str, ServerBinding] = {}
     for server_name, server_connection in connections.items():
         if server_connection.get("transport", "stdio") == "stdio":
+            server_config = extensions_config.mcp_servers[server_name]
+            env_var = server_config.user_auth.env_var if server_config.uses_user_scoped_stdio_auth else None
             server_bindings[server_name] = pool.ensure_binding(
                 server_name,
-                normalized_connection_fingerprint(server_connection),
+                stdio_binding_fingerprint(server_connection, env_var),
                 domain=ownership_domain,
             )
 
@@ -1387,6 +1528,7 @@ def _prepare_server_discovery(
         ownership_domain=ownership_domain,
         connection_scope="personal" if personal_user_id is not None else "deployment",
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
     )
 
 
@@ -1415,6 +1557,7 @@ async def _discover_and_wrap_prepared(
             client_cls=client_cls,
             initial_oauth_header=initial_oauth_headers.get(server_name),
             oauth_token_manager=oauth_token_manager,
+            connection_scope=prepared.connection_scope,
         )
         for server_name in prepared.server_names
     ]
@@ -1437,10 +1580,15 @@ async def _discover_and_wrap_prepared(
         if raw_discovery is None:
             continue
         prepared_client = prepared_by_server[server_name]
+        wrapper_connection = prepared_client.connection
+        server_config = extensions_config.mcp_servers.get(server_name)
+        user_auth = server_config.user_auth if server_config is not None else None
+        if prepared.stdio_user_id is not None and user_auth is not None and user_auth.enabled and user_auth.env_var:
+            wrapper_connection = without_env_var(prepared_client.connection, user_auth.env_var)
         groups[server_name] = _wrap_discovered_server_tools(
             extensions_config,
             server_name,
-            prepared_client.connection,
+            wrapper_connection,
             raw_discovery,
             tool_name_prefix=prepared_client.tool_name_prefix,
             session_init_timeout=prepared_client.session_init_timeout,
@@ -1448,6 +1596,7 @@ async def _discover_and_wrap_prepared(
             binding=prepared.bindings.get(server_name),
             ownership_domain=prepared.ownership_domain,
             connection_scope=prepared.connection_scope,
+            stdio_user_id=prepared.stdio_user_id,
         )
 
     logger.info(
@@ -1458,11 +1607,106 @@ async def _discover_and_wrap_prepared(
     return groups
 
 
+async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: set[str] | None = None) -> list[BaseTool]:
+    """Discover as the signed-in lead agent, without publishing to the shared cache."""
+    import httpx
+    from langchain_core.tools import ToolException
+
+    from deerflow.approvals.policy import digest
+    from deerflow.mcp.browser_oauth import browser_grant_fingerprint, get_browser_oauth_server, get_call_token, mcp_client_factory
+    from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
+
+    adapter = _load_mcp_adapter_symbols()
+    if adapter is None:
+        return []
+    client_cls, load_tools = adapter
+    redirect_hint = "Connect or reconnect this MCP server in Capability Center."
+
+    async def discover(name: str, server: McpServerConfig) -> tuple[BaseTool, ...]:
+        fingerprint = browser_grant_fingerprint(server)
+
+        async def check_current():
+            try:
+                current = await asyncio.to_thread(get_browser_oauth_server, name)
+            except Exception:
+                raise ToolException("MCP credential policy is unavailable") from None
+            if current is None or browser_grant_fingerprint(current) != fingerprint:
+                raise ToolException(redirect_hint)
+            return current
+
+        try:
+            await check_current()
+            _, epoch = await get_call_token(name, server, owner)
+        except ToolException:
+            return ()
+
+        class CurrentGrant(httpx.Auth):
+            async def async_auth_flow(self, request):
+                current = await check_current()
+                token, _ = await get_call_token(name, current, owner, expected_epoch=epoch)
+                await check_current()
+                request.headers["Authorization"] = f"Bearer {token}"
+                response = yield request
+                if response.status_code == 401:
+                    # Do not replay remote calls. A later request can use the rotated token.
+                    await get_call_token(name, current, owner, expected_epoch=epoch, rejected_token=token)
+
+        async def require_current_grant(request, handler):
+            runtime = getattr(request, "runtime", None)
+            context = getattr(runtime, "context", None)
+            if not isinstance(context, Mapping) or context.get(MCP_BROWSER_USER_CONTEXT_KEY) != owner:
+                raise ToolException(redirect_hint)
+            current = await check_current()
+            await get_call_token(name, current, owner, expected_epoch=epoch)
+            return await handler(request)
+
+        connection = build_server_params(name, server)
+        connection.update(auth=CurrentGrant(), httpx_client_factory=mcp_client_factory(server))
+        view = config.model_copy(update={"mcp_servers": {name: server}})
+        interceptors = [
+            _structured_only_text_interceptor,
+            require_current_grant,
+            *build_mcp_tool_interceptors(view, connection_scope="personal"),
+        ]
+        client = client_cls({name: connection}, tool_interceptors=interceptors, tool_name_prefix=True)
+        prepared = _PreparedServerClient(name, connection, client, interceptors, server.tool_name_prefix, _resolve_session_init_timeout(server))
+        _, raw = await _discover_server_tools(prepared, load_mcp_tools_fn=load_tools)
+        if raw is None:
+            return ()
+        tools = _wrap_discovered_server_tools(
+            config,
+            name,
+            connection,
+            raw,
+            tool_name_prefix=server.tool_name_prefix,
+            session_init_timeout=prepared.session_init_timeout,
+            pool=None,
+            binding=None,
+            ownership_domain="deployment",
+            connection_scope="deployment",
+        ).tools
+        for tool in tools:
+            metadata = tool.metadata or {}
+            tool.metadata = {**metadata, "deerflow_approval_binding": digest([metadata.get("deerflow_approval_binding"), owner, epoch])}
+        return tools
+
+    async def discover_safely(name, server):
+        try:
+            return await discover(name, server)
+        except Exception as exc:
+            logger.warning("Skipping browser MCP discovery for '%s' (%s)", name, type(exc).__name__)
+            return ()
+
+    groups = await asyncio.gather(*(discover_safely(name, server) for name, server in config.get_enabled_mcp_servers().items() if server.uses_browser_oauth and (selected is None or name in selected)))
+    return [tool for group in groups for tool in group]
+
+
 async def get_mcp_tools_by_server(
     extensions_config: ExtensionsConfig | None = None,
     *,
     server_names: Collection[str] | None = None,
     personal_user_id: str | None = None,
+    stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
 ) -> dict[str, ServerDiscoveryResult]:
     """Discover selected enabled MCP servers independently.
@@ -1497,6 +1741,7 @@ async def get_mcp_tools_by_server(
         extensions_config,
         server_names=server_names,
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
         session_pool=session_pool,
     )
     if prepared is None:
@@ -1504,10 +1749,34 @@ async def get_mcp_tools_by_server(
     return await _discover_and_wrap_prepared(adapter_symbols, prepared)
 
 
+async def get_user_scoped_stdio_mcp_tools(
+    extensions_config: ExtensionsConfig,
+    user_id: str,
+    selected: set[str] | None = None,
+    discovery_status: dict[str, bool] | None = None,
+) -> list[BaseTool]:
+    """Discover deployment stdio servers whose credentials belong to one user."""
+    server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]
+    if not server_names:
+        if discovery_status is not None:
+            discovery_status["complete"] = True
+        return []
+    expected_names = [name for name in server_names if extensions_config.mcp_servers[name].user_auth.users.get(user_id, "")]
+    groups = await get_mcp_tools_by_server(
+        extensions_config,
+        server_names=expected_names,
+        stdio_user_id=user_id,
+    )
+    if discovery_status is not None:
+        discovery_status["complete"] = set(groups) == set(expected_names)
+    return _flatten_server_tool_groups(server_names, groups)
+
+
 async def get_mcp_tools(
     extensions_config: ExtensionsConfig | None = None,
     *,
     personal_user_id: str | None = None,
+    stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
 ) -> list[BaseTool]:
     """Get all tools from enabled MCP servers.
@@ -1543,6 +1812,7 @@ async def get_mcp_tools(
         extensions_config,
         server_names=None,
         personal_user_id=personal_user_id,
+        stdio_user_id=stdio_user_id,
         session_pool=session_pool,
     )
     if prepared is None:

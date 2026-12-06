@@ -99,6 +99,7 @@ async def test_start_with_deep_link_state_binds_telegram_chat(repo):
 
     assert len(connections) == 1
     assert connections[0]["provider"] == "telegram"
+    assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="telegram", attempt_id=repo.hash_state(state)) == connections[0]["id"]
     assert connections[0]["external_account_id"] == "42"
     assert connections[0]["external_account_name"] == "Alice Example"
     assert connections[0]["workspace_id"] == "100"

@@ -11,10 +11,12 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/backend-windows-live-policy.yml'
+      - 'backend/packages/harness/deerflow/skills/**'
       - 'backend/packages/harness/deerflow/workspace_changes/**'
       - 'backend/tests/test_client_live_policy.py'
       - 'backend/tests/test_client_live.py'
       - 'backend/tests/test_scanner_text_cache_atomic.py'
+      - 'backend/tests/test_skill_projection.py'
       - 'backend/tests/test_workspace_changes.py'
       - 'backend/pyproject.toml'
       - 'backend/uv.lock'
@@ -66,5 +68,6 @@ jobs:
           tests/test_client_live_policy.py::test_ci_blocks_live_collection_even_with_opt_in
           tests/test_client_live_policy.py::test_opt_in_without_config_reports_missing_config
           tests/test_scanner_text_cache_atomic.py
+          tests/test_skill_projection.py::test_thread_projection_handles_long_paths
           tests/test_workspace_changes.py
           -q

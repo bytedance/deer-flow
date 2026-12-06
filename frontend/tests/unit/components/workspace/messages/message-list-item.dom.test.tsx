@@ -129,6 +129,45 @@ describe("MessageListItem edit shortcuts during IME composition", () => {
       expect(view.queryByRole("textbox")).toBeNull();
     },
   );
+
+  it("allows submitting an unchanged draft immediately", async () => {
+    const onEditAndRegenerate = rs.fn(async () => true);
+    const view = render(
+      withI18n(
+        <MessageListItem
+          message={makeMessage("human")}
+          threadId="thread-1"
+          canEdit
+          onEditAndRegenerate={onEditAndRegenerate}
+        />,
+      ),
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: enUS.common.editAndRerun }),
+    );
+    const submitButton = view.getByRole("button", {
+      name: enUS.common.updateAndRerun,
+    }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(submitButton);
+    });
+    expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith("copy me");
+    expect(view.queryByRole("textbox")).toBeNull();
+  });
+
+  it("keeps Update and rerun disabled for a whitespace-only draft", async () => {
+    const { view, editor, onEditAndRegenerate } = openEditor();
+    fireEvent.change(editor, { target: { value: "  \n\t  " } });
+    const submitButton = view.getByRole("button", {
+      name: enUS.common.updateAndRerun,
+    }) as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+    });
+    expect(onEditAndRegenerate).not.toHaveBeenCalled();
+  });
 });
 
 describe("MessageListItem copy-data derivation guard", () => {
