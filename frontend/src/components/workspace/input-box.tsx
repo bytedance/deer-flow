@@ -1274,6 +1274,9 @@ export function InputBox({
             referenceToken("conversation", ref.threadId, ref.title) + " ",
         )
         .join("") + restoredText;
+    // Draft restoration can finish after the user starts browsing history.
+    promptHistoryIndexRef.current = null;
+    promptHistoryDraftRef.current = "";
     setSuggestionPlaceholder(
       draftText,
       moveSuggestionTemplatePlaceholderThroughEdits(

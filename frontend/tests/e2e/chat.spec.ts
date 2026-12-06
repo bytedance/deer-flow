@@ -6,6 +6,8 @@ import {
   type Route,
 } from "@playwright/test";
 
+import { buildComposerDraftKey } from "../../src/core/threads/composer-draft";
+
 import {
   handleRunStream,
   MOCK_THREAD_ID,
@@ -1108,6 +1110,82 @@ test.describe("Chat workspace", () => {
     await textarea.press("Enter");
 
     await expect(textarea).toHaveValue("/compact ");
+  });
+
+  test("keeps a template draft restored while browsing prompt history", async ({
+    page,
+  }) => {
+    const previousPrompt = "A previous research request";
+    mockLangGraphAPI(page, {
+      threads: [
+        {
+          thread_id: MOCK_THREAD_ID,
+          title: "Existing chat",
+          messages: [
+            { id: "first-task", type: "human", content: previousPrompt },
+          ],
+        },
+      ],
+    });
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    await page.addInitScript(
+      ({ key, draft }) => sessionStorage.setItem(key, JSON.stringify(draft)),
+      {
+        key: buildComposerDraftKey({
+          userId: "default",
+          threadId: MOCK_THREAD_ID,
+        }),
+        draft: {
+          version: 1,
+          text: RESEARCH_PROMPT,
+          skillName: null,
+          suggestionPlaceholder: {
+            start,
+            end: start + field.length,
+            text: field,
+          },
+        },
+      },
+    );
+
+    let releaseSkills!: () => void;
+    const skillsReady = new Promise<void>((resolve) => {
+      releaseSkills = resolve;
+    });
+    await page.route("**/api/skills", async (route) => {
+      await skillsReady;
+      await route.fallback();
+    });
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+
+    try {
+      await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+      await expect(
+        page.getByText(previousPrompt, { exact: true }),
+      ).toBeVisible();
+      const textarea = page.getByPlaceholder(/how can i assist you/i);
+      await expect(textarea).toHaveValue("");
+      await textarea.press("ArrowUp");
+      await expect(textarea).toHaveValue(previousPrompt);
+
+      releaseSkills();
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("ArrowUp");
+      await textarea.press("ArrowDown");
+      await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+      await textarea.press("Enter");
+      await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+      await expect
+        .poll(() => textareaSelection(textarea))
+        .toEqual([start, start + field.length]);
+      expect(streamCalls).toBe(0);
+    } finally {
+      releaseSkills();
+    }
   });
 
   test("keeps Shift+Enter as newline while command suggestions are visible", async ({
