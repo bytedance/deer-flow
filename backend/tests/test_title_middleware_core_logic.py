@@ -766,6 +766,29 @@ class TestTitleMiddlewareCoreLogic:
 
         assert title == "x" * 50 + "..."
 
+    @pytest.mark.parametrize(
+        ("user_message", "expected_title"),
+        [
+            ("Hi,\n\nplease review this:\n\tdef f(): pass", "Hi, please review this: def f(): pass"),
+            ("\n\n  hello world  \n", "hello world"),
+            (" " * 60 + "Quarterly report", "Quarterly report"),
+            ("line one\r\n" * 20, "line one line one line one line one line one line..."),
+        ],
+        ids=["line-breaks-and-tab", "surrounding-whitespace", "leading-whitespace-past-the-cut", "cut-after-collapsing"],
+    )
+    def test_fallback_title_is_a_single_line(self, user_message, expected_title):
+        """The local title is a one-line label, as the attachment title already is.
+
+        ``model_name: null`` is the shipped default, so a multi-line first
+        message put its line breaks into the title, and enough leading
+        whitespace left a title made of the ellipsis alone.
+        """
+        _set_test_title_config(max_chars=60, model_name=None)
+        middleware = TitleMiddleware()
+        state = {"messages": [HumanMessage(content=user_message), AIMessage(content="ok")]}
+
+        assert middleware.after_model(state, runtime=MagicMock()) == {"title": expected_title}
+
     def test_parse_title_strips_think_tags(self):
         """Title model responses with <think>...</think> blocks are stripped before use."""
         middleware = TitleMiddleware()
