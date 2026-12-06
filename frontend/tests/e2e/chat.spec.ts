@@ -47,7 +47,9 @@ async function chooseResearchPromptWithReference(page: Page) {
   await textarea.pressSequentially("@dat");
   await page.getByRole("option", { name: /data-analysis/i }).click();
   await expect(page.getByTestId("inline-skill-reference")).toBeVisible();
-  return page.getByRole("textbox", { name: /how can i assist you/i });
+  const editor = page.getByRole("textbox", { name: /how can i assist you/i });
+  await expect(editor).toContainText(`data-analysis ${RESEARCH_PROMPT}`);
+  return editor;
 }
 
 function textareaSelection(input: Locator) {
@@ -714,17 +716,18 @@ test.describe("Chat workspace", () => {
     );
     await page.goto("/workspace/chats/new");
     const textarea = await chooseResearchPrompt(page);
+    const fieldStart = RESEARCH_PROMPT.indexOf("[topic]");
+    const fieldRange = [fieldStart, fieldStart + 7];
 
     await page.getByTestId("polish-input-button").click();
     await expect(textarea).toBeEnabled();
     await expect(textarea).toHaveValue(RESEARCH_PROMPT);
     await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect(textarea).toBeFocused();
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
     await pressEditingShortcut(textarea, "end");
     await textarea.press("Enter");
-    const fieldStart = RESEARCH_PROMPT.indexOf("[topic]");
-    await expect
-      .poll(() => textareaSelection(textarea))
-      .toEqual([fieldStart, fieldStart + 7]);
+    await expect.poll(() => textareaSelection(textarea)).toEqual(fieldRange);
   });
 
   test("cancels an in-flight polish request", async ({ page }) => {
@@ -1291,6 +1294,26 @@ test.describe("Chat workspace", () => {
 
     const message = await sendComposerMessage(page, textarea);
     expect(textFromMessageContent(message.content)).toBe(filled);
+  });
+
+  test("selects the research field in the suggestion click before the next frame", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+
+    const research = page.getByRole("button", {
+      name: "Research",
+      exact: true,
+    });
+    const selectedText = await research.evaluate((button) => {
+      (button as HTMLButtonElement).click();
+      const input = button.ownerDocument.activeElement;
+      return input instanceof HTMLTextAreaElement
+        ? input.value.slice(input.selectionStart, input.selectionEnd)
+        : null;
+    });
+
+    expect(selectedText).toBe("[topic]");
   });
 
   test("selects the unfinished field after replacing a duplicate in the inline editor", async ({

@@ -548,8 +548,8 @@ export function InputBox({
     return tracked?.draft === text ? tracked.placeholder : undefined;
   }, []);
   const focusSuggestionPlaceholder = useCallback(
-    (draft: string) => {
-      requestAnimationFrame(() => {
+    (draft: string, timing: "immediate" | "next-frame" = "next-frame") => {
+      const focus = () => {
         const placeholder = suggestionPlaceholderFor(draft);
         if (!placeholder) return;
         const { start, end } = placeholder;
@@ -563,7 +563,9 @@ export function InputBox({
         if (inlineEditor && readReferenceEditor(inlineEditor) === draft) {
           focusReferenceAt(inlineEditor, start, end);
         }
-      });
+      };
+      if (timing === "immediate") focus();
+      else requestAnimationFrame(focus);
     },
     [suggestionPlaceholderFor],
   );
@@ -3264,14 +3266,17 @@ export function InputBox({
       );
       acceptedDraftRef.current = null;
       pendingDraftSubmissionRef.current = null;
+      // Commit the template before selecting, so later caret moves win.
+      flushSync(() => setTextInput(newText));
       scheduleDraftSave({ text: newText, skillName: null });
-      if (range) focusSuggestionPlaceholder(newText);
+      if (range) focusSuggestionPlaceholder(newText, "immediate");
     },
     [
       abortInputPolishRequest,
       focusSuggestionPlaceholder,
       scheduleDraftSave,
       setSuggestionPlaceholder,
+      setTextInput,
     ],
   );
 
@@ -4085,14 +4090,11 @@ function SuggestionList({
   onSelectPlaceholder: (newText: string) => void;
 }) {
   const { t } = useI18n();
-  const { textInput } = usePromptInputController();
   const handleSuggestionClick = useCallback(
     (prompt: string | undefined) => {
-      if (!prompt) return;
-      textInput.setInput(prompt);
-      onSelectPlaceholder(prompt);
+      if (prompt) onSelectPlaceholder(prompt);
     },
-    [textInput, onSelectPlaceholder],
+    [onSelectPlaceholder],
   );
   return (
     <Suggestions className="min-h-16 w-full max-w-full justify-center px-4 sm:w-fit sm:px-0">
