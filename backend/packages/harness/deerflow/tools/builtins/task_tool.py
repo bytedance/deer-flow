@@ -912,6 +912,9 @@ async def task_tool(
       syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files, incomplete reads,
       or parser resource limits return UNVERIFIED. No schema or business validation;
       .json files are not checked automatically.
+    - JSON objects can opt into `file:<path> json-keys:["summary","expectations"]`
+      to require exact top-level names using the same complete-read limits.
+      Extra keys and any values are allowed.
     - CSV deliverables can opt into `file:<path> csv-columns:["id","name"]`: check the
       first UTF-8 header record (optional BOM), with exact required names and extra columns
       allowed. Empty/duplicate headers fail; incomplete or oversized headers are UNVERIFIED.

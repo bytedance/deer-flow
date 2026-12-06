@@ -506,6 +506,35 @@ locally. Writes are unavailable. To display the homepage GitHub star count, set
 Missing credentials or GitHub failures hide the count. Restart Node after
 changing the token to load the new value.
 
+### Official website deployment
+
+The official website, [deerflow.tech](https://deerflow.tech), is this read-only
+demo. `.github/workflows/website-deploy.yml` builds it whenever a change to a file
+the frontend build reads reaches `main`, and releases the build to the BytePlus
+veFaaS staging function, then to production.
+
+- The release job runs in the `website-production` GitHub environment and waits
+  for its required reviewer. Approve the run from its page in GitHub Actions.
+  A newer run replaces an older one that is still waiting, so approving the
+  latest run deploys the latest `main`.
+- Each release is smoke-checked against its public URL, including the new build's
+  own manifest. A failed check publishes the previous revision again, and a failed
+  rollout leaves the previous revision serving. Production is released only after
+  staging passes.
+- To preview a build on staging alone, run the workflow manually with
+  `staging-only`.
+- The environment holds the `BYTEPLUS_ACCESS_KEY` and `BYTEPLUS_SECRET_KEY`
+  secrets and the `VEFAAS_REGION`, `VEFAAS_STAGING_FUNCTION_ID`,
+  `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
+  `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
+  administrators cannot bypass the review.
+- The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
+  stay on the veFaaS function.
+
+To release a build by hand, package it with
+`python scripts/deploy_website.py package` after `make build-static`, then run
+`release` with the same credentials in the environment. `--help` lists the flags.
+
 ## LangGraph Studio (Optional)
 
 The default `make dev` topology uses DeerFlow's Gateway-embedded runtime and

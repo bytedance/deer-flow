@@ -204,6 +204,34 @@ class TestWriteGate:
         handler.assert_called_once()
         assert result.status != "error"
 
+    def test_existing_file_with_read_permission_error_blocks(self):
+        import errno
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        mw = _middleware({self.PATH: PermissionError(errno.EACCES, "Permission denied", self.PATH)})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
+        assert "cannot be read" in result.content
+
+    def test_existing_file_with_read_io_error_blocks(self):
+        import errno
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        mw = _middleware({self.PATH: OSError(errno.EIO, "cannot read", self.PATH)})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": "write_file"}
+        assert "cannot read" in result.content
+
     @pytest.mark.parametrize(
         ("name", "args"),
         [
@@ -227,6 +255,130 @@ class TestWriteGate:
         assert result.status == "error"
         assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": name}
         assert "File is larger than 100 MB" in result.content
+
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            pytest.param("write_file", {"content": "v2"}, id="write_file"),
+            pytest.param("write_file", {"content": "v2", "append": True}, id="append"),
+            pytest.param("str_replace", {"old_str": "a", "new_str": "b"}, id="str_replace"),
+        ],
+    )
+    def test_file_unreadable_as_text_blocks_instead_of_failing_open(self, name, args):
+        # A non-UTF-8 file has no text form, so read_file can never stamp a
+        # mark for it: failing open would let any write replace it unread.
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+
+        decode_error = UnicodeDecodeError("utf-8", b"\xb7", 0, 1, "invalid start byte")
+        mw = _middleware({self.PATH: decode_error})
+        request = _make_request(name, {"description": "d", "path": self.PATH, **args})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": self.PATH, "tool": name}
+        assert "not valid UTF-8" in result.content
+
+    def test_real_local_sandbox_non_utf8_blocks_and_preserves_bytes(self, tmp_path, monkeypatch):
+        # Drive the default reader over a real GBK file: the gate must block
+        # before the handler and leave the original bytes untouched.
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+        from deerflow.sandbox.local.local_sandbox import LocalSandbox
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        target = workspace / "gbk.csv"
+        original = "省份,城市\n".encode("gbk")
+        target.write_bytes(original)
+        thread_data = {
+            "workspace_path": str(workspace),
+            "uploads_path": str(tmp_path / "uploads"),
+            "outputs_path": str(tmp_path / "outputs"),
+        }
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: LocalSandbox("t1"))
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: True)
+        monkeypatch.setattr("deerflow.sandbox.tools.get_thread_data", lambda _runtime: thread_data)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        path = "/mnt/user-data/workspace/gbk.csv"
+        request = _make_request("write_file", {"description": "d", "path": path, "content": "v2"})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
+        assert "not valid UTF-8" in result.content
+        assert target.read_bytes() == original
+
+    def test_boxlite_without_base64_blocks_write_of_non_utf8_file(self, monkeypatch):
+        # Leeminjing's minimal image: no base64. The cat fallback must still
+        # reject the GBK file and the gate must keep the write from truncating it.
+        import types
+
+        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY
+        from deerflow.community.boxlite.box import BoxliteBox
+
+        path = "/mnt/user-data/workspace/gbk.csv"
+        original = "省份,城市\n".encode("gbk")
+        lossy = original.decode("utf-8", errors="replace")
+        box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
+
+        def _fake_exec(*argv: str):
+            if argv[0] == "base64":
+                return types.SimpleNamespace(exit_code=127, stdout="", stderr="base64: not found")
+            assert argv == ("cat", "--", path)
+            return types.SimpleNamespace(exit_code=0, stdout=lossy, stderr="")
+
+        monkeypatch.setattr(box, "_exec", _fake_exec)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: False)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        request = _make_request("write_file", {"description": "d", "path": path, "content": ""})
+        handler = MagicMock()
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_not_called()
+        assert result.status == "error"
+        assert result.additional_kwargs[WRITE_BLOCK_KEY] == {"path": path, "tool": "write_file"}
+        assert "not valid UTF-8" in result.content
+
+    def test_boxlite_missing_path_containing_permission_denied_allows_create(self, monkeypatch):
+        # A filename can contain "Permission denied"; a missing file must still
+        # be created rather than blocked as EACCES.
+        import types
+
+        from deerflow.community.boxlite.box import BoxliteBox
+
+        path = "/mnt/user-data/workspace/Permission denied.log"
+        box = BoxliteBox("box-id", box=object(), run=lambda _coro, timeout=None: None)
+
+        def _fake_exec(*argv: str, **_kwargs):
+            if argv[0] == "base64":
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"base64: {path}: No such file or directory")
+            if argv[0] == "cat":
+                return types.SimpleNamespace(exit_code=1, stdout="", stderr=f"cat: '{path}': No such file or directory")
+            assert argv[0] == "sh" and "test -e" in argv[2]
+            return types.SimpleNamespace(exit_code=1, stdout="", stderr="")
+
+        monkeypatch.setattr(box, "_exec", _fake_exec)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: box)
+        monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None)
+        monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda _runtime: False)
+
+        from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+        mw = ReadBeforeWriteMiddleware()
+        request = _make_request("write_file", {"description": "d", "path": path, "content": "v2"})
+        handler = MagicMock(return_value=ToolMessage(content="OK", tool_call_id="call-1", name="write_file"))
+        result = mw.wrap_tool_call(request, handler)
+        handler.assert_called_once()
+        assert result.status != "error"
 
     def test_other_os_errors_still_fail_open(self):
         mw = _middleware({self.PATH: OSError("connection reset")})
@@ -284,6 +436,20 @@ class TestAsyncPaths:
         result = asyncio.run(mw.awrap_tool_call(request, handler))
         assert result.status == "error"
         assert "too large to read" in result.content
+
+    def test_async_unreadable_file_blocks(self):
+        import asyncio
+
+        decode_error = UnicodeDecodeError("utf-8", b"\xb7", 0, 1, "invalid start byte")
+        mw = _middleware({self.PATH: decode_error})
+        request = _make_request("write_file", {"description": "d", "path": self.PATH, "content": "v2"})
+
+        async def handler(_request):
+            raise AssertionError("handler must not run when blocked")
+
+        result = asyncio.run(mw.awrap_tool_call(request, handler))
+        assert result.status == "error"
+        assert "not valid UTF-8" in result.content
 
     def test_async_blocked_write_has_deerflow_tool_meta(self):
         import asyncio
@@ -729,6 +895,7 @@ class TestBlockedPayloadElision:
         assert params["config"]["enabled"] is True
         assert params["config"]["elide_blocked_payloads"] is True
         assert params["config"]["elide_min_chars"] == 123
+        assert params["unreadable_file_policy"] == "block"
 
     def test_malformed_unhashable_ids_do_not_break_elision(self):
         import json

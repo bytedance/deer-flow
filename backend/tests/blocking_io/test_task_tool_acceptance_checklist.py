@@ -159,7 +159,8 @@ async def test_acceptance_checklist_file_leaf_is_offloaded(monkeypatch, tmp_path
 
 @pytest.mark.parametrize("permitted", [True, False])
 @pytest.mark.parametrize("exists", [True, False])
-async def test_json_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitted, exists):
+@pytest.mark.parametrize(("suffix", "family"), [("json-valid", "file_json_valid"), ('json-keys:["ok"]', "file_json_keys")])
+async def test_json_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitted, exists, suffix, family):
     """Ordinary delegation authorizes JSON reads in a worker thread and reports an unverified verdict on denial."""
     from deerflow.authz.rbac import RbacAuthorizationProvider
     from deerflow.config.authorization_config import AuthorizationConfig
@@ -178,11 +179,11 @@ async def test_json_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitt
         prompt="p",
         subagent_type="general-purpose",
         tool_call_id="tc-json-check",
-        acceptance_criteria=["file:../outputs/report.json json-valid"],
+        acceptance_criteria=[f"file:../outputs/report.json {suffix}"],
     )
     verdict = command.update["messages"][0].additional_kwargs["subagent_acceptance_verdict"]
     assert verdict["all_hold"] is (permitted and exists)
-    assert verdict["leaves"][0]["family"] == "file_json_valid"
+    assert verdict["leaves"][0]["family"] == family
     assert verdict["leaves"][0]["checked"] is permitted
 
 

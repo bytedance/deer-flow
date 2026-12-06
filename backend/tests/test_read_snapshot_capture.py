@@ -82,10 +82,10 @@ def test_remote_ranged_read_distinguishes_file_content_from_provider_failure(mon
 
     source = "Error: first operation failed\nrecovered=true\n"
 
-    def read(path):
+    def read(path, *, format=None):
         if read_fails:
             raise OSError("transport unavailable")
-        return source
+        return bytearray(source, "utf-8") if format == "bytes" else source
 
     client = SimpleNamespace(files=SimpleNamespace(read=read, read_file=read))
     sandbox = E2BSandbox("remote", client) if provider == "e2b" else OpenSandboxSandbox("remote", client, run_command_opts_cls=dict)

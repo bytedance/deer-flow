@@ -341,6 +341,14 @@ checked automatically. This criterion standardizes verdicts, path boundaries, an
 instead of requiring ad hoc bash/Python checks, and makes insufficient evidence explicit.
 Execution completion status and automatic retry policy are unchanged.
 
+For an object whose required fields are known, use
+`file:../outputs/grading.json json-keys:["summary","expectations"]` with either
+`task` or `batch_task`. Names are case-sensitive, literal top-level keys. Extra keys
+and values such as `null` are allowed. Missing keys and non-object roots return
+`does not hold`. The list must be a nonempty JSON array of unique, nonempty
+strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
+and size limits apply. The verdict does not validate values or change execution status.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
@@ -410,6 +418,16 @@ Explicitly enabled nested `task` delegation propagates omitted opaque source IDs
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+Explicit item retries atomically check the item's failed status and the retry
+generation observed during the request's repository read. If another request
+retries that observed generation first, the stale request returns HTTP 409,
+preserving the newer attempt and its result even if it has already failed again.
+
+The retry POST carries no client-supplied generation or idempotency key. A delayed
+or replayed POST whose first item read sees a subsequent failure can admit another
+retry and return HTTP 200. Retrying an item in a paused batch still waits for
+explicit resume. Cancelled batches retain their cancelled state.
 
 Direct `create_deerflow_agent(...)` integrations can own the same boundary explicitly instead of relying on Gateway startup. Construct one `SubagentRuntime` and share it across every graph in that application; its `max_running`, ordinary per-run total, bound `task` tool, and optional durable-batch tools then use the same caller-owned snapshot and execution controller. A runtime with a batch repository owns a worker and must be started before graph construction and stopped during application shutdown:
 

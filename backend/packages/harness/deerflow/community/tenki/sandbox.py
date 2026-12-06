@@ -309,7 +309,14 @@ class TenkiSandbox(Sandbox):
     ) -> str:
         resolved = self._resolve_path(path)
         try:
-            content = self._fs_op(lambda fs: fs.read_text(resolved))
+            # read_bytes + strict decode instead of the SDK's read_text, which
+            # decodes with errors="replace" and would leak U+FFFD into an edit.
+            # Decoding outside _fs_op keeps a decode failure from being
+            # classified as a terminal sandbox failure.
+            data = self._fs_op(lambda fs: fs.read_bytes(resolved))
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise
         except Exception as e:
             logger.error("read_file %s failed: %s", resolved, e)
             return f"Error: {e}"

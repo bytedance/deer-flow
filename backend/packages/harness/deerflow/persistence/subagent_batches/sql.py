@@ -957,20 +957,37 @@ class SubagentBatchRepository:
             item = await session.get(SubagentBatchItemRow, item_id, with_for_update=True)
             if item is None or item.batch_id != batch_id or item.status != "failed":
                 return None
-            item.status = "pending"
-            item.attempt = 0
-            item.error = None
-            item.result = None
-            item.result_artifact = None
-            item.result_preview = None
-            item.result_truncated = False
-            item.acceptance_verdict = None
-            item.completed_at = None
-            item.cancel_requested_at = None
-            item.updated_at = now
-            # SQLite ignores FOR UPDATE: flush first so this transaction holds the
-            # write lock, then re-read the batch a cancel may have committed since.
-            await session.flush()
+            # SQLite ignores FOR UPDATE. Advance the generation with the reset
+            # so a stale read stays stale even if the next attempt fails again.
+            generation = item.retry_generation
+            changed = await session.execute(
+                update(SubagentBatchItemRow)
+                .where(
+                    SubagentBatchItemRow.id == item_id,
+                    SubagentBatchItemRow.batch_id == batch_id,
+                    SubagentBatchItemRow.status == "failed",
+                    SubagentBatchItemRow.retry_generation == generation,
+                )
+                .values(
+                    status="pending",
+                    attempt=0,
+                    retry_generation=(generation or 0) + 1,
+                    error=None,
+                    result=None,
+                    result_artifact=None,
+                    result_preview=None,
+                    result_truncated=False,
+                    acceptance_verdict=None,
+                    completed_at=None,
+                    cancel_requested_at=None,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if changed.rowcount != 1:
+                return None
+            await session.refresh(item)
+            # The write lock now protects the parent cancellation recheck.
             await session.refresh(batch)
             # Cancellation is final; reopening the batch would run work the user
             # stopped. Returning without commit discards the item reset.
