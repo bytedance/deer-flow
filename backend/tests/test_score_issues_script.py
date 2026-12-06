@@ -353,9 +353,11 @@ def test_missing_key_requires_explicit_offline_preview(scorer, monkeypatch, caps
 
 @pytest.mark.parametrize("label_mode", ["--dry-run", "--apply-labels"])
 def test_export_single_issue_limits_assessments_and_labels(scorer, transport, monkeypatch, tmp_path, issue, facts, capsys, label_mode):
+    monkeypatch.delenv("GH_HOST", raising=False)
     source = tmp_path / "issues.json"
     output = tmp_path / "results.json"
-    other = {**issue, "number": 43, "url": issue["url"].removesuffix("42") + "43", "title": "另一个问题"}
+    issue = {**issue, "url": "https://github.com/example/project/issues/42"}
+    other = {**issue, "number": 43, "url": "https://github.com/another/project/issues/43", "title": "另一个问题"}
     source.write_text(json.dumps([other, issue]), encoding="utf-8")
     calls = transport(response(facts))
     gh_calls = []
@@ -365,7 +367,7 @@ def test_export_single_issue_limits_assessments_and_labels(scorer, transport, mo
         return subprocess.CompletedProcess(cmd, 0, json.dumps({"title": issue["title"], "body": issue["body"], "labels": []}), "")
 
     monkeypatch.setattr(scorer.subprocess, "run", fake_gh)
-    assert scorer.main(["--input-json", str(source), "--issue", "42", "--repo", "bytedance/deer-flow", "--api-key", "test-key", "--output-json", str(output), label_mode]) == 0
+    assert scorer.main(["--input-json", str(source), "--issue", "42", "--repo", "example/project", "--api-key", "test-key", "--output-json", str(output), label_mode]) == 0
     assert [row["number"] for row in json.loads(output.read_text(encoding="utf-8"))] == [42]
     assert [json.loads(payload["input"][1]["content"])["title"] for _, payload in calls] == [issue["title"]]
     if label_mode == "--dry-run":
@@ -374,6 +376,22 @@ def test_export_single_issue_limits_assessments_and_labels(scorer, transport, mo
         assert gh_calls == []
     else:
         assert gh_calls == [["gh", "issue", "view", issue["url"], "--json", "title,body,labels"], ["gh", "issue", "edit", issue["url"], "--add-label", "bug,area:backend,P2"]]
+
+
+@pytest.mark.parametrize(("number", "error"), [(43, "URL does not match --repo example/project"), (42, "appears more than once in the JSON export")])
+def test_export_single_issue_rejects_mismatched_or_ambiguous_label_targets(scorer, transport, monkeypatch, tmp_path, issue, facts, capsys, number, error):
+    monkeypatch.delenv("GH_HOST", raising=False)
+    source = tmp_path / "issues.json"
+    selected = {**issue, "url": "https://github.com/example/project/issues/42"}
+    other = {**issue, "number": number, "url": f"https://github.com/another/project/issues/{number}"}
+    source.write_text(json.dumps([selected, other]), encoding="utf-8")
+    calls = transport(response(facts))
+
+    assert scorer.main(["--input-json", str(source), "--issue", str(number), "--repo", "example/project", "--api-key", "test-key", "--dry-run"]) == 1
+    captured = capsys.readouterr()
+    assert f"Issue #{number} {error}" in captured.err
+    assert "[dry-run]" not in captured.out
+    assert calls == []
 
 
 @pytest.mark.parametrize(("numbers", "error"), [([43], "was not found"), ([42, 42], "appears more than once")])
@@ -563,6 +581,41 @@ def test_report_keeps_both_rows_when_a_model_reason_contains_a_lone_surrogate(sc
         assert rows[43]["scoring"]["suggested_labels"] == []
 
 
+@pytest.mark.parametrize(("literal", "stored"), [("1e400", "inf"), ("-1e400", "-inf"), ("NaN", "nan"), ("Infinity", "inf"), ("-Infinity", "-inf")])
+def test_mixed_report_serializes_nonfinite_model_values_as_text(scorer, monkeypatch, tmp_path, issue, facts, literal, stored):
+    source, output, report = [tmp_path / name for name in ("issues.json", "results.json", "report.md")]
+    other = {**issue, "number": 43, "title": "另一个问题", "url": issue["url"].removesuffix("42") + "43"}
+    source.write_text(json.dumps([issue, other]), encoding="utf-8")
+    valid = response(facts)
+    invalid = response({**facts, "reason_zh": "numeric reason"})
+    part = invalid["output"][0]["content"][0]
+    part["text"] = part["text"].replace('"numeric reason"', literal)
+    invalid["usage"]["details"] = {"tokens": [float("inf")]}
+
+    def urlopen(request, **kwargs):
+        title = json.loads(json.loads(request.data)["input"][1]["content"])["title"]
+        return io.BytesIO(json.dumps(invalid if title == other["title"] else valid).encode("utf-8"))
+
+    def reject_constant(value):
+        raise ValueError(f"Non-JSON constant: {value}")
+
+    monkeypatch.setattr(scorer.urllib.request, "urlopen", urlopen)
+    assert scorer.main(["--input-json", str(source), "--api-key", "test-key", "--output-json", str(output), "--output-md", str(report)]) == 0
+    rows = {row["number"]: row for row in json.loads(output.read_text(encoding="utf-8"), parse_constant=reject_constant)}
+    assert rows[42]["llm"] == facts
+    assert rows[42]["usage"] == valid["usage"]
+    assert not rows[42]["scoring"]["needs_review"]
+    assert rows[43]["llm"] == {**facts, "reason_zh": stored}
+    assert rows[43]["usage"]["details"] == {"tokens": ["inf"]}
+    assert rows[43]["scoring"]["needs_review"]
+    assert rows[43]["scoring"]["evaluation_failed"]
+    assert rows[43]["scoring"]["suggested_labels"] == []
+    markdown = report.read_text(encoding="utf-8")
+    assert facts["reason_zh"] in markdown
+    invalid_row = next(line for line in markdown.splitlines() if "[#43]" in line)
+    assert f"| {stored} |" in invalid_row and "需人工复核" in invalid_row
+
+
 @pytest.mark.parametrize("all_fail", [True, False])
 def test_report_exit_status_distinguishes_total_provider_failure(scorer, monkeypatch, tmp_path, issue, facts, capsys, all_fail):
     source, output, report = [tmp_path / name for name in ("issues.json", "results.json", "report.md")]
@@ -606,7 +659,8 @@ def test_report_exit_status_distinguishes_total_provider_failure(scorer, monkeyp
         ({"labels": [{}]}, "labels"),
     ],
 )
-def test_report_mode_rejects_invalid_records_before_model_calls(scorer, monkeypatch, tmp_path, issue, capsys, changes, error):
+@pytest.mark.parametrize("select_issue", [False, True], ids=["report", "single-issue-dry-run"])
+def test_export_rejects_invalid_records_before_model_calls(scorer, monkeypatch, tmp_path, issue, capsys, changes, error, select_issue):
     source, output, report = [tmp_path / name for name in ("issues.json", "results.json", "report.md")]
     second = None if changes is None else {**issue, "number": 43, **changes}
     source.write_text(json.dumps([issue, second]), encoding="utf-8")
@@ -617,7 +671,10 @@ def test_report_mode_rejects_invalid_records_before_model_calls(scorer, monkeypa
         raise AssertionError("must validate the batch first")
 
     monkeypatch.setattr(scorer.urllib.request, "urlopen", urlopen)
-    assert scorer.main(["--input-json", str(source), "--output-json", str(output), "--output-md", str(report), "--api-key", "test-key"]) == 1
+    args = ["--input-json", str(source), "--output-json", str(output), "--output-md", str(report), "--api-key", "test-key"]
+    if select_issue:
+        args += ["--issue", "42", "--repo", "bytedance/deer-flow", "--dry-run"]
+    assert scorer.main(args) == 1
     assert "record 2" in (stderr := capsys.readouterr().err)
     assert error in stderr
     assert calls == []

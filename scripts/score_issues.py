@@ -17,6 +17,7 @@ import concurrent.futures
 import html
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -328,6 +329,16 @@ def parse_assessment(raw: dict[str, Any], api_format: str) -> Any:
         raise ValueError("模型输出不是有效 JSON") from err
 
 
+def _stringify_nonfinite_numbers(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _stringify_nonfinite_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_stringify_nonfinite_numbers(item) for item in value]
+    return value
+
+
 def evaluate_issue(
     issue: dict[str, Any],
     *,
@@ -367,8 +378,8 @@ def evaluate_issue(
             errors = [str(err)]
         except (KeyError, IndexError, TypeError, AttributeError):
             errors = ["模型响应结构无效"]
-    # Preserve the returned decision for review, even if its quotes are invalid.
-    # Normalize malformed fields only for rendering/sorting; raw facts stay in llm.
+    # Use known decision values for display. Preserve the model's fields under llm,
+    # converting non-finite numbers to text only after validation.
     values = facts if isinstance(facts, dict) else {}
     decision = {}
     for key, default in (
@@ -402,7 +413,7 @@ def evaluate_issue(
             label["name"] if isinstance(label, dict) else str(label)
             for label in issue.get("labels", [])
         ],
-        "llm": facts,
+        "llm": _stringify_nonfinite_numbers(facts),
         "scoring": {
             **decision,
             "action_zh": ROUTE_LABELS_ZH[decision["route"]],
@@ -411,7 +422,9 @@ def evaluate_issue(
             "validation_errors": errors,
             "suggested_labels": candidates,
         },
-        "usage": raw.get("usage", {}) if isinstance(raw, dict) else {},
+        "usage": _stringify_nonfinite_numbers(raw.get("usage", {}))
+        if isinstance(raw, dict)
+        else {},
     }
 
 
@@ -777,8 +790,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             issues = fetch_issues_via_gh(args.repo, args.issue, args.limit, args.label)
         validate_issue_records(issues)
-        if label_issues:
-            validate_label_targets(issues, args.repo)
         if args.input_json:
             if args.issue is not None:
                 issues = [issue for issue in issues if issue["number"] == args.issue]
@@ -791,6 +802,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     f"Issue #{args.issue} appears more than once in the JSON export"
                 )
+        if label_issues:
+            validate_label_targets(issues, args.repo)
     except Exception as err:
         print(f"Error loading issues: {err}", file=sys.stderr)
         return 1
@@ -855,9 +868,12 @@ def main(argv: list[str] | None = None) -> int:
         .decode("utf-8")
     )
     if args.output_json:
-        json_report = json.dumps(results, ensure_ascii=False, indent=2).encode(
-            "utf-8", errors="backslashreplace"
-        )
+        json_report = json.dumps(
+            _stringify_nonfinite_numbers(results),
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ).encode("utf-8", errors="backslashreplace")
         args.output_json.write_bytes(json_report)
     if args.output_md:
         args.output_md.write_text(md_report, encoding="utf-8")

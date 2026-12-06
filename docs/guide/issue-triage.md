@@ -73,6 +73,10 @@ evaluation fails or a worker raises an unexpected exception, the CLI lists
 the affected issue numbers on stderr and exits with status 1 after writing
 the reports.
 
+Non-finite numbers in model output appear as `nan`, `inf`, or `-inf` text
+in the reports. The script validates the original field types before converting
+these values to text.
+
 Each JSON record must be an object with a positive integer issue number.
 Invalid records are reported by their input position before evaluation starts.
 Repeated records for the same host, repository, and issue number are rejected
@@ -99,7 +103,9 @@ in `.github/labels.yml` are eligible. Entries requiring manual review, offline
 previews, `Needs-Info`, and `Not-Applicable` receive no labels. Existing live
 priority labels are preserved. JSON input requires `--repo`. Label previews and
 writes require an HTTPS URL of the form `https://HOST/OWNER/REPO/issues/NUMBER`
-that matches the issue number and target repository.
+that matches the issue number and target repository. With `--issue NUMBER`,
+the script validates the shape of every record and checks the label target of
+the selected record before calling the model.
 Before each write, the script reads the current title and body and compares
 them with the text used for scoring. A change skips that issue, reports the
 reason on stderr, and makes the command exit nonzero after the batch.
