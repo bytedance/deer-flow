@@ -579,14 +579,29 @@ def test_cli_unrepresentable_grading_duration_uses_sibling_fallback(
     assert "| Time | 16.2s ± 5.3s |" in markdown
 
 
+# Adjacent large floats, whose differences rescaling would distort: their sample stddev is one ulp.
+_CLOSE_LARGE = 1.01e151
+_CLOSE_LARGE_ULP = math.ulp(_CLOSE_LARGE)
+
+
 @pytest.mark.parametrize(
     "durations,expected_mean,expected_stddev",
     [
         ((1e308, 20.0), 5e307, 1e308 / 2**0.5),
         ((sys.float_info.max, sys.float_info.max), sys.float_info.max, 0.0),
         ((10**308, 20), 5e307, 1e308 / 2**0.5),
+        (
+            (_CLOSE_LARGE, _CLOSE_LARGE + _CLOSE_LARGE_ULP, _CLOSE_LARGE + 2 * _CLOSE_LARGE_ULP),
+            _CLOSE_LARGE + _CLOSE_LARGE_ULP,
+            _CLOSE_LARGE_ULP,
+        ),
     ],
-    ids=["float-1e308-with-neighbor", "two-float-max", "int-1e308-with-neighbor"],
+    ids=[
+        "float-1e308-with-neighbor",
+        "two-float-max",
+        "int-1e308-with-neighbor",
+        "close-large-floats",
+    ],
 )
 def test_cli_large_finite_grading_durations_write_finite_reports(
     tmp_path, benchmark_script, durations, expected_mean, expected_stddev

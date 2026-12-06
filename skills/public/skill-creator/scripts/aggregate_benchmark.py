@@ -37,14 +37,10 @@ The script supports two directory layouts:
 import argparse
 import json
 import math
+import statistics
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-
-
-# Above this magnitude, sums and squared deviations are computed on rescaled
-# values so that large but finite measurements cannot overflow.
-_UNSCALED_STATS_LIMIT = 1e150
 
 
 def calculate_stats(values: list[float]) -> dict:
@@ -52,21 +48,10 @@ def calculate_stats(values: list[float]) -> dict:
     if not values:
         return {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
 
-    n = len(values)
-    scale = float(max(abs(x) for x in values))
-    if scale <= _UNSCALED_STATS_LIMIT:
-        scale = 1.0
-        scaled = values
-    else:
-        scaled = [x / scale for x in values]
-    mean = sum(scaled) / n
-
-    if n > 1:
-        variance = sum((x - mean) ** 2 for x in scaled) / (n - 1)
-        stddev = math.sqrt(variance) * scale
-    else:
-        stddev = 0.0
-    mean *= scale
+    # The statistics module sums the inputs exactly, so large but finite
+    # measurements neither overflow nor lose the differences between close values.
+    mean = float(statistics.mean(values))
+    stddev = float(statistics.stdev(values)) if len(values) > 1 else 0.0
 
     return {
         "mean": round(mean, 4),
