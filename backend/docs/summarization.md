@@ -280,8 +280,9 @@ summarization:
 ```
 
 The window applies to the selected model at run time and cannot exceed its
-known capacity. The prompt budget reserves the configured completion limit
-when available, or up to 1,024 tokens when it is unspecified. Other agents
+known capacity. The prompt budget reserves the live model's effective
+completion limit, or up to 1,024 tokens when it is unspecified. Manual
+compaction uses the configured limit when it has no live model. Other agents
 using the same model keep their own settings. Optional `summarization.trigger`
 and `keep` override the deployment values individually. Fractional policies
 use the effective input budget and automatic compaction also triggers when
@@ -294,7 +295,9 @@ can summarize earlier tool exchanges from the current turn while preserving
 the request itself. Both automatic compaction and `/compact` use this
 retention policy. An explicit manual retention argument takes precedence.
 
-Prompt and tool schema token counts are estimates. Before a live model call,
+Automatic compaction reserves space for the request's project instructions,
+document shelf, client context and language preference. Prompt and tool schema
+token counts are estimates. Before a live model call,
 the final request is checked again with its actual instructions and tool
 schemas. If the request still exceeds the budget after compaction, DeerFlow
 reports the limit so you can adjust the agent, tools or context window.

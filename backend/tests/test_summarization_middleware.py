@@ -31,6 +31,7 @@ from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.summarization_config import ContextSize, SummarizationConfig
 from deerflow.models.vllm_provider import VllmChatModel
+from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
 
 
 def _messages() -> list:
@@ -122,6 +123,47 @@ def test_custom_agent_budget_evicts_prior_turns_then_preserves_current_tool_exch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
+async def test_custom_agent_compacts_to_fit_pinned_project_context(monkeypatch, asynchronous):
+    config, model = _agent_window_config(monkeypatch)
+    agent = AgentConfig(
+        name="project-agent",
+        context_window_tokens=1200,
+        model_settings={"max_tokens": 200},
+        summarization={"keep": {"type": "turns", "value": 3}},
+    )
+    dynamic = DynamicContextMiddleware(memory_enabled=False)
+    compaction = create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
+    middlewares = [dynamic, compaction]
+    prompt = "Answer the user."
+    attach_agent_context_window_guard(middlewares, prompt, [])
+    graph = create_agent(model=model, middleware=middlewares, state_schema=ThreadState, system_prompt=prompt)
+    snapshot = {
+        "project_id": "test-project",
+        "name": "Test",
+        "instructions": "Project guidance. " * 100,
+        "shelf": {"total": 1, "entries": [{"id": "doc", "name": "Pinned document"}]},
+    }
+
+    async def invoke(context):
+        data = {
+            "messages": [
+                HumanMessage("old " * 460, id="old"),
+                AIMessage("old answer"),
+                HumanMessage("more " * 200, id="recent"),
+                AIMessage("recent answer"),
+                HumanMessage("current request", id="current"),
+            ]
+        }
+        return await graph.ainvoke(data, context=context) if asynchronous else graph.invoke(data, context=context)
+
+    assert not (await invoke({})).get("summary_text")
+    result = await invoke({PROJECT_CONTEXT_KEY: snapshot})
+    assert result["summary_text"] == "ok"
+    assert [message.content for message in result["messages"] if isinstance(message, HumanMessage)] == ["more " * 200, "current request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_custom_agent_guard_counts_prompt_and_tools_before_model_dispatch(monkeypatch, asynchronous):
     config, model = _agent_window_config(monkeypatch)
     agent = AgentConfig(name="bounded", context_window_tokens=320, model_settings={"max_tokens": 100})
@@ -168,6 +210,30 @@ def test_agent_budget_reserves_the_limit_after_provider_thinking_overrides(monke
 
     assert chat_model.max_tokens == 1000
     assert middleware.release_policy_parameters()["agent_input_budget"] == 500
+
+
+def test_agent_budget_uses_default_reserve_when_provider_clears_limit(monkeypatch):
+    from deerflow.models import create_chat_model
+
+    _agent_window_config(monkeypatch)
+    selected = ModelConfig(
+        name="shared",
+        model="gpt-4",
+        use="langchain_openai:ChatOpenAI",
+        context_window=8192,
+        supports_thinking=True,
+        when_thinking_disabled={"max_tokens": None},
+        api_key="offline-placeholder",
+    )
+    config = AppConfig(models=[selected], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"), summarization=SummarizationConfig(enabled=True))
+    agent = AgentConfig(name="thinker", context_window_tokens=1200, model_settings={"max_tokens": 1500})
+    chat_model = create_chat_model(name="shared", thinking_enabled=False, app_config=config, model_overrides={"max_tokens": 1500})
+    middleware = create_summarization_middleware(app_config=config, run_model_name="shared", run_model=chat_model, agent_config=agent)
+
+    assert chat_model.max_tokens is None
+    assert middleware.release_policy_parameters()["agent_input_budget"] == 900
+    with pytest.raises(ValueError, match="reserving the model's completion budget"):
+        create_summarization_middleware(app_config=config, run_model_name="shared", agent_config=agent)
 
 
 def test_agent_final_request_counts_reasoning_replayed_by_vllm(monkeypatch):

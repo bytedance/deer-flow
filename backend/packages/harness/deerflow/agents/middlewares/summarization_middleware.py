@@ -27,7 +27,7 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
-from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
+from deerflow.agents.middlewares.dynamic_context_middleware import DynamicContextMiddleware, is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
@@ -251,6 +251,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         self._agent_input_budget = agent_input_budget
         self._keep_completed_turns = keep_completed_turns
         self._fixed_input_tokens = 0
+        self._dynamic_context: DynamicContextMiddleware | None = None
         super().__init__(*args, **kwargs)
         counting_model = _unbound_model(run_model if agent_input_budget is not None and run_model is not None else self.model)
         if "token_counter" not in kwargs and isinstance(counting_model, VllmChatModel) and counting_model.replays_reasoning():
@@ -900,7 +901,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         cutoff: int,
         turn_starts: list[int],
         latest_user_id: str | None,
-        replayed: list[AnyMessage],
+        request_tokens: int,
         previous_summary: str | None,
     ) -> int:
         """Drop oldest turns first, then complete exchanges within the current turn."""
@@ -909,7 +910,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # the final-request check authoritative if the new summary is larger.
         carried = self.token_counter([self._summary_count_message(previous_summary)]) if previous_summary else 0
         reserve = max(carried, self._agent_input_budget // 8)
-        target = self._agent_input_budget - self._fixed_input_tokens - self.token_counter(replayed) - reserve
+        target = self._agent_input_budget - self._fixed_input_tokens - request_tokens - reserve
 
         def fits(index: int) -> bool:
             _, retained = self._preserve_required_context(messages[:index], messages[index:], latest_user_id=latest_user_id)
@@ -996,7 +997,14 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
 
         replayed = replayed_slash_activation_messages(messages, getattr(runtime, "context", None))
         trigger_messages = [*trigger_messages, *replayed]
-        total_tokens = self.token_counter(trigger_messages) + self._fixed_input_tokens
+        request_context: list[AnyMessage] = []
+        if self._dynamic_context is not None and runtime is not None:
+            # An empty message view isolates the transient overhead. The actual
+            # wrappers still place these messages relative to the retained turn.
+            request = ModelRequest(model=self.model, messages=[], tools=[], runtime=runtime)
+            assembled, _, _ = self._dynamic_context.assemble_request_context(request)
+            request_context = assembled.messages
+        total_tokens = self.token_counter([*trigger_messages, *request_context]) + self._fixed_input_tokens
         over_budget = self._agent_input_budget is not None and total_tokens >= self._agent_input_budget
         if not force and not over_budget and not self._should_summarize(trigger_messages, total_tokens):
             return None
@@ -1023,7 +1031,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         else:
             cutoff_index = 0
         if self._agent_input_budget is not None:
-            cutoff_index = self._fit_agent_cutoff(messages, cutoff_index, turn_starts, latest_user_id, replayed, previous_summary)
+            request_tokens = self.token_counter([*replayed, *request_context])
+            cutoff_index = self._fit_agent_cutoff(messages, cutoff_index, turn_starts, latest_user_id, request_tokens, previous_summary)
         elif replayed:
             cutoff_index = self._reserve_cutoff_for_replay(messages, cutoff_index, self.token_counter(replayed))
         if cutoff_index <= 0:
@@ -1429,9 +1438,12 @@ def _resolve_agent_input_budget(agent_config: AgentConfig | None, run_model: Any
         if type(model_window) is int and model_window > 0:
             window = min(window, model_window)
     settings = getattr(agent_config, "model_settings", None)
-    # Read the constructed provider first: thinking templates can override the
-    # YAML / agent sampling limit during construction.
-    completion_budget = _completion_limit(run_model) or _completion_limit(settings) or _completion_limit(model_config) or _completion_limit(profile_anchor) or min(1024, max(window // 4, 1))
+    # A constructed provider can override or clear the configured limit.
+    if run_model is not None:
+        completion_limit = _completion_limit(run_model)
+    else:
+        completion_limit = _completion_limit(settings) or _completion_limit(model_config) or _completion_limit(profile_anchor)
+    completion_budget = completion_limit or min(1024, max(window // 4, 1))
     budget = window - completion_budget
     if budget <= 0:
         raise ValueError("context_window_tokens must leave room for input after reserving the model's completion budget")
@@ -1445,6 +1457,7 @@ def attach_agent_context_window_guard(middlewares: list, system_prompt: str, too
         if isinstance(middleware, DeerFlowSummarizationMiddleware) and middleware._agent_input_budget is not None:
             initial_tools = [tool for tool in tools if getattr(tool, "name", None) not in deferred_names]
             middleware._fixed_input_tokens = count_tokens_approximately([SystemMessage(content=system_prompt)], tools=initial_tools)
+            middleware._dynamic_context = next((item for item in middlewares if isinstance(item, DynamicContextMiddleware)), None)
             middlewares.append(_AgentContextWindowGuard(middleware._agent_input_budget))
             return
 
