@@ -455,6 +455,7 @@ models:
   #   api_key: $ANTHROPIC_API_KEY
   #   default_request_timeout: 600.0
   #   max_retries: 2
+  #   retry_max_attempts: 1     # The SDK already retries; do not multiply attempts
   #   max_tokens: 16000         # Per-call output cap (thinking + answer)
   #   context_window: 200000    # Total prompt + completion capacity
   #   supports_vision: true

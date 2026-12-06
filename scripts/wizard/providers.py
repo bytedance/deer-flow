@@ -307,6 +307,8 @@ LLM_PROVIDERS: list[LLMProvider] = [
         extra_config={
             "default_request_timeout": 600.0,
             "max_retries": 2,
+            # The SDK already retries; keep the adapter from multiplying the attempts.
+            "retry_max_attempts": 1,
             "max_tokens": 16000,
             "supports_vision": True,
             **ANTHROPIC_THINKING_CONFIG,

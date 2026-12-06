@@ -286,6 +286,25 @@ async def test_probe_and_chat_share_real_sdk_protocol_and_auth(store, wire, prov
         assert chat_body[token_field] == 64
 
 
+def test_anthropic_preset_keeps_one_attempt_layer_and_its_own_key():
+    """A shared managed model neither multiplies retries nor borrows a process identity."""
+    config = ManagedModel(provider="anthropic", model="claude-sonnet-4-5-20250929", api_key="sk-ant-api03-offline-test").runtime_config()
+    assert config.model_extra["retry_max_attempts"] == 1
+    assert config.model_extra["allow_cli_credentials"] is False
+
+
+@pytest.mark.parametrize("key", ["", "your-anthropic-api-key"])
+def test_anthropic_managed_model_rejects_an_unusable_key_instead_of_cli_credentials(key, monkeypatch):
+    from unittest import mock
+
+    from deerflow.models.claude_provider import ClaudeChatModel
+
+    with mock.patch("deerflow.models.credential_loader.load_claude_code_credential") as load:
+        with pytest.raises(ValueError, match="API key is required"):
+            ClaudeChatModel(model="claude-sonnet-4-5-20250929", anthropic_api_key=key, allow_cli_credentials=False)
+    load.assert_not_called()
+
+
 def test_anthropic_preset_keeps_explicit_thinking_budget_and_marks_cache():
     """Switching the preset class must not invent or rewrite a thinking budget."""
     import anthropic

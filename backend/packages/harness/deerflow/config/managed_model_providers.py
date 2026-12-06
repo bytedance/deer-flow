@@ -37,7 +37,7 @@ class ManagedModelProvider:
 
 PROVIDERS = (
     ManagedModelProvider("openai", "OpenAI", "https://api.openai.com/v1"),
-    ManagedModelProvider("anthropic", "Anthropic", "https://api.anthropic.com", _ANTHROPIC, "anthropic-messages", defaults={"max_tokens": 4096}, authentication="x-api-key"),
+    ManagedModelProvider("anthropic", "Anthropic", "https://api.anthropic.com", _ANTHROPIC, "anthropic-messages", defaults={"max_tokens": 4096, "retry_max_attempts": 1, "allow_cli_credentials": False}, authentication="x-api-key"),
     ManagedModelProvider("deepseek", "DeepSeek", "https://api.deepseek.com", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("qwen-cn", "Alibaba Cloud Bailian / Qwen (China)", "https://dashscope.aliyuncs.com/compatible-mode/v1", _DEEPSEEK, endpoint_parameter="api_base"),
     ManagedModelProvider("doubao", "Volcengine / Doubao (Beijing, API)", "https://ark.cn-beijing.volces.com/api/v3", _DEEPSEEK, endpoint_parameter="api_base"),

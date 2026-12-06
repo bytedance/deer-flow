@@ -200,6 +200,12 @@ class TestProviders:
         assert anthropic.default_model in anthropic.models
         assert "claude-opus-4-5" in anthropic.models
 
+    def test_anthropic_preset_does_not_stack_adapter_retries_on_the_sdk(self):
+        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
+
+        assert anthropic.extra_config["max_retries"] == 2
+        assert anthropic.extra_config["retry_max_attempts"] == 1
+
     def test_anthropic_sonnet_5_5_omits_rejected_thinking_templates(self):
         """Sonnet 5.5 rejects budget_tokens and thinking disabled; other Claude models keep them."""
         providers = {provider.name: provider for provider in LLM_PROVIDERS}
