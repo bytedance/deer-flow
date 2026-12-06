@@ -8,7 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
@@ -57,6 +57,8 @@ function typeText(container: HTMLElement, value: string): void {
   fireEvent.change(textarea, { target: { value } });
 }
 
+type ComposerSubmit = NonNullable<ComponentProps<typeof InputBox>["onSubmit"]>;
+
 function renderComposer({
   canCreateRuns,
   onSubmit,
@@ -67,7 +69,7 @@ function renderComposer({
   latestReply,
 }: {
   canCreateRuns?: boolean;
-  onSubmit: () => void | Promise<void>;
+  onSubmit: ComposerSubmit;
   onPrepareThread?: () => void | Promise<void>;
   onGoalChange?: () => void;
   isWelcomeMode?: boolean;
@@ -233,29 +235,47 @@ describe("InputBox send gating (runs:create)", () => {
     );
   });
 
-  it("keeps a new template draft when an earlier identical message finishes", async () => {
+  it("cleans up sent attachments while keeping a newer identical template and its attachments", async () => {
     mockCommandRequests();
+    rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:notes");
+    rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
     const warn = rs.spyOn(toast, "warning");
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const onSubmit = rs.fn(() => finished);
+    const onSubmit = rs.fn<ComposerSubmit>(() => finished);
     const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
     const text =
       "Conduct a deep dive research on [topic], and summarize the findings.";
+    const fileInput = screen.getByLabelText("Upload files");
+    const sentFile = new File(["First send"], "notes.txt");
+    const nextFile = new File(["Newly attached notes"], "notes.txt");
+    const attachmentButtons = () =>
+      screen.getAllByRole("button", { name: "Remove attachment: notes.txt" });
 
+    fireEvent.change(fileInput, { target: { files: [sentFile] } });
     submitForm(container, text);
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]?.[0].files[0]?.file).toBe(sentFile);
     fireEvent.click(screen.getByRole("button", { name: "Research" }));
+    fireEvent.change(fileInput, { target: { files: [nextFile] } });
+    expect(attachmentButtons()).toHaveLength(2);
 
     await act(async () => finish());
     expect(container.querySelector("textarea")?.value).toBe(text);
+    expect(attachmentButtons()).toHaveLength(1);
     fireEvent.click(getSubmitButton(container));
     await waitFor(() =>
       expect(warn).toHaveBeenCalledWith(UNFINISHED_TEMPLATE_MESSAGE),
     );
     expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    submitForm(container, "Research email etiquette");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    const nextAttachments = onSubmit.mock.calls[1]?.[0].files;
+    expect(nextAttachments).toHaveLength(1);
+    expect(nextAttachments?.[0]?.file).toBe(nextFile);
   });
 
   it.each([false, true])(

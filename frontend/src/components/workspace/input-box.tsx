@@ -1978,13 +1978,18 @@ export function InputBox({
       }
       await submitThreadMessage(message);
       if (suggestionPlaceholderFor(draftText)) {
-        // PromptInput clears by text equality, so an unfinished replacement
-        // template with identical text needs to keep its own composer state.
+        // This handler holds the same attachment snapshot as PromptInput's
+        // submit. Remove those files before opting out of its text clearing.
+        for (const { id } of attachmentParts) {
+          removeAttachment(id);
+        }
         throw new Error("Preserving a newer suggestion template draft.");
       }
     },
     [
       abortVoiceInput,
+      attachmentParts,
+      removeAttachment,
       suggestionPlaceholderFor,
       rejectUnfinishedSuggestion,
       voiceListening,
