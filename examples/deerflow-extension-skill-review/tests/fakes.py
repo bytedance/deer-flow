@@ -142,7 +142,8 @@ class _OpRow:
     operation: Operation
     assessment: AssessmentRef | None
     key: str
-    restores: str | None = None
+    #: Bytes a PREPARED operation writes when recovery finishes it.
+    publishes: str | None = None
 
 
 def _metadata(main: str) -> dict[str, Any]:
@@ -180,6 +181,8 @@ class FakeMutations:
         self.busy_reads = 0
         #: Publication of the next ``revert`` operations (default ``APPLIED``).
         self.revert_publications: list[str] = []
+        #: Publication of the next ``commit`` operations (default ``APPLIED``).
+        self.commit_publications: list[str] = []
         #: ``commit`` records the operation, then the caller is cancelled.
         self.cancel_after_commit = False
 
@@ -251,7 +254,7 @@ class FakeMutations:
     def _existing(self, key: str) -> Operation | None:
         return next((row.operation for row in self.operations.values() if row.key == key), None)
 
-    def _record(self, name: str, publication: str, key: str, *, after: str | None, proposal_id: str | None = None, reverts: str | None = None, assessment: AssessmentRef | None = None, restores: str | None = None) -> Operation:
+    def _record(self, name: str, publication: str, key: str, *, after: str | None, proposal_id: str | None = None, reverts: str | None = None, assessment: AssessmentRef | None = None, publishes: str | None = None) -> Operation:
         before = self.revision(name)
         if after is not None:
             self.main[name] = after
@@ -259,7 +262,7 @@ class FakeMutations:
         number = len(self.operations) + 1
         after_revision = self.revision(name) if after is not None else before
         operation = Operation(f"op-{number}", self.owner_id, name, publication, "READY", before, after_revision, number, proposal_id=proposal_id, reverts_operation_id=reverts)
-        self.operations[operation.operation_id] = _OpRow(operation, assessment, key, restores)
+        self.operations[operation.operation_id] = _OpRow(operation, assessment, key, publishes)
         return operation
 
     async def commit(self, *, proposal_id: str, idempotency_key: str, assessment_ref: AssessmentRef | None = None) -> Operation:
@@ -276,7 +279,11 @@ class FakeMutations:
         if proposal.base_revision != self.revision(proposal.name):
             raise HostCapabilityError("REVISION_CONFLICT")
         self.commit_calls += 1
-        operation = self._record(proposal.name, "APPLIED", idempotency_key, after=self.contents[proposal_id][1], proposal_id=proposal_id, assessment=assessment_ref)
+        publication = self.commit_publications.pop(0) if self.commit_publications else "APPLIED"
+        candidate = self.contents[proposal_id][1]
+        # PREPARED leaves the disk on the base revision until recovery finishes it.
+        after = candidate if publication == "APPLIED" else None
+        operation = self._record(proposal.name, publication, idempotency_key, after=after, proposal_id=proposal_id, assessment=assessment_ref, publishes=candidate)
         self.proposals[proposal_id] = replace(proposal, state="PUBLISHED", operation_id=operation.operation_id)
         if self.cancel_after_commit:
             self.cancel_after_commit = False
@@ -310,14 +317,14 @@ class FakeMutations:
         restored = self.contents[target.proposal_id][0]
         # ABORTED and PREPARED leave the disk on the applied revision for now.
         after = restored if publication == "APPLIED" else None
-        return self._record(name, publication, idempotency_key, after=after, reverts=operation_id, restores=restored)
+        return self._record(name, publication, idempotency_key, after=after, reverts=operation_id, publishes=restored)
 
     def finish_publication(self, operation_id: str) -> None:
-        """Recovery classifies a PREPARED revert as APPLIED and writes the restored bytes."""
+        """Recovery classifies a PREPARED operation as APPLIED and writes its bytes."""
         row = self.operations[operation_id]
         name = row.operation.name
         before = self.revision(name)
-        self.main[name] = row.restores
+        self.main[name] = row.publishes
         self.seq[name] += 1
         row.operation = replace(row.operation, publication="APPLIED", before_revision=before, after_revision=self.revision(name))
 

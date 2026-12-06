@@ -291,6 +291,12 @@ class ReviewService:
         reasons: dict[str, str] = {}
         for name in names:
             key = (snapshot.owner_id, name)
+            # Reconcile first: a commit that the host finished since the last
+            # review starts the cooldown, and this run is the first to use it.
+            pending = await self._pending_reason(mutations, key)
+            if pending is not None:
+                reasons[name] = pending
+                continue
             remaining = self._cooldown.get(key, 0)
             if remaining > 0:
                 # The skill changed through this reviewer recently. Runs right
@@ -298,10 +304,6 @@ class ReviewService:
                 # edit, so they are not evidence for another edit yet.
                 self._cooldown[key] = remaining - 1
                 reasons[name] = "COOLDOWN"
-                continue
-            pending = await self._pending_reason(mutations, key)
-            if pending is not None:
-                reasons[name] = pending
                 continue
             try:
                 candidate_view = await mutations.read_skill(source_ref=snapshot.snapshot_ref, name=name)
@@ -417,31 +419,36 @@ class ReviewService:
     async def _pending_reason(self, mutations: SkillMutationService, key: tuple[str, str]) -> str | None:
         """Why the skill cannot get a new draft yet, or ``None`` when its slot is free.
 
-        The slot is released only when the host proves the earlier proposal is
-        no longer pending: it is gone, terminal, or past its expiry. A transient
-        answer such as ``BUSY`` proves nothing, so the skill is skipped this time
-        and the slot stays held.
+        The slot holds the skill's latest candidate until the host shows how it
+        ended. A pending proposal keeps it (``PENDING_CANDIDATE``). An accepted
+        commit keeps it until the host finishes or aborts the operation
+        (``PUBLISHING``); a finished commit starts the cooldown. A proposal that
+        is gone, terminal without a commit, or expired frees it. A transient
+        answer such as ``BUSY`` proves nothing, so the skill is skipped this
+        time and the slot stays held (``PENDING_UNCONFIRMED``).
         """
         candidate_id = self._pending.get(key)
         if candidate_id is None:
             return None
         candidate = self._candidates.get(candidate_id)
         try:
-            proposal = await mutations.get_proposal(proposal_id=candidate_id)
+            if candidate is None or candidate.operation_id is None:
+                proposal = await mutations.get_proposal(proposal_id=candidate_id)
+                if proposal.state == _PROPOSAL_PENDING and not _expired(proposal.expires_at):
+                    return "PENDING_CANDIDATE"
+                if not proposal.operation_id or candidate is None:
+                    self._release(key, candidate, "discarded" if proposal.state == "DISCARDED" else "expired")
+                    return None
+                # Committed through a request whose response this cache never saw.
+                candidate.operation_id = proposal.operation_id
+            operation = await mutations.get_operation(operation_id=candidate.operation_id)
         except HostCapabilityError as exc:
             if exc.code not in _PROPOSAL_GONE:
                 return "PENDING_UNCONFIRMED"
             self._release(key, candidate, "expired")
             return None
-        if proposal.state == _PROPOSAL_PENDING and not _expired(proposal.expires_at):
-            return "PENDING_CANDIDATE"
-        if proposal.operation_id and candidate is not None:
-            # Committed through a request whose response this cache never saw.
-            candidate.operation_id = proposal.operation_id
-            self._release(key, candidate, "publishing")
-        else:
-            self._release(key, candidate, "discarded" if proposal.state == "DISCARDED" else "expired")
-        return None
+        self._absorb_commit(candidate, operation)
+        return "PUBLISHING" if candidate.state == "publishing" else None
 
     def _release(self, key: tuple[str, str], candidate: Candidate | None, state: str) -> None:
         self._pending.pop(key, None)
@@ -520,15 +527,19 @@ class ReviewService:
         """Move the candidate to the state of its host commit operation."""
         key = (candidate.owner_id, candidate.skill_name)
         candidate.operation_id = operation.operation_id
-        # Whatever the outcome, the proposal is no longer PENDING at the host.
-        if self._pending.get(key) == candidate.candidate_id:
+        holds_slot = self._pending.get(key) == candidate.candidate_id
+        if operation.publication in _IN_FLIGHT:
+            # Accepted but not finished: keep the skill out of review until the
+            # host settles it, so the cooldown can start when it is APPLIED.
+            candidate.state = "publishing"
+            self._pending.setdefault(key, candidate.candidate_id)
+            return
+        if holds_slot:
             del self._pending[key]
         if operation.publication in _FINISHED:
             if candidate.state != "applied" and self.settings.cooldown_runs:
                 self._cooldown[key] = self.settings.cooldown_runs
             candidate.state = "applied"
-        elif operation.publication in _IN_FLIGHT:
-            candidate.state = "publishing"
         elif operation.publication == _ABORTED:
             candidate.state = "aborted"
 

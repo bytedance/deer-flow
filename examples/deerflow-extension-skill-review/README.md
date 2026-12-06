@@ -78,8 +78,8 @@ strengthen its own mistakes. The example uses five guards:
 | --- | --- |
 | Host-direct model call | `model_invoker` does not enter the lead middleware chain, so the reviewer cannot count rounds or trigger a review of its own work. |
 | Owner approval | The extension only stages. A person applies the candidate. |
-| One pending candidate per skill | While a candidate waits, the skill is not reviewed again (`PENDING_CANDIDATE`). The slot is free only when the host shows that the proposal is gone, terminal or expired. A transient host answer such as `BUSY` keeps the slot (`PENDING_UNCONFIRMED`). |
-| Cooldown | After the owner applies a reviewer draft, the next `cooldown_runs` qualifying runs of that skill are not reviewed (`COOLDOWN`). Those runs mostly show the effect of the reviewer's own edit. |
+| One pending candidate per skill | While a candidate waits, the skill is not reviewed again (`PENDING_CANDIDATE`). The slot is free only when the host shows that the proposal is gone, terminal or expired. A transient host answer such as `BUSY` keeps the slot (`PENDING_UNCONFIRMED`). An accepted commit keeps the slot until the host finishes or aborts it (`PUBLISHING`). |
+| Cooldown | When the host reports a reviewer draft as `APPLIED`, the next `cooldown_runs` qualifying runs of that skill are not reviewed (`COOLDOWN`). Those runs mostly show the effect of the reviewer's own edit. The service reads the commit outcome before it judges a run, so a lost `apply` response or a `PREPARED` commit that recovery finishes later also starts the cooldown. |
 | Grounded drafts | A draft that cites no transcript line, or a line that does not exist, is dropped (`NO_EVIDENCE`, `UNKNOWN_EVIDENCE`). |
 
 ### Publication and rollback

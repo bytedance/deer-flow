@@ -456,3 +456,48 @@ async def test_front_matter_is_judged_by_the_host_like_any_yaml():
         await service.stop()
     assert (rejected.status, rejected.code) == ("skipped", "STAGE_FRONTMATTER_CHANGED")
     assert (staged.status, staged.code) == ("staged", "STAGED")
+
+
+# -- review feedback on #8948, round 2: cooldown after a commit the host finishes later --
+
+
+async def _reviews(service: ReviewService, *runs: str) -> list[str]:
+    return [(await _review(service, run)).code for run in runs]
+
+
+async def test_cooldown_starts_when_a_lost_apply_response_is_reconciled():
+    """The host committed, the caller never saw it: the next runs still consume the cooldown."""
+    mutations = FakeMutations()
+    model = FakeModel(revise(), revise(content=FIXED_MAIN + "\nCheck `--help` first.\n"))
+    service, _, _, _ = await _started(mutations=mutations, model=model, cooldown_runs=2)
+    try:
+        candidate_id = (await _review(service, "run-1")).candidate_id
+        mutations.cancel_after_commit = True
+        with pytest.raises(asyncio.CancelledError):
+            await service.apply(candidate_id, owner_id=OWNER)
+        codes = await _reviews(service, "run-2", "run-3", "run-4")
+    finally:
+        await service.stop()
+    assert codes == ["COOLDOWN", "COOLDOWN", "STAGED"]
+    assert service.get_candidate(candidate_id).state == "applied"
+
+
+async def test_cooldown_starts_when_recovery_finishes_a_prepared_commit():
+    """A PREPARED commit holds the skill; the runs after recovery marks it APPLIED consume the cooldown."""
+    mutations = FakeMutations()
+    mutations.commit_publications = ["PREPARED"]
+    model = FakeModel(revise(), revise(content=FIXED_MAIN + "\nCheck `--help` first.\n"))
+    service, _, _, _ = await _started(mutations=mutations, model=model, cooldown_runs=2)
+    try:
+        candidate_id = (await _review(service, "run-1")).candidate_id
+        operation = await service.apply(candidate_id, owner_id=OWNER)
+        assert (operation.publication, service.get_candidate(candidate_id).state) == ("PREPARED", "publishing")
+        while_publishing = await _reviews(service, "run-2")
+        mutations.finish_publication(operation.operation_id)
+        after_recovery = await _reviews(service, "run-3", "run-4", "run-5")
+    finally:
+        await service.stop()
+    assert while_publishing == ["PUBLISHING"]
+    assert after_recovery == ["COOLDOWN", "COOLDOWN", "STAGED"]
+    assert service.get_candidate(candidate_id).state == "applied"
+    assert len(model.requests) == 2
