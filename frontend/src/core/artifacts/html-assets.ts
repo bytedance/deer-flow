@@ -17,6 +17,14 @@ function isFragmentLink(value: string) {
   return trimURLWhitespace(value).startsWith("#");
 }
 
+function absolutePreviewUrl(value: string, base: string) {
+  try {
+    return new URL(value, base).href;
+  } catch {
+    return value;
+  }
+}
+
 /** Locate CSS URL tokens without treating comments or ordinary strings as URLs. */
 async function rewriteCss(
   css: string,
@@ -322,11 +330,13 @@ export async function prepareHtmlPreview(
       for (const link of links) {
         const href = link.getAttribute("href")!;
         if (isFragmentLink(href)) continue;
-        try {
-          link.setAttribute("href", new URL(href, base).href);
-        } catch {
-          // Leave malformed destinations for the browser to reject.
-        }
+        link.setAttribute("href", absolutePreviewUrl(href, base));
+      }
+      // Nested frames stay browser-loaded and need a URL they can navigate to.
+      for (const frame of document.querySelectorAll("iframe[src]")) {
+        const src = frame.getAttribute("src")!;
+        if (trimURLWhitespace(src))
+          frame.setAttribute("src", absolutePreviewUrl(src, base));
       }
     }
     for (const element of document.querySelectorAll(

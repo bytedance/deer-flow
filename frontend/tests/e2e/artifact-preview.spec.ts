@@ -252,7 +252,19 @@ test.describe("Artifact preview stability", () => {
         fixture.name === "empty"
           ? `<script src="/public/review-integrity.js" crossorigin="anonymous" integrity="${wrongIntegrity}"></script><link rel="stylesheet" href="/public/review-integrity.css" crossorigin="anonymous" integrity="${wrongIntegrity}">`
           : "";
-      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script>${browserResources}<h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href=" &#x09;#details&#x0A; ">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
+      const embeddedChart =
+        fixture.name === "default"
+          ? `<iframe title="Embedded chart" src="//${new URL(baseURL!).host}/preview-iframe-chart"></iframe>`
+          : "";
+      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script>${browserResources}<h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href=" &#x09;#details&#x0A; ">Jump to section</a>${embeddedChart}<div style="height:1500px"></div><h2 id="details">Report section</h2>`;
+      if (embeddedChart) {
+        await page.route("**/preview-iframe-chart", (route) =>
+          route.fulfill({
+            contentType: "text/html",
+            body: "<h1>Quarterly revenue</h1>",
+          }),
+        );
+      }
       const publicRequests: string[] = [];
       await page.route("**/public/review-integrity.*", async (route) => {
         const script = route.request().url().endsWith(".js");
@@ -383,6 +395,12 @@ test.describe("Artifact preview stability", () => {
         .toBe(1);
       expect(resources).toHaveLength(4);
       expect(resources.every((resource) => resource.authenticated)).toBe(true);
+      if (embeddedChart) {
+        const chart = frame.frameLocator('iframe[title="Embedded chart"]');
+        await expect(
+          chart.getByRole("heading", { name: "Quarterly revenue" }),
+        ).toBeVisible();
+      }
       if (fixture.name === "default" || fixture.name.startsWith("empty")) {
         await frame.getByRole("link", { name: "Jump to section" }).click();
         await expect
