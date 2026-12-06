@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,35 @@ def _restore_harness_config_modules():
 def _zip_text(zip_path, name: str) -> str:
     with zipfile.ZipFile(zip_path) as zf:
         return zf.read(name).decode("utf-8")
+
+
+def test_create_support_bundle_preserves_default_outputs_in_same_second(tmp_path, monkeypatch):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(support_bundle, "datetime", FrozenDatetime)
+    monkeypatch.setattr(support_bundle, "collect_environment", lambda _: {})
+
+    def create_bundle():
+        return support_bundle.create_support_bundle(project_root=tmp_path, config_path=tmp_path / "missing.yaml")
+
+    first = create_bundle()
+    sidecars = ("-issue-summary.md", "-issue-draft.md")
+    first_files = [first, *(first.with_name(first.stem + suffix) for suffix in sidecars)]
+    original_bytes = [path.read_bytes() for path in first_files]
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(create_bundle) for _ in range(2)]
+        later = [future.result() for future in pending]
+
+    assert len({first, *later}) == 3
+    assert all(path.parent == tmp_path.resolve() / ".deer-flow" / "support-bundles" for path in [first, *later])
+    assert [path.read_bytes() for path in first_files] == original_bytes
+    for path in later:
+        for suffix, member in zip(sidecars, ("issue-summary.md", "ai-issue-draft.md"), strict=True):
+            assert path.with_name(path.stem + suffix).read_text(encoding="utf-8") == _zip_text(path, member)
 
 
 @pytest.mark.parametrize("failure", ["permission", "encoding"])
