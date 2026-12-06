@@ -731,6 +731,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                 "unbrowse": "UNBROWSE_API_KEY",
                 "groundroute": "GROUNDROUTE_API_KEY",
                 "browserless": "BROWSERLESS_TOKEN",
+                "piloterr": "PILOTERR_API_KEY",
             },
             "image_search": {
                 "brave": "BRAVE_SEARCH_API_KEY",
