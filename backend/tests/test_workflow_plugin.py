@@ -290,7 +290,7 @@ async def test_reconciliation_requires_manual_recovery_despite_prior_unattended_
 
 
 @pytest.mark.asyncio
-async def test_reconcile_unidentified_admission_and_call_limit_stay_blocked(plugin, monkeypatch):
+async def test_reconcile_exhausted_budget_still_requires_identified_child(plugin, monkeypatch):
     _, actions, service, runs = plugin
     service.config["max_calls"] = 1
     payload = await lost_child_receipt(plugin, monkeypatch)
@@ -299,9 +299,14 @@ async def test_reconcile_unidentified_admission_and_call_limit_stay_blocked(plug
     unidentified = {k: v for k, v in payload.items() if k != "child_run_id"}
     with pytest.raises(ValueError, match="Identify and observe"):
         await actions["reconcile"]({**unidentified, "outcome": "no_effect"}, session)
-    with pytest.raises(ValueError, match="Total Agent call limit"):
-        await actions["reconcile"]({**payload, "outcome": "compensated"}, session)
     assert original == await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+
+    decision = {**payload, "outcome": "compensated"}
+    receipt = await actions["reconcile"](decision, session)
+    assert receipt["status"] == "failed"
+    assert receipt == await actions["reconcile"](decision, session)
+    resolved = await asyncio.to_thread(service.store.get, "alice", payload["run_id"])
+    assert resolved["steps"][0]["attempt"] == 1
     assert len(runs.starts) == 1
 
 
