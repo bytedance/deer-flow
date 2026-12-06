@@ -668,13 +668,13 @@ async def test_cancelled_start_keeps_old_backend_close_tracked(replacement_targe
             target_id=replacement_target,
         )
     )
-    await close_started.wait()
-    start_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await start_task
-
     contender = FakeComputerBackend(name="remote_cua", target_id=old_target)
     try:
+        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
         with pytest.raises(ComputerError) as exc_info:
             await manager.start(
                 _key(thread="t2"),
@@ -690,7 +690,9 @@ async def test_cancelled_start_keeps_old_backend_close_tracked(replacement_targe
         assert old_backend.closed is False
     finally:
         close_gate.set()
-        await asyncio.gather(*list(manager._cleanup_tasks))
+        if not start_task.done():
+            start_task.cancel()
+        await asyncio.gather(start_task, *list(manager._cleanup_tasks), return_exceptions=True)
 
     assert old_backend.closed is True
     assert manager._closing_targets == {}
