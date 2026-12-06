@@ -18,6 +18,7 @@ import os
 import selectors
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -31,6 +32,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from support.symlinks import symlink_or_skip
 
 from app.channels import runtime_config_store
+from app.channels.credential_staging import credential_staging_prefix
 from app.channels.runtime_config_store import (
     RUNTIME_CHANNEL_DISABLED_FLAG,
     ChannelRuntimeConfigEncryptionUnavailable,
@@ -292,6 +294,30 @@ def test_symlinked_legacy_store_cleans_both_credential_staging_locations(session
 
     assert all(path.is_file() for path in expected_preserved)
     assert not any(path.exists() for path in expected_removed)
+
+
+@pytest.mark.parametrize("backend", ["json", "sql"])
+def test_runtime_config_startup_cleans_stale_staging_before_resolving_link(session_factory, tmp_path, backend):
+    configured = tmp_path / "runtime-config.json"
+    symlink_or_skip(configured, configured)
+    prefix = credential_staging_prefix(configured)
+    stale = tmp_path / (prefix + "stale.tmp")
+    fresh = tmp_path / (prefix + "fresh.tmp")
+    for staging in (stale, fresh):
+        staging.write_text("fixture data", encoding="utf-8", newline="\n")
+    old_time = time.time() - 48 * 60 * 60
+    os.utime(stale, (old_time, old_time))
+
+    if backend == "json":
+        assert ChannelRuntimeConfigStore(configured).load_all() == {}
+    else:
+        store = _store(session_factory, cipher=_cipher(), legacy_path=configured)
+        assert store.import_legacy_json() == 0
+        assert store.load_all() == {}
+
+    assert not stale.exists()
+    assert fresh.read_text(encoding="utf-8") == "fixture data"
+    assert configured.readlink() == configured
 
 
 @pytest.mark.parametrize("linked", [False, True])

@@ -219,6 +219,7 @@ class ChannelRuntimeConfigStore:
         try:
             target = _resolve_runtime_config_target(self._path)
         except (OSError, RuntimeError):
+            cleanup_stale_credential_staging(self._path)
             logger.warning("Cannot resolve channel runtime config %s; starting with no runtime overrides (entry kept)", self._path, exc_info=True)
         else:
             _cleanup_runtime_config_staging(self._path, target)
@@ -517,6 +518,7 @@ class SqlChannelRuntimeConfigStore:
         for _ in range(8):
             selected = _resolve_legacy_import_target(configured)
             if selected is None:
+                cleanup_stale_credential_staging(configured)
                 return 0
             path = Path(selected)
             # Sweep orphaned credential copies even after the JSON was imported.
