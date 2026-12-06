@@ -274,7 +274,12 @@ class TitleMiddleware(AgentMiddleware[TitleMiddlewareState]):
         return title[: config.max_chars] if len(title) > config.max_chars else title
 
     def _fallback_title(self, user_msg: str) -> str:
-        if not user_msg.strip():
+        # A title is a one-line label. Collapse line breaks, tabs and repeated
+        # spaces before measuring: a multi-line first message would otherwise
+        # carry its line breaks into the title, and leading whitespace could
+        # use up the whole budget and leave only the ellipsis.
+        user_msg = " ".join(user_msg.split())
+        if not user_msg:
             return "New Conversation"
 
         config = self._get_title_config()
