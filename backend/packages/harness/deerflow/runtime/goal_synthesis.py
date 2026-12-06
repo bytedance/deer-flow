@@ -19,7 +19,6 @@ judge completion but the objective does not need to state.
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -27,7 +26,7 @@ from typing import Any
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.runtime.goal import GOAL_CARD_ANSWER_PREFIX, _additional_kwargs, _is_visible_message, _message_type
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.llm_text import strip_markdown_code_fence, strip_think_blocks_outside_json_strings
+from deerflow.utils.llm_text import decode_json_payload
 from deerflow.utils.messages import message_to_text
 from deerflow.utils.oneshot_llm import run_oneshot_llm
 
@@ -199,13 +198,8 @@ def build_synthesis_context(
 
 def _parse_synthesis_response(text: str) -> str:
     """Parse the synthesis model's JSON verdict into a normalized objective."""
-    candidate = strip_markdown_code_fence(strip_think_blocks_outside_json_strings(text or ""))
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start == -1 or end <= start:
-        raise GoalSynthesisError("Goal synthesis response did not contain a JSON object.")
     try:
-        payload = json.loads(candidate[start : end + 1])
+        payload = decode_json_payload(text or "")
     except ValueError as exc:
         raise GoalSynthesisError("Goal synthesis response was not valid JSON.") from exc
     if not isinstance(payload, dict):

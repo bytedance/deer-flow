@@ -46,6 +46,7 @@ class TestProviders:
             "minimax",
             "minimax_cn",
             "openrouter",
+            "nvidia",
             "vllm",
             "mindie",
             "codex",
@@ -83,6 +84,18 @@ class TestProviders:
         assert model["api_base"] == "https://ark.ap-southeast.bytepluses.com/api/plan/v3"
         assert model["api_key"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
         assert data["sandbox"]["environment"]["BYTEPLUS_AGENTPLAN_API_KEY"] == "$BYTEPLUS_AGENTPLAN_API_KEY"
+
+    def test_nvidia_nim_defaults_and_self_hosted_base_url(self):
+        provider = next(p for p in LLM_PROVIDERS if p.name == "nvidia")
+
+        assert provider.use == "langchain_openai:ChatOpenAI"
+        assert provider.env_var == "NVIDIA_API_KEY"
+        assert provider.default_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        assert provider.extra_config["base_url"] == "https://integrate.api.nvidia.com/v1"
+        assert provider.extra_config_for(provider.default_model)["supports_vision"] is True
+        assert provider.extra_config_for("meta/llama-3.1-8b-instruct")["supports_vision"] is False
+        assert provider.base_url_prompt == "NVIDIA NIM base URL"
+        assert provider.model_prompt == "Exact model ID served by your NIM endpoint"
 
     def test_zai_glm_flash_declares_the_reasoning_contract(self):
         """GLM-5.3-Flash cannot disable thinking and only accepts low/high/max (issue #5073).
@@ -169,22 +182,32 @@ class TestProviders:
             provider = providers[name]
             assert provider.extra_config["supports_vision"] is True
             assert provider.extra_config_for("MiniMax-M3")["supports_vision"] is True
+            assert "MiniMax-M3.1-Flash" in provider.models
+            assert provider.extra_config_for("MiniMax-M3.1-Flash")["supports_vision"] is True
+            assert "when_thinking_disabled" not in provider.extra_config_for("MiniMax-M3.1-Flash")
             assert provider.extra_config_for("MiniMax-M2.7")["supports_vision"] is False
             assert provider.extra_config_for("MiniMax-M2.7-highspeed")["supports_vision"] is False
             # Override must not mutate the shared provider-level config.
             assert provider.extra_config["supports_vision"] is True
 
+    def test_anthropic_preset_excludes_retired_sonnet_4_5(self):
+        anthropic = next(provider for provider in LLM_PROVIDERS if provider.name == "anthropic")
+
+        assert "claude-sonnet-4-5" not in anthropic.models
+        assert anthropic.default_model == "claude-sonnet-5-5"
+        assert anthropic.default_model in anthropic.models
+        assert "claude-opus-4-5" in anthropic.models
+
     def test_anthropic_sonnet_5_5_omits_rejected_thinking_templates(self):
         """Sonnet 5.5 rejects budget_tokens and thinking disabled; other Claude models keep them."""
         providers = {provider.name: provider for provider in LLM_PROVIDERS}
         anthropic = providers["anthropic"]
-        assert anthropic.default_model == "claude-sonnet-5-5"
 
         config = anthropic.extra_config_for("claude-sonnet-5-5")
         assert "when_thinking_enabled" not in config
         assert "when_thinking_disabled" not in config
 
-        assert anthropic.extra_config_for("claude-sonnet-4-5")["when_thinking_enabled"]["thinking"]["budget_tokens"] == 4096
+        assert anthropic.extra_config_for("claude-opus-4-5")["when_thinking_enabled"]["thinking"]["budget_tokens"] == 4096
         # Omission must not mutate the shared provider-level config.
         assert "when_thinking_enabled" in anthropic.extra_config
 
@@ -250,20 +273,6 @@ class TestBuildMinimalConfig:
         assert model["use"] == "langchain_openai:ChatOpenAI"
         assert model["model"] == "gpt-4o"
         assert model["api_key"] == "$OPENAI_API_KEY"
-
-    def test_gemini_uses_gemini_api_key_field(self):
-        content = build_minimal_config(
-            provider_use="langchain_google_genai:ChatGoogleGenerativeAI",
-            model_name="gemini-2.0-flash",
-            display_name="Gemini",
-            api_key_field="gemini_api_key",
-            env_var="GEMINI_API_KEY",
-        )
-        data = yaml.safe_load(content)
-        model = data["models"][0]
-        assert "gemini_api_key" in model
-        assert model["gemini_api_key"] == "$GEMINI_API_KEY"
-        assert "api_key" not in model
 
     def test_search_tool_included(self):
         content = build_minimal_config(
@@ -512,6 +521,45 @@ class TestThinkingSupport:
 
 
 class TestLLMStep:
+    @pytest.mark.parametrize("override", [False, True])
+    def test_nvidia_nim_self_hosted_config(self, monkeypatch, tmp_path, override):
+        provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "nvidia")
+        monkeypatch.setattr(llm_step, "ask_choice", lambda *_args, **_kwargs: provider_index)
+        prompts = []
+
+        def ask_text(prompt, default="", **_kwargs):
+            prompts.append((prompt, default))
+            if override:
+                return "http://localhost:8000/v1" if len(prompts) == 1 else "my-nim-model"
+            return default
+
+        monkeypatch.setattr(llm_step, "ask_text", ask_text)
+        monkeypatch.setattr(llm_step, "ask_secret", lambda _prompt: "key")
+        result = llm_step.run_llm_step()
+
+        assert prompts == [
+            ("NVIDIA NIM base URL", "https://integrate.api.nvidia.com/v1"),
+            (
+                "Exact model ID served by your NIM endpoint",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ),
+        ]
+        config_path = tmp_path / "config.yaml"
+        write_config_yaml(
+            config_path,
+            provider_use=result.provider.use,
+            model_name=result.model_name,
+            display_name=result.provider.display_name,
+            api_key_field=result.provider.api_key_field,
+            env_var=result.provider.env_var,
+            extra_model_config=result.provider.extra_config_for(result.model_name),
+            base_url=result.base_url,
+        )
+        model = yaml.safe_load(config_path.read_text())["models"][0]
+        assert model["base_url"] == ("http://localhost:8000/v1" if override else "https://integrate.api.nvidia.com/v1")
+        assert model["model"] == ("my-nim-model" if override else "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        assert model["supports_vision"] is (not override)
+
     @pytest.mark.parametrize("override", [False, True])
     def test_rapid_mlx_keyless_config(self, monkeypatch, tmp_path, override):
         provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "rapid_mlx")

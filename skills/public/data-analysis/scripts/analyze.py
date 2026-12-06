@@ -17,7 +17,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -42,10 +42,14 @@ except ImportError:
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
 
 
+class ExportOverInputError(ValueError):
+    """The export destination refers to one of the source files."""
+
+
 def compute_files_hash(files: list[str]) -> str:
     """Hash the ordered names and contents that determine the loaded table map."""
-    # A new namespace also prevents reuse of maps built by the old allocator.
-    hasher = hashlib.sha256(b"data-analysis-inputs-v2\0")
+    # Older generations could silently omit a requested input.
+    hasher = hashlib.sha256(b"data-analysis-inputs-v3\0")
     for file_path in files:
         name = os.fsencode(os.path.basename(file_path))
         hasher.update(len(name).to_bytes(8, "big"))
@@ -251,8 +255,7 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
 
     for file_path in files:
         if not os.path.exists(file_path):
-            logger.error(f"File not found: {file_path}")
-            continue
+            raise ValueError(f"File not found: {file_path}")
 
         ext = os.path.splitext(file_path)[1].lower()
 
@@ -261,7 +264,7 @@ def load_files(con: duckdb.DuckDBPyConnection, files: list[str]) -> dict[str, st
         elif ext == ".csv":
             _load_csv(con, file_path, table_map)
         else:
-            logger.warning(f"Unsupported file format: {ext} ({file_path})")
+            raise ValueError(f"Unsupported file format: {ext} ({file_path})")
 
     return table_map
 
@@ -407,8 +410,9 @@ def _load_csv(
         logger.info(
             f"  Loaded CSV '{base_name}' -> table '{table_name}' ({row_count} rows)"
         )
-    except Exception as e:
-        logger.warning(f"  Failed to load CSV '{base_name}': {e}")
+    except (duckdb.Error, OSError) as e:
+        reason = str(e).strip().split("\n", 1)[0]
+        raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
 
 
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
@@ -477,6 +481,8 @@ def action_query(
     sql: str,
     table_map: dict[str, str],
     output_file: str | None = None,
+    *,
+    input_files: Sequence[str] = (),
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
@@ -502,7 +508,7 @@ def action_query(
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file)
+        return _export_results(columns, rows, output_file, input_files=input_files)
 
     # Print as table
     return _format_table(columns, rows)
@@ -555,9 +561,27 @@ def _markdown_cell(value: object) -> str:
     )
 
 
-def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> str:
+def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
+    if not input_files or not os.path.exists(output_file):
+        return
+    for file_path in input_files:
+        if os.path.exists(file_path) and os.path.samefile(output_file, file_path):
+            raise ExportOverInputError(
+                f"--output-file {output_file} refers to input file {file_path}"
+            )
+
+
+def _export_results(
+    columns: list[str],
+    rows: list[tuple],
+    output_file: str,
+    *,
+    input_files: Sequence[str] = (),
+) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    # Preparing the parent can make a previously unresolved target reachable.
+    _validate_export_target(output_file, input_files)
     ext = os.path.splitext(output_file)[1].lower()
 
     if ext == ".csv":
@@ -770,15 +794,23 @@ def main():
         parser.error("--table is required for 'summary' action")
 
     try:
+        if args.action == "query" and args.output_file:
+            _validate_export_target(args.output_file, args.files)
+
         with open_analysis_cache(args.files) as (con, table_map):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
-                action_query(con, args.sql, table_map, args.output_file)
+                action_query(
+                    con, args.sql, table_map, args.output_file, input_files=args.files
+                )
             elif args.action == "summary":
                 action_summary(con, args.table, table_map)
+    except ExportOverInputError as exc:
+        parser.error(str(exc))
     except ValueError as exc:
-        sys.exit(f"Error: {exc}")
+        logger.error("Error: %s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

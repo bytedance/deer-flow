@@ -55,9 +55,13 @@ jobs:
           # Bake the `postgres` extra into the published image so multi-replica
           # deployments (K8s/Helm) can use shared Postgres persistence instead of
           # file-based SQLite. sqlite/redis-only single-replica setups still work;
-          # this only adds the Postgres driver. See backend/Dockerfile `UV_EXTRAS`.
+          # this only adds the Postgres driver. `opensandbox` adds the OpenSandbox
+          # provider's SDK (pure Python), so Helm deployments can select that
+          # provider without building their own image. nightly.yaml and the Helm
+          # README's build example must list the same extras
+          # (backend/tests/test_helm_contracts.py). See backend/Dockerfile `UV_EXTRAS`.
           build-args: |
-            UV_EXTRAS=postgres
+            UV_EXTRAS=postgres,opensandbox
 
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be #v2.4.0

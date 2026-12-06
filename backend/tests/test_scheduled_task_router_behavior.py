@@ -110,7 +110,7 @@ class _Repo:
             return None
         return item
 
-    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False):
+    async def update(self, task_id: str, *, user_id: str, updates, require_mutable: bool = False, expected_schedule=None):
         item = await self.get(task_id, user_id=user_id)
         if item is None:
             return None
@@ -1827,6 +1827,114 @@ async def test_value_rules_are_coded_errors(http, extra, code, params):
     detail = coded(await http.client.post("/api/scheduled-tasks", json={**_CREATE, **extra}), 422, code)
     assert detail.get("params") == params
     assert await http.repo.list_by_user(OWNER) == []
+
+
+@pytest.mark.asyncio
+async def test_timezone_patch_cannot_restore_an_interval_spec_after_a_cron_edit(http, monkeypatch):
+    await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    cron = {"cron": "0 9 * * *"}
+    update = http.repo.update
+
+    async def commit_cron_before_timezone(*args, **kwargs):
+        # The timezone PATCH has already validated against the interval schedule.
+        if kwargs["updates"].get("timezone") == "Asia/Shanghai":
+            changed = await http.client.patch(url, json={"schedule_type": "cron", "schedule_spec": cron})
+            assert changed.status_code == 200, changed.text
+        return await update(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(http.repo, "update", commit_cron_before_timezone)
+        response = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    coded(response, 409, "task_changed")
+
+    stored = (await http.client.get(url)).json()
+    assert (stored["schedule_type"], stored["schedule_spec"], stored["timezone"], stored["status"]) == ("cron", cron, "UTC", "enabled")
+    retry = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["schedule_spec"] == cron
+    assert _when(retry.json()).hour == 1  # 09:00 Asia/Shanghai
+
+
+@pytest.mark.asyncio
+async def test_timezone_patch_preserves_a_concurrently_selected_thread(http):
+    original = await _seed(http.repo, next_run_at=datetime.now(UTC) + timedelta(hours=1))
+    url = "/api/scheduled-tasks/task-l"
+    selected = await http.client.patch(url, json={"context_mode": "reuse_thread", "thread_id": "thread-1"})
+    assert selected.status_code == 200, selected.text
+
+    # The timezone PATCH read the task while it still used a fresh thread per run.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        updated = await http.client.patch(url, json={"timezone": "Asia/Shanghai"})
+    assert updated.status_code == 200, updated.text
+    saved = (await http.client.get(url)).json()
+    assert (saved["timezone"], saved["context_mode"], saved["thread_id"]) == ("Asia/Shanghai", "reuse_thread", "thread-1")
+    triggered = await http.client.post(f"{url}/trigger")
+    assert triggered.status_code == 200, triggered.text
+    assert http.launches[0]["thread_id"] == "thread-1"
+
+
+@pytest.mark.asyncio
+async def test_switching_to_fresh_thread_clears_the_selected_thread(http):
+    task = await _seed_task(http.repo, user_id=OWNER, context_mode="reuse_thread", thread_id="thread-1")
+    updated = await http.client.patch(f"/api/scheduled-tasks/{task['id']}", json={"context_mode": "fresh_thread_per_run"})
+    assert updated.status_code == 200, updated.text
+    assert (updated.json()["context_mode"], updated.json()["thread_id"]) == ("fresh_thread_per_run", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_field", "next_hours", "end_hours"), [("end_at", 1, 2), ("schedule_spec", 4, 6)])
+async def test_deadline_and_interval_edits_cannot_commit_incompatible_values(http, monkeypatch, fixed_schedule_clock, first_field, next_hours, end_hours):
+    now = scheduled_tasks.datetime.now(UTC)
+    await _seed(http.repo, next_run_at=now + timedelta(hours=1), end_at=now + timedelta(hours=6))
+    url = "/api/scheduled-tasks/task-l"
+    edits = {"end_at": (now + timedelta(hours=2)).isoformat(), "schedule_spec": {"every_seconds": 4 * 3600}}
+    first = {first_field: edits.pop(first_field)}
+    update = http.repo.update
+
+    async def commit_first_patch(*args, **kwargs):
+        # The outer PATCH has validated. Commit the other PATCH before it acquires the row lock.
+        monkeypatch.setattr(http.repo, "update", update)
+        committed = await http.client.patch(url, json=first)
+        assert committed.status_code == 200, committed.text
+        return await update(*args, **kwargs)
+
+    monkeypatch.setattr(http.repo, "update", commit_first_patch)
+    coded(await http.client.patch(url, json=edits), 409, "task_changed")
+    coded(await http.client.patch(url, json=edits), 422, "end_at_before_first_run")
+
+    stored = (await http.client.get(url)).json()
+    assert stored["status"] == "enabled"
+    assert stored["schedule_spec"] == {"every_seconds": next_hours * 3600}
+    assert _when(stored) == now + timedelta(hours=next_hours)
+    assert datetime.fromisoformat(stored["end_at"]) == now + timedelta(hours=end_hours)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap_first", [True, False], ids=["max-runs-first", "max-runs-last"])
+@pytest.mark.parametrize(
+    ("initial", "other_edit"),
+    [
+        ({}, {"schedule_spec": {"every_seconds": 1800}}),
+        ({"schedule_spec": {"every_seconds": 1800}, "end_at": datetime(2099, 1, 1, tzinfo=UTC)}, {"end_at": None}),
+    ],
+    ids=["change-interval", "clear-deadline"],
+)
+async def test_chat_created_task_cannot_lose_its_only_cap_on_a_stale_patch(http, fixed_schedule_clock, initial, other_edit, cap_first):
+    now = scheduled_tasks.datetime.now(UTC)
+    original = await _seed(http.repo, origin_thread_id="origin", max_runs=2, next_run_at=now + timedelta(minutes=30), **initial)
+    url = "/api/scheduled-tasks/task-l"
+    clear_cap = {"max_runs": None}
+    first, stale = (clear_cap, other_edit) if cap_first else (other_edit, clear_cap)
+    committed = await http.client.patch(url, json=first)
+    assert committed.status_code == 200, committed.text
+    saved = await http.repo.get("task-l", user_id=OWNER)
+
+    # The other PATCH read the task before the first edit committed.
+    with patch.object(http.repo, "get", AsyncMock(return_value=original)):
+        coded(await http.client.patch(url, json=stale), 409, "task_changed")
+    coded(await http.client.patch(url, json=stale), 422, "frequent_requires_limit")
+    assert await http.repo.get("task-l", user_id=OWNER) == saved
 
 
 @pytest.mark.asyncio

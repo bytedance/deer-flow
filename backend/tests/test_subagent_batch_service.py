@@ -367,13 +367,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             return "execution-1"
 
     repository = Repository()
+    assembled_tool_kwargs = {}
+
+    def assemble_tools(**kwargs):
+        assembled_tool_kwargs.update(kwargs)
+        return []
+
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
     monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
     monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
     monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble_tools)
     service = SubagentBatchService(
         repository=repository,
         config=SubagentBatchesConfig(),
@@ -389,6 +395,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert repository.finalized["succeeded"] is True
     assert repository.finalized["result"] == "done"
     assert executor_kwargs["execution_capacity"] is execution_capacity
+    assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
     assert executor_kwargs["knowledge_scope"] == {
         "version": 1,
         "mode": "selected",
@@ -553,7 +560,12 @@ async def test_failed_finalize_keeps_the_attempts_token_usage(monkeypatch) -> No
     assert len(repository.calls) == 2
     retry = repository.calls[1]
     assert retry["succeeded"] is False
-    assert retry["token_usage"] == {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}
+    assert retry["token_usage"] == {
+        "input_tokens": 30,
+        "output_tokens": 15,
+        "total_tokens": 45,
+        "by_model": {"model-a": {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}},
+    }
     assert retry["model_name"] == "model-a"
 
 
@@ -1298,3 +1310,25 @@ async def test_terminal_item_cleanup_fence_budget_does_not_renew_forever(monkeyp
         execution_done.set()
         await asyncio.gather(*workers, return_exceptions=True)
         registry.cleanup("execution-1")
+
+
+def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
+    usage = service_module._usage(
+        [
+            {"model_name": "provider-a", "input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cache_read_tokens": 70},
+            {"model_name": None, "input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+            {"model_name": "provider-a", "input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
+        ],
+        "model-a",
+    )
+    assert usage == {
+        "input_tokens": 125,
+        "output_tokens": 13,
+        "total_tokens": 138,
+        "cache_read_tokens": 70,
+        "by_model": {
+            "provider-a": {"input_tokens": 120, "output_tokens": 12, "total_tokens": 132, "cache_read_tokens": 70},
+            "model-a": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+        },
+    }
+    assert service_module._usage([], "model-a") is None

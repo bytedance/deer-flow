@@ -22,6 +22,7 @@ from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.types import SKILL_MD_FILE, Skill, SkillCategory
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_lock import retry_until_locked
+from deerflow.utils.host_paths import extended_length_path
 
 if TYPE_CHECKING:
     from deerflow.skills.storage.skill_storage import SkillStorage
@@ -292,6 +293,8 @@ def _remove_projection_relative(root: Path, relative_path: Path) -> None:
 
 
 def _sync_staged_category(root: Path, staging: Path) -> None:
+    root = extended_length_path(root)
+    staging = extended_length_path(staging)
     desired = _tree_entries(staging)
     live = _tree_entries(root)
 
@@ -319,8 +322,9 @@ def _replace_category(
     enforce_symlink_boundary: bool = False,
 ) -> None:
     """Reconcile entries beneath a stable category root without blanking it."""
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=root.parent) as staging_dir:
+    extended_length_path(root).mkdir(parents=True, exist_ok=True)
+    staging_parent = extended_length_path(root.parent)
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=staging_parent) as staging_dir:
         staging = Path(staging_dir)
         for relative_path, skill in desired.items():
             nested_roots = {boundary.relative_to(relative_path) for boundary in skill_boundaries if boundary != relative_path and boundary.is_relative_to(relative_path)}
@@ -334,6 +338,7 @@ def _replace_category(
 
 
 def _clear_category(root: Path) -> None:
+    root = extended_length_path(root)
     root.mkdir(parents=True, exist_ok=True)
     for path in root.iterdir():
         if path.is_dir() and not path.is_symlink():
@@ -345,7 +350,7 @@ def _clear_category(root: Path) -> None:
 def _clear_projection_scope(scope_root: Path, *category_roots: Path) -> None:
     for category_root in category_roots:
         _clear_category(category_root)
-    _manifest_path(scope_root).unlink(missing_ok=True)
+    extended_length_path(_manifest_path(scope_root)).unlink(missing_ok=True)
 
 
 def _update_tree_digest(
@@ -444,8 +449,9 @@ def _manifest_path(scope_root: Path) -> Path:
 
 
 def _read_manifest(scope_root: Path) -> dict | None:
+    target = extended_length_path(_manifest_path(scope_root))
     try:
-        value = json.loads(_manifest_path(scope_root).read_text(encoding="utf-8"))
+        value = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         # Discarding the manifest forces a full rebuild on the next ensure; log
         # once so "why did my projection rebuild" has an answer.
@@ -455,9 +461,10 @@ def _read_manifest(scope_root: Path) -> dict | None:
 
 
 def _write_manifest(scope_root: Path, source_signature: str, view_signature: str | None = None) -> None:
-    scope_root.mkdir(parents=True, exist_ok=True)
-    target = _manifest_path(scope_root)
-    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=scope_root)
+    extended_scope_root = extended_length_path(scope_root)
+    extended_scope_root.mkdir(parents=True, exist_ok=True)
+    target = extended_length_path(_manifest_path(scope_root))
+    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=extended_scope_root)
     temporary = Path(temporary_name)
     payload = {
         "version": _MANIFEST_VERSION,
@@ -487,7 +494,7 @@ def _thread_view_signature(paths: SkillProjectionPaths) -> str:
     digest = hashlib.sha256()
     for category in ("public", "custom", "legacy", "integrations"):
         digest.update(f"root:{category}\0".encode())
-        stack = [(getattr(paths, category), Path("."))]
+        stack = [(extended_length_path(getattr(paths, category)), Path("."))]
         while stack:
             current, relative_root = stack.pop()
             with os.scandir(current) as entries:

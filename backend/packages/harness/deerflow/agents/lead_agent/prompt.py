@@ -21,6 +21,7 @@ from deerflow.config.subagents_config import (
     effective_total_subagents_per_run,
 )
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.skills.describe import format_skills_readonly_guidance
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
@@ -49,6 +50,15 @@ _enabled_skills_by_config_cache: "OrderedDict[tuple[int, str], tuple[object, lis
 _enabled_skills_refresh_active = False
 _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
+
+
+@dataclass(eq=False)
+class _EnabledSkillsLoad:
+    pending: int = 0
+
+
+# A record's identity is the user's current generation while loads are in flight.
+_enabled_skills_in_flight: dict[str, _EnabledSkillsLoad] = {}
 
 
 @dataclass
@@ -307,7 +317,8 @@ def get_enabled_skills_for_config(
         return _get_enabled_skills()
 
     _check_shared_skills_cache_reset()
-    cache_key = (id(app_config), user_id or "default")
+    cache_scope = user_id or "default"
+    cache_key = (id(app_config), cache_scope)
     with _enabled_skills_lock:
         cached = _enabled_skills_by_config_cache.get(cache_key)
         if cached is not None:
@@ -318,19 +329,26 @@ def get_enabled_skills_for_config(
                 _enabled_skills_by_config_cache.move_to_end(cache_key)
                 return list(cached_skills)
         load_version = _enabled_skills_refresh_version
+        load = _enabled_skills_in_flight.setdefault(cache_scope, _EnabledSkillsLoad())
+        load.pending += 1
 
-    if user_id:
-        skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
-    else:
-        skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
-    with _enabled_skills_lock:
-        if _enabled_skills_refresh_version == load_version:
-            _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
-            # Evict the least-recently-used entries when we exceed the cap.
-            # The cap is intentionally small (256) so a long-running process
-            # cannot leak one entry per distinct (config, user) pair seen.
-            while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
-                _enabled_skills_by_config_cache.popitem(last=False)
+    skills = None
+    try:
+        if user_id:
+            skills = list(get_or_new_user_skill_storage(user_id, app_config=app_config).load_skills(enabled_only=True))
+        else:
+            skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
+    finally:
+        with _enabled_skills_lock:
+            load.pending -= 1
+            if _enabled_skills_in_flight.get(cache_scope) is load:
+                if load.pending == 0:
+                    del _enabled_skills_in_flight[cache_scope]
+                if skills is not None and _enabled_skills_refresh_version == load_version:
+                    _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
+                    # Evict the least-recently-used entries when we exceed the cap.
+                    while len(_enabled_skills_by_config_cache) > _ENABLED_SKILLS_BY_CONFIG_CACHE_MAXSIZE:
+                        _enabled_skills_by_config_cache.popitem(last=False)
     return list(skills)
 
 
@@ -369,12 +387,13 @@ async def refresh_skills_system_prompt_cache_async() -> None:
 def invalidate_user_skill_cache(user_id: str) -> None:
     """Invalidate the skill cache for a specific user only.
 
-    Removes all entries in ``_enabled_skills_by_config_cache`` that
-    match the given ``user_id``, without affecting other users' caches.
+    Removes all catalog entries for the given ``user_id`` and prevents
+    in-flight loads for that user from refilling them.
     The prompt-section LRU cache is also cleared so stale skill
     signatures are not served on the next prompt construction.
     """
     with _enabled_skills_lock:
+        _enabled_skills_in_flight.pop(user_id, None)
         keys_to_remove = [key for key in _enabled_skills_by_config_cache if key[1] == user_id]
         for key in keys_to_remove:
             _enabled_skills_by_config_cache.pop(key, None)
@@ -910,6 +929,7 @@ You have access to skills that provide optimized workflows for specific tasks. E
 **Allowed tools:** A skill's `allowed-tools` frontmatter is compatibility metadata carried for other agent frameworks. It never restricts or grants tools here; your tools are controlled by DeerFlow's Agent configuration and authorization.
 
 **Skills are located at:** {container_base_path}
+{format_skills_readonly_guidance(container_base_path)}
 {skill_evolution_section}
 {skills_list}
 {disabled_section}

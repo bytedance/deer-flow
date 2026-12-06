@@ -187,7 +187,7 @@ export function appendHtmlPreviewBaseHref(
     // Template contents are inert: parse tags without running scripts or loading assets.
     const template = document.createElement("template");
     template.innerHTML = content;
-    if (template.content.querySelector("base")) {
+    if (template.content.querySelector("base[href]")) {
       return content;
     }
   }

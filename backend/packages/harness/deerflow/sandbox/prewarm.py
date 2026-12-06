@@ -197,7 +197,10 @@ class SandboxPrewarm:
 
     async def close(self) -> None:
         self.closed = True
-        if self._cleanup_task is None:
+        previous = self._cleanup_task
+        if previous is None or (previous.done() and (previous.cancelled() or previous.exception() is not None)):
+            # A failed release can still own an instance. The next lifecycle
+            # fence can retry it, including for an unused speculative acquire.
             self._cleanup_task = asyncio.create_task(self._cleanup(), name=f"sandbox-prewarm-cleanup:{self.owner_id}")
         # after_agent and the execution finally may both arrive here. Keep the
         # same task reachable through repeated cancellation and reentrant cleanup.
