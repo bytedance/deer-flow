@@ -1174,7 +1174,8 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 else:
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
             else:
-                _server_tool_cache = pending_entries
+                # Preserve configuration order across reused and newly discovered entries.
+                _server_tool_cache = {name: pending_entries[name] for name in enabled_names if name in pending_entries}
                 _mcp_tools_cache = loaded_tools
                 _cache_initialized = True
                 _config_path, _config_signature = post_path, post_sig
@@ -1193,7 +1194,13 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return []
 
 
-def get_cached_mcp_tools() -> list[BaseTool]:
+def _published_tools_locked(include_duplicate_names: bool) -> list[BaseTool]:
+    if include_duplicate_names:
+        return [tool for entry in _server_tool_cache.values() for tool in entry.result.tools]
+    return _mcp_tools_cache or []
+
+
+def get_cached_mcp_tools(*, include_duplicate_names: bool = False) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
 
     If tools are not initialized, automatically initializes them.
@@ -1202,6 +1209,9 @@ def get_cached_mcp_tools() -> list[BaseTool]:
     Also checks if the config file has been modified since last initialization,
     and re-initializes if needed. This ensures that changes made through the
     Gateway API are reflected in the Gateway-embedded LangGraph runtime.
+
+    Agent assembly can include duplicate names so it can select installations
+    before deduplicating the tool names visible to that agent.
 
     Returns:
         List of cached MCP tools.
@@ -1221,7 +1231,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             # Applying a plan always clears the published cache, so this return
             # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _published_tools_locked(include_duplicate_names)
 
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
@@ -1270,7 +1280,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
 
         with _init_lock:
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _published_tools_locked(include_duplicate_names)
 
 
 def refresh_mcp_cache_if_active() -> bool:

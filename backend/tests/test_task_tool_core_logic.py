@@ -1253,7 +1253,7 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
 
     discovered = [tag_mcp_tool(StructuredTool.from_function(echo, name=f"{server}_echo", description="Echo the input"), server_name=server) for server in ("lead", "child")]
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: extensions)
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: discovered)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: discovered)
     personal_tools = MagicMock(return_value=([], ExtensionsConfig()))
     monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", personal_tools)
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: app_config)

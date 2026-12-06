@@ -494,7 +494,9 @@ the override or setting it to `null` keeps the definition's selection.
 Both `task` and `batch_task` use the effective selection. A durable batch saves
 it at submission and uses it again on retry. An existing `tools` allowlist
 still matches exact tool names, including selected MCP tools, and
-`disallowed_tools` takes precedence. The parent tool groups, tool permissions,
+`disallowed_tools` takes precedence. If two deployment installations in the
+shared MCP cache expose the same tool name, selecting only one retains its
+version of that tool. The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
 When a worker recovers a batch that inherits a personal MCP installation, it
 discovers the connection from the batch owner's current personal catalog.

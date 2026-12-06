@@ -69,7 +69,7 @@ async def test_selected_mcp_executes_real_stdio_tool_without_mutating_shared_cat
     monkeypatch.setattr(ExtensionsConfig, "from_file", lambda *args: config)
     discovered = await get_mcp_tools()
     assert len(discovered) == 1
-    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda: discovered)
+    monkeypatch.setattr("deerflow.mcp.cache.get_cached_mcp_tools", lambda **kwargs: discovered)
     app_config = AppConfig(models=[], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
     selected = get_available_tools(app_config=app_config, mcp_plugins=[installation_id("fixture", {})])
     tool = next(tool for tool in selected if is_mcp_tool(tool))

@@ -321,7 +321,7 @@ def get_available_tools(
                         ]
                         mcp_discovery_status["complete"] = not expected_user_servers
 
-                    mcp_tools = list(get_cached_mcp_tools())
+                    mcp_tools = list(get_cached_mcp_tools() if mcp_plugins is None else get_cached_mcp_tools(include_duplicate_names=True))
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 

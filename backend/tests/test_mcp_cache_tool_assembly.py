@@ -7,6 +7,61 @@ from types import SimpleNamespace
 from deerflow.tools.tools import get_available_tools
 
 
+def test_mcp_selection_keeps_the_selected_installations_tool_when_names_collide(monkeypatch, tmp_path):
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.config.extensions_config import ExtensionsConfig
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+    from deerflow.mcp.tools import ServerDiscoveryResult
+    from deerflow.tools.mcp_metadata import is_mcp_tool, tag_mcp_tool
+
+    config_path = tmp_path / "extensions_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "one": {"type": "http", "url": "https://one.example/mcp", "tool_name_prefix": False, "capability": {"id": "installation-one"}},
+                    "two": {"type": "http", "url": "https://two.example/mcp", "tool_name_prefix": False, "capability": {"id": "installation-two"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], ExtensionsConfig()))
+
+    def fixture_tool(server):
+        return tag_mcp_tool(
+            StructuredTool.from_function(lambda: server, name="lookup", description="Look up a record."),
+            server_name=server,
+            transport="http",
+        )
+
+    discovery_calls = []
+
+    async def discover(*, extensions_config, server_names, session_pool):
+        discovery_calls.append(tuple(server_names))
+        return {name: ServerDiscoveryResult(tools=(fixture_tool(name),)) for name in reversed(server_names)}
+
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", discover)
+
+    def lookup_results(selection):
+        tools = get_available_tools(app_config=_make_config(), groups=["mcp"], mcp_plugins=selection)
+        return [(tool.name, tool.invoke({})) for tool in tools if is_mcp_tool(tool)]
+
+    reset_mcp_tools_cache()
+    try:
+        assert lookup_results(["installation-two"]) == [("lookup", "two")]
+        assert lookup_results(["installation-one"]) == [("lookup", "one")]
+        assert lookup_results(["installation-two", "installation-one"]) == [("lookup", "one")]
+        assert lookup_results(None) == [("lookup", "one")]
+        assert lookup_results([]) == []
+        assert discovery_calls == [("one", "two")]
+    finally:
+        reset_mcp_tools_cache()
+
+
 def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch):
     from langchain_core.tools import StructuredTool
 
