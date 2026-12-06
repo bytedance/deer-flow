@@ -333,6 +333,31 @@ def test_import_does_not_remove_a_new_revision_after_sql_commit(session_factory,
         assert entry.readlink() == target
 
 
+def test_empty_legacy_import_rechecks_the_selected_source(session_factory, tmp_path, monkeypatch):
+    entry = tmp_path / "runtime-config.json"
+    retired = tmp_path / "retired.json"
+    selected = tmp_path / "selected.json"
+    replacement = tmp_path / "replacement.json"
+    _write_legacy(retired, {})
+    _write_legacy(selected, {"slack": SLACK})
+    symlink_or_skip(entry, retired)
+    symlink_or_skip(replacement, selected)
+    store = _store(session_factory, cipher=_cipher(), legacy_path=entry)
+    insert = store._repo.insert_missing
+
+    def rotate_before_insert(rows, **kwargs):
+        if not rows:
+            replacement.replace(entry)
+        return insert(rows, **kwargs)
+
+    monkeypatch.setattr(store._repo, "insert_missing", rotate_before_insert)
+    assert store.import_legacy_json() == 1
+    assert store.load_all() == {"slack": SLACK}
+    assert retired.read_text(encoding="utf-8") == "{}"
+    assert entry.readlink() == selected
+    assert not selected.exists()
+
+
 def test_import_rechecks_destination_after_waiting_for_database_write(session_factory, tmp_path):
     entry = tmp_path / "runtime-config.json"
     first, selected = tmp_path / "first.json", tmp_path / "selected.json"
