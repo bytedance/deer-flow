@@ -117,13 +117,43 @@ def _linux_entry_has_exact_spelling(target: Path) -> bool:
         return False
 
 
+def _marker_spellings(target: Path) -> list[str]:
+    name = target.name
+    folded = normalized_filename(target)
+    spellings = (folded, folded.upper(), name.casefold(), name.casefold().upper(), name.lower(), normalize("NFC", name))
+    return sorted(dict.fromkeys(spellings), key=path_component_length)
+
+
+def _exact_marker_name_is_preferred(target: Path) -> bool:
+    if not _linux_entry_has_exact_spelling(target):
+        return False
+    for spelling in _marker_spellings(target):
+        if spelling == target.name:
+            return True
+        if spelling in {"", ".", ".."}:
+            continue
+        try:
+            if target.samefile(target.with_name(spelling)):
+                # The existing scan distinguishes filesystem aliases from
+                # separately named entries and ranks competing hard links.
+                return False
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
 def _marker_config_name(target: Path) -> str:
     """Choose a spelling of the directory entry before measuring the marker."""
     name = target.name
     folded = normalized_filename(target)
     lowercase_ascii = name.isascii() and name == folded
-    if lowercase_ascii and (os.name == "nt" or _linux_entry_has_exact_spelling(target)):
+    if lowercase_ascii:
         # The resolved Win32 path already exposes the stored spelling.
+        if os.name == "nt" or _linux_entry_has_exact_spelling(target):
+            return name
+    elif _exact_marker_name_is_preferred(target):
         return name
     try:
         names = set(os.listdir(target.parent))
@@ -144,13 +174,11 @@ def _marker_config_name(target: Path) -> str:
                     continue
 
         physical = target.with_name(name)
-        folded = normalized_filename(physical)
-        spellings = (folded, folded.upper(), name.casefold(), name.casefold().upper(), name.lower(), normalize("NFC", name))
         competitors = names - {name}
         # Derive candidates from the case fold so a replacement can change the
         # stored spelling without changing the marker. Prefer a shorter alias
         # when that keeps the legacy marker writable.
-        for spelling in sorted(dict.fromkeys(spellings), key=path_component_length):
+        for spelling in _marker_spellings(physical):
             if spelling == name:
                 return name
             # A separately listed name is its own directory entry, even

@@ -65,9 +65,11 @@ def test_marker_path_is_hidden_sibling_of_the_config(config_path: Path) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH") or not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs descriptor paths")
-def test_lowercase_marker_lookup_uses_exact_entry_without_enumerating_siblings(config_path, monkeypatch):
+@pytest.mark.parametrize("filename", ["extensions_config.json", "Extensions_Config.json", "café.json"])
+def test_marker_lookup_uses_exact_entry_without_enumerating_siblings(tmp_path, filename, monkeypatch):
     marker = SharedResetMarker("mcp-cache-reset")
-    assert config_path.name.isascii() and config_path.name.islower()
+    config_path = tmp_path / filename
+    config_path.write_text("{}", encoding="utf-8")
     real_listdir = os.listdir
 
     def list_non_config_directory(path):
