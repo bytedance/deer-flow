@@ -1369,6 +1369,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         "from mcp.server.fastmcp import FastMCP\n"
         "from pathlib import Path\n"
         "import sys\n"
+        'Path(sys.argv[1]).with_suffix(".started").touch()\n'
         'mcp = FastMCP("fixture")\n'
         "@mcp.tool()\n"
         "def echo(text: str) -> str:\n"
@@ -1444,12 +1445,8 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         app_config=app_config,
     )
     try:
-        legacy_token = f"legacy-{uuid4().hex}"
-        legacy_request = _request(items=[{"key": "legacy", "prompt": f"MCP echo: {legacy_token}"}])
-        legacy_request.execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = "thread-1-incarnation"
-        legacy = await service.submit(legacy_request)
-        expected_by_batch = {legacy["id"]: f"stdio:{legacy_token}"}
-        expected_calls = [legacy_token]
+        expected_by_batch = {}
+        expected_calls = []
         batch_tool, *_ = bind_batch_tools(service, app_config=app_config)
         chosen = installation_id("fixture", {})
         if managed:
@@ -1458,8 +1455,9 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
                 ManagedSubagentDefinition(name="mcp-planner", description="Plan.", system_prompt="Use the available tool.", mcp_plugins=[chosen]),
             )
         submissions = [
-            ("independent", [chosen, "removed-id", chosen], [], not removed),
             ("empty", [], [chosen], False),
+            ("inherit-empty", None, [], False),
+            ("independent", [chosen, "removed-id", chosen], [], not removed),
             ("inherit", None, [chosen], catalog != "managed-collision"),
             ("removed", ["removed-id"], [chosen], False),
         ]
@@ -1483,6 +1481,13 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             if should_call:
                 expected_calls.append(token)
 
+        legacy_token = f"legacy-{uuid4().hex}"
+        legacy_request = _request(items=[{"key": "legacy", "prompt": f"MCP echo: {legacy_token}"}])
+        legacy_request.execution_spec[THREAD_INCARNATION_CONTEXT_KEY] = "thread-1-incarnation"
+        legacy = await service.submit(legacy_request)
+        expected_by_batch[legacy["id"]] = f"stdio:{legacy_token}"
+        expected_calls.append(legacy_token)
+
         app_config.subagents.agents["general-purpose"] = SubagentOverrideConfig(mcp_plugins=["removed-id"])
         if removed:
             extensions.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
@@ -1491,9 +1496,16 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
         assert {item["batch"]["id"] for item in claimed} == expected_by_batch.keys()
         assert not calls.exists()
 
-        for _ in expected_by_batch:
+        empty_batches = list(expected_by_batch)[:2]
+        assert [item["batch"]["id"] for item in claimed[:2]] == empty_batches
+        for batch_id in expected_by_batch:
             await service.run_once(now=claim_time + timedelta(seconds=2))
             await asyncio.wait_for(asyncio.gather(*service._executions.values()), timeout=20)
+            if batch_id in empty_batches:
+                (item,) = await repository.list_items(batch_id, user_id="user-1", include_result=True)
+                assert (item["status"], item["attempt"], item["result"]) == ("succeeded", 2, "No MCP tool")
+                assert not calls.with_suffix(".started").exists()
+                assert not personal_calls.with_suffix(".started").exists()
 
         for batch_id, expected in expected_by_batch.items():
             (item,) = await repository.list_items(batch_id, user_id="user-1", include_result=True)
@@ -1506,6 +1518,7 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             unused_log = calls if removed else personal_calls
             assert not unused_log.exists()
         assert not (tmp_path / "other-owner-calls.txt").exists()
+        assert not (tmp_path / "other-owner-calls.started").exists()
     finally:
         await service.stop()
         await asyncio.to_thread(reset_mcp_tools_cache)

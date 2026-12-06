@@ -497,7 +497,9 @@ variable. An escaped ID still refers to the same installation after a catalog
 edit and provides tools only when that ID is available.
 
 Both `task` and `batch_task` use the effective selection. A durable batch saves
-it at submission and uses it again on retry. An existing `tools` allowlist
+it at submission and uses it again on retry. If the effective selection is
+empty, the subagent starts without discovering deployment or personal MCP
+tools. An existing `tools` allowlist
 still matches exact tool names, including selected MCP tools, and
 `disallowed_tools` takes precedence. If two deployment installations in the
 shared MCP cache expose the same tool name, selecting only one retains its

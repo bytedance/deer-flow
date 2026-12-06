@@ -299,16 +299,22 @@ def get_available_tools(
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
 
-            try:
-                extensions_config = ExtensionsConfig.from_file()
-            except Exception as exc:
-                # Only this call carries the resolved-credential risk:
-                # from_file() resolves $VAR values before validation, so a
-                # ValidationError message can embed secrets. Log the type only.
-                if mcp_discovery_status is not None:
-                    mcp_discovery_status["complete"] = False
-                logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
+            extensions_config = None
+            if mcp_plugins == []:
+                # Retire stale shared sessions without starting or waiting for
+                # discovery on behalf of an agent with no MCP selection.
+                refresh_mcp_cache_if_active()
             else:
+                try:
+                    extensions_config = ExtensionsConfig.from_file()
+                except Exception as exc:
+                    # Only this call carries the resolved-credential risk:
+                    # from_file() resolves $VAR values before validation, so a
+                    # ValidationError message can embed secrets. Log the type only.
+                    if mcp_discovery_status is not None:
+                        mcp_discovery_status["complete"] = False
+                    logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
+            if extensions_config is not None:
                 if extensions_config.get_discoverable_mcp_servers():
                     if mcp_discovery_status is not None:
                         from deerflow.capabilities.runtime import selected_mcp_server_names

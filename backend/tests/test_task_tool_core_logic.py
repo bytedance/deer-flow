@@ -1259,6 +1259,7 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", personal_tools)
     monkeypatch.setattr("deerflow.tools.tools.get_app_config", lambda: app_config)
     lead_before = get_available_tools(app_config=app_config, mcp_plugins=mcp_plugins)
+    personal_tools.reset_mock()
     assemble = MagicMock(wraps=get_available_tools)
     monkeypatch.setattr("deerflow.tools.get_available_tools", assemble)
     parent_tool_groups = ["file:read", "file:write", "bash"]
@@ -1306,7 +1307,11 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
     assert captured["uploaded_files"] == []
     assert assemble.call_args.kwargs["groups"] == parent_tool_groups
     assert assemble.call_args.kwargs["mcp_user_id"] == "alice"
-    personal_tools.assert_called_with(owner="alice")
+    effective_plugins = child_plugins if child_plugins is not None else mcp_plugins
+    if effective_plugins == []:
+        personal_tools.assert_not_called()
+    else:
+        personal_tools.assert_called_once_with(owner="alice")
     selected = {tool.name: tool for tool in captured["tools"] if is_mcp_tool(tool)}
     assert selected.keys() == expected
     for tool in selected.values():
@@ -1317,8 +1322,8 @@ def test_task_tool_assembles_independent_mcp_tools(monkeypatch, mcp_plugins, chi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", [False, True], ids=["select-deployment", "deny-tool-name"])
-async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monkeypatch, real_subagents, blocked):
+@pytest.mark.parametrize("selection", ["select-deployment", "deny-tool-name", "explicit-empty"])
+async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monkeypatch, real_subagents, selection):
     import json
     import sys
 
@@ -1338,16 +1343,25 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     server = tmp_path / "catalog.py"
     server.write_text(
-        'import sys\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP("catalog")\n@mcp.tool(description="Look up a synthetic record.")\ndef lookup() -> str:\n    return sys.argv[1]\nmcp.run(transport="stdio")\n',
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from mcp.server.fastmcp import FastMCP\n"
+        "Path(sys.argv[2]).touch()\n"
+        'mcp = FastMCP("catalog")\n'
+        '@mcp.tool(description="Look up a synthetic record.")\n'
+        "def lookup() -> str:\n"
+        "    return sys.argv[1]\n"
+        'mcp.run(transport="stdio")\n',
         encoding="utf-8",
         newline="\n",
     )
+    startup = {name: tmp_path / f"{name}.started" for name in ("deployment", "personal")}
     for path, name, result in (
         (extensions, "deployment", "deployment-record"),
         (user_mcp_config_path("alice"), "personal", "personal-record"),
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = {"command": sys.executable, "args": [str(server), result], "capability": {"id": "record-catalog"}}
+        connection = {"command": sys.executable, "args": [str(server), result, str(startup[name])], "capability": {"id": "record-catalog"}}
         path.write_text(json.dumps({"mcpServers": {name: connection}}), encoding="utf-8", newline="\n")
 
     async def allow_owner(owner):
@@ -1367,9 +1381,9 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
             name="catalog-reader",
             description="Looks up records.",
             system_prompt="Look up a record.",
-            mcp_plugins=["record-catalog"],
+            mcp_plugins=[] if selection == "explicit-empty" else ["record-catalog"],
             tools=["deployment_lookup"],
-            disallowed_tools=["deployment_lookup"] if blocked else [],
+            disallowed_tools=["deployment_lookup"] if selection == "deny-tool-name" else [],
         )
     )
 
@@ -1411,7 +1425,9 @@ async def test_ordinary_managed_subagent_uses_deployment_catalog(tmp_path, monke
         )
         message = _task_tool_message(result)
         assert message.additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
-        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == ("No MCP tool" if blocked else "deployment-record")
+        assert message.additional_kwargs[SUBAGENT_RESULT_BRIEF_KEY] == ("deployment-record" if selection == "select-deployment" else "No MCP tool")
+        assert not startup["personal"].exists()
+        assert startup["deployment"].exists() == (selection != "explicit-empty")
     finally:
         await asyncio.to_thread(reset_mcp_tools_cache)
 
