@@ -521,16 +521,19 @@ Gateways to write to that catalog.
 
 ### Upgrading gateways with shared managed-subagent storage
 
-When Gateway versions share a batch store, drain and stop older workers
-before enabling personal MCP selections in durable batches. An older worker
-can claim a batch but will miss the submitting owner's personal tools on
-recovery. Keep older workers drained until batches that need those tools
-finish, including before a rollback. Drain older workers before relying on
-deployment-only scope for durable managed bindings as well. Older workers can
-read the snapshot but do not preserve the new catalog scope. Drain older
-workers before submitting durable batches that select a literal installation
-ID beginning with `$`. Older workers interpret those deployment IDs using
-environment variable resolution and can omit the intended tool during recovery.
+New workers can recover existing batches. While Gateway versions share a batch
+store, submit batches only with selections supported by both versions. Drain
+and stop older workers before submitting batches that rely on any of these
+selections:
+
+- Personal MCP tools belonging to the run owner.
+- Deployment-only scope for a managed binding.
+- A literal deployment installation ID beginning with `$`.
+
+An older worker can read and claim these snapshots. It can report an item as
+succeeded even when recovery omitted the intended MCP tools. Before restarting
+older workers for a rollback, wait for affected batches to finish on upgraded
+workers, including any retries.
 
 During a rolling upgrade, leave managed bindings set to inherit until every
 Gateway that reads the shared catalog supports independent bindings. A saved
