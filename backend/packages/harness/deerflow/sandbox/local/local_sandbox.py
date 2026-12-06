@@ -535,15 +535,30 @@ class LocalSandbox(Sandbox):
                           ``required-secrets`` value.
         """
         super().__init__(id)
-        self.path_mappings = path_mappings or []
-        seen_mounts: dict[str, str] = {}
-        for mapping in self.path_mappings:
+        coalesced_mappings: list[PathMapping] = []
+        seen_mounts: dict[str, tuple[int, str]] = {}
+        for mapping in path_mappings or []:
             mount_key = collapse_sandbox_path_segments(mapping.container_path)
             resolved_local = os.path.normcase(os.path.realpath(mapping.local_path))
             existing = seen_mounts.get(mount_key)
-            if existing is not None and existing != resolved_local:
-                raise ValueError(f"Conflicting path mappings for container_path '{mount_key}': points to different local directories")
-            seen_mounts[mount_key] = resolved_local
+            if existing is not None:
+                existing_idx, existing_local = existing
+                if existing_local != resolved_local:
+                    raise ValueError(f"Conflicting path mappings for container_path '{mount_key}': points to different local directories")
+                # Coalesce equivalent aliases pointing to the same directory so
+                # virtual-parent listing and search enumerate each child once.
+                # Keep read_only fail-closed if aliases disagree.
+                prev = coalesced_mappings[existing_idx]
+                if mapping.read_only and not prev.read_only:
+                    coalesced_mappings[existing_idx] = PathMapping(
+                        container_path=prev.container_path,
+                        local_path=prev.local_path,
+                        read_only=True,
+                    )
+                continue
+            seen_mounts[mount_key] = (len(coalesced_mappings), resolved_local)
+            coalesced_mappings.append(mapping)
+        self.path_mappings = coalesced_mappings
         environment = dict(environment) if environment else {}
         # Config-derived keys flow into every subprocess's Popen(env=...); a
         # bad name (``"MY=KEY"``, empty) must fail at construction — a clear

@@ -813,3 +813,39 @@ def test_builtin_mounts_keep_original_directories_when_non_canonical_custom_moun
         sbx.write_file("/mnt/acp-workspace/acp.txt", "thread-acp")
         assert sbx.read_file("/mnt/acp-workspace/acp.txt") == "thread-acp"
         assert not (decoy_dir / "acp.txt").exists()
+
+
+def test_local_sandbox_coalesces_equivalent_mount_aliases_for_listing_and_search(tmp_path: Path):
+    """Equivalent mount aliases for the same host dir must not double-count in ls/glob/grep."""
+    from deerflow.sandbox.local.local_sandbox import PathMapping
+
+    daily_dir = tmp_path / "daily"
+    weekly_dir = tmp_path / "weekly"
+    daily_dir.mkdir()
+    weekly_dir.mkdir()
+    (daily_dir / "a.txt").write_text("NEEDLE daily\n", encoding="utf-8")
+    (weekly_dir / "b.txt").write_text("NEEDLE weekly\n", encoding="utf-8")
+
+    sbx = LocalSandbox(
+        id="local:coalesce-aliases",
+        path_mappings=[
+            PathMapping("/reports/daily", str(daily_dir), read_only=False),
+            PathMapping("/reports//daily", str(daily_dir), read_only=True),
+            PathMapping("/reports/weekly", str(weekly_dir), read_only=False),
+        ],
+    )
+
+    assert sbx.list_dir("/reports") == ["/reports/daily/", "/reports/weekly/"]
+
+    glob_matches, glob_truncated = sbx.glob("/reports", "**/*.txt", max_results=2)
+    assert glob_matches == ["/reports/daily/a.txt", "/reports/weekly/b.txt"]
+    assert glob_truncated is False
+
+    grep_matches, grep_truncated = sbx.grep("/reports", "NEEDLE", max_results=2)
+    assert [match.path for match in grep_matches] == ["/reports/daily/a.txt", "/reports/weekly/b.txt"]
+    assert grep_truncated is False
+
+    # Coalescing conflicting read_only flags fails closed.
+    with pytest.raises(OSError) as exc_info:
+        sbx.write_file("/reports/daily/new.txt", "blocked")
+    assert exc_info.value.errno == errno.EROFS

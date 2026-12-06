@@ -2494,8 +2494,17 @@ def test_non_canonical_virtual_paths_classified_and_replaced_consistently(tmp_pa
         with pytest.raises(PermissionError, match="skills"):
             validate_local_tool_path(skills_path, _THREAD_DATA, read_only=False)
 
-    for acp_path in ("/mnt//acp-workspace/a.txt", "/mnt/./acp-workspace/./a.txt", "//mnt/acp-workspace"):
+    acp_dir = tmp_path / "acp_ws"
+    acp_dir.mkdir()
+    monkeypatch.setattr("deerflow.sandbox.tools._get_acp_workspace_host_path", lambda _tid=None: str(acp_dir))
+
+    for acp_path, expected in (
+        ("/mnt//acp-workspace/a.txt", acp_dir / "a.txt"),
+        ("/mnt/./acp-workspace/./a.txt", acp_dir / "a.txt"),
+        ("//mnt/acp-workspace", acp_dir),
+    ):
         assert _is_acp_workspace_path(acp_path) is True
+        assert Path(_resolve_acp_workspace_path(acp_path)) == expected
         validate_local_tool_path(acp_path, _THREAD_DATA, read_only=True)
         with pytest.raises(PermissionError, match="ACP workspace"):
             validate_local_tool_path(acp_path, _THREAD_DATA, read_only=False)

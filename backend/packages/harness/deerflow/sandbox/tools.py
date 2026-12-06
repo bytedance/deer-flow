@@ -596,10 +596,12 @@ def _resolve_acp_workspace_path(path: str, thread_id: str | None = None) -> str:
     if host_path is None:
         raise FileNotFoundError(f"ACP workspace directory not available for path: {path}")
 
-    if path == _ACP_WORKSPACE_VIRTUAL_PATH:
+    acp_prefix = collapse_sandbox_path_segments(_ACP_WORKSPACE_VIRTUAL_PATH)
+    normalized = collapse_sandbox_path_segments(path)
+    if normalized == acp_prefix:
         return host_path
 
-    relative = path[len(_ACP_WORKSPACE_VIRTUAL_PATH) :].lstrip("/")
+    relative = normalized[len(acp_prefix) :].lstrip("/")
     resolved = _join_path_preserving_style(host_path, relative)
 
     if "/" in host_path and "\\" not in host_path:
