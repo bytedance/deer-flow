@@ -38,6 +38,7 @@ from .store.base import (
 if TYPE_CHECKING:
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.runtime.events.store.base import RunEventStore
+    from deerflow.scheduler.runtime import ScheduledLaunchClaim
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +294,7 @@ class RunRecord:
     start_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     abort_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     abort_action: str = "interrupt"
+    coordination_shutdown: bool = False
     error: str | None = None
     model_name: str | None = None
     store_only: bool = False
@@ -1379,7 +1381,7 @@ class RunManager:
 
         hidden_sources: set[str] = set()
         for source, (_, status) in latest_attempt_by_source.items():
-            if status in {RunStatus.pending.value, RunStatus.running.value, RunStatus.success.value}:
+            if status in {RunStatus.pending.value, RunStatus.running.value, RunStatus.waiting_for_input.value, RunStatus.success.value}:
                 hidden_sources.add(source)
         return EditReplayVisibility(
             hidden_source_run_ids=hidden_sources,
@@ -1659,7 +1661,6 @@ class RunManager:
                 # terminal transition. Durability remains gated separately below.
                 self._acknowledge_terminal(record, outcome, staged_revision)
                 record.terminal_status_persisted = self._store is None
-            payload = self._store_put_payload(record)
 
         async def restore_local_record() -> None:
             if record.store_only:
@@ -1675,8 +1676,8 @@ class RunManager:
                     record.terminal_status_persisted = previous_terminal_persisted
                     record.terminal_commit_pending = previous_terminal_commit_pending
 
-        persisted_snapshots: list[dict[str, Any] | None] = []
         answered_updated_at = record.updated_at
+        answered_payload = self._store_put_payload(record)
         try:
             if self._store is not None:
                 answered = await self._call_store_with_retry(
@@ -1685,37 +1686,33 @@ class RunManager:
                     lambda: self._store.answer_approval(
                         record.run_id,
                         metadata=metadata,
-                        answered_updated_at=record.updated_at,
+                        answered_updated_at=answered_updated_at,
                         expected_request_id=expected_request_id,
                     ),
                 )
                 if not answered:
                     await restore_local_record()
                     return None
-            persisted = (
-                True
-                if record.store_only
-                else await self._persist_snapshot_with_reconciliation(
-                    record.run_id,
-                    payload,
-                    on_persisted=persisted_snapshots.append,
-                )
-            )
+            # The fenced answer CAS atomically persists every field changed by
+            # this transition: status, approval metadata, and updated_at. A
+            # subsequent full-row put is redundant and could fail after the
+            # durable pause has already been consumed, or overwrite a peer.
         except Exception as exc:
             await restore_local_record()
             raise RunStartupError(f"Failed to mark approval run {record.run_id} as answered") from exc
         except BaseException:
             await restore_local_record()
             raise
-        if not persisted:
-            await restore_local_record()
-            raise RunStartupError(f"Failed to mark approval run {record.run_id} as answered")
         if not record.store_only:
             async with self._lock:
                 if self._runs.get(record.run_id) is record and record.terminal_status_revision == staged_revision and record.terminal_commit_proof == outcome:
-                    record.terminal_status_persisted = self._has_final_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else persisted
-        if persisted_snapshots and persisted_snapshots[-1] is not None:
-            answered_updated_at = persisted_snapshots[-1]["updated_at"]
+                    record.terminal_status_persisted = self._has_final_terminal_ack(record) if self.heartbeat_enabled and self._store is not None else True
+        # Reconcile a worker update made during the CAS, without replaying the
+        # older answered snapshot. The approval answer itself is already durable.
+        async with self._lock:
+            latest_payload = self._store_put_payload(record)
+        if not record.store_only and latest_payload != answered_payload:
+            await self._persist_snapshot_with_reconciliation(record.run_id, latest_payload)
         return ApprovalAnswerHandle(
             run_id=record.run_id,
             original_metadata=previous_metadata,
@@ -2325,6 +2322,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically admit a normal agent run for a thread."""
 
@@ -2345,6 +2343,7 @@ class RunManager:
                 idempotency_request=idempotency_request,
                 run_id=run_id,
                 execution_fence=execution_fence,
+                scheduled_launch_claim=scheduled_launch_claim,
             )
 
         try:
@@ -2433,6 +2432,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically check for inflight runs and create a new one.
 
@@ -2462,6 +2462,8 @@ class RunManager:
 
         grace_seconds = self._run_ownership_config.grace_seconds if self._run_ownership_config else 10
 
+        if scheduled_launch_claim is not None and (self._store is None or "scheduled_launch_claim" not in inspect.signature(self._store.create_thread_operation_atomic).parameters or multitask_strategy != "reject"):
+            raise RunIdempotencyUnsupported("The configured RunStore cannot validate a scheduled launch claim")
         if execution_fence is not None and (self._store is None or not _store_accepts_idempotency_parameter(self._store, "execution_fence") or multitask_strategy != "reject"):
             raise RunIdempotencyUnsupported("The configured RunStore does not support execution fencing")
 
@@ -2564,6 +2566,8 @@ class RunManager:
                         "created_at": now,
                         "grace_seconds": grace_seconds,
                     }
+                    if scheduled_launch_claim is not None:
+                        create_kwargs["scheduled_launch_claim"] = scheduled_launch_claim
                     if execution_fence is not None:
                         create_kwargs["execution_fence"] = execution_fence
                     if idempotency_key is not None:
@@ -3053,7 +3057,7 @@ class RunManager:
         return self._store if getattr(self._store, "supports_run_inputs", False) is True else None
 
     async def owns_active_admission(self, record: RunRecord) -> bool:
-        """Confirm the existing run slot without holding a SQL writer transaction."""
+        """Confirm a run or thread operation still owns its slot without holding a SQL writer transaction."""
         async with self._run_registry_lock(record.run_id):
             if self._runs.get(record.run_id) is not record or record.ownership_lost:
                 return False
@@ -3065,7 +3069,7 @@ class RunManager:
         if self.heartbeat_enabled:
             deadline = self._parse_lease_deadline(row.get("lease_expires_at"))
             if deadline is None or deadline <= datetime.now(UTC):
-                await self._mark_ownership_lost(record, reason="Scheduled goal cleanup lost its active run lease.", require_active=False)
+                await self._mark_ownership_lost(record, reason="The active admission lease is missing or expired.", require_active=False)
                 return False
         return not record.ownership_lost
 
@@ -3601,6 +3605,8 @@ class RunManager:
         ``app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS``. Runs still active
         after ``timeout`` are logged and may still race teardown.
         """
+        from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
 
@@ -3613,6 +3619,8 @@ class RunManager:
             finalizing = [record for record in self._runs.values() if record.status not in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
+                if not record.abort_event.is_set() and (record.metadata or {}).get(RUN_GRANT_METADATA):
+                    record.coordination_shutdown = True
                 record.abort_action = "interrupt"
                 record.abort_event.set()
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
@@ -3654,6 +3662,8 @@ class RunManager:
                     continue
                 if record.status in (RunStatus.pending, RunStatus.running):
                     record.status = RunStatus.interrupted
+                    if record.coordination_shutdown:
+                        record.stop_reason = WORKER_SHUTDOWN
                     record.terminal_status_persisted = self._store is None
                     record.updated_at = _now_iso()
                 to_persist.append(record)

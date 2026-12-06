@@ -11,6 +11,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.types import SKILL_MD_FILE, Skill, SkillCategory
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_lock import retry_until_locked
+from deerflow.utils.host_paths import extended_length_path
 
 if TYPE_CHECKING:
     from deerflow.skills.storage.skill_storage import SkillStorage
@@ -33,8 +35,15 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
     import msvcrt
 
+
+@dataclass(slots=True)
+class _ProcessLockEntry:
+    lock: threading.RLock
+    refcount: int = 0
+
+
 _locks_guard = threading.Lock()
-_process_locks: dict[Path, threading.RLock] = {}
+_process_locks: dict[Path, _ProcessLockEntry] = {}
 _held_projection_locks = threading.local()
 _MANIFEST_VERSION = 1
 _MAX_REBUILD_ATTEMPTS = 2
@@ -71,15 +80,19 @@ def get_skill_projection_paths(storage: SkillStorage) -> SkillProjectionPaths:
     )
 
 
-def get_thread_skill_projection_paths(storage: SkillStorage, thread_id: str) -> SkillProjectionPaths:
+def get_thread_skill_projection_paths(storage: SkillStorage, thread_id: str, *, projection_user_id: str | None = None) -> SkillProjectionPaths:
     """Return stable category roots for one user's thread policy view."""
     from deerflow.config.paths import get_paths
 
-    paths = getattr(storage, "_paths", None) or get_paths()
-    user_id = getattr(storage, "user_id", None)
-    if user_id is None:
-        raise ValueError("Thread skill projections require user-scoped skill storage")
-    root = paths.thread_skills_view_dir(thread_id, user_id=user_id)
+    if projection_user_id is None:
+        projection_user_id = getattr(storage, "user_id", None)
+        if projection_user_id is None:
+            raise ValueError("Thread skill projections require user-scoped skill storage")
+        paths = getattr(storage, "_paths", None) or get_paths()
+    else:
+        # Providers find a request projection at the run user's thread path.
+        paths = get_paths()
+    root = paths.thread_skills_view_dir(thread_id, user_id=projection_user_id)
     return SkillProjectionPaths(
         public=root / SkillCategory.PUBLIC.value,
         custom=root / SkillCategory.CUSTOM.value,
@@ -94,28 +107,42 @@ def thread_skill_projection_exists(storage: SkillStorage, thread_id: str) -> boo
     return paths.public.parent.exists()
 
 
-def _lock_for(path: Path) -> threading.RLock:
-    resolved = path.resolve()
+@contextmanager
+def _hold_process_lock(key: Path, *, deadline: float | None, check=None) -> Iterator[None]:
     with _locks_guard:
-        return _process_locks.setdefault(resolved, threading.RLock())
+        entry = _process_locks.get(key)
+        if entry is None:
+            entry = _ProcessLockEntry(threading.RLock())
+            _process_locks[key] = entry
+        # Count waiters before releasing the guard so they share one lock with later callers.
+        entry.refcount += 1
+
+    process_lock = entry.lock
+    try:
+        while not process_lock.acquire(timeout=0.05):
+            if check:
+                check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Skill projection lock timeout")
+        try:
+            yield
+        finally:
+            process_lock.release()
+    finally:
+        with _locks_guard:
+            entry.refcount -= 1
+            if entry.refcount == 0 and _process_locks.get(key) is entry:
+                _process_locks.pop(key)
 
 
 @contextmanager
 def _projection_lock(root: Path, *, timeout: float | None = None, check=None) -> Iterator[None]:
     """Serialize projection replacement in-process and across POSIX workers."""
-    import time
-
     lock_path = root.parent / f".{root.name}.projection.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    process_lock = _lock_for(lock_path)
     key = lock_path.resolve()
     deadline = None if timeout is None else time.monotonic() + timeout
-    while not process_lock.acquire(timeout=0.05):
-        if check:
-            check()
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("Skill projection lock timeout")
-    try:
+    with _hold_process_lock(key, deadline=deadline, check=check):
         held = getattr(_held_projection_locks, "paths", None)
         if held is None:
             held = _held_projection_locks.paths = set()
@@ -152,8 +179,6 @@ def _projection_lock(root: Path, *, timeout: float | None = None, check=None) ->
                 else:  # pragma: no cover - Windows
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-    finally:
-        process_lock.release()
 
 
 def _copy_into_view(source: str, target: str, *, follow_symlinks: bool = True) -> str:
@@ -268,6 +293,8 @@ def _remove_projection_relative(root: Path, relative_path: Path) -> None:
 
 
 def _sync_staged_category(root: Path, staging: Path) -> None:
+    root = extended_length_path(root)
+    staging = extended_length_path(staging)
     desired = _tree_entries(staging)
     live = _tree_entries(root)
 
@@ -295,8 +322,9 @@ def _replace_category(
     enforce_symlink_boundary: bool = False,
 ) -> None:
     """Reconcile entries beneath a stable category root without blanking it."""
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=root.parent) as staging_dir:
+    extended_length_path(root).mkdir(parents=True, exist_ok=True)
+    staging_parent = extended_length_path(root.parent)
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}.projection-", dir=staging_parent) as staging_dir:
         staging = Path(staging_dir)
         for relative_path, skill in desired.items():
             nested_roots = {boundary.relative_to(relative_path) for boundary in skill_boundaries if boundary != relative_path and boundary.is_relative_to(relative_path)}
@@ -310,6 +338,7 @@ def _replace_category(
 
 
 def _clear_category(root: Path) -> None:
+    root = extended_length_path(root)
     root.mkdir(parents=True, exist_ok=True)
     for path in root.iterdir():
         if path.is_dir() and not path.is_symlink():
@@ -321,7 +350,7 @@ def _clear_category(root: Path) -> None:
 def _clear_projection_scope(scope_root: Path, *category_roots: Path) -> None:
     for category_root in category_roots:
         _clear_category(category_root)
-    _manifest_path(scope_root).unlink(missing_ok=True)
+    extended_length_path(_manifest_path(scope_root)).unlink(missing_ok=True)
 
 
 def _update_tree_digest(
@@ -362,14 +391,14 @@ def _update_tree_digest(
             if entry.is_symlink():
                 kind = "link"
                 if follow_package_directory_symlinks and relative_root == Path(".") and entry.is_dir(follow_symlinks=True):
-                    digest.update(f"{label}:{relative.as_posix()}:target:{Path(entry.path).resolve(strict=False)}\0".encode())
+                    digest.update(f"{label}:{relative.as_posix()}:target:{Path(entry.path).resolve(strict=False)}\0".encode(errors="surrogatepass"))
                     child_dirs.append((Path(entry.path), relative))
             elif entry.is_dir(follow_symlinks=False):
                 kind = "dir"
                 child_dirs.append((Path(entry.path), relative))
             else:
                 kind = "file"
-            digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{metadata.st_mtime_ns}\0").encode())
+            digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{metadata.st_mtime_ns}\0").encode(errors="surrogatepass"))
         stack.extend(reversed(child_dirs))
 
 
@@ -420,8 +449,9 @@ def _manifest_path(scope_root: Path) -> Path:
 
 
 def _read_manifest(scope_root: Path) -> dict | None:
+    target = extended_length_path(_manifest_path(scope_root))
     try:
-        value = json.loads(_manifest_path(scope_root).read_text(encoding="utf-8"))
+        value = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         # Discarding the manifest forces a full rebuild on the next ensure; log
         # once so "why did my projection rebuild" has an answer.
@@ -431,9 +461,10 @@ def _read_manifest(scope_root: Path) -> dict | None:
 
 
 def _write_manifest(scope_root: Path, source_signature: str, view_signature: str | None = None) -> None:
-    scope_root.mkdir(parents=True, exist_ok=True)
-    target = _manifest_path(scope_root)
-    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=scope_root)
+    extended_scope_root = extended_length_path(scope_root)
+    extended_scope_root.mkdir(parents=True, exist_ok=True)
+    target = extended_length_path(_manifest_path(scope_root))
+    fd, temporary_name = tempfile.mkstemp(prefix=".projection-manifest-", suffix=".tmp", dir=extended_scope_root)
     temporary = Path(temporary_name)
     payload = {
         "version": _MANIFEST_VERSION,
@@ -463,7 +494,7 @@ def _thread_view_signature(paths: SkillProjectionPaths) -> str:
     digest = hashlib.sha256()
     for category in ("public", "custom", "legacy", "integrations"):
         digest.update(f"root:{category}\0".encode())
-        stack = [(getattr(paths, category), Path("."))]
+        stack = [(extended_length_path(getattr(paths, category)), Path("."))]
         while stack:
             current, relative_root = stack.pop()
             with os.scandir(current) as entries:
@@ -517,8 +548,16 @@ def _thread_source_signature(
     """Sign every input that changes a thread's effective skill view."""
     digest = hashlib.sha256()
     digest.update(f"policy-version:{_THREAD_PROJECTION_POLICY_VERSION}\0".encode())
-    digest.update(f"public:{_source_signature(storage, 'public')}\0".encode())
-    digest.update(f"user:{_source_signature(storage, 'user')}\0".encode())
+    host_root = storage.get_skills_root_path()
+    digest.update(f"host-root:{host_root}\0".encode())
+    if getattr(storage, "user_id", None) is None:
+        # Local request catalogs keep every category under their own host root.
+        for category in SkillCategory:
+            _update_tree_digest(digest, host_root / category.value, category.value, follow_package_directory_symlinks=True)
+        digest.update(json.dumps(_extensions_state(), sort_keys=True, separators=(",", ":")).encode())
+    else:
+        digest.update(f"public:{_source_signature(storage, 'public')}\0".encode())
+        digest.update(f"user:{_source_signature(storage, 'user')}\0".encode())
     policy = None if allowed_skills is None else sorted(allowed_skills)
     digest.update(json.dumps(policy, separators=(",", ":"), ensure_ascii=True).encode())
     return digest.hexdigest()
@@ -703,30 +742,35 @@ def ensure_thread_skill_projection(
     storage: SkillStorage,
     thread_id: str,
     allowed_skills: set[str] | None,
+    *,
+    projection_user_id: str | None = None,
 ) -> SkillProjectionPaths | None:
     from deerflow.skills.mutations.guard import managed_global_read, managed_read
 
     # Global -> owner -> thread. No fresh-view fast path bypasses recovery.
     with managed_global_read(storage):
         with managed_read(storage):
-            return _ensure_thread_skill_projection(storage, thread_id, allowed_skills)
+            return _ensure_thread_skill_projection(storage, thread_id, allowed_skills, projection_user_id=projection_user_id)
 
 
 def _ensure_thread_skill_projection(
     storage: SkillStorage,
     thread_id: str,
     allowed_skills: set[str] | None,
+    *,
+    projection_user_id: str | None = None,
 ) -> SkillProjectionPaths | None:
     """Ensure the filesystem view for one run's effective Agent skill policy.
 
     ``None`` keeps the existing shared projection for threads that have never
     needed policy isolation. Once a thread has a scoped view, later unrestricted
     runs rebuild that same stable mount with all enabled skills so switching
-    agents cannot leave the thread accidentally restricted.
+    agents cannot leave the thread accidentally restricted. An explicit
+    projection owner selects the request catalog even without an allowlist.
     """
-    paths = get_thread_skill_projection_paths(storage, thread_id)
+    paths = get_thread_skill_projection_paths(storage, thread_id, projection_user_id=projection_user_id)
     scope_root = paths.public.parent
-    if allowed_skills is None and not scope_root.exists():
+    if projection_user_id is None and allowed_skills is None and not scope_root.exists():
         return None
 
     try:

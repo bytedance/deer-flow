@@ -10,7 +10,10 @@ Supported commands:
 /goal finish the implementation and make all tests pass
 /goal              # show the active goal
 /goal clear        # clear it
+/goal from-chat    # IM only: compose the goal from this conversation
 ```
+
+In supported IM channels, `/goal from-chat [hint]` composes the goal from the conversation instead of taking the text literally. It carries over the constraints and stopping condition discussed in the chat, shows the saved objective, and starts exactly one run. An optional hint adds a constraint without restating the whole goal. If the conversation does not yield a clear goal, nothing is saved or started and the reply explains why; if the assistant is still waiting for your answer, the reply asks you to reply first.
 
 After each Gateway-backed run, DeerFlow evaluates the visible conversation, including the assistant's tool calls and shortened tool results, against the active goal with a non-thinking evaluator model. A successful tool result alone does not satisfy a goal, and when the assistant had to guess missing or ambiguous information the evaluator reports `needs_user_input`. The evaluator must return a typed blocker (`missing_evidence`, `needs_user_input`, `run_failed`, `external_wait`, or `goal_not_met_yet`) plus visible evidence. DeerFlow only injects a hidden continuation when the latest assistant turn is durably checkpointed, the blocker is `goal_not_met_yet`, the thread did not change during evaluation, and the no-progress breaker has not fired. The safety cap defaults to 8 hidden continuations, and repeated identical non-progress evaluations stop after 2 attempts. `/goal clear` and any user-authored new input win over queued continuations. When the evaluator considers the goal satisfied, DeerFlow clears it after the run successfully finalizes and publishes the updated thread state. The same checkpoint records the completion as `goal_outcome`, which stays until the next goal change. If required artifact delivery or its receipt persistence fails, the run reports an error and the goal remains active for a later retry; this does not start another hidden continuation.
 
@@ -30,6 +33,8 @@ When your role lacks `runs:create`, the Web UI rejects a new task or `/goal <com
 Automatic and manual compaction process all selected history in chronological
 chunks before replacing it. `summarization.trim_tokens_to_summarize` bounds raw
 input per step; generated summaries use at most half to leave room for source.
+The built-in summary prompt asks the model to preserve active user requirements
+and approval conditions. Set `summarization.summary_prompt` to supply a custom template.
 Oversized summaries retain marked head/tail text; raw history is never clipped.
 Native document titles, context and direct plain-text bodies are included in the
 summary input. Binary documents and remote media are not decoded or fetched;
@@ -47,6 +52,11 @@ and compacted history. Its optional `role` accepts `user`, `assistant`, or `tool
 and filters before limiting results to eight distinct sources. Omitting `role` or
 passing `null` preserves search across all roles. Repeated archives of one source
 share one result slot.
+To recover a recent correction among older drafts, use
+`history_search(query="retention", role="user", order="latest")`. This searches
+active messages from newest to oldest, then reads archived matches from the
+newest batches in the current checkpoint. A batch recaptured after a retry
+is ordered by its position in that checkpoint.
 Search excerpts contain at most 600 characters around the earliest locatable
 matching occurrence that fits and include `excerpt_start` / `excerpt_end`, a
 zero-based, half-open character range
@@ -66,6 +76,9 @@ string `content` and a `pending` / `in_progress` / `completed` status (a missing
 status defaults to `pending`); another shape is rejected with HTTP 400, and an
 already-stored entry of an unusable shape is ignored instead of failing the model
 call.
+The read-only `inspect_run_status` tool reports todo counts from the visible
+state. For embedded integrations and restored checkpoints, it counts missing
+and null statuses as pending.
 In planning mode, if the original `write_todos` call is no longer visible,
 DeerFlow adds a reminder using the latest task statuses before the next model
 call. Skipped or failed compaction leaves the existing messages unchanged.
@@ -145,7 +158,8 @@ SDK clients that cannot add top-level request fields may send the same list as
 tool is enabled. When it is, the web composer shows a "Reference a conversation"
 button next to the attachment button: pick up to three of your recent
 conversations, and they are attached to the next message only, shown as chips
-in the composer and in the transcript. There is no automatic history search. See
+in the composer and in the transcript. Side chats are not listed, including
+while a side chat is replying. There is no automatic history search. See
 [configuration](../../backend/docs/CONFIGURATION.md#reading-referenced-conversations)
 and the [request contract](../../backend/docs/API.md#referencing-a-previous-conversation).
 
@@ -165,7 +179,7 @@ become available in the next batch, when rejected additions can be retried.
 
 Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Browserless passes the target HTTP status in the tool artifact; providers without that evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
-For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
+When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 
 OpenAI connection and timeout errors use the configured `llm_call.retry_max_attempts` budget (default: three total attempts). Other OpenAI `APIError` failures without usable status or error code receive at most one retry, within that configured ceiling.
 

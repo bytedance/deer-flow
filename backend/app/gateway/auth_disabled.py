@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import logging
-import os
 from types import SimpleNamespace
 
+from deerflow.config.deployment_config import (
+    AUTH_DISABLED_ENV_VAR,
+    is_auth_disabled,
+)
+from deerflow.config.deployment_config import (
+    is_auth_disabled_requested as is_auth_disabled_requested,
+)
+from deerflow.config.deployment_config import (
+    is_explicit_production_environment as is_explicit_production_environment,
+)
 from deerflow.runtime.user_context import DEFAULT_USER_ID
 
-AUTH_DISABLED_ENV_VAR = "DEER_FLOW_AUTH_DISABLED"
 AUTH_DISABLED_USER_ID = DEFAULT_USER_ID
 AUTH_DISABLED_USER_EMAIL = "default@test.local"
 
@@ -17,22 +25,7 @@ AUTH_SOURCE_INTERNAL = "internal"
 AUTH_SOURCE_PAT = "pat"
 AUTH_SOURCE_AUTH_DISABLED = "auth_disabled"
 
-_PRODUCTION_ENV_VARS: tuple[str, ...] = ("DEER_FLOW_ENV", "ENVIRONMENT")
-_PRODUCTION_ENV_VALUES: frozenset[str] = frozenset({"prod", "production"})
-
 logger = logging.getLogger(__name__)
-
-
-def is_explicit_production_environment() -> bool:
-    return any(os.environ.get(name, "").strip().lower() in _PRODUCTION_ENV_VALUES for name in _PRODUCTION_ENV_VARS)
-
-
-def is_auth_disabled_requested() -> bool:
-    return os.environ.get(AUTH_DISABLED_ENV_VAR) == "1"
-
-
-def is_auth_disabled() -> bool:
-    return is_auth_disabled_requested() and not is_explicit_production_environment()
 
 
 def warn_if_auth_disabled_enabled() -> None:

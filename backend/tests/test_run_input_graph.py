@@ -6,6 +6,7 @@ from typing import Annotated
 
 import pytest
 from langchain.agents import create_agent
+from langchain.tools import ToolRuntime
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -21,7 +22,9 @@ from deerflow.config.token_budget_config import TokenBudgetConfig
 from deerflow.runtime.runs.input_control import ChildInputGate, RunInputControl
 from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
 from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.subagents.context_snapshot import ParentContextSnapshot
 from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY
+from deerflow.utils.messages import message_content_to_text
 
 
 def test_input_control_reaches_the_factory_only_from_the_worker():
@@ -119,7 +122,7 @@ async def test_native_task_pending_and_final_results_share_an_id_per_invocation(
     inputs = RunInputs(store, "run", "owner", "worker")
     await inputs.submit("update", "Handle this first", "steer")
     control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=None)
-    runtime = SimpleNamespace(context={INPUT_CONTEXT_KEY: control})
+    runtime = ToolRuntime(state={}, context={INPUT_CONTEXT_KEY: control}, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="reused", store=None)
     pending_ids, results = [], []
     try:
         for _ in range(2):
@@ -372,12 +375,12 @@ async def test_parallel_deferred_usage_is_charged_once_to_its_dispatch():
 @pytest.mark.parametrize(("usage", "charged"), [({"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}, 7), ({"total_tokens": "many"}, None)])
 async def test_deferred_usage_survives_a_compacted_dispatch(usage, charged):
     _, _, control = await _run_controller()
-    control.calls["compacted"] = {"name": "task", "args": {}, "id": "compacted"}
+    dispatch = AIMessage(content="", id="compacted-dispatch", tool_calls=[{"name": "task", "args": {}, "id": "compacted"}])
 
     async def finished():
         return ToolMessage(content="Child finished", tool_call_id="compacted", name="task", additional_kwargs={SUBAGENT_TOKEN_USAGE_KEY: usage})
 
-    await control._observe(asyncio.create_task(finished()), "compacted")
+    await control._observe(asyncio.create_task(finished()), "compacted", dispatch)
     latest = AIMessage(id="latest", content="Summarized history", usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
     update = await control.deliver({"messages": [AIMessage(id="older", content="Before"), HumanMessage(content="Next"), latest]})
 
@@ -496,6 +499,10 @@ async def test_graph_applies_input_before_long_tool_finishes_and_confirms_durabl
         release.set()
         result = await asyncio.wait_for(run, 5)
         assert result["applied_run_inputs"] == {"run_id": "run", "ids": ["extra"]}
+        assert any(isinstance(message, ToolMessage) and message.additional_kwargs.get("subagent_pending") for message in result["messages"])
+        snapshot = ParentContextSnapshot.from_state(result)
+        assert snapshot is not None
+        assert "Long operation completed" in message_content_to_text(snapshot.to_message().content)
         # Summaries can remove message text; the independent graph receipt
         # still proves it was applied before the store acknowledgement.
         ids = [m.id for m in result["messages"] if m.additional_kwargs.get("run_input_id")]
@@ -507,6 +514,62 @@ async def test_graph_applies_input_before_long_tool_finishes_and_confirms_durabl
         if not run.done():
             run.cancel()
         await asyncio.gather(run, return_exceptions=True)
+        await control.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution, new_message", [("continuous", False), ("resumed", False), ("resumed", True), ("edit-todos", False), ("edit-todos", True), ("resave-todos", False), ("edit-title", False)])
+@pytest.mark.parametrize("calls", [("replace",), ("replace", "write"), ("write", "replace"), ("replace", "invalid_write")], ids=["replace-only", "replace-then-write", "write-then-replace", "failed-write"])
+async def test_replacing_work_discards_only_the_abandoned_todos(calls, execution, new_message):
+    from unittest.mock import AsyncMock
+
+    from _agent_e2e_helpers import FakeToolCallingModel
+
+    from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
+
+    inputs, saver, control = await _run_controller()
+    control.agent_runs.authorize_control = AsyncMock()
+    await inputs.submit("steer", "Replace the old task.", "steer")
+    new_plan = [{"content": "Replacement task", "status": "completed"}]
+    tool_calls = {
+        "replace": {"name": "manage_current_work", "args": {"action": "replace"}, "id": "replace"},
+        "write": {"name": "write_todos", "args": {"todos": new_plan}, "id": "write"},
+        "invalid_write": {"name": "write_todos", "args": {"todos": [{}]}, "id": "invalid_write"},
+    }
+    dispatch = AIMessage(content="", tool_calls=[tool_calls[key] for key in calls])
+    model = FakeToolCallingModel(responses=[dispatch, *(AIMessage(content="OK") for _ in range(3))])
+    graph = create_agent(model, middleware=[RunInputAdmissionMiddleware(), TodoMiddleware(), RunInputMiddleware()], state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    config = {"configurable": {"thread_id": "thread"}}
+    try:
+        old_state = {"messages": [HumanMessage(content="Original task")], "todos": [{"content": "Old task", "status": "in_progress"}]}
+        expected = new_plan if "write" in calls else []
+        updates = [frame async for frame in graph.astream(old_state, config, context={INPUT_CONTEXT_KEY: control}, stream_mode="updates", interrupt_after=["tools"] if execution != "continuous" else None)]
+        assert control.abandoned
+        snapshot = await graph.aget_state(config)
+        if execution == "continuous":
+            result = snapshot.values
+            visible_plans = [node["todos"] for frame in updates for node in frame.values() if isinstance(node, dict) and isinstance(node.get("todos"), list)]
+            assert visible_plans[-1] == expected
+        else:
+            assert snapshot.next
+            assert any(isinstance(m, ToolMessage) and m.tool_call_id == "replace" and m.status == "success" for m in snapshot.values["messages"])
+            assert snapshot.values["todos"] == expected
+            await control.close()
+            if execution in {"edit-todos", "resave-todos"}:
+                expected = old_state["todos"] if execution == "resave-todos" else [{"content": "New approved task", "status": "pending"}]
+                edited = await graph.aupdate_state(config, {"todos": expected})
+                assert (await graph.aget_state(edited)).values["todos"] == expected
+            elif execution == "edit-title":
+                await graph.aupdate_state(config, {"title": "Renamed thread"})
+            control = RunInputControl(inputs, agent_runs=control.agent_runs, thread_id="thread", checkpointer=saver)
+            resume_input = {"messages": [HumanMessage(content="Please acknowledge.")]} if new_message else None
+            result = await graph.ainvoke(resume_input, config, context={INPUT_CONTEXT_KEY: control})
+        assert (await graph.aget_state(config)).values["todos"] == expected
+        if execution not in {"edit-todos", "resave-todos"}:
+            assert [m.content for m in result["messages"] if isinstance(m, AIMessage) and not m.tool_calls] == ["OK"]
+        if "invalid_write" in calls:
+            assert any(isinstance(m, ToolMessage) and m.tool_call_id == "invalid_write" and m.status == "error" for m in result["messages"])
+    finally:
         await control.close()
 
 
