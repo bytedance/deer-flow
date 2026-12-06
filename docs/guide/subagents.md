@@ -490,10 +490,11 @@ subagent bindings and overrides. Managed subagent writes reject them.
 Under `subagents.agents.<name>` in `config.yaml`, omit `mcp_plugins` to keep the
 built-in, custom, or managed definition's selection. Set it to `null` to inherit
 the lead agent's selection, or supply a list to override it, including `[]` to
-disable MCP tools. A legacy ID beginning with `$` can be copied literally from
-the deployment catalog. Other values beginning with `$` use their YAML
-environment variable when it is set. An unresolved ID stays in the selection
-and provides tools only when it matches a configured installation.
+disable MCP tools. If a catalog ID begins with `$`, add a second leading
+`$` in YAML to use the literal ID. For example, write `["$$LEGACY_ID"]` for the
+installation ID `$LEGACY_ID`. A single leading `$` expands an environment
+variable. An escaped ID still refers to the same installation after a catalog
+edit and provides tools only when that ID is available.
 
 Both `task` and `batch_task` use the effective selection. A durable batch saves
 it at submission and uses it again on retry. An existing `tools` allowlist

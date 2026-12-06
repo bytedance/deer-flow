@@ -227,8 +227,8 @@ def test_yaml_mcp_selection_preserves_literal_catalog_ids(tmp_path, monkeypatch)
         "sandbox:\n  use: deerflow.sandbox.local:LocalSandboxProvider\n"
         "subagents:\n  custom_agents:\n    reader:\n"
         "      description: Reader\n      system_prompt: Read.\n"
-        "      mcp_plugins: ['$TEST_LITERAL_MCP_ID', '$TEST_MCP_REFERENCE']\n"
-        "  agents:\n    general-purpose:\n      mcp_plugins: ['$TEST_LITERAL_MCP_ID']\n",
+        "      mcp_plugins: ['$$TEST_LITERAL_MCP_ID', '$TEST_MCP_REFERENCE']\n"
+        "  agents:\n    general-purpose:\n      mcp_plugins: ['$$TEST_LITERAL_MCP_ID']\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -241,8 +241,10 @@ def test_yaml_mcp_selection_preserves_literal_catalog_ids(tmp_path, monkeypatch)
     config = AppConfig.from_file(str(config_path))
     assert registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins == ["$TEST_LITERAL_MCP_ID"]
 
-    monkeypatch.delenv("TEST_LITERAL_MCP_ID")
-    extensions.write_text("{}", encoding="utf-8", newline="\n")
+    extensions.write_text('{"mcpServers":{"configured":{"command":"fixture","capability":{"id":"configured-id"}}}}', encoding="utf-8", newline="\n")
     config = AppConfig.from_file(str(config_path))
-    assert registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins == ["$TEST_LITERAL_MCP_ID"]
-    assert selected_mcp_server_names(["$TEST_LITERAL_MCP_ID"], ExtensionsConfig.from_file()) == set()
+    deployment = ExtensionsConfig.from_file()
+    selection = registry.get_subagent_config("general-purpose", app_config=config).mcp_plugins
+    assert selection == ["$TEST_LITERAL_MCP_ID"]
+    assert selected_mcp_server_names(selection, deployment) == set()
+    assert selected_mcp_server_names(registry.get_subagent_config("reader", app_config=config).mcp_plugins, deployment) == {"configured"}

@@ -530,9 +530,7 @@ class AppConfig(BaseModel):
         # Check config version before processing
         cls._check_config_version(config_data, resolved_path)
 
-        extensions_config = ExtensionsConfig.from_file() if extensions is None else extensions
-        literal_mcp_ids = frozenset(server.model_extra["capability"]["id"] for server in extensions_config.mcp_servers.values() if server.legacy_installation_id is not None)
-        config_data = cls.resolve_env_variables(config_data, literal_mcp_ids=literal_mcp_ids)
+        config_data = cls.resolve_env_variables(config_data)
         cls._apply_database_defaults(config_data)
 
         # Load circuit_breaker config if present
@@ -546,6 +544,7 @@ class AppConfig(BaseModel):
         # its revalidated ``get_extensions_config()`` instance in; a direct
         # ``from_file`` call reads the file itself.
         yaml_extensions = config_data.get("extensions")
+        extensions_config = ExtensionsConfig.from_file() if extensions is None else extensions
         extensions_data = extensions_config.model_dump(by_alias=True)
         if isinstance(yaml_extensions, Mapping):
             yaml_extensions_config = ExtensionsConfig.model_validate(yaml_extensions)
@@ -668,7 +667,7 @@ class AppConfig(BaseModel):
             )
 
     @classmethod
-    def resolve_env_variables(cls, config: Any, *, literal_mcp_ids: frozenset[str] = frozenset(), _path: tuple[str, ...] = ()) -> Any:
+    def resolve_env_variables(cls, config: Any, *, _path: tuple[str, ...] = ()) -> Any:
         """Recursively resolve environment variables in the config.
 
         Environment variables are resolved using the `os.getenv` function. Example: $OPENAI_API_KEY
@@ -681,20 +680,18 @@ class AppConfig(BaseModel):
         """
         if isinstance(config, str):
             if config.startswith("$"):
+                if config.startswith("$$") and len(_path) == 4 and _path[0] == "subagents" and _path[1] in ("agents", "custom_agents") and _path[-1] == "mcp_plugins":
+                    # Keep explicit literal references independent of the catalog.
+                    return config[1:]
                 env_value = os.getenv(config[1:])
-                if len(_path) == 4 and _path[0] == "subagents" and _path[1] in ("agents", "custom_agents") and _path[-1] == "mcp_plugins":
-                    # Deployment IDs are literal, including a removed ID with
-                    # no environment value. Existing $ENV bindings still work.
-                    if config in literal_mcp_ids or env_value is None:
-                        return config
                 if env_value is None:
                     raise ValueError(f"Environment variable {config[1:]} not found for config value {config}")
                 return env_value
             return config
         elif isinstance(config, dict):
-            return {k: cls.resolve_env_variables(v, literal_mcp_ids=literal_mcp_ids, _path=(*_path, k)) for k, v in config.items()}
+            return {k: cls.resolve_env_variables(v, _path=(*_path, k)) for k, v in config.items()}
         elif isinstance(config, list):
-            return [cls.resolve_env_variables(item, literal_mcp_ids=literal_mcp_ids, _path=_path) for item in config]
+            return [cls.resolve_env_variables(item, _path=_path) for item in config]
         return config
 
     @model_validator(mode="after")
