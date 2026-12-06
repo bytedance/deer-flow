@@ -11,6 +11,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 import support_bundle
@@ -68,11 +69,27 @@ def test_create_support_bundle_preserves_default_outputs_in_same_second(tmp_path
     first_files = [first, *(first.with_name(first.stem + suffix) for suffix in sidecars)]
     original_bytes = [path.read_bytes() for path in first_files]
 
+    contested = first.with_stem(f"{first.stem}-2")
+    workers_met = Event()
+    before_open = Barrier(2, action=workers_met.set, timeout=10)
+    real_zip_file = zipfile.ZipFile
+
+    def synchronized_zip_file(file, mode="r", *args, **kwargs):
+        if mode in {"w", "x"} and file == contested:
+            # Both workers must choose this path before either opens it.
+            before_open.wait()
+        return real_zip_file(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(support_bundle.zipfile, "ZipFile", synchronized_zip_file)
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = [workers.submit(create_bundle) for _ in range(2)]
-        later = [future.result() for future in pending]
+        try:
+            later = [future.result() for future in pending]
+        finally:
+            before_open.abort()
 
     assert len({first, *later}) == 3
+    assert workers_met.is_set()
     assert all(path.parent == tmp_path.resolve() / ".deer-flow" / "support-bundles" for path in [first, *later])
     assert [path.read_bytes() for path in first_files] == original_bytes
     for path in later:
