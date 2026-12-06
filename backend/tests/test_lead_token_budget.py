@@ -10,6 +10,7 @@ from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from deerflow.agents.lead_agent.agent import build_middlewares
+from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
@@ -56,7 +57,9 @@ async def test_lead_budget_counts_last_subagent_batch_across_same_run_continuati
     )
     # Preserve the production factory's accounting order; unrelated middleware
     # and live child model execution are outside this offline regression.
-    accounting = [middleware for middleware in assembled if isinstance(middleware, _ACCOUNTING_MIDDLEWARE_TYPES)]
+    # Durable context stays: it persists a hidden update between the last task
+    # result and the reply that follows it.
+    accounting = [middleware for middleware in assembled if isinstance(middleware, (DurableContextMiddleware, *_ACCOUNTING_MIDDLEWARE_TYPES))]
     budget = next(middleware for middleware in accounting if isinstance(middleware, TokenBudgetMiddleware))
 
     @tool("task")
