@@ -5,6 +5,8 @@ import {
 } from "@/core/extensions/mentions";
 
 export const MAX_EXPLICIT_SKILLS = 16;
+export const REFERENCE_TRAILING_BREAK_ATTRIBUTE =
+  "data-reference-trailing-break";
 
 export type InlineReference = {
   kind: "skill" | "file" | "conversation" | "extension";
@@ -88,7 +90,9 @@ export function readReferenceEditor(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
   if (node instanceof HTMLElement) {
     if (node.dataset.reference) return node.dataset.reference;
-    if (node.tagName === "BR") return "\n";
+    if (node.tagName === "BR") {
+      return node.hasAttribute(REFERENCE_TRAILING_BREAK_ATTRIBUTE) ? "" : "\n";
+    }
   }
   return Array.from(node.childNodes, readReferenceEditor).join("");
 }

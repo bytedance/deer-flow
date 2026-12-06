@@ -188,6 +188,7 @@ import {
   inlineReferences,
   reconcileConversationReferences,
   MAX_EXPLICIT_SKILLS,
+  REFERENCE_TRAILING_BREAK_ATTRIBUTE,
   referenceToken,
   readableReferences,
   restoreReferenceLabels,
@@ -2909,9 +2910,37 @@ export function InputBox({
 
   const insertInlineSkillText = useCallback(
     (element: HTMLElement, text: string) => {
-      const selection = suggestionPlaceholderRef.current
-        ? referenceSelection(element)
-        : undefined;
+      const selection = referenceSelection(element);
+      if (selection && element.ownerDocument.activeElement === element) {
+        // Keep pasted text and line breaks in native undo history. Serialize
+        // only plain text, with explicit breaks for the reference editor.
+        const plainText = text.replace(/\r\n?/g, "\n");
+        const escaped = element.ownerDocument.createElement("div");
+        escaped.textContent = plainText;
+        let html = escaped.innerHTML.replace(/\n/g, "<br>");
+        const trailingBreak =
+          plainText.endsWith("\n") &&
+          selection.end === readReferenceEditor(element).length;
+        if (trailingBreak) {
+          // A terminal BR is a caret placeholder in Chromium. Give the real
+          // newline a separate placeholder that stays out of the draft text.
+          html += `<br ${REFERENCE_TRAILING_BREAK_ATTRIBUTE}>`;
+        }
+        beforeSuggestionEditRef.current = selection;
+        const inserted = element.ownerDocument.execCommand?.(
+          "insertHTML",
+          false,
+          html,
+        );
+        beforeSuggestionEditRef.current = undefined;
+        if (inserted) {
+          const end = selection.start + plainText.length;
+          if (trailingBreak && referenceCaret(element) !== end) {
+            focusReferenceAt(element, end);
+          }
+          return;
+        }
+      }
       if (insertPlainTextAtSelection(element, text)) {
         updateInlineSkillTextInput(element, selection);
       }
@@ -2946,23 +2975,7 @@ export function InputBox({
       }
 
       event.preventDefault();
-      const editor = event.currentTarget;
-      const selection = referenceSelection(editor);
-      if (selection && editor.ownerDocument.activeElement === editor) {
-        // Keep text and line breaks in a native edit so undo can restore the
-        // replaced field. Only serialize the plain-text clipboard data.
-        const escaped = editor.ownerDocument.createElement("div");
-        escaped.textContent = text;
-        beforeSuggestionEditRef.current = selection;
-        const inserted = editor.ownerDocument.execCommand?.(
-          "insertHTML",
-          false,
-          escaped.innerHTML.replace(/\r\n?|\n/g, "<br>"),
-        );
-        beforeSuggestionEditRef.current = undefined;
-        if (inserted) return;
-      }
-      insertInlineSkillText(editor, text);
+      insertInlineSkillText(event.currentTarget, text);
     },
     [attachments, insertInlineSkillText],
   );

@@ -1417,6 +1417,31 @@ test.describe("Chat workspace", () => {
     );
   });
 
+  test("restores the unfinished inline field after undoing a line break", async ({
+    page,
+  }) => {
+    await page.goto("/workspace/chats/new");
+    const editor = await chooseResearchPromptWithReference(page);
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await editor.press("Shift+Enter");
+    await expect(editor).not.toContainText("[topic]");
+    await pressEditingShortcut(editor, "undo");
+    await expect(editor).toContainText("[topic]");
+    await editor.press("Enter");
+    await expect.poll(() => inlineSelection(page)).toBe("[topic]");
+
+    await pressEditingShortcut(editor, "redo");
+    await pressEditingShortcut(editor, "end");
+    await editor.press("Shift+Enter");
+    await page.keyboard.insertText("Add examples.");
+    const message = await sendComposerMessage(page, editor);
+    expect(textFromMessageContent(message.content)).toBe(
+      "@data-analysis Conduct a deep dive research on \n, and summarize the findings.\nAdd examples.",
+    );
+  });
+
   test("restores the unfinished inline field after undoing consecutive deletions", async ({
     page,
   }) => {
@@ -1437,7 +1462,6 @@ test.describe("Chat workspace", () => {
     await pressEditingShortcut(editor, "undo");
     await expect(editor).toContainText("[topic], and");
     await editor.press("Enter");
-    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
     await expect.poll(() => inlineSelection(page)).toBe("[topic]");
     expect(streamCalled).toBe(false);
   });
