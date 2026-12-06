@@ -318,13 +318,11 @@ def _declares_api_base(model_class: type) -> bool:
     return "api_base" in getattr(model_class, "model_fields", {})
 
 
-def _non_empty_endpoint(value: object) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+def _is_unset_endpoint(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _normalize_openai_base_url(model_class: type, model_settings_from_config: dict) -> None:
+def _normalize_openai_base_url(model_class: type, model_settings: dict) -> None:
     """Normalize endpoint aliases across ``BaseChatOpenAI`` subclasses.
 
     ``BaseChatOpenAI`` subclasses accept the endpoint override as ``base_url`` (legacy alias
@@ -344,31 +342,34 @@ def _normalize_openai_base_url(model_class: type, model_settings_from_config: di
     if not issubclass(model_class, BaseChatOpenAI):
         return
     if _declares_api_base(model_class):
-        has_base_url = "base_url" in model_settings_from_config
-        has_openai_api_base = "openai_api_base" in model_settings_from_config
+        has_base_url = "base_url" in model_settings
+        has_openai_api_base = "openai_api_base" in model_settings
         if not has_base_url and not has_openai_api_base:
             return
-        base_url = model_settings_from_config.pop("base_url", None)
-        openai_api_base = model_settings_from_config.pop("openai_api_base", None)
-        if "api_base" in model_settings_from_config:
-            logger.warning("Model config sets both 'api_base' and an endpoint alias (base_url/openai_api_base); using 'api_base' and ignoring the alias.")
+        base_url = model_settings.pop("base_url", None)
+        openai_api_base = model_settings.pop("openai_api_base", None)
+        if "api_base" in model_settings:
+            logger.warning("Both 'api_base' and an endpoint alias (base_url/openai_api_base) were set; using 'api_base' and ignoring the alias.")
             return
-        # Match BaseChatOpenAI precedence (base_url wins over openai_api_base) while
-        # treating empty/whitespace aliases as unset so DEEPSEEK_API_BASE fallback works.
-        resolved = _non_empty_endpoint(base_url) or _non_empty_endpoint(openai_api_base)
-        if resolved is not None:
-            model_settings_from_config["api_base"] = resolved
-            logger.debug("Normalized model config endpoint key -> 'api_base' for DeepSeek-style client.")
+        # Match BaseChatOpenAI precedence (base_url wins over openai_api_base).
+        # Only null or blank strings are treated as unset (preserving DEEPSEEK_API_BASE fallback);
+        # non-string malformed values are forwarded so Pydantic validation still fails fast.
+        if not _is_unset_endpoint(base_url):
+            model_settings["api_base"] = base_url
+            logger.debug("Normalized endpoint key 'base_url' -> 'api_base' for DeepSeek-style client.")
+        elif not _is_unset_endpoint(openai_api_base):
+            model_settings["api_base"] = openai_api_base
+            logger.debug("Normalized endpoint key 'openai_api_base' -> 'api_base' for DeepSeek-style client.")
         return
-    if "api_base" not in model_settings_from_config:
+    if "api_base" not in model_settings:
         return
-    if "base_url" in model_settings_from_config or "openai_api_base" in model_settings_from_config:
+    if "base_url" in model_settings or "openai_api_base" in model_settings:
         # Canonical key already present; drop the alias to avoid a duplicate-intent kwarg.
-        model_settings_from_config.pop("api_base", None)
-        logger.warning("Model config sets both an endpoint key (base_url/openai_api_base) and 'api_base'; using the former and ignoring 'api_base'.")
+        model_settings.pop("api_base", None)
+        logger.warning("Both an endpoint key (base_url/openai_api_base) and 'api_base' were set; using the former and ignoring 'api_base'.")
         return
-    model_settings_from_config["base_url"] = model_settings_from_config.pop("api_base")
-    logger.debug("Normalized model config key 'api_base' -> 'base_url' for OpenAI-compatible client.")
+    model_settings["base_url"] = model_settings.pop("api_base")
+    logger.debug("Normalized endpoint key 'api_base' -> 'base_url' for OpenAI-compatible client.")
 
 
 def _warn_unknown_model_settings(model_class, model_name: str, model_settings_from_config: dict) -> None:
@@ -758,12 +759,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             codex_handles_generic_effort=codex_handles_generic_effort,
         )
 
-    # Normalize the api_base -> base_url alias FIRST, so the downstream OpenAI-compatible
+    # Normalize the api_base <-> base_url alias FIRST, so the downstream OpenAI-compatible
     # heuristics (stream_usage default below / stream_chunk_timeout) see the canonical endpoint key.
     _normalize_openai_base_url(model_class, model_settings_from_config)
     _apply_stream_chunk_timeout_default(model_class, model_settings_from_config)
-    # gpt-6 + tools must route through the Responses API (see the helper docstring).
-    _apply_openai_responses_api_default(model_class, model_settings_from_config)
 
     # For Codex Responses API models: map thinking mode to reasoning_effort
     if is_codex_model:
@@ -823,6 +822,10 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     caller_kwargs = {key: value for key, value in kwargs.items() if value is not None}
     _normalize_openai_base_url(model_class, caller_kwargs)
     effective_model_settings.update(caller_kwargs)
+    # Evaluate gpt-6 Responses API defaults against the merged effective settings so
+    # caller endpoint overrides (including normalized api_base) and explicit routing
+    # choices govern consistently with profile-level config.
+    _apply_openai_responses_api_default(model_class, effective_model_settings)
     if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI" and effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash"):
         from deerflow.models.gemini import Gemini38FlashChatModel
 

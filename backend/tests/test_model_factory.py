@@ -2363,6 +2363,87 @@ def test_null_base_url_in_thinking_template_does_not_enable_responses_on_deepsee
     assert "base_url" not in captured
 
 
+@pytest.mark.parametrize("alias_key", ["base_url", "openai_api_base"])
+def test_non_string_deepseek_endpoint_alias_still_fails_validation(monkeypatch, alias_key):
+    """Malformed non-string base_url/openai_api_base must fail Pydantic validation instead of falling back to DEEPSEEK_API_BASE."""
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("DEEPSEEK_API_BASE", "https://env-gateway.example/v1")
+    monkeypatch.delenv("OPENAI_PROXY", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "ds-malformed",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_key="sk-env",
+                **{alias_key: ["https://bad-list.example/v1"]},
+            )
+        ]
+    )
+
+    with pytest.raises(ValidationError):
+        factory_module.create_chat_model(name="ds-malformed", app_config=cfg, attach_tracing=False)
+
+
+def test_caller_api_base_kwarg_prevents_gpt6_responses_default_on_chat_openai(monkeypatch):
+    """Caller-supplied api_base on a GPT-6 ChatOpenAI profile must suppress Responses API default injection."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="langchain_openai:ChatOpenAI",
+                api_key="sk-test",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    factory_module.create_chat_model(
+        name="gpt-6-astra",
+        api_base="https://custom-gateway.example/v1",
+    )
+
+    assert captured.get("base_url") == "https://custom-gateway.example/v1"
+    assert "api_base" not in captured
+    assert "use_responses_api" not in captured
+    assert "output_version" not in captured
+
+
+def test_caller_use_responses_api_false_prevents_gpt6_output_version_injection(monkeypatch):
+    """Caller-supplied use_responses_api=False on a GPT-6 ChatOpenAI profile must not inject output_version."""
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "gpt-6-astra",
+                use="langchain_openai:ChatOpenAI",
+                api_key="sk-test",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    factory_module.create_chat_model(
+        name="gpt-6-astra",
+        use_responses_api=False,
+    )
+
+    assert captured.get("use_responses_api") is False
+    assert "output_version" not in captured
+
+
 # ---------------------------------------------------------------------------
 # Per-agent model_overrides (issue #4336)
 # ---------------------------------------------------------------------------
