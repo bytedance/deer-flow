@@ -318,25 +318,47 @@ def _declares_api_base(model_class: type) -> bool:
     return "api_base" in getattr(model_class, "model_fields", {})
 
 
+def _non_empty_endpoint(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
 def _normalize_openai_base_url(model_class: type, model_settings_from_config: dict) -> None:
-    """Map the common ``api_base`` alias to ``base_url`` for OpenAI-compatible clients.
+    """Normalize endpoint aliases across ``BaseChatOpenAI`` subclasses.
 
-    ``BaseChatOpenAI`` subclasses accept the OpenAI endpoint override as ``base_url`` (with
-    ``openai_api_base`` as a legacy alias). Several providers in ``config.example.yaml`` use
-    ``api_base`` for *other* model classes, so users frequently copy ``api_base`` onto such a model
-    by mistake. Because ``ModelConfig`` is ``extra="allow"``, the bad key is not caught at
-    config-load time — it is forwarded to the constructor, which does not reject it but transfers it
-    into ``model_kwargs``; that is then spread into every ``Completions.create()`` call and rejected
-    by the OpenAI SDK at *request* time with an opaque ``unexpected keyword argument 'api_base'``
-    error (and the endpoint override is silently dropped). Rename it here so the model works as the
-    user intended.
+    ``BaseChatOpenAI`` subclasses accept the endpoint override as ``base_url`` (legacy alias
+    ``openai_api_base``), except ``ChatDeepSeek``-style subclasses (those declaring ``api_base``),
+    whose ``validate_environment()`` builds the OpenAI client exclusively from ``api_base`` and
+    silently ignores ``base_url`` / ``openai_api_base``. Because ``config.example.yaml`` uses both
+    conventions across providers, users frequently copy the wrong key:
 
-    Gated on ``issubclass(model_class, BaseChatOpenAI)`` rather than a class-path allowlist, so any
-    OpenAI-compatible subclass is covered automatically — the divert-and-crash behaviour is a
-    property of the base class, not of the two paths that used to be listed. Classes that declare
-    ``api_base`` themselves are skipped: there the key is canonical, not a typo.
+    * ``api_base`` on a ``base_url`` client is diverted into ``model_kwargs`` and rejected at
+      request time with ``unexpected keyword argument 'api_base'``.
+    * ``base_url`` / ``openai_api_base`` on an ``api_base`` client is accepted without warning
+      (it is inherited from ``BaseChatOpenAI``) but silently ignored, routing requests — and the
+      third-party API key — to DeepSeek's default ``https://api.deepseek.com/v1``.
+
+    Normalize both directions to each subclass's canonical key.
     """
-    if not issubclass(model_class, BaseChatOpenAI) or _declares_api_base(model_class):
+    if not issubclass(model_class, BaseChatOpenAI):
+        return
+    if _declares_api_base(model_class):
+        has_base_url = "base_url" in model_settings_from_config
+        has_openai_api_base = "openai_api_base" in model_settings_from_config
+        if not has_base_url and not has_openai_api_base:
+            return
+        base_url = model_settings_from_config.pop("base_url", None)
+        openai_api_base = model_settings_from_config.pop("openai_api_base", None)
+        if "api_base" in model_settings_from_config:
+            logger.warning("Model config sets both 'api_base' and an endpoint alias (base_url/openai_api_base); using 'api_base' and ignoring the alias.")
+            return
+        # Match BaseChatOpenAI precedence (base_url wins over openai_api_base) while
+        # treating empty/whitespace aliases as unset so DEEPSEEK_API_BASE fallback works.
+        resolved = _non_empty_endpoint(base_url) or _non_empty_endpoint(openai_api_base)
+        if resolved is not None:
+            model_settings_from_config["api_base"] = resolved
+            logger.debug("Normalized model config endpoint key -> 'api_base' for DeepSeek-style client.")
         return
     if "api_base" not in model_settings_from_config:
         return
@@ -473,10 +495,8 @@ def _apply_stream_chunk_timeout_default(model_class: type, model_settings_from_c
 #   requires ``api-version >= 2025-04-01-preview``. A gateway wired purely via
 #   the ``OPENAI_BASE_URL``/``OPENAI_API_BASE`` environment variables (the openai
 #   SDK's fallback when no ``base_url`` is passed) is also treated as a custom
-#   endpoint. Known blind spot: a ``BaseChatOpenAI`` subclass that declares its
-#   own ``api_base`` field (ChatDeepSeek-style) skips
-#   ``_normalize_openai_base_url``, so its ``api_base`` never becomes ``base_url``
-#   and is invisible to this gate.
+#   endpoint. ``api_base`` (used by ``ChatDeepSeek``-style subclasses) is
+#   checked alongside ``base_url`` and ``openai_api_base``.
 # * **The injection is logged**, so an operator can trace why their model began
 #   calling ``/responses`` even before they diagnose a failure.
 #
@@ -510,9 +530,9 @@ def _apply_openai_responses_api_default(model_class: type, model_settings_from_c
     # needs api-version >= 2025-04-01-preview). Leave them untouched. The Azure
     # check walks the MRO so it also covers env-configured Azure deployments
     # (which leave azure_endpoint out of the model settings) and any subclass.
-    if any(getattr(base, "__name__", "") == "AzureChatOpenAI" for base in model_class.__mro__):
+    if _declares_api_base(model_class) or any(getattr(base, "__name__", "") == "AzureChatOpenAI" for base in model_class.__mro__):
         return
-    if any(key in model_settings_from_config for key in ("base_url", "openai_api_base", "azure_endpoint")):
+    if any(key in model_settings_from_config for key in ("base_url", "openai_api_base", "api_base", "azure_endpoint")):
         return
     # A gateway can also be wired purely through the environment: the openai SDK
     # falls back to OPENAI_BASE_URL/OPENAI_API_BASE when no base_url is passed,
@@ -800,7 +820,9 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # 配置提供默认值，调用方显式传入的非空参数统一覆盖配置。
     # 先合并再展开，避免同名字段通过两个 **dict 传入时触发 TypeError。
     effective_model_settings = dict(model_settings_from_config)
-    effective_model_settings.update({key: value for key, value in kwargs.items() if value is not None})
+    caller_kwargs = {key: value for key, value in kwargs.items() if value is not None}
+    _normalize_openai_base_url(model_class, caller_kwargs)
+    effective_model_settings.update(caller_kwargs)
     if model_config.use == "langchain_google_genai:ChatGoogleGenerativeAI" and effective_model_settings.get("model") in ("gemini-3.8-flash", "models/gemini-3.8-flash"):
         from deerflow.models.gemini import Gemini38FlashChatModel
 
