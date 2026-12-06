@@ -200,7 +200,9 @@ def _parse_synthesis_response(text: str) -> str:
     """Parse the synthesis model's JSON verdict into a normalized objective."""
     try:
         payload = decode_json_payload(text or "")
-    except ValueError as exc:
+    # Deep nesting raises RecursionError, not ValueError; keep it inside the
+    # documented GoalSynthesisError so the route returns its 502 contract.
+    except (ValueError, RecursionError) as exc:
         raise GoalSynthesisError("Goal synthesis response was not valid JSON.") from exc
     if not isinstance(payload, dict):
         raise GoalSynthesisError("Goal synthesis JSON must be an object.")
