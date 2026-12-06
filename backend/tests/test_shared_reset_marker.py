@@ -64,6 +64,23 @@ def test_marker_path_is_hidden_sibling_of_the_config(config_path: Path) -> None:
     assert marker.path_for(config_path) == config_path.parent / ".extensions_config.json.skills-cache-reset.json"
 
 
+@pytest.mark.skipif(not hasattr(os, "O_PATH") or not Path("/proc/self/fd").is_dir(), reason="requires Linux procfs descriptor paths")
+def test_lowercase_marker_lookup_uses_exact_entry_without_enumerating_siblings(config_path, monkeypatch):
+    marker = SharedResetMarker("mcp-cache-reset")
+    assert config_path.name.isascii() and config_path.name.islower()
+    real_listdir = os.listdir
+
+    def list_non_config_directory(path):
+        assert path != config_path.parent
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", list_non_config_directory)
+    reader = _tracker(marker, config_path, _Clock(), poll_interval_seconds=0)
+    assert reader.poll() is None
+    generation = marker.publish(config_path)
+    assert reader.poll() == SharedResetChange(None, generation)
+
+
 def test_marker_path_follows_a_symlinked_config(tmp_path: Path, config_path: Path) -> None:
     link = tmp_path / "linked" / "extensions_config.json"
     link.parent.mkdir()

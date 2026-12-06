@@ -101,12 +101,28 @@ def _entry_rank(requested: Path, entry: Path) -> tuple[bool, ...]:
     )
 
 
+def _linux_entry_has_exact_spelling(target: Path) -> bool:
+    """Confirm the stored basename without scanning siblings when procfs is available."""
+    if not hasattr(os, "O_PATH"):
+        return False
+    try:
+        # O_PATH works for configs that cannot be read. A descriptor opened
+        # through a casefolded lookup reports the actual directory entry.
+        fd = os.open(target, os.O_PATH)
+        try:
+            return Path(os.readlink(f"/proc/self/fd/{fd}")).name == target.name
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def _marker_config_name(target: Path) -> str:
     """Choose a spelling of the directory entry before measuring the marker."""
     name = target.name
     folded = normalized_filename(target)
     lowercase_ascii = name.isascii() and name == folded
-    if os.name == "nt" and lowercase_ascii:
+    if lowercase_ascii and (os.name == "nt" or _linux_entry_has_exact_spelling(target)):
         # The resolved Win32 path already exposes the stored spelling.
         return name
     try:
