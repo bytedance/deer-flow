@@ -66,6 +66,28 @@ async def manage_current_work(action: Literal["continue", "replace", "stop"], ru
     return Command(update=update)
 
 
+def _release_discarded_delegations(state, runtime, message: AIMessage) -> list[dict] | None:
+    """Drop in-progress delegation reservations recorded for a discarded reply."""
+    existing = state.get("delegations")
+    if not isinstance(existing, list) or not existing:
+        return None
+
+    from deerflow.agents.middlewares.delegation_ledger import extract_delegations
+    from deerflow.agents.thread_state import delegation_key
+
+    discarded = extract_delegations([message])
+    if not discarded:
+        return None
+    context = getattr(runtime, "context", None)
+    raw_run_id = context.get("run_id") if isinstance(context, dict) else None
+    run_id = str(raw_run_id) if raw_run_id else None
+    discarded_keys = {delegation_key({**entry, "run_id": run_id} if run_id is not None else entry) for entry in discarded}
+    remaining = [entry for entry in existing if not (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry.get("status") == "in_progress" and delegation_key(entry) in discarded_keys)]
+    if len(remaining) == len(existing):
+        return None
+    return remaining
+
+
 async def _replan_pending_steer(state, runtime):
     control = run_input_control(runtime.context)
     if control is None or runtime.context.get("stop_reason") in GOAL_RUN_HARD_STOP_REASONS:
@@ -84,7 +106,11 @@ async def _replan_pending_steer(state, runtime):
     corrected.additional_kwargs.update(provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "run_input"))
     if control.on_replan is not None:
         control.on_replan(corrected)
-    return {"messages": [corrected], "jump_to": "model"}
+    update: dict = {"messages": [corrected], "jump_to": "model"}
+    remaining_delegations = _release_discarded_delegations(state, runtime, message)
+    if remaining_delegations is not None:
+        update["delegations"] = Overwrite(remaining_delegations)
+    return update
 
 
 class RunInputAdmissionMiddleware(AgentMiddleware):
