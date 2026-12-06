@@ -379,7 +379,6 @@ def test_stateless_run_creation_requires_runs_create(monkeypatch, path):
         AsyncMock(return_value=[Permissions.RUNS_READ]),
     )
     start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
-    monkeypatch.setattr(runs, "start_run", start_run)
     monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
 
     with TestClient(_make_stateless_runs_app()) as client:
@@ -398,7 +397,6 @@ def test_stateless_run_creation_allows_runs_create(monkeypatch, path):
         AsyncMock(return_value=[Permissions.RUNS_CREATE]),
     )
     start_run = AsyncMock(side_effect=HTTPException(status_code=418, detail="run creation reached"))
-    monkeypatch.setattr(runs, "start_run", start_run)
     monkeypatch.setattr(runs, "start_run_reporting_reuse", reporting_reuse(start_run))
 
     with TestClient(_make_stateless_runs_app()) as client:

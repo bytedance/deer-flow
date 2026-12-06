@@ -406,10 +406,10 @@ admitted once the cancellation completes. The run can read `interrupted` while
 it is still finalizing, so a retry may briefly get 409; back off and retry.
 `continue` keeps the run going; read
 its result from the run record and thread state. A run that ends first is never
-cancelled. Observer joins never cancel. Neither does a `/runs/wait` retry with
-the same `Idempotency-Key`, whether the run is on this worker or another, nor a
-wait on a managed coordination worker's thread, whose run the task driver
-started.
+cancelled. Observer joins never cancel. Neither does a `/runs/stream` or
+`/runs/wait` retry with the same `Idempotency-Key`, whether the run is on this
+worker or another, nor a stream or wait on a managed coordination worker's
+thread, whose run the task driver started.
 
 **Request Body:**
 ```json
