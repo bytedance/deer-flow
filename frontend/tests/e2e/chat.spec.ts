@@ -1296,6 +1296,35 @@ test.describe("Chat workspace", () => {
     expect(textFromMessageContent(message.content)).toBe(filled);
   });
 
+  test("blocks retyping the closing bracket but sends after replacing the full field with identical text", async ({
+    page,
+  }) => {
+    let streamCalls = 0;
+    page.on("request", (request) => {
+      if (request.url().endsWith("/runs/stream")) streamCalls++;
+    });
+
+    await page.goto("/workspace/chats/new");
+    const textarea = await chooseResearchPrompt(page);
+    const field = "[topic]";
+    const start = RESEARCH_PROMPT.indexOf(field);
+    const end = start + field.length;
+    await selectTextareaRange(textarea, end - 1, end);
+    await textarea.press("]");
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+
+    await textarea.press("Enter");
+    await expect(page.getByText(UNFINISHED_TEMPLATE_MESSAGE)).toBeVisible();
+    await expect.poll(() => textareaSelection(textarea)).toEqual([start, end]);
+    expect(streamCalls).toBe(0);
+
+    await page.keyboard.insertText(field);
+    await expect(textarea).toHaveValue(RESEARCH_PROMPT);
+    const message = await sendComposerMessage(page, textarea);
+    expect(textFromMessageContent(message.content)).toBe(RESEARCH_PROMPT);
+    expect(streamCalls).toBe(1);
+  });
+
   test("selects the research field in the suggestion click before the next frame", async ({
     page,
   }) => {

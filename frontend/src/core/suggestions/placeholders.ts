@@ -10,6 +10,7 @@ export const SUGGESTION_TEMPLATE_PLACEHOLDER_PATTERN =
   /\[(?:主题|来源|topic|source)\]/i;
 
 type TextRange = { start: number; end: number };
+type DraftEdit = TextRange & { delta: number; sameText?: boolean };
 
 export type SuggestionTemplatePlaceholder = TextRange & { text: string };
 
@@ -37,20 +38,21 @@ function suggestionDraftEdit(
   before: string,
   after: string,
   selection?: TextRange,
-): (TextRange & { delta: number }) | undefined {
+): DraftEdit | undefined {
   const delta = after.length - before.length;
+  const sameText = before === after;
   // The selection identifies the actual occurrence when an edit inserts or
   // removes text identical to the placeholder beside it.
   if (
     selection &&
-    (before !== after || selection.start !== selection.end) &&
+    (!sameText || selection.start !== selection.end) &&
     selection.end + delta >= selection.start &&
     before.slice(0, selection.start) === after.slice(0, selection.start) &&
     before.slice(selection.end) === after.slice(selection.end + delta)
   ) {
-    return { ...selection, delta };
+    return { ...selection, delta, sameText };
   }
-  if (before === after) return;
+  if (sameText) return;
   let start = 0;
   let end = before.length;
   while (
@@ -84,12 +86,16 @@ export function moveSuggestionTemplatePlaceholder(
 /** Moves a marker through disjoint edits measured in the same original text. */
 export function moveSuggestionTemplatePlaceholderThroughEdits(
   placeholder: SuggestionTemplatePlaceholder | undefined,
-  edits: ReadonlyArray<TextRange & { delta: number }>,
+  edits: readonly DraftEdit[],
 ): SuggestionTemplatePlaceholder | undefined {
   if (!placeholder) return;
 
   let offset = 0;
-  for (const { start, end, delta } of edits) {
+  for (const { start, end, delta, sameText } of edits) {
+    // An identical replacement only counts if it covers the entire field.
+    if (sameText && (start > placeholder.start || end < placeholder.end)) {
+      continue;
+    }
     if (end <= placeholder.start) offset += delta;
     else if (start < placeholder.end) return;
   }

@@ -60,6 +60,24 @@ describe("findSuggestionTemplatePlaceholder", () => {
 });
 
 describe("moveSuggestionTemplatePlaceholder", () => {
+  test("clears an identical replacement only when it covers the full field", () => {
+    const draft = "Research [topic].";
+    const placeholder = { start: 9, end: 16, text: "[topic]" };
+
+    expect(
+      moveSuggestionTemplatePlaceholder(placeholder, draft, draft, {
+        start: 15,
+        end: 16,
+      }),
+    ).toEqual(placeholder);
+    expect(
+      moveSuggestionTemplatePlaceholder(placeholder, draft, draft, {
+        start: 9,
+        end: 16,
+      }),
+    ).toBeUndefined();
+  });
+
   test("keeps track of the original when identical text is inserted beside it", () => {
     const before = "Research [topic].";
     const after = "Research [topic][topic].";

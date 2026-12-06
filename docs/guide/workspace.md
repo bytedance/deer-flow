@@ -41,7 +41,8 @@ loads its final messages without a page reload.
 
 Fill in selected template fields before sending, appending a follow-up, or
 using **Send update**. You can send bracketed text you type yourself, including
-a manual replacement with the same spelling as the original field.
+a replacement of an entire field with the same spelling. Retyping part of a
+field without changing its text keeps the field unfinished.
 
 Drafts keep unfinished fields across reloads and reference edits. Undo and
 redo restore the corresponding send check, including after pasting into a draft
