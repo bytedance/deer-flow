@@ -264,7 +264,7 @@ models:
 
   - name: minimax-m3
     display_name: MiniMax M3
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M3
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -274,7 +274,7 @@ models:
 
   - name: minimax-m3.1-flash
     display_name: MiniMax M3.1 Flash
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M3.1-Flash
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -284,7 +284,7 @@ models:
 
   - name: minimax-m2.7
     display_name: MiniMax M2.7
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M2.7
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -294,7 +294,7 @@ models:
 
   - name: minimax-m2.7-highspeed
     display_name: MiniMax M2.7 Highspeed
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M2.7-highspeed
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
