@@ -53,7 +53,8 @@ env() {
 sh() { return 0; }
 uv() {
     if [ "$1" = run ]; then
-        if [ -f "$TEST_PROBE_FAIL" ] && [ ! -f "$TEST_SYNC_SENTINEL" ]; then
+        printf 'probe\\n' >> "$TEST_EVENT_LOG"
+        if [ -f "$TEST_PROBE_FAIL" ]; then
             return 1
         fi
         return 0
@@ -163,9 +164,9 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
         assert "Backend dependency install failed" in result.stdout
 
 
-@pytest.mark.parametrize("scenario", ["installed", "fresh-checkout", "skip-install"])
+@pytest.mark.parametrize("scenario", ["installed", "fresh-checkout", "partial-environment", "persistent-upgrade-error", "skip-install", "skip-install-upgrade-error"])
 def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
-    """Defer config-upgrade past uv sync only on fresh checkouts when dependency sync runs."""
+    """Retry an early upgrade failure after sync and surface failures without a repair path."""
     bash = require_script_bash()
     checkout = tmp_path / "checkout"
     scripts = checkout / "scripts"
@@ -176,7 +177,17 @@ def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
     (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8", newline="\n")
     (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
-    (scripts / "config-upgrade.sh").write_text('printf "upgrade\\n" >> "$TEST_EVENT_LOG"\n', encoding="utf-8", newline="\n")
+    (scripts / "config-upgrade.sh").write_text(
+        """
+if [ "$TEST_UPGRADE_FAILURE" = always ] || { [ "$TEST_UPGRADE_FAILURE" = before-sync ] && [ ! -f "$TEST_SYNC_SENTINEL" ]; }; then
+    printf 'upgrade-error\\n' >> "$TEST_EVENT_LOG"
+    exit 42
+fi
+printf 'upgrade\\n' >> "$TEST_EVENT_LOG"
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
     (scripts / "wait-for-port.sh").write_text('printf "start:%s\\n" "$3" >> "$TEST_EVENT_LOG"\nexit 1\n', encoding="utf-8", newline="\n")
     (scripts / "pnpm.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8", newline="\n")
     (checkout / "config.yaml").write_text("database:\n  backend: sqlite\n", encoding="utf-8", newline="\n")
@@ -199,19 +210,25 @@ def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
     event_log = tmp_path / "events.log"
     probe_fail = tmp_path / "probe-fail"
     sync_sentinel = tmp_path / "synced"
-    if scenario in {"fresh-checkout", "skip-install"}:
-        probe_fail.write_text("1\n", encoding="utf-8", newline="\n")
+    if scenario == "fresh-checkout" or scenario.startswith("skip-install"):
+        probe_fail.touch()
+    upgrade_failure = {
+        "partial-environment": "before-sync",
+        "persistent-upgrade-error": "always",
+        "skip-install-upgrade-error": "always",
+    }.get(scenario, "")
 
     env.update(
         TEST_PYTHON=Path(sys.executable).as_posix(),
         TEST_EVENT_LOG=event_log.as_posix(),
         TEST_PROBE_FAIL=probe_fail.as_posix(),
         TEST_SYNC_SENTINEL=sync_sentinel.as_posix(),
+        TEST_UPGRADE_FAILURE=upgrade_failure,
         DEER_FLOW_HOME=(tmp_path / "runtime").as_posix(),
         DEER_FLOW_PROJECT_ROOT=checkout.as_posix(),
     )
 
-    args = ["--dev", "--skip-install"] if scenario == "skip-install" else ["--dev"]
+    args = ["--dev", "--skip-install"] if scenario.startswith("skip-install") else ["--dev"]
     result = subprocess.run(
         [bash, "-c", _ORDERING_PRELUDE, "serve-upgrade-ordering-test", (scripts / "serve.sh").as_posix(), *args],
         cwd=checkout,
@@ -223,12 +240,17 @@ def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
         check=False,
     )
 
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "Gateway failed to start" in result.stdout, result.stdout + result.stderr
-
     expected_events = {
-        "installed": ["upgrade", "sync", "start:Gateway"],
-        "fresh-checkout": ["sync", "upgrade", "start:Gateway"],
+        "installed": ["probe", "upgrade", "sync", "start:Gateway"],
+        "fresh-checkout": ["probe", "sync", "upgrade", "start:Gateway"],
+        "partial-environment": ["probe", "upgrade-error", "sync", "upgrade", "start:Gateway"],
+        "persistent-upgrade-error": ["probe", "upgrade-error", "sync", "upgrade-error"],
         "skip-install": ["upgrade", "start:Gateway"],
+        "skip-install-upgrade-error": ["upgrade-error"],
     }[scenario]
     assert event_log.read_text(encoding="utf-8").splitlines() == expected_events
+    if upgrade_failure == "always":
+        assert result.returncode == 42, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Gateway failed to start" in result.stdout, result.stdout + result.stderr

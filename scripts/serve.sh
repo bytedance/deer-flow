@@ -414,13 +414,15 @@ if ! $ALREADY_STOPPED; then
 fi
 
 CONFIG_UPGRADED=false
-if $SKIP_INSTALL || (cd "$REPO_ROOT/backend" && uv run --no-sync python -c "import deerflow" >/dev/null 2>&1); then
-    # Run before detect_uv_extras.py when the installed harness is available so
-    # extras detection inspects the upgraded config before dependency installation.
+# A successful early upgrade lets extras detection use the upgraded config.
+if $SKIP_INSTALL; then
     bash "$REPO_ROOT/scripts/config-upgrade.sh"
     CONFIG_UPGRADED=true
+elif (cd "$REPO_ROOT/backend" && uv run --no-sync python -c "import deerflow" >/dev/null 2>&1) &&
+    bash "$REPO_ROOT/scripts/config-upgrade.sh"; then
+    CONFIG_UPGRADED=true
 else
-    echo "[serve.sh] Backend environment not ready yet — deferring config upgrade until after dependency sync"
+    echo "[serve.sh] Deferring config upgrade until after backend dependency sync"
 fi
 
 # ── Install dependencies ────────────────────────────────────────────────────
@@ -467,6 +469,8 @@ else
 fi
 
 if ! $CONFIG_UPGRADED; then
+    # Extras were selected from the pre-upgrade config. Any extras newly required
+    # by this upgrade will be installed on the next dependency sync.
     bash "$REPO_ROOT/scripts/config-upgrade.sh"
 fi
 
