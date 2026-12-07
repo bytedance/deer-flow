@@ -278,6 +278,9 @@ def test_run_wait_readers_return_materialized_final_values() -> None:
         thread_id="thread-1",
         task=None,
         status=RunStatus.success,
+        assistant_id="lead-agent",
+        final_checkpoint_id="ckpt-2",
+        ownership_lost=False,
         error=None,
     )
     request = SimpleNamespace()

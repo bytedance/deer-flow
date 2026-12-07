@@ -31,6 +31,7 @@ from langgraph.types import Command
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
+from app.gateway.checkpoint_lineage import checkpoint_exists
 from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
@@ -87,6 +88,7 @@ from deerflow.runtime import (
     UnsupportedStrategyError,
     build_state_mutation_graph,
     run_agent,
+    serialize_channel_values_for_api,
 )
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -3851,6 +3853,18 @@ async def sse_consumer(
         if disconnect_observed and apply_on_disconnect and not gap_emitted and not terminal_emitted and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
             if record.on_disconnect == DisconnectMode.cancel:
                 await await_drained(run_mgr.cancel(record.run_id))
+
+
+async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
+    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+        try:
+            accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
+            snapshot = await accessor.aget(config)
+            if checkpoint_exists(snapshot):
+                return serialize_channel_values_for_api(snapshot.values)
+        except Exception:
+            logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
+    return serialize_wait_run_status(record)
 
 
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
