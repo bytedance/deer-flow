@@ -41,6 +41,43 @@ class FakeStatus(Enum):
         return self in {FakeStatus.COMPLETED, FakeStatus.FAILED, FakeStatus.CANCELLED, FakeStatus.TIMED_OUT}
 
 
+@pytest.mark.parametrize(
+    ("reason", "status_code", "error_code", "expected"),
+    [
+        ("transient", None, None, True),
+        ("busy", None, None, True),
+        ("circuit_open", None, None, True),
+        ("transient", 503, None, True),
+        ("quota", None, None, False),
+        ("burst_rate", None, None, False),
+        ("transient", 401, None, False),
+        ("transient", 403, None, False),
+        ("transient", 429, None, False),
+        ("transient", None, "rate_limit_exceeded", False),
+        ("transient", None, "rate_limit_error", False),
+        ("transient", None, "limit_burst_rate", False),
+        (None, None, None, False),
+    ],
+)
+def test_provider_outage_detection_uses_the_llm_fallback_marker(reason, status_code, error_code, expected):
+    metadata = {"deerflow_error_fallback": True}
+    if reason is not None:
+        metadata["error_reason"] = reason
+    if status_code is not None:
+        metadata["error_status_code"] = status_code
+    if error_code is not None:
+        metadata["error_code"] = error_code
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "additional_kwargs": metadata}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is expected
+
+
+def test_provider_outage_detection_ignores_unmarked_error_text():
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "content": "provider unavailable"}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is False
+
+
 def _request(**overrides) -> BatchSubmitRequest:
     values = {
         "user_id": "user-1",
@@ -304,10 +341,23 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
         (_MISSING, False),
     ],
 )
+@pytest.mark.parametrize(
+    ("terminal_status", "fallback_metadata", "expected_provider_unavailable"),
+    [
+        (FakeStatus.COMPLETED, None, False),
+        (FakeStatus.FAILED, {"error_reason": "transient"}, True),
+        (FakeStatus.FAILED, {"error_reason": "transient", "error_status_code": 429}, False),
+        (FakeStatus.FAILED, {"error_reason": "transient", "error_code": "rate_limit_error"}, False),
+        (FakeStatus.FAILED, {"error_reason": "quota"}, False),
+    ],
+)
 async def test_execute_item_marks_real_running_then_persists_terminal_result(
     monkeypatch,
     thread_incarnation,
     expected_present,
+    terminal_status,
+    fallback_metadata,
+    expected_provider_unavailable,
 ) -> None:
     result = SimpleNamespace(
         status=FakeStatus.RUNNING,
@@ -315,6 +365,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
         error=None,
         stop_reason=None,
         token_usage_records=None,
+        ai_messages=[],
     )
 
     execution_spec = dict(_request().execution_spec)
@@ -344,8 +395,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
 
         async def mark_item_running(self, *_args, **_kwargs):
             self.marked_running = True
-            result.status = FakeStatus.COMPLETED
-            result.result = "done"
+            result.status = terminal_status
+            result.result = "done" if terminal_status is FakeStatus.COMPLETED else None
+            result.error = None if terminal_status is FakeStatus.COMPLETED else "provider failure"
+            if fallback_metadata is not None:
+                result.ai_messages = [
+                    {
+                        "type": "ai",
+                        "additional_kwargs": {
+                            "deerflow_error_fallback": True,
+                            **fallback_metadata,
+                        },
+                    }
+                ]
             return True
 
         async def renew_item_lease(self, *_args, **_kwargs):
@@ -392,8 +454,9 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
 
     assert repository.marked_running is True
     assert repository.finalized is not None
-    assert repository.finalized["succeeded"] is True
-    assert repository.finalized["result"] == "done"
+    assert repository.finalized["succeeded"] is (terminal_status is FakeStatus.COMPLETED)
+    assert repository.finalized["result"] == ("done" if terminal_status is FakeStatus.COMPLETED else None)
+    assert repository.finalized["provider_unavailable"] is expected_provider_unavailable
     assert executor_kwargs["execution_capacity"] is execution_capacity
     assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
     assert executor_kwargs["knowledge_scope"] == {
