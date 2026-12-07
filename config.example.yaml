@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 63
+config_version: 69
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -75,6 +75,7 @@ logging:
 #   middlewares:
 #     - my_company.deerflow_middlewares:DomainGuardMiddleware
 #     - class: my_company.deerflow_middlewares:LatencyStampingMiddleware
+#       apply_to: lead  # both (default), lead, or subagent
 #       kwargs:
 #         header: X-DeerFlow-Latency
 
@@ -168,6 +169,53 @@ models:
   #   context_window: 262144     # Total prompt + completion capacity
   #   supports_thinking: true
   #   supports_vision: true
+  #   supports_reasoning_effort: true
+  #   when_thinking_enabled:
+  #     extra_body:
+  #       thinking:
+  #         type: enabled
+  #   when_thinking_disabled:
+  #     extra_body:
+  #       thinking:
+  #         type: disabled
+
+  # Example: BytePlus Agent Plan (Personal & Enterprise — one key for LLM + Seedream images/slides + Seedance 2.5 video)
+  # Endpoint: https://ark.ap-southeast.bytepluses.com/api/plan/v3
+  # Subscribe or manage seats/shared packages at:
+  #   https://console.byteplus.com/ark/region:ap-southeast-1/subscription/agent-plan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow
+  # Also forward BYTEPLUS_AGENTPLAN_API_KEY in sandbox.environment below so
+  # image-generation (Seedream), ppt-generation, and video-generation (Seedance 2.5, Large/Max/Shared) work with the same key.
+  #
+  # - name: dola-seed-2.1-turbo-ap
+  #   display_name: Dola-Seed-2.1-Turbo (BytePlus Agent Plan)
+  #   use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+  #   model: dola-seed-2.1-turbo
+  #   api_base: https://ark.ap-southeast.bytepluses.com/api/plan/v3
+  #   api_key: $BYTEPLUS_AGENTPLAN_API_KEY
+  #   timeout: 600.0
+  #   max_retries: 2
+  #   supports_thinking: true
+  #   supports_vision: true
+  #   supports_reasoning_effort: true
+  #   when_thinking_enabled:
+  #     extra_body:
+  #       thinking:
+  #         type: enabled
+  #   when_thinking_disabled:
+  #     extra_body:
+  #       thinking:
+  #         type: disabled
+  #
+  # - name: deepseek-v4-pro-ap
+  #   display_name: DeepSeek-V4-Pro (BytePlus Agent Plan)
+  #   use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+  #   model: deepseek-v4-pro
+  #   api_base: https://ark.ap-southeast.bytepluses.com/api/plan/v3
+  #   api_key: $BYTEPLUS_AGENTPLAN_API_KEY
+  #   timeout: 600.0
+  #   max_retries: 2
+  #   supports_thinking: true
+  #   supports_vision: false
   #   supports_reasoning_effort: true
   #   when_thinking_enabled:
   #     extra_body:
@@ -411,12 +459,12 @@ models:
   #   context_window: 200000    # Total prompt + completion capacity
   #   supports_vision: true
 
-  # Example: Google Gemini model (native SDK, no thinking support)
-  # - name: gemini-2.5-pro
-  #   display_name: Gemini 2.5 Pro
+  # Example: Google Gemini model (native SDK)
+  # - name: gemini-3.8-flash
+  #   display_name: Gemini 3.8 Flash
   #   use: langchain_google_genai:ChatGoogleGenerativeAI
-  #   model: gemini-2.5-pro
-  #   gemini_api_key: $GEMINI_API_KEY
+  #   model: gemini-3.8-flash
+  #   api_key: $GEMINI_API_KEY
   #   timeout: 600.0
   #   max_retries: 2
   #   max_tokens: 8192
@@ -770,6 +818,21 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.7
 
+  # Example: NVIDIA NIM (OpenAI-compatible)
+  # NVIDIA's hosted endpoint is https://integrate.api.nvidia.com/v1. Replace
+  # base_url with your own NIM endpoint when using a self-hosted deployment.
+  # - name: nvidia-nemotron-3.5-super-vl
+  #   display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: nvidia/nemotron-3.5-super-vl-120b-a12b
+  #   api_key: $NVIDIA_API_KEY
+  #   base_url: https://integrate.api.nvidia.com/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   temperature: 0.7
+  #   supports_vision: true
+
   # Example: vLLM 0.19.0 (OpenAI-compatible, with reasoning toggle)
   # DeerFlow's vLLM provider preserves vLLM reasoning across tool-call turns and
   # toggles Qwen-style reasoning by writing
@@ -838,6 +901,7 @@ tool_groups:
   - name: file:write
   - name: bash
   - name: browser
+  - name: computer
   - name: knowledge
 
 # ============================================================================
@@ -919,6 +983,8 @@ tools:
     group: web
     use: deerflow.community.ddg_search.tools:web_search_tool
     max_results: 5
+    # include_domains: [docs.python.org, developer.mozilla.org] # Optional: keep returned results from these domains/subdomains.
+    # exclude_domains: [ads.example.com] # Optional: drop returned results from these domains/subdomains; wins over include.
     # backend: auto          # DDGS backend(s): auto, duckduckgo, brave, wikipedia, etc.
     # region: wt-wt          # wt-wt is normalized for Wikipedia when backend includes auto/all/wikipedia.
     # safesearch: moderate   # on, moderate, off
@@ -1009,6 +1075,18 @@ tools:
   #   # mode: 0                      # Optional: 0=web, 1=VR, 2=mixed
   #   # api_key: $TENCENTCLOUD_WSA_APIKEY  # Optional explicit env-var reference
 
+  # Web search tool (DeepSeek server-side search, requires DEEPSEEK_API_KEY)
+  # Replace the active web_search entry with this provider.
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.deepseek.tools:web_search_tool
+  #   api_key: $DEEPSEEK_API_KEY
+  #   model: deepseek-flash
+  #   thinking: false               # true enables multi-step thinking search
+  #   max_results: 5                # Returned sources, capped at 50
+  #   timeout_seconds: 180          # Includes server-side search and reasoning
+  #   max_tokens: 8192
+
   # Web search tool (uses Exa, requires EXA_API_KEY)
   # - name: web_search
   #   group: web
@@ -1060,6 +1138,17 @@ tools:
   #   # search_depth: basic         # basic reads the result pages, snippets returns snippets only
   #   contents_max_characters: 2000 # per-result content cap; 0 disables it
   #   # api_key: $SOFYA_API_KEY     # Optional explicit env-var reference
+
+  # Web search tool (uses SpecStream, requires SPECSTREAM_API_KEY)
+  # SpecStream answers from the live web: ranked results with a snippet each, plus a
+  # direct answer when the sources agree on one. Sign up at https://specstream.ai to get a key.
+  # Note: set SPECSTREAM_API_KEY in your environment before starting the app.
+  # Avoid putting literal API keys in config.yaml; use the $VAR form instead.
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.specstream.tools:web_search_tool
+  #   max_results: 5
+  #   # api_key: $SPECSTREAM_API_KEY  # Optional explicit env-var reference
 
   # Web search tool (uses You.com; YDC_API_KEY optional)
   # You.com runs its own web index and returns extracted page snippets rather
@@ -1125,6 +1214,8 @@ tools:
   #   #                                    # cannot be enforced end-to-end. Set true ONLY when its outbound network
   #   #                                    # is isolated from private and cloud-metadata networks.
   #   # filter: fit                       # Markdown filter: fit (default) | raw | bm25 | llm
+  #   # max_chars: 4096                   # Output cap in characters (default 4096); a cut page ends with a note.
+  #   #                                    # Above tool_output.externalize_min_chars, output goes to a file instead.
 
   # Web capture tool (uses Browserless /screenshot to render a page as an artifact)
   # Browserless captures JavaScript-heavy pages with a real headless Chrome and
@@ -1230,6 +1321,7 @@ tools:
     group: web
     use: deerflow.community.jina_ai.tools:web_fetch_tool
     timeout: 10
+    # max_chars: 4096                  # Output cap in characters (default 4096); cut pages end with a truncation note.
     # Opt-in retries may increase upstream requests and cost.
     # max_retries: 0
     # retry_budget_seconds: 30
@@ -1293,6 +1385,15 @@ tools:
   #   group: web
   #   use: deerflow.community.sofya.tools:web_fetch_tool
   #   # api_key: $SOFYA_API_KEY
+
+  # Web fetch tool (uses SpecStream, requires SPECSTREAM_API_KEY)
+  # Returns the page as markdown. Also reads PDF, Word and Excel files.
+  # NOTE: Only one web_fetch provider can be active at a time.
+  # Comment out the Jina AI web_fetch entry above before enabling this one.
+  # - name: web_fetch
+  #   group: web
+  #   use: deerflow.community.specstream.tools:web_fetch_tool
+  #   # api_key: $SPECSTREAM_API_KEY
 
   # Web fetch tool (uses Unbrowse, requires UNBROWSE_API_KEY)
   # Returns the page as markdown. Fetches over plain HTTP when that is enough and
@@ -1376,9 +1477,7 @@ tools:
     group: file:write
     use: deerflow.sandbox.tools:str_replace_tool
 
-  # Bash execution tool
-  # Active only when using an isolated shell sandbox or when
-  # sandbox.allow_host_bash: true explicitly opts into host bash.
+  # Bash execution tool. Select an isolated sandbox provider to use it.
   - name: bash
     group: bash
     use: deerflow.sandbox.tools:bash_tool
@@ -1394,9 +1493,8 @@ tools:
 
 tool_search:
   enabled: false
-  # When tool_search is enabled, PR1 MCP routing metadata can auto-promote
-  # matching deferred MCP tool schemas before a model call. This is the maximum
-  # number of matched schemas promoted per model call. Valid range: 1..5.
+  # Legacy compatibility setting (1..5). Routing keywords are advisory only;
+  # deferred schemas are exposed by explicit tool_search selection.
   auto_promote_top_k: 3
 
 # ============================================================================
@@ -1496,10 +1594,29 @@ input_polish:
 
 
 # ============================================================================
+# Optional Voice Input (Speech-to-Text)
+# ============================================================================
+# Omit this block (or set voice_input: null) to hide the microphone in the UI.
+# Requires an OpenAI-compatible POST /audio/transcriptions endpoint and a model
+# that accepts the browser's recording format (WebM/Opus, MP4 or Ogg/Opus).
+# The base URL and key stay on the Gateway; audio is sent only after recording.
+# voice_input:
+#   base_url: https://speech.example.com/v1
+#   model: your-transcription-model
+#   api_key: $VOICE_INPUT_API_KEY  # Optional for services without authentication.
+#   language: zh                 # Optional; omit to detect the spoken language.
+#   max_audio_bytes: 10485760     # 10 MiB; must not exceed the provider's limit.
+#   max_duration_seconds: 120    # Browser recording limit.
+#   timeout_seconds: 60          # Total provider request timeout (1–120 seconds).
+
+
+# ============================================================================
 # Loop Detection Configuration
 # ============================================================================
 # Detect and interrupt repeated identical tool-call loops.
-# Frequency thresholds are safety limits for repeated use of the same tool type.
+# Frequency thresholds are windowed observability metrics for repeated use of a
+# tool type. They log burst counts and never stop a run; use token, time, call,
+# or cost budgets when work needs a hard ceiling.
 
 loop_detection:
   enabled: true
@@ -1510,10 +1627,8 @@ loop_detection:
   max_tracked_threads: 100
   tool_freq_warn: 30
   tool_freq_hard_limit: 50
-  # Per-tool overrides for tool_freq_warn / tool_freq_hard_limit. Values can be
-  # higher or lower than the global defaults. Commonly used to raise thresholds
-  # for high-frequency tools like bash in batch workflows (e.g. RNA-seq pipelines)
-  # without weakening protection on every other tool.
+  # Per-tool overrides for the two frequency metrics. Values can be higher or
+  # lower than the global thresholds for tools with different normal workloads.
   # tool_freq_overrides:
   #   bash:
   #     warn: 150
@@ -1594,6 +1709,22 @@ read_before_write:
   # 0 elides every non-empty payload.
   elide_min_chars: 2000
 
+# Optional pre-write syntax validation and targeted error remediation guard.
+# When enabled (write_verify_syntax: true), intercepts str_replace to validate
+# spliced .py (ast.parse) and .json (json.loads) syntax before disk I/O.
+# Also classifies tool error outputs (ModuleNotFoundError, SyntaxError,
+# FileNotFoundError, etc.) and injects actionable remediation hints directly into
+# tool results.
+harness_guard:
+  enabled: true
+  write_verify_syntax: false
+  block_on_syntax_error: true
+  targeted_hints_enabled: true
+  max_repeated_error_signatures: 2
+  detect_alternating_loops: true
+  max_loop_history: 20
+  max_tracked_scopes: 1000
+
 # ============================================================================
 # Projects
 # ============================================================================
@@ -1619,13 +1750,13 @@ projects:
   # Days a trashed project document stays recoverable before the retention
   # sweep may purge it permanently (range: 1-3650).
   trash_retention_days: 30
-  # Best-effort per-document LLM summaries on the shelf (default off). When
+  # Best-effort per-document LLM summaries on the shelf (default on). When
   # enabled, each newly uploaded/promoted document gets a one-line generated
   # description rendered into the injected <documents> index and returned by
   # the documents API. Generation failures leave the summary empty and never
   # affect uploads. Rendering of already-stored summaries stays on even when
   # generation is disabled.
-  summaries_enabled: false
+  summaries_enabled: true
   # Hard UTF-8 write-time cap for a generated summary (range: 64-1024).
   summary_max_bytes: 256
   # Optional model override for summary generation; unset uses the default
@@ -1691,6 +1822,10 @@ uploads:
   max_files: 10
   max_file_size: 52428800    # 50 MiB
   max_total_size: 104857600  # 100 MiB
+  # nginx cannot read these runtime values. If you raise any of them, raise
+  # client_max_body_size above the new content total plus multipart framing in
+  # docker/nginx/nginx.conf, docker/nginx/nginx.local.conf and the Helm nginx
+  # ConfigMap too.
   # Automatic Office/PDF conversion runs on the backend host before sandbox
   # isolation applies. Keep this disabled unless uploads come from a fully
   # trusted source and you intentionally accept host-side parser risk.
@@ -1708,18 +1843,15 @@ uploads:
 # ============================================================================
 # Sandbox Configuration
 # ============================================================================
-# Choose between local sandbox (direct execution), Docker-based AIO sandbox,
+# Choose between local file tools, Docker-based AIO sandbox,
 # or BoxLite micro-VM sandbox
 # Option 1: Local Sandbox (Default)
-# Executes commands directly on the host machine
+# Serves workspace file operations
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
-  # Host bash execution is disabled by default because LocalSandboxProvider is
-  # not a secure isolation boundary for shell access. Enable only for fully
-  # trusted, single-user local workflows.
-  allow_host_bash: false
-  # For AioSandboxProvider only: overlap likely sandbox work with the first
-  # model call. It is disabled by default and ignored by other providers.
+  # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
+  # sandbox work with the first model call. Disabled by default; ignored by
+  # other providers.
   prewarm: false
   # Bound pending/ready-unused speculation per provider instance, per process.
   # A full budget skips prewarming; foreground tools still acquire normally.
@@ -1837,6 +1969,7 @@ sandbox:
 #   # An explicit value is allowed but must be at least max_running + 1.
 #   # environment:
 #   #   MAX_SHELL_SESSIONS: "13"  # Example for subagent_runtime.max_running: 12
+#   #   AIO_BASH_MAX_SESSIONS: "50"  # Separate Bash pool; excess env calls wait (cancellable)
 #   #   NODE_ENV: production
 #   #   DEBUG: "false"
 #   #   API_KEY: $MY_API_KEY        # Reads from host's MY_API_KEY env var
@@ -1847,6 +1980,12 @@ sandbox:
 #   #   IMAGE_GENERATION_BASE_URL: $IMAGE_GENERATION_BASE_URL
 #   #   IMAGE_GENERATION_MODEL: $IMAGE_GENERATION_MODEL
 #   #   IMAGE_GENERATION_SIZE: $IMAGE_GENERATION_SIZE  # Optional fixed-size override
+#   #   # BytePlus Agent Plan multimodal skills (Seedream images/slides + Seedance 2.5 video):
+#   #   BYTEPLUS_AGENTPLAN_API_KEY: $BYTEPLUS_AGENTPLAN_API_KEY
+#   #   # BYTEPLUS_AGENTPLAN_IMAGE_MODEL: dola-seedream-5.0-pro
+#   #   # BYTEPLUS_AGENTPLAN_VIDEO_MODEL: dreamina-seedance-2.5
+#   #   # BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION: 720p
+#   #   # BYTEPLUS_AGENTPLAN_VIDEO_DURATION: "6"
 #
 #   # Optional: Cross-instance container ownership (issue #4206).
 #   #
@@ -1875,6 +2014,9 @@ sandbox:
 #   # ownership:
 #   #   type: redis                  # required for multi-instance / load-balanced
 #   #   redis_url: redis://redis:6379/0
+#   #   redis_mode: standalone       # use cluster for Redis Cluster (database 0)
+#   #   # redis_cluster_nodes:       # optional extra discovery seeds in cluster mode
+#   #   #   - redis-1:6379
 #   #   renewal_interval_seconds: 30 # how often an owner refreshes its leases
 #   #   ttl_multiplier: 4            # lease TTL = interval x this (min 2, so a
 #   #                                # single missed renewal cannot expire a live
@@ -1884,8 +2026,9 @@ sandbox:
 #   #   key_prefix: deerflow:sandbox:owner
 #   #
 #   # NOTE: the redis ownership store is fail-closed, matching the stream bridge's
-#   # fail-hard policy. Redis.from_url is lazy so a down Redis does not block
-#   # startup, but a sandbox whose ownership cannot be published is not handed out
+#   # fail-hard policy. Standalone Redis connects on first use. Cluster mode
+#   # discovers the topology at provider startup and requires a reachable seed.
+#   # A sandbox whose ownership cannot be published is not handed out
 #   # — acquiring raises instead. The alternative (proceed unowned) is exactly the
 #   # #4206 cross-instance kill. Run Redis with HA / a restart policy.
 #   #
@@ -1931,18 +2074,21 @@ sandbox:
 # sandbox:
 #   use: deerflow.community.aio_sandbox:AioSandboxProvider
 #   provisioner_url: http://provisioner:8002
-#   # API key for provisioner authentication. Must match PROVISIONER_API_KEY
+#   # Required API key for provisioner authentication. Must match PROVISIONER_API_KEY
 #   # set on the provisioner container. Both sides must have the same value set;
-#   # the provisioner rejects all /api/* requests when PROVISIONER_API_KEY is unset.
-#   # Generate a strong key: openssl rand -hex 32
-#   # provisioner_api_key: $PROVISIONER_API_KEY
+#   # surrounding whitespace is stripped on each side before comparing (a
+#   # Secret-mounted key with a trailing newline still authenticates).
+#   # The provisioner rejects all /api/* requests when PROVISIONER_API_KEY is unset.
+#   # Set PROVISIONER_API_KEY in .env. Generate a strong key: openssl rand -hex 32
+#   provisioner_api_key: $PROVISIONER_API_KEY
 #   # Note: provisioner-created Pods use the provisioner's SANDBOX_IMAGE
 #   # environment variable, not sandbox.image from this config file.
 
 # Option 5: Tenki cloud microVM Sandbox
 # Runs each sandbox as an isolated Tenki cloud microVM. Released sandboxes stay
 # in an in-process warm pool and are reclaimed by the same user/thread without a
-# cold start. Requires the optional SDK: pip install "deerflow-harness[tenki]".
+# cold start. Requires the optional SDK: pip install "deerflow-harness[tenki]",
+# or add `tenki` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
 # sandbox:
 #   use: deerflow.community.tenki:TenkiSandboxProvider
 #   # api_key: $TENKI_API_KEY        # falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN env var
@@ -1965,7 +2111,10 @@ sandbox:
 # Option 6: OpenSandbox remote Sandbox
 # Runs each sandbox through an OpenSandbox server. Released sandboxes stay in an
 # in-process warm pool and are reclaimed only by the same user/thread. Requires
-# the optional SDK: pip install "deerflow-harness[opensandbox]".
+# the optional SDK, which the published backend images include (not v2.2.0 and
+# earlier). Otherwise pip install "deerflow-harness[opensandbox]", or add
+# `opensandbox` to UV_EXTRAS (.env or Docker build arg; a non-empty UV_EXTRAS
+# replaces auto-detected extras, so list every extra you need).
 # sandbox:
 #   use: deerflow.community.opensandbox:OpenSandboxProvider
 #   image: python:3.11
@@ -1975,11 +2124,82 @@ sandbox:
 #   # request_timeout: 30             # finite positive management API request timeout seconds
 #   # ready_timeout: 30               # finite positive create/readiness timeout seconds
 #   # use_server_proxy: false         # proxy execd/file traffic through server
+#   # secure_access: false            # per-sandbox endpoint token; needs Kubernetes + ingress gateway mode
+#   # resource: {cpu: "2", memory: 4Gi}          # sandbox limits; omitted = SDK default 1 CPU / 2Gi
+#   # resource_requests: {cpu: "1", memory: 2Gi} # sandbox requests; omitted = server default
+#   # thread_workspace: {size: 2Gi}   # keep /mnt/user-data on a per-thread PVC; Kubernetes only
 #   # sandbox_timeout: 14400          # finite non-negative remote lifetime seconds; 0 = explicit cleanup
 #   # bash_command_timeout: 600       # default remote command timeout seconds
 #   # replicas: 3                     # active + warm cap per gateway process
+#   # overflow_policy: wait           # reject adds a process-local hard cap including in-flight creates
 #   # idle_timeout: 600               # warm seconds before destroy; 0 disables
 #   # environment:                    # create-time and per-command defaults
+#   #   PYTHONUNBUFFERED: "1"
+
+# Option 7: boxd machine Sandbox
+# Runs each sandbox as an isolated boxd machine (an Ubuntu microVM). Released
+# machines stay in an in-process warm pool and are reclaimed only by the same
+# user/thread. Requires the optional SDK: pip install "deerflow-harness[boxd]",
+# or add `boxd` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
+# sandbox:
+#   use: deerflow.community.boxd_sandbox:BoxdSandboxProvider
+#   # boxd_api_key: $BOXD_API_KEY     # falls back to the BOXD_API_KEY env var
+#   # org: my-org                     # optional; the key's own org when omitted
+#   # region: fra                     # optional; fra or nyc
+#   # vcpu: 2                         # optional; 1, 2, 4 or 8 (memory 4G, 8G, 16G or 32G follows)
+#   # from_snapshot: my-snapshot      # optional; start machines from a prepared snapshot
+#   # auto_suspend_timeout: 300       # optional; idle seconds before a machine goes to standby
+#   # ready_timeout: 120              # seconds to wait for a new machine to boot
+#   # name_prefix: deer-flow-         # machine names are <prefix><scope>-<random suffix>
+#   # replicas: 3                     # active + warm cap per gateway process
+#   # idle_timeout: 600               # warm seconds before the machine is deleted; 0 disables
+#   # environment:                    # merged into every command's environment
+#   #   PYTHONUNBUFFERED: "1"
+
+# Option 8: BytePlus veFaaS Cloud Sandbox
+# Provisions managed All-in-One Sandbox instances via BytePlus Function Service
+# (veFaaS) OpenAPI (Version=2024-06-06) and reuses AioSandbox for the data plane.
+# Requires no extra cloud SDK dependency (uses httpx + SigV4 directly).
+# sandbox:
+#   use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+#   # image: enterprise-public-ap-southeast-1.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0  # optional; requires sandbox.port
+#   # port: 8080                                            # required when sandbox.image or vefaas.command is set (InstanceImageInfo.Port)
+#   vefaas:
+#     region: ap-southeast-1
+#     endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
+#     function_id: $BYTEPLUS_VEFAAS_SANDBOX_APP_ID
+#     sandbox_base_url: $BYTEPLUS_VEFAAS_SANDBOX_BASE_URL   # unified domain or https://{sandbox_id}.example.com
+#     access_key_env: BYTEPLUS_ACCESS_KEY_ID
+#     secret_key_env: BYTEPLUS_SECRET_ACCESS_KEY
+#     # session_token_env: BYTEPLUS_SESSION_TOKEN           # optional STS temporary credentials
+#     # sandbox_access_token: $BYTEPLUS_VEFAAS_SANDBOX_ACCESS_TOKEN  # optional APIG data-plane token
+#     # cpu_milli: 1000                                     # 250..16000
+#     # memory_mb: 2048                                     # 512..131072
+#     # timeout_minutes: 60                                 # 3..1440
+#     # ready_timeout: 60                                   # seconds to wait for Ready/Running + HTTP readiness
+#     # command: 'sh -c "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'  # optional image-based startup override; requires sandbox.port; snapshot restores inherit the snapshot's command
+#     # snapshot_id: ""                                     # optional pre-baked base snapshot for new sandboxes
+#     # pause_on_idle: false                                # pause warm sandboxes on idle/eviction instead of killing
+#     # auto_pause: false                                   # pass AutoPauseConfig on CreateSandbox
+#     # snapshot_on_idle: false                             # snapshot clean idle sandboxes before kill & auto-restore
+#     # snapshot_type: disk                                 # disk | full
+#     # snapshot_retention_days: 7                          # 1..365 (optional)
+#     # snapshot_timeout: 120                               # seconds to wait for snapshot readiness
+#     # max_snapshots_per_sandbox: 3                        # ready snapshots retained per thread (1..100)
+#     # precache_images: []                                 # optional image URLs to precache via PrecacheSandboxImages
+#     # precache_on_startup: false                          # trigger background image precache on provider startup
+#     # tos_mount:                                          # optional per-thread scoped TOS mount
+#     #   enabled: false
+#     #   bucket: $BYTEPLUS_TOS_BUCKET
+#     #   prefix: deerflow-user-data
+#   # replicas: 3                     # active + warm soft cap per gateway process
+#   # idle_timeout: 600               # warm seconds before KillSandbox; 0 disables
+#   # prewarm: false                  # overlap likely sandbox startup with the first model call
+#   # prewarm_max_concurrent: 1       # pending/unused speculative prewarms per process
+#   # bash_command_timeout: 600       # default remote command timeout seconds
+#   # ownership:
+#   #   type: redis                   # required for multi-worker gateways sharing one veFaaS app
+#   # environment:
 #   #   PYTHONUNBUFFERED: "1"
 
 # ============================================================================
@@ -1992,6 +2212,10 @@ sandbox:
 # shared by ordinary `task` calls and durable batches. Waiting work is async;
 # queued subagents do not occupy a scheduler thread.
 subagent_runtime:
+  # Optional history for ordinary task delegates under a persistent parent
+  # graph. Currently supports only file-backed SQLite checkpoint storage.
+  # Restart Gateway after changing; independent of run_events.backend.
+  checkpoint_enabled: false
   max_running: 3
   max_queued: 64
   admission_policy: queue       # queue or reject when all slots are occupied
@@ -2036,6 +2260,8 @@ subagent_runtime:
 #       # token_budget:        # per-agent override of the global token_budget above
 #       #   max_tokens: 3000000  # raise the ceiling for deep-research tasks
 #       # model: qwen3:32b     # Use a specific model (default: inherit from lead agent)
+#       # thinking_enabled: true  # Enable thinking/reasoning for this subagent (default: false)
+#       # reasoning_effort: medium # Use an effort value or alias supported by this model
 #       # skills:               # Skill discovery/activation allowlist (default: all enabled)
 #       #   - web-search
 #       #   - data-analysis
@@ -2063,11 +2289,15 @@ subagent_runtime:
 #   #       - data-analysis
 #   #       - visualization
 #   #     model: inherit          # 'inherit' uses parent's model
+#   #     thinking_enabled: true   # Enable thinking/reasoning (default: false)
+#   #     reasoning_effort: medium  # Use an effort value or alias supported by this model
 #   #     max_turns: 80
 #   #     timeout_seconds: 600
 #
 #   # Model override: by default, subagents inherit the lead agent's model.
 #   # Set `model` to use a different model (e.g., a local Ollama model for cost savings).
+#   # Unset thinking requests false; the selected model's required-thinking policy
+#   # and effort defaults/aliases still apply. Parent thinking settings are not inherited.
 #   # The model name must match a name defined in the `models:` section above.
 
 # Durable native-subagent batches. Disabled by default because enabling it can
@@ -2103,6 +2333,71 @@ verification:
   receipts_render_mode: "delegation_only"
   judge_enabled: false
   judge_model_name: null
+
+# ============================================================================
+# HITL tool approval
+# ============================================================================
+# Pause high-risk tool calls for human approval before execution.
+# enabled=false (default) leaves all behavior unchanged.
+# The deployment policy covers writes and unknown tools, including MCP.
+# non_interactive: deny | allow is a legacy Ask-mode root-run override.
+# Auto uncertainty still denies unattended execution. Interactive children
+# wait through the parent-owned approval channel within their execution deadline.
+# Approval is not authorization: read_before_write, guardrails, and sandbox
+# authorization still apply after approval ("approve to try executing").
+hitl_approval:
+  enabled: false
+  tools: []  # Extra tools to review, including otherwise trusted read tools.
+  default_mode: ask  # ask | auto | full; independent of reasoning mode
+  allowed_modes: [ask, auto]  # Operator ceiling for client selections.
+  review_unknown_tools: true  # Includes extension, personal and platform MCP tools.
+  allow_tools: []
+  deny_tools: []  # Mandatory in every mode.
+  always_ask_tools: []  # Cannot use automatic review or thread grants.
+  reviewer_model: null  # Existing model profile; null reuses the execution model.
+  reviewer_timeout_seconds: 30
+  reviewer_max_input_bytes: 65536
+  max_payload_bytes: 524288
+  child_approval_timeout_seconds: 300
+  non_interactive: deny
+  # Maximum matching tool calls in one approval batch; 0 disables the count limit.
+  max_actions: 32
+
+# ============================================================================
+# Computer Use (optional desktop automation)
+# ============================================================================
+# Lets the agent operate desktop applications through a per-thread sidecar.
+# Off by default; nothing is installed until an operator opts in.
+# Tools are registered only when hitl_approval.enabled is true and
+# hitl_approval.always_ask_tools contains computer_session_start (and
+# computer_install when local_driver.allow_agent_install is true).
+# To avoid a prompt on every step, list these in hitl_approval.allow_tools:
+#   computer_setup_status, computer_observe, computer_click, computer_type,
+#   computer_key, computer_scroll, computer_drag, computer_request_takeover,
+#   computer_session_close
+# A tool name cannot be in both allow_tools and always_ask_tools.
+# Sessions are process-local: run a single Gateway process.
+# Licences and backend setup: docs/guide/computer-use.md
+computer_use:
+  enabled: false
+  backend: remote_cua  # remote_cua | local_cua_driver
+  idle_timeout_seconds: 900
+  lease:
+    default_ttl_minutes: 15  # Used when the agent does not ask for a TTL.
+    max_ttl_minutes: 60  # Hard ceiling, also for values edited on the approval card.
+  # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
+  # One endpoint serves one conversation at a time.
+  # remote:
+  #   base_url: https://desktop.internal:3211
+  #   token: $CUA_ENV_TOKEN
+  #   allow_insecure_http: false  # true only on a trusted private network.
+  # local_cua_driver: single-user local mode only (DEER_FLOW_AUTH_DISABLED=1,
+  # not production, one Gateway process). Refused everywhere else.
+  # local_driver:
+  #   allow_agent_install: false
+  #   apps:
+  #     - bundle_id: com.apple.TextEdit        # macOS
+  #     # - executable: /usr/bin/gnome-calculator  # Linux, Windows
 
 # ============================================================================
 # ACP Agents Configuration
@@ -2141,6 +2436,23 @@ verification:
 #     # auto_approve_permissions: false  # Set to true to auto-approve ACP permission requests
 #     # env:                             # Optional: inject environment variables into the agent subprocess
 #     #   OPENAI_API_KEY: $OPENAI_API_KEY  # $VAR resolves from host environment
+#
+#   pi:
+#     # Pi coding agent through the community ACP adapter (`pi-acp`).
+#     # Requires Node.js 22+ and pi 0.81.0+. Install both in the Gateway environment:
+#     # npm install --global @earendil-works/pi-coding-agent pi-acp
+#     # Configure pi's model provider/API key for the Gateway user.
+#     # For interactive sign-in, start `pi` and run `/login` in its terminal UI.
+#     command: pi-acp
+#     args: []
+#     # Alternatively, fetch the adapter on demand (requires network access):
+#     # command: npx
+#     # args: ["-y", "pi-acp"]
+#     description: Pi coding agent for repository tasks and code generation
+#     # Pi performs filesystem and shell operations directly; auto_approve_permissions
+#     # only handles ACP permission requests and is not a sandbox. Isolate untrusted tasks.
+#     # auto_approve_permissions: false  # Set to true only for trusted tasks
+#     # timeout_seconds: 1800            # Abort + kill the subprocess if it doesn't respond in time
 
 # ============================================================================
 # Skills Configuration
@@ -2265,7 +2577,7 @@ summarization:
   # Set to null to skip trimming (not recommended for very long conversations)
   trim_tokens_to_summarize: 15564
 
-  # Custom summary prompt template (null = use default LangChain prompt)
+  # Custom summary prompt template (null = use DeerFlow's built-in prompt)
   # The prompt should guide the model to extract important context
   summary_prompt: null
 
@@ -2409,10 +2721,9 @@ memory:
   # Backend-private config (a dict), passed verbatim to the backend __init__.
   # Each backend self-interprets it (DeerMem parses it into DeerMemConfig).
   #
-  # OpenViking example (replace this DeerMem backend_config block when
-  # manager_class is openviking). This first official-adapter integration uses
-  # one credential-bound OpenViking USER key for one DeerFlow user and supports
-  # middleware mode only. Use owner_user_id: default when DeerFlow auth is off.
+  # OpenViking single-user example (replace this DeerMem backend_config block
+  # when manager_class is openviking; supports middleware mode only). Use
+  # owner_user_id: default when DeerFlow auth is off.
   #
   # backend_config:
   #   base_url: http://openviking:1933
@@ -2433,6 +2744,26 @@ memory:
   #     injection_query: >-
   #       user profile preferences important entities events ongoing goals
   #       constraints and prior decisions
+  #
+  # OpenViking multi-user / multi-tenant isolation example (api_key mode,
+  # middleware mode only; mutually exclusive with owner_user_id/api_key_env):
+  #
+  # backend_config:
+  #   base_url: http://openviking:1933
+  #   user_credentials:
+  #     alice:
+  #       api_key_env: OPENVIKING_API_KEY_ALICE
+  #       tenant_id: acme # optional; derives tenant-isolated v2 session IDs
+  #     bob:
+  #       api_key_env: OPENVIKING_API_KEY_BOB
+  #       tenant_id: globex
+  #   # Or resolve credentials dynamically (optionally paired with user_credentials
+  #   # or injected programmatically via host_hooks["credential_provider"]):
+  #   # credential_provider: my_company.openviking_auth:VaultCredentialProvider
+  #   # credential_provider_config: {}
+  #   client_pool:              # multi-user mode only
+  #     max_clients: 64         # LRU cap (1..4096)
+  #     idle_ttl_seconds: 900.0 # null disables idle TTL eviction
   #
   # For a host-installed OpenViking used by Docker DeerFlow, set base_url to
   # http://host.docker.internal:1933 and allow_insecure_http: true. The bundled
@@ -2490,6 +2821,8 @@ memory:
     eviction_access_half_life_days: 30
     eviction_correction_reserved_fraction: 0.10
     eviction_correction_reserved_max: 10
+    eviction_reserved_categories: [correction] # hybrid-v1 only: tail-reserve categories; align with staleness_protected_categories & guaranteed_categories for end-to-end protection (default: ["correction"])
+    eviction_decay_exempt_categories: [] # hybrid-v1 only: categories exempt from confirmation freshness time-decay (default: [])
     eviction_audit_max_entries: 200 # metadata-only events per user/agent scope; 0 disables
     max_injection_tokens: 2000 # Maximum tokens for memory injection
     # Token counting strategy for memory-injection budgeting:
@@ -2783,6 +3116,16 @@ run_events:
   backend: memory
   max_trace_content: 10240
   track_token_usage: true
+  # With a fencing-capable SQL RunStore and DB event store:
+  # off: host-authorized writes still check Run incarnation, epoch and state;
+  #      stale Journal flushes after takeover or deletion may be rejected.
+  # strict: additionally checks raw SQL and unaware legacy writers via the
+  #         database trigger after an offline cutover.
+  # Restart-required; strict requires database.backend: postgres and backend: db.
+  # Stop every Gateway, activate the database policy, then restart all with the
+  # matching cutover ID. See docs/guide/configuration.md for the offline cutover.
+  producer_fencing: "off"
+  # producer_cutover_id: deployment-2026-10-27
 
 # ============================================================================
 # Agent Storage Configuration
@@ -2872,6 +3215,28 @@ scheduler:
   recursion_limit: 1000
 
 # ============================================================================
+# Per-user browser OAuth for a deployment MCP service is configured in the
+# matching extensions_config.json server via user_oauth. See backend/docs/MCP_SERVER.md.
+
+# Per-agent MCP credentials (opt-in, deployment-managed HTTP servers only).
+# Bindings stay operator-owned here; set agent_auth: true on the matching
+# extensions_config.json server. See backend/docs/MCP_SERVER.md for the digest
+# command, GitOps rollouts, and durable-task revocation behavior.
+mcp_agent_auth: {}
+# mcp_agent_auth:
+#   research-tickets:
+#     server: ticketing
+#     agent: research-bot
+#     owners: ["member-user-id"]  # Explicit IDs; one list may cover shared copies.
+#     definition_digests: ["<approved 64-character SHA-256 digest>"]
+#     # Or grants: runtime (no owners/definition_digests here): an administrator
+#     # maintains them via /api/mcp/agent-auth without a restart.
+#     oauth:
+#       grant_type: client_credentials
+#       token_url: https://idp.example/realms/work/protocol/openid-connect/token
+#       client_id: research-bot
+#       client_secret: $RESEARCH_BOT_CLIENT_SECRET
+
 # Long-running MCP Tasks Configuration
 # ============================================================================
 # Durable runtime for ordinary MCP submit/status/cancel task toolsets. It is
@@ -3639,6 +4004,15 @@ authorization:
 # See examples/deerflow-extension-example for a package that exercises all five.
 #
 # plugins:
+#   - name: workspace-search
+#     package: deerflow-extension-workspace-search
+#     use: deerflow_workspace_search:install
+#     table_prefix: extension_workspace_search_
+#     enabled: true
+#     # Install examples/deerflow-extension-workspace-search first; restart Gateway.
+#     # SQLite/Postgres reuse the application database. Memory deployments use:
+#     config:
+#       path: .deer-flow/workspace-search.db
 #   - name: example                       # PEP 621 entry-point name
 #     package: deerflow-extension-example # Python distribution managed by uv
 #     use: deerflow_extension_example:install

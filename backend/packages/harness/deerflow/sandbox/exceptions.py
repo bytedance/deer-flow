@@ -31,6 +31,17 @@ class SandboxRuntimeError(SandboxError):
     pass
 
 
+class SandboxRecoveryDeferredError(SandboxRuntimeError):
+    """The sandbox operation requires further evidence or an outstanding teardown to finish."""
+
+    def __init__(self, sandbox_id: str, reason: str, *, retry_action: str = "acquisition"):
+        super().__init__(
+            f"Sandbox recovery deferred: {reason}. Retry {retry_action} shortly.",
+            {"sandbox_id": sandbox_id, "retryable": True},
+        )
+        self.sandbox_id = sandbox_id
+
+
 class SandboxCommandError(SandboxError):
     """Raised when a command execution fails in the sandbox."""
 

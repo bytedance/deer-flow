@@ -13,6 +13,7 @@ which persists no run history to report on.
 
 import asyncio
 import logging
+import math
 from datetime import UTC, datetime, time, timedelta
 from typing import NamedTuple
 
@@ -26,6 +27,7 @@ from deerflow.config import get_app_config
 from deerflow.config.agents_config import list_custom_agents
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.run.model import RunRow
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 
 logger = logging.getLogger(__name__)
@@ -89,6 +91,7 @@ class ConsoleUsageDay(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     runs: int = 0
+    batch_items: int = Field(default=0, description="Subagent batch items with an attempt whose usage was written this day; those tokens are included above")
     cost: float | None = Field(default=0.0, description="Estimated spend for the day across priced runs; null when any call explicitly lacks usage")
 
 
@@ -109,6 +112,7 @@ class ConsoleUsageResponse(BaseModel):
     by_model: dict[str, ConsoleUsageModelBreakdown]
     total_tokens: int
     total_runs: int
+    total_batch_items: int = Field(default=0, description="Subagent batch items in the window; they are not runs, but their tokens are included in the totals and by_model")
     total_cost: float | None = Field(default=None, description="Estimated spend for the window; null when pricing is unavailable or any call explicitly lacks usage")
     currency: str | None = Field(default=None, description="Display currency taken from the first configured pricing entry")
 
@@ -159,6 +163,8 @@ def _build_pricing_map() -> dict[str, _ModelPricing]:
     schema change. Entries are keyed by both the config ``name`` and the
     provider ``model`` id (plus lowercase variants), because
     ``token_usage_by_model`` buckets carry the provider-reported model name.
+    It reads the live config, so async routes call it through
+    ``asyncio.to_thread``.
     """
     try:
         models = get_app_config().models
@@ -180,6 +186,14 @@ def _build_pricing_map() -> dict[str, _ModelPricing]:
             cache_hit_price = float(raw_hit_price) if raw_hit_price is not None else None
         except (TypeError, ValueError):
             logger.warning("console: ignoring malformed pricing on model %s", model_cfg.name)
+            continue
+        # ``float("nan")`` / ``float(".inf")`` parse successfully, and NaN then
+        # survives every ``<=`` comparison below and every ``round()``, ending up
+        # in the JSON body where Starlette rejects it (allow_nan=False) -- a 500
+        # for the whole usage report. Treat non-finite prices as malformed, the
+        # same way the rest of the config layer does (allow_inf_nan=False).
+        if any(not math.isfinite(price) for price in (input_price, output_price, cache_hit_price) if price is not None):
+            logger.warning("console: ignoring non-finite pricing on model %s", model_cfg.name)
             continue
         if input_price <= 0 and output_price <= 0:
             continue
@@ -228,8 +242,36 @@ def _token_cost(input_tokens: int, output_tokens: int, price: _ModelPricing, cac
     return (uncached / 1_000_000) * price.input_per_million + (cache_read / 1_000_000) * hit_price + (output_tokens / 1_000_000) * price.output_per_million
 
 
+def _token_count(value: object) -> int:
+    """Coerce one stored token counter to a non-negative ``int``.
+
+    ``token_usage_by_model`` is a JSON column written from provider-reported
+    usage, so a bucket value is not guaranteed to be a number: providers have
+    shipped counters as strings ("n/a", "1.0"), and rows written by older
+    build/import paths may hold anything JSON can express. The console already
+    skips buckets that are not dicts and pricing that is not numeric; coercing
+    counters the same way keeps one junk bucket from failing the whole report
+    with a 500. Booleans are rejected because ``int(True) == 1`` would invent a
+    token, and negatives cannot be spend.
+
+    A JSON integer is not bounded by the float range: ``10**400`` parses as an
+    exact ``int``, and ``_token_cost`` then divides it by a million, which
+    raises ``OverflowError`` on the way back to a float. Such a value is junk
+    in exactly the same way as ``"n/a"``, so it is rejected here too.
+    """
+    if isinstance(value, bool):
+        return 0
+    try:
+        count = int(value)  # type: ignore[arg-type]
+        if count < 0 or not math.isfinite(float(count)):
+            return 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return count
+
+
 def _usage_is_missing(usage: dict) -> bool:
-    return int(usage.get("missing_usage_calls") or 0) > 0
+    return _token_count(usage.get("missing_usage_calls")) > 0
 
 
 def _has_missing_usage(token_usage_by_model: object) -> bool:
@@ -263,11 +305,11 @@ def _run_cost(
             price = _lookup_pricing(pricing, model)
             if price is None:
                 continue
-            input_tokens = int(usage.get("input_tokens") or 0)
-            output_tokens = int(usage.get("output_tokens") or 0)
+            input_tokens = _token_count(usage.get("input_tokens"))
+            output_tokens = _token_count(usage.get("output_tokens"))
             if input_tokens == 0 and output_tokens == 0:
                 continue
-            cost += _token_cost(input_tokens, output_tokens, price, int(usage.get("cache_read_tokens") or 0))
+            cost += _token_cost(input_tokens, output_tokens, price, _token_count(usage.get("cache_read_tokens")))
             priced = True
     if priced:
         return cost
@@ -302,7 +344,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
         run_where += (RunRow.user_id == user_id,)
     thread_where = (ThreadMetaRow.user_id == user_id,) if user_id else ()
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
 
     async with sf() as session:
         total_runs = await session.scalar(select(func.count()).select_from(RunRow).where(*run_where)) or 0
@@ -338,6 +380,15 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
                 if cost is not None:
                     cost_sum += cost
             total_cost = round(cost_sum, 6) if cost_sum is not None else None
+
+    # Subagent batch items are not runs; their tokens and spend still count.
+    # Each entry is one model's tokens of one item attempt, priced at that
+    # model's rate with its cache hits.
+    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None):
+        total_tokens += item["total_tokens"]
+        price = _lookup_pricing(pricing, item["model_name"])
+        if total_cost is not None and price is not None:
+            total_cost = round(total_cost + _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"]), 6)
 
     try:
         # Filesystem scan; resolves the effective user internally (AuthMiddleware
@@ -393,7 +444,7 @@ async def console_runs(
     async with sf() as session:
         rows = (await session.execute(stmt)).all()
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
     has_more = len(rows) > limit
     now = datetime.now(UTC)
     items: list[ConsoleRunItem] = []
@@ -464,7 +515,7 @@ async def console_usage(
         d = (start_local + timedelta(days=i)).isoformat()
         day_buckets[d] = ConsoleUsageDay(date=d)
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
     by_model: dict[str, ConsoleUsageModelBreakdown] = {}
     total_tokens = 0
     total_runs = 0
@@ -511,9 +562,9 @@ async def console_usage(
                 entry.runs += 1
                 if not isinstance(usage, dict):
                     continue
-                entry.tokens += int(usage.get("total_tokens", 0) or 0)
-                entry.input_tokens += int(usage.get("input_tokens") or 0)
-                entry.cache_read_tokens += int(usage.get("cache_read_tokens") or 0)
+                entry.tokens += _token_count(usage.get("total_tokens"))
+                entry.input_tokens += _token_count(usage.get("input_tokens"))
+                entry.cache_read_tokens += _token_count(usage.get("cache_read_tokens"))
                 price = _lookup_pricing(pricing, model)
                 if _usage_is_missing(usage):
                     missing_models.add(model.lower())
@@ -522,7 +573,7 @@ async def console_usage(
                         # equal rates on an unrelated model are not aliases.
                         missing_model_prices.add(id(price))
                 if price is not None:
-                    model_cost = _token_cost(int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0), price, int(usage.get("cache_read_tokens") or 0))
+                    model_cost = _token_cost(_token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens")), price, _token_count(usage.get("cache_read_tokens")))
                     entry.cost = round((entry.cost or 0.0) + model_cost, 6)
         elif row.model_name and run_tokens > 0:
             # Legacy rows predating token_usage_by_model: fall back to the run's model.
@@ -532,6 +583,40 @@ async def console_usage(
             entry.runs += 1
             if run_cost is not None:
                 entry.cost = round((entry.cost or 0.0) + run_cost, 6)
+
+    # Subagent batch items run outside any run. Each entry is one model's
+    # tokens of one item attempt, dated by when that attempt's usage was
+    # written and priced at that model's rate with its cache hits.
+    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc)
+    window_items: set[str] = set()
+    day_items: dict[str, set[str]] = {}
+    for item in batch_items:
+        at = _as_utc(item["at"])
+        day = ((at + tz_delta).date()).isoformat() if at is not None else None
+        bucket = day_buckets.get(day) if day is not None else None
+        if bucket is None:
+            continue
+        bucket.total_tokens += item["total_tokens"]
+        bucket.input_tokens += item["input_tokens"]
+        bucket.output_tokens += item["output_tokens"]
+        day_items.setdefault(day, set()).add(item["item_id"])
+        bucket.batch_items = len(day_items[day])
+        total_tokens += item["total_tokens"]
+        window_items.add(item["item_id"])
+        model = item["model_name"] or "unknown"
+        entry = by_model.setdefault(model, ConsoleUsageModelBreakdown())
+        entry.tokens += item["total_tokens"]
+        entry.input_tokens += item["input_tokens"]
+        entry.cache_read_tokens += item["cache_read_tokens"]
+        price = _lookup_pricing(pricing, item["model_name"])
+        if price is not None:
+            item_cost = _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
+            entry.cost = round((entry.cost or 0.0) + item_cost, 6)
+            if bucket.cost is not None:
+                bucket.cost = round(bucket.cost + item_cost, 6)
+            if total_cost is not None:
+                total_cost = round(total_cost + item_cost, 6)
+    total_batch_items = len(window_items)
 
     # Missing usage stays unknown even if a later known bucket or legacy row
     # shares this model. Do not restore its quote by treating None as zero.
@@ -545,6 +630,7 @@ async def console_usage(
         by_model=by_model,
         total_tokens=total_tokens,
         total_runs=total_runs,
+        total_batch_items=total_batch_items,
         total_cost=total_cost,
         currency=_pricing_currency(pricing),
     )

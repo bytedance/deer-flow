@@ -14,6 +14,7 @@ Leaf families:
 - ``file:<path> json-valid`` — explicit UTF-8 JSON syntax check, capped at 50,000 bytes.
   Read up to the cap plus one byte and verify completeness; oversize, truncated reads
   and parser resource limits remain UNVERIFIED. Reject NaN/Infinity; no schema or semantic validation.
+- ``file:<path> json-keys:[...]`` — require exact top-level keys in a bounded JSON object.
 - ``file:<path> exists`` / ``file:<path> non-empty`` — read through
   ``read_current_file_content`` (the ``ReadBeforeWriteMiddleware``
   precedent), **scoped to the shared thread workspace**: the path must
@@ -57,7 +58,7 @@ to the runtime hard gate so the model never conflates deterministic
 execution evidence with task acceptance.
 
 All functions are pure (sandbox IO only through the injected reader/prober);
-the async caller offloads the whole check with ``asyncio.to_thread``.
+the async caller offloads the whole check and drains it on cancellation.
 """
 
 from __future__ import annotations
@@ -100,7 +101,10 @@ _PROVIDER_ERROR_PREFIX = "Error:"
 
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
 _JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
-_CSV_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+csv-columns:(?P<columns>.+)$", re.IGNORECASE)
+_FILE_NAME_LIST_LEAF_RE = re.compile(
+    r"^file:(?P<path>[^\r\n]+?)\s+(?P<op>json-keys|csv-columns):(?P<payload>[\s\S]*)$",
+    re.IGNORECASE,
+)
 _FILE_WRITTEN_RE = re.compile(r"^file_written:(?P<path>.+)$", re.IGNORECASE)
 _TESTS_PASSED_RE = re.compile(r"^tests_passed:(?P<command>.+)$", re.IGNORECASE)
 
@@ -284,7 +288,7 @@ _TEST_FAIL_SHAPE_RE = re.compile(
 
 class AcceptanceLeaf(TypedDict):
     criterion: str  # original criterion text (bounded)
-    family: str  # file_exists | file_non_empty | file_json_valid | file_csv_columns | file_written | tests_passed | undecidable
+    family: str  # file_exists | file_non_empty | file_json_valid | file_json_keys | file_csv_columns | file_written | tests_passed | undecidable
     checked: bool  # a deterministic check ran
     holds: bool  # checked AND the condition holds; always False when unchecked
     detail: str  # short evidence note (bounded)
@@ -311,9 +315,13 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     json_match = _JSON_FILE_LEAF_RE.match(criterion)
     if json_match is not None:
         return "file_json_valid", json_match.group("path")
-    csv_match = _CSV_FILE_LEAF_RE.match(criterion)
-    if csv_match is not None:
-        return "file_csv_columns", csv_match.group("path")
+    name_list_match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if name_list_match is not None:
+        op = name_list_match.group("op").lower()
+        if op == "json-keys":
+            return "file_json_keys", name_list_match.group("path")
+        if name_list_match.group("payload"):
+            return "file_csv_columns", name_list_match.group("path")
     written_match = _FILE_WRITTEN_RE.match(criterion)
     if written_match is not None:
         return "file_written", written_match.group("path")
@@ -460,7 +468,12 @@ def _probe_file_size(runtime: Any, resolved: str, thread_data: Mapping[str, Any]
     try:
         from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
 
+        sandbox = None if is_local_sandbox(runtime) else ensure_sandbox_initialized(runtime)
         if is_local_sandbox(runtime):
+            # Lazy acquisition followed a lexical scope check. Apply the
+            # same canonical scope check as for an initialized local sandbox.
+            if sandbox is not None and _resolve_scoped_path(resolved, thread_data, resolve_symlinks=True) is None:
+                return None
             host_path = _resolve_local_read_path(resolved, thread_data)
             if host_path == resolved:
                 # A mount-mapped virtual path: only the provider's mount
@@ -468,7 +481,7 @@ def _probe_file_size(runtime: Any, resolved: str, thread_data: Mapping[str, Any]
                 return None
             stat_result = os.stat(host_path)
             return stat_result.st_size if stat.S_ISREG(stat_result.st_mode) else None
-        sandbox = ensure_sandbox_initialized(runtime)
+        assert sandbox is not None
         root = "/".join(resolved.split("/")[:4])  # the /mnt/user-data/{workspace|outputs} mount root
         output = sandbox.execute_command(
             f"/usr/bin/env -i /bin/sh -c {shlex.quote(_SIZE_PROBE_INNER_SCRIPT)} probe {shlex.quote(resolved)} {shlex.quote(root)}",
@@ -570,8 +583,19 @@ _JSON_READ_INNER_SCRIPT = (
 )
 
 
-def _read_bounded_file_content(runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, *, deadline: float | None = None) -> bytes | None:
-    """Read up to the cap plus one byte to detect growth; return None if completeness is uncertain."""
+def _read_bounded_file_content(
+    runtime: Any,
+    resolved: str,
+    thread_data: Mapping[str, Any] | None,
+    *,
+    deadline: float | None = None,
+    admission_denied: bool | None = None,
+) -> bytes | None:
+    """Read up to the cap plus one byte to detect growth; return None if completeness is uncertain.
+
+    ``admission_denied=False`` carries an admission decision already made on
+    the owning event loop; ``None`` rechecks the live grant here (sync path).
+    """
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
     from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
 
@@ -599,7 +623,8 @@ def _read_bounded_file_content(runtime: Any, resolved: str, thread_data: Mapping
             return None
         return payload[:-4] if payload.endswith(b"\n000") else None
     # Reuse live sandbox authorization; persisted local sandbox IDs cannot bypass revoked permissions.
-    authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+    if admission_denied is None:
+        authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
     host_path = _resolve_local_read_path(resolved, thread_data)
     if host_path == resolved:
         return None
@@ -629,15 +654,15 @@ def _reject_json_constant(value: str) -> None:
     raise _NonStandardJSONConstant(value)
 
 
-def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int) -> AcceptanceLeaf:
-    """Check JSON syntax only for complete UTF-8 documents within the read cap."""
+def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, required_keys: list[str] | None = None, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    """Check complete bounded UTF-8 JSON and optionally require object keys."""
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
 
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
         base["detail"] = f"JSON file exceeds {_FILE_CONTENT_READ_CAP_BYTES}-byte read cap; content not read"
         return base
     try:
-        content = _read_bounded_file_content(runtime, resolved, thread_data)
+        content = _read_bounded_file_content(runtime, resolved, thread_data, admission_denied=admission_denied)
     except (FileNotFoundError, SandboxFileNotFoundError):
         base["checked"] = True
         base["detail"] = "file does not exist"
@@ -650,7 +675,7 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
         return base
     try:
         # Validate numeric syntax without converting large integers or overflowing floating-point values.
-        json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant, parse_int=str, parse_float=str)
+        document = json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant, parse_int=str, parse_float=str)
     except (UnicodeDecodeError, json.JSONDecodeError, _NonStandardJSONConstant):
         base["checked"] = True
         base["detail"] = "invalid UTF-8 JSON syntax"
@@ -659,38 +684,49 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
         base["detail"] = "JSON parser resource limit; syntax unverified"
         return base
     base["checked"] = True
+    if required_keys is not None:
+        if not isinstance(document, dict):
+            base["detail"] = "JSON root is not an object"
+        elif not set(required_keys).issubset(document.keys()):
+            missing = sorted(set(required_keys) - document.keys())
+            base["detail"] = f"JSON object is missing required top-level keys: {json.dumps(missing, ensure_ascii=False)}"
+        else:
+            base["holds"] = True
+            base["detail"] = "JSON object contains all required top-level keys"
+        return base
+
     base["holds"] = True
     base["detail"] = f"valid JSON syntax, {len(content)} bytes; no schema validation"
     return base
 
 
-def _parse_csv_columns(criterion: str) -> list[str] | None:
-    """Require an explicit JSON array of unique, nonempty, exact column names."""
-    match = _CSV_FILE_LEAF_RE.match(criterion)
-    if match is None:
+def _parse_required_names(criterion: str, expected_op: str) -> list[str] | None:
+    """Require an explicit JSON array of unique, nonempty, exact names."""
+    match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if match is None or match.group("op").lower() != expected_op:
         return None
     try:
-        columns = json.loads(match.group("columns"))
+        names = json.loads(match.group("payload"))
     except (ValueError, RecursionError):
         return None
-    if not isinstance(columns, list) or not columns or any(not isinstance(column, str) or not column for column in columns):
+    if not isinstance(names, list) or not names or any(not isinstance(name, str) or not name for name in names):
         return None
     try:
-        for column in columns:
-            column.encode("utf-8")
+        for name in names:
+            name.encode("utf-8")
     except UnicodeEncodeError:
         return None
-    return columns if len(set(columns)) == len(columns) else None
+    return names if len(set(names)) == len(names) else None
 
 
-def _check_csv_header(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, columns: list[str]) -> AcceptanceLeaf:
+def _check_csv_header(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, columns: list[str], *, admission_denied: bool | None = None) -> AcceptanceLeaf:
     """Check only the first CSV record from a bounded prefix, never the data rows."""
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
     from deerflow.sandbox.tools import is_local_sandbox
 
     deadline = time.monotonic() + 5 if is_local_sandbox(runtime) else None
     try:
-        content = _read_bounded_file_content(runtime, resolved, thread_data, deadline=deadline)
+        content = _read_bounded_file_content(runtime, resolved, thread_data, deadline=deadline, admission_denied=admission_denied)
     except (FileNotFoundError, SandboxFileNotFoundError):
         base["checked"] = True
         base["detail"] = "file does not exist"
@@ -771,7 +807,17 @@ def _check_file_leaf(
     size_prober: Callable[[Any, str, Mapping[str, Any] | None], int | None],
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None],
     csv_columns: list[str] | None = None,
+    json_keys: list[str] | None = None,
+    admission_denied: bool | None = None,
 ) -> AcceptanceLeaf:
+    """Check one file criterion.
+
+    ``admission_denied`` carries a ``sandbox:execute`` decision made by the
+    async entry point (``check_acceptance_criteria_async``): ``True`` denies
+    without probing, ``False`` means already authorized, and ``None`` (the
+    synchronous default) runs the live gate here — a persisted local sandbox
+    id never retains a grant.
+    """
     criterion_path = path.strip()
     # Lazy imports: the sandbox helpers pull the provider stack, and this
     # package is imported in cycles with deerflow.tools (same pattern as
@@ -783,10 +829,17 @@ def _check_file_leaf(
     if family == "file_csv_columns" and csv_columns is None:
         base["detail"] = "csv-columns requires a nonempty JSON array of unique nonempty strings"
         return base
-    if family in ("file_json_valid", "file_csv_columns") and is_local_sandbox(runtime):
+    if family == "file_json_keys" and json_keys is None:
+        base["detail"] = "json-keys requires a nonempty JSON array of unique nonempty strings"
+        return base
+    if admission_denied is True:
+        base["detail"] = "sandbox access denied; file unverified"
+        return base
+    local = is_local_sandbox(runtime)
+    if local and admission_denied is None:
         from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
 
-        # Authorize before canonicalization or metadata probes can disclose file existence.
+        # Authorize before canonicalization or metadata probes.
         try:
             authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
         except SandboxError:
@@ -796,7 +849,7 @@ def _check_file_leaf(
     # Symlink escapes are a local-sandbox concern (host-visible links); remote
     # providers resolve paths inside the sandbox where the parent cannot
     # canonicalize, so the check stays lexical there.
-    resolved = _resolve_scoped_path(criterion_path, thread_data, resolve_symlinks=is_local_sandbox(runtime))
+    resolved = _resolve_scoped_path(criterion_path, thread_data, resolve_symlinks=local)
     if resolved is None:
         base["detail"] = "path is outside the shared thread workspace" if thread_data else "shared thread workspace unavailable"
         return base
@@ -814,9 +867,9 @@ def _check_file_leaf(
         base["detail"] = "file size could not be established by a bounded probe; content not read"
         return base
     if family == "file_csv_columns" and csv_columns is not None:
-        return _check_csv_header(base, runtime, resolved, thread_data, probed_size, csv_columns)
-    if family == "file_json_valid":
-        return _check_json_file(base, runtime, resolved, thread_data, probed_size)
+        return _check_csv_header(base, runtime, resolved, thread_data, probed_size, csv_columns, admission_denied=admission_denied)
+    if family in ("file_json_valid", "file_json_keys"):
+        return _check_json_file(base, runtime, resolved, thread_data, probed_size, required_keys=json_keys, admission_denied=admission_denied)
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
         # Large deliverable: the size probe proved the file exists, is
         # regular, and is non-empty (size > cap > 0) — answering the
@@ -857,6 +910,10 @@ def _check_file_leaf(
     except (OSError, SandboxError) as exc:
         base["detail"] = _bound_detail(f"read failed: {exc}")
         return base
+    # The probes above may have lazily initialized the parent's sandbox, so the
+    # earlier classification can be stale: recheck before interpreting the
+    # provider result. A local read returns genuine content even when it starts
+    # with ``Error:``; only a remote provider encodes failures as text.
     if not is_local_sandbox(runtime) and content.startswith(_PROVIDER_ERROR_PREFIX):
         # A missing/inaccessible file on a REMOTE provider comes back as an
         # error string, not an exception — the check ran and the file cannot
@@ -2161,13 +2218,20 @@ def check_acceptance_criteria(
     content_reader: Callable[[Any, str], str] | None = None,
     size_prober: Callable[[Any, str, Mapping[str, Any] | None], int | None] | None = None,
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None] | None = None,
+    admission_denied: bool | None = None,
 ) -> AcceptanceVerdict | None:
     """Check each decidable criterion against recorded execution evidence.
 
     Returns ``None`` when no usable criterion exists (caller stamps nothing).
-    Synchronous: the async call site offloads via ``asyncio.to_thread`` —
-    ``content_reader`` performs sandbox IO. The shared normalizer keeps the
+    The async call site offloads the synchronous sandbox IO and drains it
+    before cleanup. The shared normalizer keeps the
     checked list identical to the persisted and delegated list.
+
+    ``admission_denied`` carries a ``sandbox:execute`` decision already made
+    by an async entry point (``check_acceptance_criteria_async``): ``True``
+    denies every file leaf without probing, ``False`` skips the worker
+    gate, and ``None`` (default) runs the live gate per leaf. The worker never
+    reconstructs a loop-affine authorization provider off the event loop.
     """
     criteria = normalize_acceptance_criteria(acceptance_criteria)
     if not criteria:
@@ -2197,7 +2261,9 @@ def check_acceptance_criteria(
                 content_reader=content_reader,
                 size_prober=size_prober,
                 readable_prober=readable_prober,
-                csv_columns=_parse_csv_columns(criterion) if family == "file_csv_columns" else None,
+                csv_columns=_parse_required_names(criterion, "csv-columns") if family == "file_csv_columns" else None,
+                json_keys=_parse_required_names(criterion, "json-keys") if family == "file_json_keys" else None,
+                admission_denied=admission_denied,
             )
         elif tests_match is not None:
             leaf = _check_tests_passed_leaf(tests_match.group("command"), bash_executions, thread_data)
@@ -2214,6 +2280,58 @@ def check_acceptance_criteria(
         unchecked=[leaf["criterion"] for leaf in leaves if not leaf["checked"]],
         all_hold=all(leaf["checked"] and leaf["holds"] for leaf in leaves),
     )
+
+
+async def check_acceptance_criteria_async(
+    acceptance_criteria: list[str] | None,
+    *,
+    runtime: Any = None,
+    thread_data: Mapping[str, Any] | None = None,
+    bash_executions: list[dict[str, Any]] | None = None,
+) -> AcceptanceVerdict | None:
+    """Async entry point: decide ``sandbox:execute`` on the owning event loop.
+
+    Custom authorization providers may create loop-affine clients in
+    ``__init__``, so the admission decision must be made here — before the
+    checklist is offloaded to a worker — not reconstructed inside the worker.
+    The decision applies even when the sandbox kind is unknown before lazy
+    acquisition. Drain the checklist before the parent releases its sandbox.
+    """
+    from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
+    from deerflow.sandbox.exceptions import SandboxError
+    from deerflow.sandbox.lease import run_sync_lifecycle_operation
+    from deerflow.sandbox.tools import _SANDBOX_AUTHORIZATION_CHECKED
+
+    criteria = normalize_acceptance_criteria(acceptance_criteria)
+    if not criteria:
+        return None
+
+    admission_denied: bool | None = None
+    token = None
+    if any(parse_file_criterion(criterion) is not None for criterion in criteria):
+        try:
+            await authorize_sandbox_execution_async(
+                context=getattr(runtime, "context", None) or {},
+                app_config=await safe_app_config_async(),
+            )
+        except SandboxError:
+            admission_denied = True
+        else:
+            admission_denied = False
+            token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+
+    try:
+        return await run_sync_lifecycle_operation(
+            check_acceptance_criteria,
+            criteria,
+            runtime=runtime,
+            thread_data=thread_data,
+            bash_executions=bash_executions,
+            admission_denied=admission_denied,
+        )
+    finally:
+        if token is not None:
+            _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def validate_acceptance_verdict(value: object) -> AcceptanceVerdict | None:

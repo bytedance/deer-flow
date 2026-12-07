@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,8 +14,18 @@ from deerflow.subagents import batch_service as service_module
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.capacity import SubagentExecutionCapacity
+from deerflow.utils import assembly_io
 
 _MISSING = object()
+
+
+@pytest.fixture
+def isolated_assembly_pool(monkeypatch):
+    # Lifecycle deadlines must not include work queued by other tests, while
+    # retaining the real off-loop assembly and cancellation behavior.
+    with ThreadPoolExecutor(max_workers=assembly_io._ASSEMBLY_WORKERS, thread_name_prefix="test-batch-assembly") as pool:
+        monkeypatch.setattr(assembly_io, "_ASSEMBLY_EXECUTOR", pool)
+        yield
 
 
 class FakeStatus(Enum):
@@ -356,13 +367,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             return "execution-1"
 
     repository = Repository()
+    assembled_tool_kwargs = {}
+
+    def assemble_tools(**kwargs):
+        assembled_tool_kwargs.update(kwargs)
+        return []
+
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
     monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
     monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
     monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble_tools)
     service = SubagentBatchService(
         repository=repository,
         config=SubagentBatchesConfig(),
@@ -378,6 +395,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert repository.finalized["succeeded"] is True
     assert repository.finalized["result"] == "done"
     assert executor_kwargs["execution_capacity"] is execution_capacity
+    assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
     assert executor_kwargs["knowledge_scope"] == {
         "version": 1,
         "mode": "selected",
@@ -471,6 +489,84 @@ async def test_execute_item_polls_completion_without_waiting_for_lease_renewal(m
     assert repository.finalized is not None
     assert repository.finalized["result"] == "fast result"
     assert repository.renews == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_finalize_keeps_the_attempts_token_usage(monkeypatch) -> None:
+    result = SimpleNamespace(
+        status=FakeStatus.COMPLETED,
+        result="done",
+        error=None,
+        stop_reason=None,
+        token_usage_records=[{"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}],
+    )
+
+    class Repository:
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {
+                        "id": "batch-1",
+                        "thread_id": "thread-1",
+                        "user_id": "user-1",
+                        "run_id": "run-1",
+                        "execution_spec": _request().execution_spec,
+                    },
+                }
+            ]
+
+        async def mark_item_running(self, *_args, **_kwargs):
+            return True
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            return {"valid": True, "cancel_requested": False}
+
+        async def finalize_item(self, *_args, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                raise RuntimeError("commit rolled back")
+            return True
+
+    class Executor:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def execute_async(self, _prompt, task_id=None):
+            return "execution-1"
+
+    repository = Repository()
+    monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(poll_interval_seconds=0.1, lease_seconds=120),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+    )
+
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=1)
+
+    assert len(repository.calls) == 2
+    retry = repository.calls[1]
+    assert retry["succeeded"] is False
+    assert retry["token_usage"] == {
+        "input_tokens": 30,
+        "output_tokens": 15,
+        "total_tokens": 45,
+        "by_model": {"model-a": {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}},
+    }
+    assert retry["model_name"] == "model-a"
 
 
 class _Registry:
@@ -626,7 +722,7 @@ async def test_stopped_item_releases_its_execution_once_it_turns_terminal(monkey
 
 
 @pytest.mark.asyncio
-async def test_item_error_cancels_and_releases_an_unfinished_execution(monkeypatch) -> None:
+async def test_item_error_cancels_and_releases_an_unfinished_execution(monkeypatch, isolated_assembly_pool) -> None:
     # A repository error while polling fails the durable item; the subagent
     # must not keep running unsupervised, nor stay in the registry.
     registry = _Registry()
@@ -1214,3 +1310,25 @@ async def test_terminal_item_cleanup_fence_budget_does_not_renew_forever(monkeyp
         execution_done.set()
         await asyncio.gather(*workers, return_exceptions=True)
         registry.cleanup("execution-1")
+
+
+def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
+    usage = service_module._usage(
+        [
+            {"model_name": "provider-a", "input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cache_read_tokens": 70},
+            {"model_name": None, "input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+            {"model_name": "provider-a", "input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
+        ],
+        "model-a",
+    )
+    assert usage == {
+        "input_tokens": 125,
+        "output_tokens": 13,
+        "total_tokens": 138,
+        "cache_read_tokens": 70,
+        "by_model": {
+            "provider-a": {"input_tokens": 120, "output_tokens": 12, "total_tokens": 132, "cache_read_tokens": 70},
+            "model-a": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+        },
+    }
+    assert service_module._usage([], "model-a") is None

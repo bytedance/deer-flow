@@ -8,9 +8,9 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
 from support.skill_export_platform import requires_safe_capture
 
 from app.gateway import skill_export as service
@@ -48,7 +48,17 @@ def app(tmp_path, monkeypatch):
 
 
 @requires_safe_capture
-def test_manifest_download_and_changed_revision(app):
+@pytest.mark.parametrize("close_fails", [False, True], ids=["ordinary-close", "failed-close"])
+def test_manifest_download_and_changed_revision(app, monkeypatch, caplog, close_fails):
+    if close_fails:
+        close = SkillExportArchive.close
+
+        def close_then_fail(archive):
+            close(archive)
+            raise OSError("injected archive close failure")
+
+        monkeypatch.setattr(SkillExportArchive, "close", close_then_fail)
+
     with TestClient(app) as client:
         preview = client.get("/api/skills/custom/demo/export-manifest")
         assert preview.status_code == 200, preview.text
@@ -64,6 +74,11 @@ def test_manifest_download_and_changed_revision(app):
         assert int(response.headers["content-length"]) == len(response.content)
         with ZipFile(BytesIO(response.content)) as archive:
             assert archive.read("demo/SKILL.md").endswith(b"alice")
+        if close_fails:
+            records = [record for record in caplog.records if record.name == service.__name__]
+            assert len(records) == 1
+            assert "skill='demo'" in records[0].getMessage()
+            assert isinstance(records[0].exc_info[1], OSError)
         (app.state.stores["alice"].get_custom_skill_dir("demo") / "extra.txt").write_bytes(b"new")
         stale = client.get(url)
         assert stale.status_code == 409
@@ -171,8 +186,6 @@ def test_busy_and_unexpected_errors_keep_safe_response(app, monkeypatch):
 @pytest.mark.asyncio
 async def test_client_disconnect_signals_worker_and_preserves_user_context():
     from contextvars import ContextVar
-
-    from starlette.requests import Request
 
     owner = ContextVar("export_test_owner", default="wrong")
     token = owner.set("alice")
@@ -360,3 +373,253 @@ async def test_progressing_slow_transfer_can_exceed_idle_deadline(monkeypatch, s
     leases = [service.ExportLease.acquire(), service.ExportLease.acquire()]
     for lease in leases:
         lease.release()
+
+
+class CloseFailure(BytesIO):
+    def __init__(self, data, error_type=OSError):
+        super().__init__(data)
+        self.error_type = error_type
+
+    def close(self):
+        super().close()
+        raise self.error_type("injected archive close failure")
+
+
+@pytest.fixture
+def slots(monkeypatch):
+    # Private process budget: no other test can consume or release these slots.
+    budget = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(service, "_slots", budget)
+    yield budget
+    assert budget.acquire(blocking=False), "an export slot leaked"
+    assert budget.acquire(blocking=False), "an export slot leaked"
+    assert not budget.acquire(blocking=False), "an export slot was released twice"
+
+
+@pytest.fixture(params=[OSError, AttributeError], ids=["io-error", "non-io-error"])
+def close_error(request):
+    return request.param
+
+
+@pytest.fixture(params=[False, True], ids=["close-failure", "close-and-log-failure"])
+def close_failure(request, monkeypatch, close_error):
+    if request.param:
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected logging failure")
+
+        monkeypatch.setattr(service.logger, "warning", fail)
+    return CloseFailure(b"zip", close_error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "disconnect", "read-error", "cancel"])
+async def test_response_cleanup_preserves_outcome(slots, close_failure, outcome):
+    file = close_failure
+    body_started = asyncio.Event()
+    expected = RuntimeError("original read failure")
+    if outcome == "read-error":
+
+        def read(*args):
+            raise expected
+
+        file.read = read
+    response = service.SkillExportResponse(SkillExportArchive(file, 3), "demo", service.ExportLease.acquire())
+    messages = []
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    async def send(message):
+        messages.append(message)
+        if outcome == "disconnect":
+            raise OSError("original transport disconnect")
+        if outcome == "cancel" and message["type"] == "http.response.body":
+            body_started.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send))
+    try:
+        if outcome == "cancel":
+            await asyncio.wait_for(body_started.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+        elif outcome == "disconnect":
+            with pytest.raises(ClientDisconnect):
+                await task
+        elif outcome == "read-error":
+            with pytest.raises(RuntimeError) as error:
+                await task
+            assert error.value is expected
+        else:
+            await task
+            assert messages[0]["status"] == 200
+            assert b"".join(m.get("body", b"") for m in messages) == b"zip"
+            assert messages[-1]["more_body"] is False
+        assert file.closed
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        # Always close the real resource even if a pre-fix assertion fails.
+        BytesIO.close(file)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True], ids=["task-cancel", "client-disconnect"])
+async def test_unclaimed_archive_cleanup_preserves_outcome(slots, close_failure, disconnect):
+    started = asyncio.Event()
+    disconnected = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def work(cancel):
+        loop.call_soon_threadsafe(started.set)
+        assert cancel.wait(3)
+        return SkillExportArchive(close_failure, 3)
+
+    async def receive():
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    request = Request({"type": "http"}, receive) if disconnect else None
+    task = asyncio.create_task(service.run_export_work(work, request))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if disconnect:
+            disconnected.set()
+        else:
+            task.cancel()
+        error_type = service.ExportClientDisconnected if disconnect else asyncio.CancelledError
+        with pytest.raises(error_type):
+            await task
+        assert task.cancelled() is (not disconnect)
+        assert close_failure.closed
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        BytesIO.close(close_failure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["response", "unclaimed-worker"])
+async def test_repeated_cancellation_does_not_release_slot_before_close_finishes(slots, boundary):
+    loop = asyncio.get_running_loop()
+    close_started = asyncio.Event()
+    finish = threading.Event()
+
+    class PausedClose(BytesIO):
+        def close(self):
+            loop.call_soon_threadsafe(close_started.set)
+            assert finish.wait(3)
+            super().close()
+            raise OSError("injected close failure")
+
+    file = PausedClose(b"zip")
+    archive = SkillExportArchive(file, 3)
+    ready = asyncio.Event()
+    if boundary == "response":
+        response = service.SkillExportResponse(archive, "demo", service.ExportLease.acquire())
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                ready.set()
+                await asyncio.Event().wait()
+
+        async def receive():
+            await asyncio.Event().wait()
+
+        delivery = response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    else:
+
+        def work(cancel):
+            loop.call_soon_threadsafe(ready.set)
+            assert cancel.wait(3)
+            return archive
+
+        delivery = service.run_export_work(work, skill_name="demo")
+
+    task = asyncio.create_task(delivery)
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        task.cancel()
+        await asyncio.wait_for(close_started.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        second = service.ExportLease.acquire()
+        try:
+            with pytest.raises(HTTPException) as error:
+                service.ExportLease.acquire()
+            assert error.value.status_code == 429
+        finally:
+            second.release()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert file.closed
+    finally:
+        finish.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        BytesIO.close(file)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["response", "unclaimed-worker"])
+async def test_cleanup_diagnostic_identifies_skill(slots, caplog, boundary):
+    event_loop_thread = threading.get_ident()
+    close_threads = []
+
+    class TracedClose(CloseFailure):
+        def close(self):
+            close_threads.append(threading.get_ident())
+            super().close()
+
+    file = TracedClose(b"zip")
+    archive = SkillExportArchive(file, 3)
+    try:
+        if boundary == "response":
+            response = service.SkillExportResponse(archive, "demo", service.ExportLease.acquire())
+            messages = []
+
+            async def receive():
+                await asyncio.Event().wait()
+
+            async def send(message):
+                messages.append(message)
+
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+            assert messages[0]["status"] == 200
+            assert b"".join(m.get("body", b"") for m in messages) == b"zip"
+        else:
+            started = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def work(cancel):
+                loop.call_soon_threadsafe(started.set)
+                assert cancel.wait(3)
+                return archive
+
+            task = asyncio.create_task(service.run_export_work(work, skill_name="demo"))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert task.cancelled()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        records = [record for record in caplog.records if record.name == service.__name__]
+        assert len(records) == 1
+        assert "'demo'" in records[0].getMessage()
+        assert isinstance(records[0].exc_info[1], OSError)
+        # Broad exception suppression could otherwise hide the blocking-I/O
+        # detector's error if cleanup ran on the event loop.
+        assert close_threads == [records[0].thread]
+        assert records[0].thread != event_loop_thread
+        assert file.closed
+    finally:
+        BytesIO.close(file)

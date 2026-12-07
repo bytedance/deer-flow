@@ -352,6 +352,18 @@ def test_bundled_launcher_with_a_working_directory_requires_an_administrator(per
     assert user_mcp_config_path("alice").read_bytes() == before
 
 
+def test_personal_stdio_user_auth_is_rejected_for_administrators(personal_client):
+    response = personal_client.post(
+        "/api/mcp/personal/config/servers",
+        headers={"test-user": "alice", "test-role": "admin"},
+        json={"mcp_servers": {"private-tool": {"type": "stdio", "command": "npx", "args": ["-y", "sample-server"], "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "credential"}}}}},
+    )
+
+    assert response.status_code == 422
+    assert "deployment MCP servers" in response.json()["detail"]
+    assert read_user_mcp_config("alice")["mcpServers"] == {}
+
+
 @pytest.mark.asyncio
 async def test_personal_network_rechecks_destination_before_each_request(monkeypatch):
     from deerflow.mcp import personal_network
@@ -478,6 +490,54 @@ async def test_personal_tool_guard_reuses_validation_and_rejects_file_replacemen
         assert len(calls) == 2
     finally:
         reset_current_user(identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter", ["runtime", "deerflow_runtime"])
+async def test_personal_tool_guard_reads_the_injected_runtime_for_either_transport(personal_client, parameter):
+    """HTTP/SSE tools keep the adapter's ``runtime``; pooled stdio uses ``deerflow_runtime``."""
+    from typing import Annotated
+
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import InjectedToolArg, StructuredTool
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.mcp.user_tools import _guard
+    from deerflow.tools.types import Runtime
+
+    assert create(personal_client, "alice").status_code == 200
+    server_name = next(iter(load_user_mcp_config("alice").mcp_servers))
+    calls = []
+
+    async def invoke_runtime(runtime: Annotated[Runtime | None, InjectedToolArg()] = None, **arguments):
+        calls.append(arguments)
+        return "ok"
+
+    async def invoke_deerflow_runtime(deerflow_runtime: Runtime | None = None, **arguments):
+        calls.append(arguments)
+        return "ok"
+
+    coroutine = invoke_runtime if parameter == "runtime" else invoke_deerflow_runtime
+    tool = _guard(
+        StructuredTool(name="personal_test", description="Personal test", args_schema={"type": "object", "properties": {"runtime": {"type": "string"}}}, coroutine=coroutine),
+        "alice",
+        server_name,
+    )
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([tool]))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    graph = builder.compile()
+    message = AIMessage(content="", tool_calls=[{"name": "personal_test", "args": {"runtime": "python"}, "id": "call-1", "type": "tool_call"}])
+
+    # No ambient user: only the injected runtime says who is calling.
+    result = await graph.ainvoke({"messages": [message]}, context={"user_id": "alice"})
+    assert result["messages"][-1].content == "ok"
+    assert calls == [{"runtime": "python"} if parameter == "deerflow_runtime" else {}]
+
+    with pytest.raises(ToolException, match="belongs to another user"):
+        await graph.ainvoke({"messages": [message]}, context={"user_id": "bob"})
 
 
 @pytest.mark.asyncio
@@ -636,7 +696,7 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
             identity = set_current_user(SimpleNamespace(id="alice"))
             try:
                 result = await tools[0].coroutine(
-                    runtime=SimpleNamespace(context={"thread_id": "thread-1", "thread_incarnation": "incarnation-1", "run_id": "run-1"}, config={}, tool_call_id="call-1"),
+                    deerflow_runtime=SimpleNamespace(context={"thread_id": "thread-1", "thread_incarnation": "incarnation-1", "run_id": "run-1"}, config={}, tool_call_id="call-1"),
                     topic="MCP",
                 )
             finally:
@@ -802,3 +862,81 @@ def test_personal_mutation_storage_errors_have_fixed_details_and_server_logs(per
     assert len(records) == 1
     assert records[0].exc_info[1] is error
     assert host_path in caplog.text
+
+
+def test_personal_mcp_warns_raw_cua_driver_only_after_save_and_when_enabled(personal_client, monkeypatch, caplog):
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    headers = {"test-user": "alice", "test-role": "admin"}
+
+    # Validation failure (disallowed direct binary) must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        bad = personal_client.post(
+            "/api/mcp/personal/config/servers",
+            headers=headers,
+            json={"mcp_servers": {"bad-raw": {"enabled": True, "type": "stdio", "command": "cua-driver", "args": ["mcp"]}}},
+        )
+    assert bad.status_code == 400
+    assert "runs raw cua-driver" not in caplog.text
+
+    # Creating disabled raw cua-driver server must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        created_off = personal_client.post(
+            "/api/mcp/personal/config/servers",
+            headers=headers,
+            json={"mcp_servers": {"my-raw": {"enabled": False, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]}}},
+        )
+    assert created_off.status_code == 200
+    assert "runs raw cua-driver" not in caplog.text
+
+    # PATCH enabling the disabled server MUST warn with the real server name.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        patched_on = personal_client.patch(
+            "/api/mcp/personal/config",
+            headers=headers,
+            json={"server_name": "my-raw", "enabled": True},
+        )
+    assert patched_on.status_code == 200
+    assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+    assert "my-raw" in caplog.text
+
+    # PATCH disabling must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        patched_off = personal_client.patch(
+            "/api/mcp/personal/config",
+            headers=headers,
+            json={"server_name": "my-raw", "enabled": False},
+        )
+    assert patched_off.status_code == 200
+    assert "runs raw cua-driver" not in caplog.text
+
+    # PUT updating to enabled MUST warn; invalid PUT (agent_auth=True -> 422) must NOT warn.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        bad_put = personal_client.put(
+            "/api/mcp/personal/config/server",
+            headers=headers,
+            json={
+                "server_name": "my-raw",
+                "server": {"enabled": True, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"], "agent_auth": True},
+            },
+        )
+    assert bad_put.status_code == 422
+    assert "runs raw cua-driver" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        good_put = personal_client.put(
+            "/api/mcp/personal/config/server",
+            headers=headers,
+            json={
+                "server_name": "my-raw",
+                "server": {"enabled": True, "type": "stdio", "command": "uvx", "args": ["cua-driver", "mcp"]},
+            },
+        )
+    assert good_put.status_code == 200
+    assert "runs raw cua-driver in a multi-user deployment" in caplog.text
+    assert "my-raw" in caplog.text

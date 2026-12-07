@@ -17,6 +17,7 @@ import {
   NotebookPenIcon,
   SearchIcon,
   SquareTerminalIcon,
+  ShieldCheckIcon,
   WrenchIcon,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
@@ -36,6 +37,7 @@ import {
 } from "@/core/artifacts/utils";
 import { useI18n } from "@/core/i18n/hooks";
 import { isErrorToolMessage } from "@/core/messages/tool-error";
+import { indexToolResults } from "@/core/messages/tool-result";
 import { formatTokenCount } from "@/core/messages/usage";
 import type { TokenDebugStep } from "@/core/messages/usage-model";
 import {
@@ -44,9 +46,10 @@ import {
   extractTextFromMessage,
 } from "@/core/messages/utils";
 import type { ArtifactEntry } from "@/core/threads/types";
+import { stringArg } from "@/core/tools/utils";
 import { extractTitleFromMarkdown } from "@/core/utils/markdown";
 import { env } from "@/env";
-import { cn } from "@/lib/utils";
+import { cn, externalLinkClass } from "@/lib/utils";
 
 import { useArtifacts } from "../artifacts";
 import { useMaybeBrowserView } from "../browser-view";
@@ -62,6 +65,34 @@ import {
 import { MessageReasoning } from "./message-reasoning";
 import { ToolCallDetails } from "./tool-call-details";
 
+const MAX_SEARCH_RESULT_SUMMARY_LENGTH = 1_000;
+function normalizeSearchResultSummary(value: unknown) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const summary = value.trim();
+  return summary === "" ? null : summary;
+}
+
+function truncateSearchResultSummary(summary: string) {
+  if (summary.length <= MAX_SEARCH_RESULT_SUMMARY_LENGTH) {
+    return summary;
+  }
+
+  let end = MAX_SEARCH_RESULT_SUMMARY_LENGTH - 1;
+  const lastCodeUnit = summary.charCodeAt(end - 1);
+  const nextCodeUnit = summary.charCodeAt(end);
+  if (
+    lastCodeUnit >= 0xd800 &&
+    lastCodeUnit <= 0xdbff &&
+    nextCodeUnit >= 0xdc00 &&
+    nextCodeUnit <= 0xdfff
+  ) {
+    end -= 1;
+  }
+  return `${summary.slice(0, end)}…`;
+}
+
 interface MessageGroupProps {
   className?: string;
   messages: Message[];
@@ -72,6 +103,7 @@ interface MessageGroupProps {
   showTokenDebugSummaries?: boolean;
   threadId?: string;
   toolArtifacts?: ArtifactEntry[];
+  awaitingApproval?: boolean;
 }
 
 function MessageGroupComponent({
@@ -84,6 +116,7 @@ function MessageGroupComponent({
   showTokenDebugSummaries = false,
   threadId,
   toolArtifacts,
+  awaitingApproval = false,
 }: MessageGroupProps) {
   const { t } = useI18n();
   const markdownComponents = useMemo(
@@ -294,7 +327,7 @@ function MessageGroupComponent({
 
     return (
       <ToolCall
-        key={step.id}
+        key={step.occurrenceId}
         {...step}
         threadId={threadId}
         isLast={options?.isLast}
@@ -414,7 +447,7 @@ function MessageGroupComponent({
                 lastToolCallStep.messageId,
                 stepIndexByStep.get(lastToolCallStep) ?? -1,
               )}
-              <FlipDisplay uniqueKey={lastToolCallStep.id ?? ""}>
+              <FlipDisplay uniqueKey={lastToolCallStep.occurrenceId}>
                 {renderToolCall(lastToolCallStep, { isLast: true })}
               </FlipDisplay>
               {afterLastToolCallAssistantTextSteps
@@ -515,6 +548,16 @@ function MessageGroupComponent({
 
   return (
     <>
+      {awaitingApproval ? (
+        <p
+          className="text-muted-foreground flex items-center gap-1.5 text-sm"
+          data-testid="awaiting-approval"
+          role="status"
+        >
+          <ShieldCheckIcon className="size-4" />
+          {t.humanInput.approval.waiting}
+        </p>
+      ) : null}
       {processingPanel}
       {clarificationTextSteps.map((step) => (
         <div key={step.id} className="w-full">
@@ -546,6 +589,7 @@ function areMessageGroupPropsEqual(
     previous.className === next.className &&
     previous.durationSeconds === next.durationSeconds &&
     Boolean(previous.isLoading) === Boolean(next.isLoading) &&
+    Boolean(previous.awaitingApproval) === Boolean(next.awaitingApproval) &&
     Boolean(previous.deferBrowserPreviews) ===
       Boolean(next.deferBrowserPreviews) &&
     Boolean(previous.showTokenDebugSummaries) ===
@@ -886,7 +930,14 @@ function ToolCall({
         : undefined;
     const sources = Array.isArray(results)
       ? results.filter(
-          (item: unknown): item is { title: string; url: string } =>
+          (
+            item: unknown,
+          ): item is {
+            title: string;
+            url: string;
+            snippet?: unknown;
+            content?: unknown;
+          } =>
             typeof item === "object" &&
             item !== null &&
             "title" in item &&
@@ -902,22 +953,64 @@ function ToolCall({
         icon={SearchIcon}
       >
         {sources.length > 0 && (
-          <ChainOfThoughtSearchResults>
+          <ul
+            role="list"
+            className="flex w-full min-w-0 list-none flex-col items-stretch gap-2"
+          >
             {/* Tool args and results are model- or provider-controlled, so
                 every tool link passes the same scheme allowlist as markdown
                 links and degrades to the same UnsafeLink marker. */}
-            {sources.map((item) => (
-              <ChainOfThoughtSearchResult key={item.url}>
-                {isSafeHref(item.url) ? (
-                  <a href={item.url} target="_blank" rel="noopener noreferrer">
-                    {item.title}
-                  </a>
-                ) : (
-                  <UnsafeLink href={item.url}>{item.title}</UnsafeLink>
-                )}
-              </ChainOfThoughtSearchResult>
-            ))}
-          </ChainOfThoughtSearchResults>
+            {sources.map((item, index) => {
+              const displayUrl = item.url.replace(
+                /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g,
+                (character) => encodeURIComponent(character),
+              );
+              const displayTitle = item.title.trim() ? item.title : displayUrl;
+              const summary =
+                normalizeSearchResultSummary(item.snippet) ??
+                normalizeSearchResultSummary(item.content);
+              const displaySnippet =
+                summary === null ? null : truncateSearchResultSummary(summary);
+              return (
+                <li
+                  key={`${index}:${item.url}`}
+                  className="block min-w-0 space-y-1 text-xs"
+                >
+                  {isSafeHref(item.url) ? (
+                    <a
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={cn(
+                        externalLinkClass,
+                        "block min-w-0 [overflow-wrap:anywhere]",
+                      )}
+                    >
+                      {displayTitle}
+                    </a>
+                  ) : (
+                    <UnsafeLink
+                      href={item.url}
+                      className="block min-w-0 [overflow-wrap:anywhere]"
+                    >
+                      {displayTitle}
+                    </UnsafeLink>
+                  )}
+                  <bdi
+                    dir="ltr"
+                    className="text-muted-foreground block min-w-0 [overflow-wrap:anywhere]"
+                  >
+                    {displayUrl}
+                  </bdi>
+                  {displaySnippet !== null && (
+                    <div className="text-muted-foreground line-clamp-3 min-w-0 leading-5 [overflow-wrap:anywhere]">
+                      {displaySnippet}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         )}
       </ChainOfThoughtStep>
     );
@@ -1018,12 +1111,9 @@ function ToolCall({
       </ChainOfThoughtStep>
     );
   } else if (kind === "ls") {
-    let description: string | undefined = (args as { description: string })
-      ?.description;
-    if (!description) {
-      description = t.toolCalls.listFolder;
-    }
-    const path: string | undefined = (args as { path: string })?.path;
+    const description =
+      stringArg(args, "description") ?? t.toolCalls.listFolder;
+    const path = stringArg(args, "path");
     return (
       <ChainOfThoughtStep
         key={id}
@@ -1038,12 +1128,8 @@ function ToolCall({
       </ChainOfThoughtStep>
     );
   } else if (kind === "read_file") {
-    let description: string | undefined = (args as { description: string })
-      ?.description;
-    if (!description) {
-      description = t.toolCalls.readFile;
-    }
-    const { path } = args as { path: string; content: string };
+    const description = stringArg(args, "description") ?? t.toolCalls.readFile;
+    const path = stringArg(args, "path");
     return (
       <ChainOfThoughtStep
         key={id}
@@ -1058,11 +1144,7 @@ function ToolCall({
       </ChainOfThoughtStep>
     );
   } else if (kind === "write_file" || kind === "str_replace") {
-    let description: string | undefined = (args as { description: string })
-      ?.description;
-    if (!description) {
-      description = t.toolCalls.writeFile;
-    }
+    const description = stringArg(args, "description") ?? t.toolCalls.writeFile;
 
     return (
       <ChainOfThoughtStep
@@ -1086,8 +1168,7 @@ function ToolCall({
       </ChainOfThoughtStep>
     );
   } else if (kind === "bash") {
-    const description: string | undefined = (args as { description: string })
-      ?.description;
+    const description = stringArg(args, "description");
     if (!description) {
       return (
         <ChainOfThoughtStep
@@ -1097,7 +1178,7 @@ function ToolCall({
         />
       );
     }
-    const command: string | undefined = (args as { command: string })?.command;
+    const command = stringArg(args, "command");
     return (
       <ChainOfThoughtStep
         key={id}
@@ -1151,8 +1232,7 @@ function ToolCall({
       </ChainOfThoughtStep>
     );
   } else {
-    const description: string | undefined = (args as { description: string })
-      ?.description;
+    const description = stringArg(args, "description");
     return (
       <ChainOfThoughtStep
         key={id}
@@ -1210,6 +1290,7 @@ interface CoTReasoningStep extends GenericCoTStep<"reasoning"> {
 }
 
 interface CoTToolCallStep extends GenericCoTStep<"toolCall"> {
+  occurrenceId: string;
   name: string;
   args: Record<string, unknown>;
   result?: string;
@@ -1235,31 +1316,32 @@ function indexToolCallData(messages: Message[]) {
   const toolCallResults = new Map<string, string>();
   const browserViews = new Map<string, BrowserViewMeta>();
   const resultMessages = new Map<string, Extract<Message, { type: "tool" }>>();
-
-  for (const message of messages) {
-    if (message.type !== "tool" || !message.tool_call_id) {
-      continue;
-    }
-
-    const toolCallId = message.tool_call_id;
-    if (!resultMessages.has(toolCallId))
-      resultMessages.set(toolCallId, message);
-    if (!toolCallResults.has(toolCallId)) {
-      const result = extractTextFromMessage(message);
-      if (result) {
-        toolCallResults.set(toolCallId, result);
-        resultMessages.set(toolCallId, message);
+  for (const [ownerIndex, results] of indexToolResults(messages)) {
+    for (const message of results) {
+      if (message.type !== "tool" || !message.tool_call_id) {
+        continue;
       }
-    }
 
-    if (!browserViews.has(toolCallId)) {
-      const browserView = (
-        message.additional_kwargs as
-          | { browser_view?: BrowserViewMeta }
-          | undefined
-      )?.browser_view;
-      if (browserView && typeof browserView.screenshot === "string") {
-        browserViews.set(toolCallId, browserView);
+      const toolCallId = `${ownerIndex}:${message.tool_call_id}`;
+      if (!resultMessages.has(toolCallId))
+        resultMessages.set(toolCallId, message);
+      if (!toolCallResults.has(toolCallId)) {
+        const result = extractTextFromMessage(message);
+        if (result) {
+          toolCallResults.set(toolCallId, result);
+          resultMessages.set(toolCallId, message);
+        }
+      }
+
+      if (!browserViews.has(toolCallId)) {
+        const browserView = (
+          message.additional_kwargs as
+            | { browser_view?: BrowserViewMeta }
+            | undefined
+        )?.browser_view;
+        if (browserView && typeof browserView.screenshot === "string") {
+          browserViews.set(toolCallId, browserView);
+        }
       }
     }
   }
@@ -1316,6 +1398,10 @@ function convertToSteps(
         }
         const step: CoTToolCallStep = {
           id: tool_call.id,
+          occurrenceId: JSON.stringify([
+            message.id ?? `ai-${messageIndex}`,
+            tool_call.id,
+          ]),
           messageId: message.id,
           type: "toolCall",
           name: tool_call.name,
@@ -1325,8 +1411,9 @@ function convertToSteps(
         };
         const toolCallId = tool_call.id;
         if (toolCallId) {
-          const toolCallResult = toolCallResults.get(toolCallId);
-          step.resultMessage = resultMessages.get(toolCallId);
+          const occurrence = `${messageIndex}:${toolCallId}`;
+          const toolCallResult = toolCallResults.get(occurrence);
+          step.resultMessage = resultMessages.get(occurrence);
           // Generic details preserve received text; specialized tools retain their parsing.
           if (toolCallResult && getToolCallKind(tool_call.name) !== "generic") {
             try {
@@ -1336,7 +1423,7 @@ function convertToSteps(
               step.result = toolCallResult;
             }
           }
-          step.browserView = browserViews.get(toolCallId);
+          step.browserView = browserViews.get(occurrence);
           const artifacts = artifactsByToolCallId.get(toolCallId);
           if (artifacts) {
             step.artifacts = artifacts;
