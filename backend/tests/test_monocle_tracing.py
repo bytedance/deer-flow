@@ -312,6 +312,86 @@ def test_double_invoke_is_idempotent():
     assert "IDEMPOTENT_OK" in result.stdout
 
 
+def test_computer_observation_model_calls_produce_no_monocle_spans():
+    """Monocle records ``message.content``; a desktop observation must not reach its spans.
+
+    Real Monocle with the console exporter, in a subprocess so the global OTel
+    provider stays out of the suite. Plain calls must keep their inference spans.
+    """
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import os
+        os.environ["MONOCLE_TRACING"] = "true"
+        os.environ["MONOCLE_EXPORTERS"] = "console"
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+        from langchain_core.messages import AIMessage, HumanMessage
+        from monocle_apptrace.instrumentation.common import wrapper
+        from opentelemetry import trace
+
+        from deerflow.tracing.monocle import setup_monocle_tracing_if_enabled
+        from deerflow.tracing.sanitization import computer_observation_model_call
+
+        assert setup_monocle_tracing_if_enabled() is True
+        assert setup_monocle_tracing_if_enabled() is True
+        assert not hasattr(wrapper.monocle_wrapper.__wrapped__, "__wrapped__")
+        model = GenericFakeChatModel(messages=iter([AIMessage(content=f"r{i}") for i in range(4)]))
+        with computer_observation_model_call():
+            model.invoke([HumanMessage(content="DESKTOP_OBSERVATION_SYNC")])
+        model.invoke([HumanMessage(content="PLAIN_PROMPT_SYNC")])
+
+        async def main():
+            with computer_observation_model_call():
+                await model.ainvoke([HumanMessage(content="DESKTOP_OBSERVATION_ASYNC")])
+            await model.ainvoke([HumanMessage(content="PLAIN_PROMPT_ASYNC")])
+
+        asyncio.run(main())
+        trace.get_tracer_provider().force_flush()
+        print("GUARD_DONE")
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "GUARD_DONE" in result.stdout
+    assert "PLAIN_PROMPT_SYNC" in result.stdout
+    assert "PLAIN_PROMPT_ASYNC" in result.stdout
+    assert "DESKTOP_OBSERVATION" not in result.stdout
+
+
+def test_setup_refuses_monocle_when_observation_guard_fails_with_computer_use(monkeypatch, caplog):
+    monkeypatch.setenv("MONOCLE_TRACING", "true")
+    reset_tracing_config()
+    calls: list[dict] = []
+    monkeypatch.setattr("monocle_apptrace.setup_monocle_telemetry", lambda **kw: calls.append(kw))
+    monkeypatch.setattr("deerflow.tracing.monocle.install_computer_observation_trace_guard", lambda: False)
+
+    monkeypatch.setattr("deerflow.tracing.monocle._computer_use_enabled", lambda: True)
+    with pytest.raises(RuntimeError, match="Computer Use"):
+        setup_monocle_tracing_if_enabled()
+    assert calls == []
+
+    monkeypatch.setattr("deerflow.tracing.monocle._computer_use_enabled", lambda: False)
+    with caplog.at_level(logging.WARNING):
+        assert setup_monocle_tracing_if_enabled() is True
+    assert len(calls) == 1
+    assert any("desktop observations" in r.message for r in caplog.records)
+
+
+def test_computer_use_enabled_check_fails_closed(monkeypatch):
+    from deerflow.tracing.monocle import _computer_use_enabled
+
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(computer_use=SimpleNamespace(enabled=False)))
+    assert _computer_use_enabled() is False
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: SimpleNamespace(computer_use=SimpleNamespace(enabled=True)))
+    assert _computer_use_enabled() is True
+
+    def _broken():
+        raise FileNotFoundError("config.yaml")
+
+    monkeypatch.setattr("deerflow.config.get_app_config", _broken)
+    assert _computer_use_enabled() is True
+
+
 def test_gateway_lifespan_initializes_monocle():
     """The Gateway lifespan is the sole Monocle call site; pin that wiring.
 

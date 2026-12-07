@@ -113,9 +113,12 @@ Supported output formats (auto-detected from extension):
 - `.md` — Markdown table
 
 Relative output paths are resolved from the current working directory. A bare
-filename such as `report.csv` writes there directly; missing parent directories
-in paths such as `reports/report.csv` are created automatically.
-An existing file at the target path is overwritten without warning.
+filename such as `report.csv` writes there directly. The exporter creates
+missing parent directories after the query succeeds.
+An existing result file at the target path is overwritten without warning.
+The CLI checks whether the output refers to any input file, including through
+symbolic and hard links, before loading data and again after preparing the
+export directory. Choose a separate path to preserve sources.
 
 JSON result column names must be unique. Use explicit SQL aliases for repeated
 names, for example `SELECT a.id AS left_id, b.id AS right_id FROM ...`.

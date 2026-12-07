@@ -264,7 +264,7 @@ models:
 
   - name: minimax-m3
     display_name: MiniMax M3
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M3
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -274,7 +274,7 @@ models:
 
   - name: minimax-m3.1-flash
     display_name: MiniMax M3.1 Flash
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M3.1-Flash
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -284,7 +284,7 @@ models:
 
   - name: minimax-m2.7
     display_name: MiniMax M2.7
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M2.7
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -294,7 +294,7 @@ models:
 
   - name: minimax-m2.7-highspeed
     display_name: MiniMax M2.7 Highspeed
-    use: langchain_openai:ChatOpenAI
+    use: deerflow.models.patched_minimax:PatchedChatMiniMax
     model: MiniMax-M2.7-highspeed
     api_key: $MINIMAX_API_KEY
     base_url: https://api.minimax.io/v1
@@ -768,7 +768,11 @@ optional `chunk_top_k` bounds the text chunks retrieved and kept after
 reranking; both are capped at 1000 by the LightRAG server. Short queries that
 fail LightRAG's minimum-length validation surface the server's readable
 message. `max_chars_per_chunk` / `max_total_chars` bound the model-visible
-output size.
+output size. A chunk longer than `max_chars_per_chunk` is reduced to the
+verbatim slice that covers the most query terms, marked with `…` on each elided
+side, instead of to its head, because LightRAG's default chunk of 1200 tokens is
+several times that budget. Without a matching term that fits the budget the head
+is kept as before.
 
 `api_key` is optional because LightRAG may run without authentication. Only
 omit it for loopback or trusted-network deployments — a network-exposed
@@ -1915,6 +1919,15 @@ Install the optional SDK before selecting this provider:
 pip install "deerflow-harness[opensandbox]"
 ```
 
+The published backend images include the OpenSandbox SDK; images of v2.2.0
+and earlier do not. Instead of `pip install`, you can add `opensandbox` to
+`UV_EXTRAS`, in `.env` for `make dev`, `make docker-start` and `make up` or as a
+build arg for your own image; the next `uv sync` then keeps the SDK, at the
+version in `backend/uv.lock`.
+A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
+list every extra you need, e.g. `UV_EXTRAS=postgres,opensandbox`. The published
+images use exactly that.
+
 The provider creates a sandbox per effective user/thread scope and parks it in
 an in-process warm pool after each turn. The same scope can reclaim it after a
 health check; another user or thread cannot. Create-time readiness and
@@ -1961,6 +1974,13 @@ Install the optional SDK before selecting this provider:
 ```bash
 pip install "deerflow-harness[boxd]"
 ```
+
+Instead of `pip install`, you can add `boxd` to `UV_EXTRAS`, in `.env` for
+`make dev`, `make docker-start` and `make up` or as a build arg for your own
+image; the next `uv sync` then keeps the SDK, at the version in
+`backend/uv.lock`.
+A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
+list every extra you need, e.g. `UV_EXTRAS=postgres,boxd`.
 
 Each `(user_id, thread_id)` scope gets its own Ubuntu machine, created with
 `isolated: true`, so it joins no private network and holds no boxd
@@ -2778,6 +2798,35 @@ unresumable child.
 
 Approval permits an execution attempt. Guardrails, read-before-write rules,
 sandbox restrictions and tool-account authorization still run afterward.
+
+
+## Computer Use
+
+Optional, per-thread desktop automation sidecar. Disabled by default and hot-reloadable.
+Requires `hitl_approval.enabled: true`, `computer_session_start` in `hitl_approval.always_ask_tools`
+(plus `computer_install` when `local_driver.allow_agent_install: true`), and a single Gateway process.
+See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeover flow, and licences.
+
+| Field | Default | Constraints |
+| --- | --- | --- |
+| `computer_use.enabled` | `false` | Boolean; disabled by default |
+| `computer_use.backend` | `"remote_cua"` | `"remote_cua"` or `"local_cua_driver"` |
+| `computer_use.idle_timeout_seconds` | `900` | Integer `60`–`3600` (booleans rejected) |
+| `computer_use.lease.default_ttl_minutes` | `15` | Integer `1`–`60`, must not exceed `max_ttl_minutes` |
+| `computer_use.lease.max_ttl_minutes` | `60` | Integer `1`–`60` |
+| `computer_use.observation.max_frames` | `2` | Integer `1`–`2` |
+| `computer_use.observation.max_text_chars` | `12000` | Integer `1000`–`60000` |
+| `computer_use.observation.max_elements` | `250` | Integer `1`–`2000` |
+| `computer_use.observation.max_image_dimension` | `1280` | Integer `256`–`2048` |
+| `computer_use.stream.enabled` | `true` | Boolean |
+| `computer_use.stream.frame_interval_ms` | `1000` | Integer `200`–`5000` |
+| `computer_use.stream.max_image_dimension` | `1280` | Integer `256`–`2048` |
+| `computer_use.remote.base_url` | `null` | HTTP(S) base URL without credentials, query, fragment, or whitespace |
+| `computer_use.remote.token` | `null` | `SecretStr`; supports `$ENV_VAR` resolution and support-bundle redaction |
+| `computer_use.remote.timeout_seconds` | `30` | Finite float `> 0` and `<= 120` (booleans rejected) |
+| `computer_use.remote.allow_insecure_http` | `false` | Boolean; allow non-loopback plain HTTP only on trusted private networks |
+| `computer_use.local_driver.allow_agent_install` | `false` | Boolean; exposes approval-gated `computer_install` only in single-user local mode |
+| `computer_use.local_driver.apps` | `[]` | List of `{bundle_id}` or `{executable}` (exactly one non-empty; `executable` must be an absolute path) |
 
 
 ## Best Practices

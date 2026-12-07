@@ -114,6 +114,31 @@ def test_build_acp_mcp_servers_formats_list_payload():
         reset_extensions_config()
 
 
+@pytest.mark.parametrize("user_id", ["alice", "unmapped"])
+def test_acp_forwarding_excludes_user_scoped_stdio_credentials(monkeypatch, user_id):
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    config = ExtensionsConfig.model_validate(
+        {
+            "mcpServers": {
+                "ordinary": {"command": "npx", "args": ["ordinary-mcp"], "env": {"MODE": "read"}},
+                "protected": {
+                    "command": "npx",
+                    "args": ["protected-mcp"],
+                    "env": {"SERVICE_TOKEN": "deployment-secret"},
+                    "user_auth": {"env_var": "SERVICE_TOKEN", "users": {"alice": "alice-secret"}},
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls: config))
+    token = set_current_user(SimpleNamespace(id=user_id))
+    try:
+        assert _build_acp_mcp_servers() == [{"name": "ordinary", "type": "stdio", "command": "npx", "args": ["ordinary-mcp"], "env": [{"name": "MODE", "value": "read"}]}]
+    finally:
+        reset_current_user(token)
+
+
 def test_build_permission_response_prefers_allow_once():
     response = _build_permission_response(
         [

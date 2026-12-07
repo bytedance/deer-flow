@@ -27,6 +27,13 @@ rewriting the *request view* at the model boundary:
   cannot fetch (anything outside ``http``/``https``/``data``) becomes the same
   placeholder — local images are meant to reach the model through the
   ``view_image`` tool, not as unresolvable URLs.
+- a ``ToolMessage`` whose content is an empty list becomes a short text note.
+  An MCP tool that returns nothing (a FastMCP tool returning ``None``)
+  produces ``content=[]``, which serializes as ``"content": []``; Chat
+  Completions requires at least one text part, so the empty result would get
+  every later turn of the thread rejected. Structured-only MCP results get
+  their JSON text when they are converted, before the tool output budget
+  runs, so this note only replaces results that have no text at all.
 
 Configured text-only models also receive text placeholders for standard, legacy,
 and native OpenAI Responses image blocks. Original messages retain their image
@@ -85,7 +92,7 @@ from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AnyMessage, ToolMessage
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
@@ -182,6 +189,9 @@ def _sanitize_block(block: Any, model: Any, supports_vision: bool) -> Any:
     return block
 
 
+_EMPTY_TOOL_RESULT_TEXT = "[The tool completed without returning any text content.]"
+
+
 def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool) -> AnyMessage:
     """Return *message* unchanged, or a copy with incompatible blocks replaced.
 
@@ -191,6 +201,8 @@ def _sanitize_message(message: AnyMessage, model: Any, supports_vision: bool) ->
     content = message.content
     if not isinstance(content, list):
         return message
+    if not content and isinstance(message, ToolMessage):
+        return message.model_copy(update={"content": [{"type": "text", "text": _EMPTY_TOOL_RESULT_TEXT}]})
     patched = [_sanitize_block(block, model, supports_vision) for block in content]
     if all(new is old for new, old in zip(patched, content, strict=True)):
         return message

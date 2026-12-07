@@ -105,3 +105,37 @@ def multi_instance_declaration(config: Any) -> MultiInstanceDeclaration | None:
     if bool(getattr(deployment, "multi_instance", False)):
         return MultiInstanceDeclaration(source="config", value="true")
     return None
+
+
+AUTH_DISABLED_ENV_VAR = "DEER_FLOW_AUTH_DISABLED"
+PRODUCTION_ENV_VARS: tuple[str, ...] = ("DEER_FLOW_ENV", "ENVIRONMENT")
+PRODUCTION_ENV_VALUES: frozenset[str] = frozenset({"prod", "production"})
+WORKER_COUNT_ENV_VARS: tuple[str, ...] = ("GATEWAY_WORKERS", "WEB_CONCURRENCY")
+
+
+def is_explicit_production_environment() -> bool:
+    """Return True when the process declares an explicit production environment."""
+    return any(os.environ.get(name, "").strip().lower() in PRODUCTION_ENV_VALUES for name in PRODUCTION_ENV_VARS)
+
+
+def is_auth_disabled_requested() -> bool:
+    """Return True when ``DEER_FLOW_AUTH_DISABLED=1`` is set."""
+    return os.environ.get(AUTH_DISABLED_ENV_VAR) == "1"
+
+
+def is_auth_disabled() -> bool:
+    """Return True when single-user auth-disabled mode is active outside production."""
+    return is_auth_disabled_requested() and not is_explicit_production_environment()
+
+
+def gateway_worker_count() -> int:
+    """Return the configured Gateway worker count from environment variables, defaulting to 1."""
+    for name in WORKER_COUNT_ENV_VARS:
+        raw = os.environ.get(name)
+        if not raw or not raw.strip():
+            continue
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            continue
+    return 1

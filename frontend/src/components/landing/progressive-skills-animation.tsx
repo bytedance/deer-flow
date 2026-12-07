@@ -501,6 +501,7 @@ export default function ProgressiveSkillsAnimation({
             >
               <div className="flex items-center justify-between gap-2">
                 <span
+                  aria-hidden="true"
                   className={cn(
                     "inline-flex size-7 shrink-0 items-center justify-center rounded-full font-mono text-xs font-semibold tabular-nums transition-colors duration-150",
                     isCurrent
@@ -531,7 +532,8 @@ export default function ProgressiveSkillsAnimation({
               </div>
 
               <p className="mt-3 text-sm font-semibold text-[var(--df-ink)] sm:text-base">
-                {step.number} {step.title}
+                <span className="sr-only">{step.number} </span>
+                {step.title}
               </p>
               <p className="mt-1 text-xs leading-5 text-[var(--df-muted-fg)] sm:text-sm">
                 {step.caption}

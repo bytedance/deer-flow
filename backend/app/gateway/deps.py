@@ -192,6 +192,8 @@ def _enforce_postgres_for_multi_worker(config: AppConfig) -> None:
        the second poller with 409, Discord answers every message twice).
        ``auto`` (the default) and ``true`` hand each provider's connection to
        the one instance holding its ``channel_leases`` row.
+    9. ``computer_use.enabled`` must not be ``true``: desktop sessions and
+       consent leases are process-local and a request can land on any instance.
 
     On a single instance only one lease rule applies: an explicit
     ``channels.leader_lease.enabled: true`` needs a SQL database for its lease
@@ -242,6 +244,12 @@ def _enforce_postgres_for_multi_worker(config: AppConfig) -> None:
         if workers > 1 and multi_instance_declaration(config) is None:
             raise SystemExit(browser_multi_worker_error(workers))
         raise SystemExit(f"{reason} cannot enable agentic browser tools: browser sessions are process-local and a request can land on any instance. {rollback} or disable the browser_navigate tool.")
+
+    from deerflow.config.computer_use_config import ComputerUseConfig
+
+    computer_cfg = getattr(config, "computer_use", None)
+    if isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True:
+        raise SystemExit(f"{reason} cannot enable computer_use: desktop sessions and consent leases are process-local and a request can land on any instance. {rollback} or set computer_use.enabled=false.")
 
     if backend != "postgres":
         raise SystemExit(f"{reason} requires database.backend='postgres', but database.backend is '{backend}'. SQLite cannot support concurrent multi-process access. {rollback} or switch to Postgres.")

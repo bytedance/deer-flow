@@ -454,6 +454,8 @@ def _make_provider_for_reconciliation(tmp_path=None, *, worker_id: str = "worker
         "replicas": 3,
     }
     provider._backend = MagicMock()
+    provider._backend.is_alive.return_value = True
+    provider._backend.probe_instance.return_value = "gone"
     provider._owner_id = worker_id
     provider._ownership_config = SandboxOwnershipConfig()
     if store is None:
@@ -1608,18 +1610,8 @@ def test_teardown_marker_is_held_for_a_stop_that_outlives_the_lease_ttl():
     assert worker_b._ownership.take("doomed1") is True
 
 
-def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop():
-    """The third `del:`-marked stop path needs the same hold as the other two.
-
-    `_drop_unhealthy_sandbox` claims for destroy and then blocks on the backend
-    stop exactly like `_destroy_warm_entry` and `destroy()`. Its sibling test
-    `test_unhealthy_sandbox_owned_by_peer_is_not_destroyed` pins the *gate* — a
-    peer-owned container is not stopped — but never lets the marker **expire**
-    during an in-flight stop, which is the same blind spot that hid this window
-    on the other two paths. It untracks before claiming, so `_renew_owned_leases`
-    cannot see the id either: nothing refreshes the marker unless the stop holds
-    it.
-    """
+def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop(tmp_path):
+    """An ownership heartbeat must cover physical retirement of a failed generation."""
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
 
     lease_ttl = 0.15
@@ -1634,6 +1626,13 @@ def test_unhealthy_drop_holds_the_teardown_marker_for_its_stop():
         created_at=time.time(),
     )
 
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+
+    worker_a._quarantine = SandboxQuarantine(tmp_path, "test")
+    info.container_id = "old-generation"
+    worker_a._backend.probe_instance.return_value = "stopped"
+    worker_a._backend.inspect_runtime.return_value = info
+    worker_a._backend.is_absent.side_effect = [False, True]
     stop_entered = threading.Event()
     release_stop = threading.Event()
 
@@ -2121,7 +2120,10 @@ def test_unhealthy_sandbox_owned_by_peer_is_not_destroyed():
     worker_a._sandbox_infos["sick01"] = info
     worker_b._publish_ownership("sick01")
 
-    worker_a._drop_unhealthy_sandbox("sick01", "failed health check")
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        worker_a._drop_unhealthy_sandbox("sick01", "failed health check")
 
     worker_a._backend.destroy.assert_not_called()
     assert shared.owner("sick01") == "worker-b"
@@ -2466,23 +2468,14 @@ def test_discovery_does_not_install_a_sandbox_reserved_while_publishing():
 
 
 def test_unhealthy_drop_refuses_discovery_of_the_container_it_is_stopping():
-    """`_drop_unhealthy_sandbox` untracks first, so discovery is its open window.
-
-    Once the maps are cleared, an acquire misses both caches and falls through to
-    backend discovery, which finds the still-running container. `take()` only
-    refuses a `del:` lease, and this path's claim has not run yet — so without a
-    local reservation the acquire is handed a container this instance is about
-    to stop.
-    """
+    """A discovery cannot republish a generation while a health-based teardown is claiming it."""
     provider = _make_provider_for_reconciliation()
     info = _info("sick1")
     _active_sandbox(provider, "sick1", info)
     provider._ownership.take("sick1")
     # Block at the claim, not at the stop: after the claim the `del:` marker is
     # already published and the store refuses the take by itself, so gating any
-    # later would pass without the reservation existing at all. The window that
-    # needs the reservation is untrack -> claim, where the lease still says
-    # `own:us` and `take()` succeeds.
+    # later would pass without the local reservation.
     gate = _GateOnClaim(provider._ownership)
     provider._ownership = gate
 
@@ -2780,16 +2773,7 @@ def test_reuse_falls_through_when_its_entry_is_dropped_while_publishing():
 
 
 def test_reconcile_does_not_adopt_a_container_this_instance_is_tearing_down():
-    """Adoption is a promote, so it needs the same reservation check as the rest.
-
-    `_drop_unhealthy_sandbox` untracks before it claims, so in that window the
-    container is running, untracked, and still carries our own `own:` lease —
-    exactly the shape this loop adopts. Neither guard in the loop excludes it:
-    the claim succeeds because the lease is ours, and on the `memory` store the
-    recovery grace is skipped outright (`supports_cross_process = False`), so
-    nothing stands in the way at all. Adopting parks a container in the warm pool
-    moments before its stop lands, leaving a dead entry for the next reclaim.
-    """
+    """The active entry must not be adopted into the warm pool during retirement."""
     provider = _make_provider_for_reconciliation()
     info = _info("reap1")
     _active_sandbox(provider, "reap1", info)
@@ -2810,7 +2794,7 @@ def test_reconcile_does_not_adopt_a_container_this_instance_is_tearing_down():
     reaper.start()
     try:
         assert at_claim.wait(timeout=5), "the drop never reached its claim"
-        # Untracked, still running, and the `del:` marker is not written yet.
+        # The runtime is still present and the teardown lease is not written yet.
         provider._reconcile_orphans()
         assert "reap1" not in provider._warm_pool, "reconcile adopted a container this instance is stopping"
     finally:

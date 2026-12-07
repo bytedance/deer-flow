@@ -20,7 +20,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 68
+config_version: 69
 
 # Optional operator-owned literal prompt extensions (see CONFIGURATION.md):
 # lead_prompt_overlay:
@@ -901,6 +901,7 @@ tool_groups:
   - name: file:write
   - name: bash
   - name: browser
+  - name: computer
   - name: knowledge
 
 # ============================================================================
@@ -2086,7 +2087,8 @@ sandbox:
 # Option 5: Tenki cloud microVM Sandbox
 # Runs each sandbox as an isolated Tenki cloud microVM. Released sandboxes stay
 # in an in-process warm pool and are reclaimed by the same user/thread without a
-# cold start. Requires the optional SDK: pip install "deerflow-harness[tenki]".
+# cold start. Requires the optional SDK: pip install "deerflow-harness[tenki]",
+# or add `tenki` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
 # sandbox:
 #   use: deerflow.community.tenki:TenkiSandboxProvider
 #   # api_key: $TENKI_API_KEY        # falls back to TENKI_API_KEY / TENKI_AUTH_TOKEN env var
@@ -2109,7 +2111,10 @@ sandbox:
 # Option 6: OpenSandbox remote Sandbox
 # Runs each sandbox through an OpenSandbox server. Released sandboxes stay in an
 # in-process warm pool and are reclaimed only by the same user/thread. Requires
-# the optional SDK: pip install "deerflow-harness[opensandbox]".
+# the optional SDK, which the published backend images include (not v2.2.0 and
+# earlier). Otherwise pip install "deerflow-harness[opensandbox]", or add
+# `opensandbox` to UV_EXTRAS (.env or Docker build arg; a non-empty UV_EXTRAS
+# replaces auto-detected extras, so list every extra you need).
 # sandbox:
 #   use: deerflow.community.opensandbox:OpenSandboxProvider
 #   image: python:3.11
@@ -2134,7 +2139,8 @@ sandbox:
 # Option 7: boxd machine Sandbox
 # Runs each sandbox as an isolated boxd machine (an Ubuntu microVM). Released
 # machines stay in an in-process warm pool and are reclaimed only by the same
-# user/thread. Requires the optional SDK: pip install "deerflow-harness[boxd]".
+# user/thread. Requires the optional SDK: pip install "deerflow-harness[boxd]",
+# or add `boxd` to UV_EXTRAS (.env or Docker build arg; list every extra you need).
 # sandbox:
 #   use: deerflow.community.boxd_sandbox:BoxdSandboxProvider
 #   # boxd_api_key: $BOXD_API_KEY     # falls back to the BOXD_API_KEY env var
@@ -2156,6 +2162,8 @@ sandbox:
 # Requires no extra cloud SDK dependency (uses httpx + SigV4 directly).
 # sandbox:
 #   use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+#   # image: enterprise-public-ap-southeast-1.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0  # optional; requires sandbox.port
+#   # port: 8080                                            # required when sandbox.image or vefaas.command is set (InstanceImageInfo.Port)
 #   vefaas:
 #     region: ap-southeast-1
 #     endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
@@ -2168,7 +2176,8 @@ sandbox:
 #     # cpu_milli: 1000                                     # 250..16000
 #     # memory_mb: 2048                                     # 512..131072
 #     # timeout_minutes: 60                                 # 3..1440
-#     # ready_timeout: 60                                   # seconds to wait for Running + HTTP readiness
+#     # ready_timeout: 60                                   # seconds to wait for Ready/Running + HTTP readiness
+#     # command: 'sh -c "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'  # optional image-based startup override; requires sandbox.port; snapshot restores inherit the snapshot's command
 #     # snapshot_id: ""                                     # optional pre-baked base snapshot for new sandboxes
 #     # pause_on_idle: false                                # pause warm sandboxes on idle/eviction instead of killing
 #     # auto_pause: false                                   # pass AutoPauseConfig on CreateSandbox
@@ -2353,6 +2362,42 @@ hitl_approval:
   non_interactive: deny
   # Maximum matching tool calls in one approval batch; 0 disables the count limit.
   max_actions: 32
+
+# ============================================================================
+# Computer Use (optional desktop automation)
+# ============================================================================
+# Lets the agent operate desktop applications through a per-thread sidecar.
+# Off by default; nothing is installed until an operator opts in.
+# Tools are registered only when hitl_approval.enabled is true and
+# hitl_approval.always_ask_tools contains computer_session_start (and
+# computer_install when local_driver.allow_agent_install is true).
+# To avoid a prompt on every step, list these in hitl_approval.allow_tools:
+#   computer_setup_status, computer_observe, computer_click, computer_type,
+#   computer_key, computer_scroll, computer_drag, computer_request_takeover,
+#   computer_session_close
+# A tool name cannot be in both allow_tools and always_ask_tools.
+# Sessions are process-local: run a single Gateway process.
+# Licences and backend setup: docs/guide/computer-use.md
+computer_use:
+  enabled: false
+  backend: remote_cua  # remote_cua | local_cua_driver
+  idle_timeout_seconds: 900
+  lease:
+    default_ttl_minutes: 15  # Used when the agent does not ask for a TTL.
+    max_ttl_minutes: 60  # Hard ceiling, also for values edited on the approval card.
+  # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
+  # One endpoint serves one conversation at a time.
+  # remote:
+  #   base_url: https://desktop.internal:3211
+  #   token: $CUA_ENV_TOKEN
+  #   allow_insecure_http: false  # true only on a trusted private network.
+  # local_cua_driver: single-user local mode only (DEER_FLOW_AUTH_DISABLED=1,
+  # not production, one Gateway process). Refused everywhere else.
+  # local_driver:
+  #   allow_agent_install: false
+  #   apps:
+  #     - bundle_id: com.apple.TextEdit        # macOS
+  #     # - executable: /usr/bin/gnome-calculator  # Linux, Windows
 
 # ============================================================================
 # ACP Agents Configuration

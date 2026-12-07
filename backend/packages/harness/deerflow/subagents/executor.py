@@ -1087,6 +1087,8 @@ class SubagentExecutor:
 
         self.sandbox_state = sandbox_state
         self._parent_sandbox_skills = frozenset(parent_sandbox_skills) if parent_sandbox_skills is not None else None
+        # Set when the agent is built; see _create_agent.
+        self.shares_parent_sandbox_view: bool | None = None
         self.thread_data = thread_data
         self.uploaded_files = deepcopy(uploaded_files) if uploaded_files is not None else None
         self.context_snapshot = context_snapshot
@@ -1146,7 +1148,7 @@ class SubagentExecutor:
         # ``TokenBudgetMiddleware``, ``LoopDetectionMiddleware`` and
         # ``ModelLengthFinishReasonMiddleware``), captured in ``_create_agent``
         # so ``_aexecute`` can read each after the run and surface whichever
-        # cap fired (token_capped / loop_capped / model_length_capped) to the lead
+        # cap fired (token_capped / loop_capped / model_length_capped / ...) to the lead
         # (#3875 Phase 2). Collected as a list — every guard must be checked,
         # not just the first — because the v2 contract advertises more than one
         # cap reason.
@@ -1264,11 +1266,16 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
-        # Durable workers and standalone executors have no live parent view.
+        # Standalone executors have no parent view; durable batch workers pass
+        # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
         # assembled policies select exactly the same skill files.
-        if (self.config.skills is not None or skill_authorization is not None) and self._available_skill_names != self._parent_sandbox_skills:
+        restricted = self.config.skills is not None or skill_authorization is not None
+        if restricted and self._available_skill_names != self._parent_sandbox_skills:
             middleware_kwargs["isolate_skill_files"] = True
+        # Whether this agent reuses the parent sandbox only because its view
+        # matches the parent's; a durable batch worker keeps that view pinned.
+        self.shares_parent_sandbox_view = restricted and self._parent_sandbox_skills is not None and self._available_skill_names == self._parent_sandbox_skills
         if mcp_routing_middleware is not None:
             middleware_kwargs["mcp_routing_middleware"] = mcp_routing_middleware
         middlewares = build_subagent_runtime_middlewares(**middleware_kwargs)
@@ -1519,7 +1526,8 @@ class SubagentExecutor:
         reason — ``"token_capped"`` when the token-budget hard stop fired,
         ``"loop_capped"`` when loop detection forced a stop,
         ``"model_length_capped"`` when the provider cut the response at its
-        output limit, otherwise ``None``.
+        output limit, ``"model_stream_interrupted"`` when a streamed tool-call
+        reply ended unfinished, otherwise ``None``.
         Each guard's cap does not raise (the run still completes with a final
         answer), so this is how the executor learns a completion was actually
         capped. Typically at most one guard fires per run, but checking all of
