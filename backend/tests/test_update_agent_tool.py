@@ -114,13 +114,19 @@ def stub_app_config():
 
 def test_update_agent_fails_closed_when_policy_cannot_be_read(patched_paths):
     """An unreadable operator policy must not authorize a write."""
+
+    class _Unreadable:
+        @property
+        def agents_api(self):
+            raise RuntimeError("config unavailable")
+
     store = MagicMock()
-    with patch(
-        "deerflow.tools.builtins.update_agent_tool.get_app_config",
-        side_effect=RuntimeError("config unavailable"),
-    ):
-        with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
-            result = update_agent.func(runtime=_runtime(), soul="new soul")
+    runtime = _DummyRuntime(
+        context={"agent_name": "test-agent", "app_config": _Unreadable()},
+        tool_call_id="call_1",
+    )
+    with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+        result = update_agent.func(runtime=runtime, soul="new soul")
 
     msg = result.update["messages"][0]
     assert "Cannot resolve agents_api.self_update_enabled" in msg.content
@@ -155,9 +161,12 @@ def test_update_agent_rejects_when_operator_disabled(patched_paths):
     disabled = MagicMock()
     disabled.agents_api.self_update_enabled = False
     store = MagicMock()
-    with patch("deerflow.tools.builtins.update_agent_tool.get_app_config", return_value=disabled):
-        with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
-            result = update_agent.func(runtime=_runtime(), soul="new soul")
+    runtime = _DummyRuntime(
+        context={"agent_name": "test-agent", "app_config": disabled},
+        tool_call_id="call_1",
+    )
+    with patch("deerflow.tools.builtins.update_agent_tool.get_agent_store", return_value=store):
+        result = update_agent.func(runtime=runtime, soul="new soul")
 
     msg = result.update["messages"][0]
     assert "disabled by the operator" in msg.content
