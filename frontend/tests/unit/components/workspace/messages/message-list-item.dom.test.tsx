@@ -23,6 +23,10 @@ rs.mock("@/components/workspace/messages/markdown-content", () => ({
   MarkdownContent: () => null,
 }));
 
+rs.mock("@/components/workspace/artifacts/context", () => ({
+  useArtifacts: () => ({ select: () => undefined, setOpen: () => undefined }),
+}));
+
 // Count calls to the copy-data derivation itself. The render path reads the
 // message content for the body (markdown, reasoning, tasks), so content
 // getters cannot distinguish rendering reads from copy derivation — the spy
@@ -332,5 +336,50 @@ describe("MessageListItem edit lock while a goal is set", () => {
   it("renders no pencil when neither flag is set", () => {
     renderHumanRow({});
     expect(screen.queryByRole("button", { name: "Edit and rerun" })).toBeNull();
+  });
+});
+
+describe("MessageListItem attachment type labels", () => {
+  it("ignores inherited object keys for dotless and prototype-like names", () => {
+    render(
+      withI18n(
+        <MessageListItem
+          message={
+            {
+              id: "human-files",
+              type: "human",
+              content: "see attachments",
+              additional_kwargs: {
+                files: [
+                  {
+                    filename: "__proto__",
+                    size: 2048,
+                    path: "/mnt/user-data/uploads/__proto__",
+                  },
+                  {
+                    filename: "notes.constructor",
+                    size: 2048,
+                    path: "/mnt/user-data/uploads/notes.constructor",
+                  },
+                ],
+              },
+            } as unknown as Message
+          }
+          threadId="thread-1"
+          showCopyButton={false}
+          isLoading={false}
+        />,
+      ),
+    );
+
+    const protoCard = screen.getByRole("button", {
+      name: "__proto__ __PROTO__ · 2.0 KB",
+    });
+    expect(protoCard.textContent).toContain("__PROTO__ · 2.0 KB");
+
+    const constructorCard = screen.getByRole("button", {
+      name: "notes.constructor CONSTRUCTOR · 2.0 KB",
+    });
+    expect(constructorCard.textContent).toContain("CONSTRUCTOR · 2.0 KB");
   });
 });
