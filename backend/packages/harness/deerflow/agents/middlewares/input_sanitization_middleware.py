@@ -92,6 +92,7 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "memory_tool_system",
         "todo_list_system",
         "durable_context_data",
+        "durable_context_update",
         "slash_skill_activation",
         "mcp_routing_hints",
         "available-deferred-tools",
@@ -127,6 +128,10 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
         "client_context",
         # Run-scoped language preference emitted by DynamicContextMiddleware.
         "response_language_preference",
+        # Computer-use transient observation block (computer/middleware.py):
+        # carries untrusted screen text inside a framework-delimited wrapper.
+        # Forging it in untrusted input mimics a real computer_observe payload.
+        "computer_observation",
         # Common prompt-injection tag patterns
         "system",
         "instruction",
@@ -206,6 +211,18 @@ def neutralize_untrusted_tags(text: str) -> str:
         return text
     text = _BLOCKED_TAG_PATTERN.sub(_escape_tag_match, text)
     return _neutralize_boundary_tokens(text)
+
+
+def _is_empty_text_item(block) -> bool:
+    """True for a content-list item that carries no text at all.
+
+    Covers both shapes the sanitizer normalizes away: an empty bare string and
+    an empty ``{"type": "text", "text": ""}`` block. Neither contributes text,
+    and both are rejected inside a content list by strict serializers.
+    """
+    if isinstance(block, str):
+        return not block
+    return isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and not block["text"]
 
 
 class _FramedUserText(str):
@@ -335,12 +352,27 @@ class InputSanitizationMiddleware(AgentMiddleware[AgentState]):
         message is never mutated.
         """
         content = msg.content
+        normalized_message = None
+        if isinstance(content, list):
+            # Empty bare strings and empty typed text blocks both carry no text.
+            # Dropping them here keeps them out of both the extractor and the
+            # rebuilt list; an empty text part is rejected by serializers that
+            # validate content-part text, just like an untyped bare string.
+            filtered = [block for block in content if not _is_empty_text_item(block)]
+            if len(filtered) != len(content):
+                # Normalize before early returns, including image-only and
+                # already-framed messages. Use an empty string rather than
+                # introducing an empty content-parts list for all-empty input.
+                content = filtered or ""
+                normalized_message = msg.model_copy(update={"content": deepcopy(content)})
+                if not filtered:
+                    return normalized_message
         text_content, text_blocks = self._extract_text_from_content(content)
 
         # No text at all (e.g. image-only message) — pass through
         if not text_content and not isinstance(content, str):
             logger.debug("_sanitize_message: no text content in message — passing through")
-            return None
+            return normalized_message
 
         # Sanitize only the user's original input when available (set by
         # UploadsMiddleware before it prepends the <current_uploads> block),
@@ -415,8 +447,8 @@ class InputSanitizationMiddleware(AgentMiddleware[AgentState]):
             processed = _check_user_content(text_content)  # fallback
 
         if processed == text_content:
-            # Already clean / already wrapped — no override needed
-            return None
+            # Already clean / already wrapped — only normalization may be needed
+            return normalized_message
 
         if text_blocks:
             new_content = self._rebuild_content(content, processed, text_blocks)

@@ -12,6 +12,7 @@ from langchain.agents.middleware.todo import Todo
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
 from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ def _normalize_todos(value: Any) -> list[Todo]:
 
         if content is not None:
             todo["content"] = content
-        if isinstance(status, str) and status in {"pending", "in_progress", "completed"}:
+        if isinstance(status, str) and status in {"pending", "in_progress", "completed", "blocked", "waiting"}:
             todo["status"] = status
 
         normalized.append(todo)
@@ -241,10 +242,13 @@ def _subagent_usage_from_tool_message(message: ToolMessage) -> dict[str, int] | 
     return normalize_token_usage(additional_kwargs.get(SUBAGENT_TOKEN_USAGE_KEY))
 
 
-def _build_attribution(message: AIMessage, todos: list[Todo]) -> dict[str, Any]:
+def _build_attribution(message: AIMessage, todos: Any) -> dict[str, Any]:
     tool_calls = getattr(message, "tool_calls", None) or []
     actions: list[dict[str, Any]] = []
-    current_todos = list(todos)
+    # ``todos`` is the stored channel value: checkpoint writes and direct
+    # integrations can Overwrite it with any shape, so normalize it before
+    # reading entries instead of trusting the write_todos shape.
+    current_todos = _normalize_todos(todos)
 
     for raw_tool_call in tool_calls:
         if not isinstance(raw_tool_call, dict):
@@ -318,6 +322,12 @@ def _attribute_completed_subagent_usage(messages: list[Any]) -> dict[int, AIMess
     state_updates: dict[int, AIMessage | ToolMessage] = {}
     if len(messages) >= 2:
         idx = len(messages) - 2
+        # DurableContextMiddleware persists its hidden update right before the
+        # reply that follows a tool batch. It is not a turn boundary, so step
+        # over it. A genuine user message still ends the walk: a steered task's
+        # usage is charged by attribute_deferred_subagent_usage instead.
+        while idx >= 0 and is_durable_context_data(messages[idx]):
+            idx -= 1
         while idx >= 0:
             tool_msg = messages[idx]
             if not isinstance(tool_msg, ToolMessage) or not tool_msg.tool_call_id:

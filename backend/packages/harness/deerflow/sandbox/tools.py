@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import ntpath
@@ -7,14 +8,16 @@ import posixpath
 import re
 import shlex
 import string
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, partial
 from pathlib import Path
 
 from langchain.tools import tool
+from langchain_core.messages import ToolMessage
 
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import ThreadDataState
 from deerflow.authz.sandbox_authz import (
     authorize_sandbox_execution,
@@ -23,23 +26,30 @@ from deerflow.authz.sandbox_authz import (
     safe_app_config_async,
 )
 from deerflow.config import get_app_config
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
+from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.command_scope import command_owner
-from deerflow.sandbox.env_policy import is_blocked_env_name
 from deerflow.sandbox.exceptions import (
+    SandboxAuthorizationError,
+    SandboxCapacityExceededError,
     SandboxError,
+    SandboxFileNotFoundError,
     SandboxNotFoundError,
+    SandboxPermissionError,
     SandboxRuntimeError,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
+from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
     get_sandbox_lease_manager,
+    graph_instance_lease_owner,
+    instance_lease_owner,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
     sandbox_lease_owner,
+    sandbox_tool_owner,
 )
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, escape_powershell_path
 from deerflow.sandbox.overwrite import unwrap_sandbox
@@ -50,13 +60,17 @@ from deerflow.sandbox.read_file_contract import (
     READ_FILE_INVALID_END_LINE,
     READ_FILE_INVALID_RANGE,
     READ_FILE_INVALID_START_LINE,
+    READ_FILE_NO_CONTENT_RESULTS,
+    READ_FILE_NUMBERED_MAX_LINES,
     READ_FILE_START_LINE_EXCEEDS,
     READ_FILE_TRUNCATION_PREFIX,
 )
-from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, get_sandbox_provider
-from deerflow.sandbox.search import GrepMatch
-from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE, is_host_bash_allowed
+from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
+from deerflow.sandbox.sandbox import CommandOutput, Sandbox
+from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider, get_sandbox_provider
+from deerflow.sandbox.search import GrepMatch, normalize_sandbox_path
+from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE
+from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.tools.types import Runtime
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.host_paths import windows_incompatible_segment
@@ -67,6 +81,9 @@ logger = logging.getLogger(__name__)
 # tool body. Scope this marker to the complete composed invocation so all of
 # those entries share one live provider decision. Context variables are copied
 # into ``asyncio.to_thread`` workers, keeping the handoff task-local.
+# The async wrapper admits the operation before dispatching its sync body.
+# Pin that exact client so execution and its cancellation signal share a generation.
+_ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
 _SANDBOX_AUTHORIZATION_CHECKED: ContextVar[bool] = ContextVar(
     "deerflow_sandbox_authorization_checked",
     default=False,
@@ -231,11 +248,12 @@ def _extract_skill_name_from_skills_path(path: str) -> str | None:
     /mnt/skills/public/bootstrap/ → "bootstrap"
     Returns None if the path doesn't contain a recognizable skill name pattern.
     """
-    skills_prefix = _get_skills_container_path()
-    if not _is_skills_path(path):
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+    normalized = normalize_sandbox_path(path)
+    if not (normalized == skills_prefix or normalized.startswith(f"{skills_prefix}/")):
         return None
     # Strip the skills prefix, e.g. "/mnt/skills/"
-    relative = path[len(skills_prefix) :].lstrip("/")
+    relative = normalized[len(skills_prefix) :].lstrip("/")
     if not relative:
         return None
     # Expected patterns: "public/<name>/...", "custom/<name>/...",
@@ -278,8 +296,8 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         from deerflow.skills.storage import get_or_new_user_skill_storage
 
         # Determine the category from the path
-        skills_prefix = _get_skills_container_path()
-        relative = path[len(skills_prefix) :].lstrip("/")
+        skills_prefix = normalize_sandbox_path(_get_skills_container_path())
+        relative = normalize_sandbox_path(path)[len(skills_prefix) :].lstrip("/")
         if relative.startswith("public/"):
             category = "public"
         elif relative.startswith("custom/"):
@@ -317,7 +335,7 @@ def _is_disabled_skill_path(path: str, *, user_id: str | None = None) -> bool:
         return True
 
 
-def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) -> list[str]:
+def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None, sandbox: Sandbox | None = None) -> list[str]:
     """Filter out paths that belong to a disabled skill.
 
     ``_is_disabled_skill_path`` gates the *requested* path, which is enough for
@@ -326,25 +344,43 @@ def _drop_disabled_skill_paths(paths: list[str], *, user_id: str | None = None) 
     above a disabled skill still surfaces its files.  This applies the same check
     to the results.
 
+    Providers that back ``VIRTUAL_PATH_PREFIX`` with another directory report
+    those results virtually, while the enabled-state check compares against
+    ``skills.container_path`` in the provider-internal spelling. Passing the
+    sandbox lets each path be mapped back before extraction, so a result
+    cannot dodge the check by using the virtual alias.
+
     The enabled-state lookup re-reads ``extensions_config.json`` (or the per-user
     skill state) on every call, so the verdict is memoized per skill — a 100-match
     grep must not become 100 config reads.
     """
-    skills_prefix = _get_skills_container_path()
+    skills_prefix = normalize_sandbox_path(_get_skills_container_path())
     verdicts: dict[tuple[str, str], bool] = {}
     kept: list[str] = []
     for path in paths:
-        skill_name = _extract_skill_name_from_skills_path(path)
+        skill_path = path
+        skill_name = _extract_skill_name_from_skills_path(skill_path)
+        if skill_name is None and sandbox is not None:
+            try:
+                skill_path = sandbox.resolve_access_control_path(path)
+            except (OSError, ValueError):
+                skill_path = path
+            skill_name = _extract_skill_name_from_skills_path(skill_path)
         if skill_name is None:
             kept.append(path)
             continue
         # Leading segment (the category, or the skill itself in the direct
         # layout) plus the name identifies the skill the same way
         # _is_disabled_skill_path does, so paths sharing a key share a verdict.
-        category = path[len(skills_prefix) :].lstrip("/").split("/")[0]
+        # Both sides of the slice must be normalized, as the enabled-state check
+        # normalizes: an un-normalized spelling (``/mnt//skills/...``) would
+        # otherwise yield a bogus category and share a cached verdict between a
+        # public and a custom skill with the same name.
+        relative = normalize_sandbox_path(skill_path)[len(skills_prefix) :].lstrip("/")
+        category = relative.split("/")[0]
         key = (category, skill_name)
         if key not in verdicts:
-            verdicts[key] = _is_disabled_skill_path(path, user_id=user_id)
+            verdicts[key] = _is_disabled_skill_path(skill_path, user_id=user_id)
         if not verdicts[key]:
             kept.append(path)
     return kept
@@ -476,7 +512,7 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
     """Extract thread_id from thread_data by inspecting workspace_path.
 
     The workspace path ends with
-    ``threads/{thread_id}/user-data/workspace``.
+    ``threads/{thread_directory_name}/user-data/workspace``.
     """
     if thread_data is None:
         return None
@@ -485,7 +521,13 @@ def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -
         return None
     normalized = workspace_path.replace("\\", "/").rstrip("/")
     parts = normalized.rsplit("/", 3)
-    return parts[-3] if len(parts) == 4 and parts[-3] else None
+    if len(parts) != 4 or not parts[-3]:
+        return None
+    name = parts[-3]
+    try:
+        return thread_id_from_directory(name) if name.startswith("~") else name
+    except ValueError:
+        return None
 
 
 def _get_acp_workspace_host_path(thread_id: str | None = None) -> str | None:
@@ -1017,6 +1059,23 @@ def _reject_path_traversal(path: str) -> None:
             raise PermissionError("Access denied: path traversal detected")
 
 
+def _normalize_virtual_posix_path(path: str) -> str:
+    """Normalize a virtual POSIX path and collapse leading double slashes."""
+    normalized = posixpath.normpath(path.replace("\\", "/"))
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
+
+
+def _reject_readonly_virtual_write_path(path: str) -> None:
+    """Block writes to read-only virtual roots across all sandbox providers."""
+    normalized = _normalize_virtual_posix_path(path)
+    if _is_skills_path(normalized):
+        raise PermissionError(f"Write access to skills path is not allowed: {path}")
+    if _is_acp_workspace_path(normalized):
+        raise PermissionError(f"Write access to ACP workspace is not allowed: {path}")
+
+
 def validate_local_tool_path(path: str, thread_data: ThreadDataState | None, *, read_only: bool = False) -> None:
     """Validate that a virtual path is allowed for local-sandbox access.
 
@@ -1209,6 +1268,8 @@ _AWK_REGEX_KEYWORDS = frozenset({"case", "delete", "do", "else", "exit", "getlin
 _AWK_CONDITION_KEYWORDS = frozenset({"for", "if", "while"})
 _AWK_WORD_CHARS = frozenset(string.ascii_letters + string.digits + "_")
 _SHELL_WORD_OPERATOR_CHARS = frozenset(";&|()<>\n\r")
+_SHELL_ARITHMETIC_CHARS = frozenset(string.ascii_letters + string.digits + "_ \t\r\n+-*/%<>=!&|^~?:,[]")
+_SHELL_ARITHMETIC_VARIABLE_PATTERN = re.compile(r"\$(?:\{#?[A-Za-z_][A-Za-z0-9_]*\}|\{[0-9]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)")
 
 
 def _awk_word_before(program: str, position: int) -> str | None:
@@ -1303,7 +1364,36 @@ class _ShellWord:
         self.single_quoted = single_quoted
 
 
-def _scan_shell_words(command: str) -> list[list[_ShellWord]] | None:
+def _shell_arithmetic_end(command: str, start: int) -> int | None:
+    """End of a simple ``$((...))``, without strings or command substitutions.
+
+    Only ordinary arithmetic and simple variable/length expansions qualify.
+    Unknown parameter operators, quoting and executable substitutions forfeit
+    the exemption instead of guessing where the expression ends.
+    """
+    position = start + 3
+    depth = 0
+    while position < len(command):
+        char = command[position]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return position + 2 if command.startswith("))", position) else None
+            depth -= 1
+        elif char == "$":
+            variable = _SHELL_ARITHMETIC_VARIABLE_PATTERN.match(command, position)
+            if variable is None:
+                return None
+            position = variable.end()
+            continue
+        elif char not in _SHELL_ARITHMETIC_CHARS:
+            return None
+        position += 1
+    return None
+
+
+def _scan_shell_words(command: str, arithmetic_spans: list[tuple[int, int]] | None = None) -> list[list[_ShellWord]] | None:
     """Split *command* into word lists, one per command context, bash-style.
 
     The first list is the top-level command; every ``$(...)`` substitution adds
@@ -1315,6 +1405,8 @@ def _scan_shell_words(command: str) -> list[list[_ShellWord]] | None:
     granted, for anything it does not model: a backslash-newline (bash splices
     the lines before parsing, which can spell ``awk`` across lines), backticks,
     ``$'...'`` strings, a heredoc, an unmatched ``)`` and unbalanced quotes.
+    Simple arithmetic expansions are opaque words; optionally collect their
+    content spans separately from command substitutions and shell comments.
     """
     if "\\\n" in command or "\\\r" in command:
         return None
@@ -1385,6 +1477,13 @@ def _scan_shell_words(command: str) -> list[list[_ShellWord]] | None:
                         position += 2
                     elif command[position] == "`":
                         return None
+                    elif command.startswith("$((", position):
+                        after = _shell_arithmetic_end(command, position)
+                        if after is None:
+                            return None
+                        if arithmetic_spans is not None:
+                            arithmetic_spans.append((position + 3, after - 2))
+                        position = after
                     elif command.startswith("$(", position):
                         after = scan(position + 2, True)
                         if after is None:
@@ -1399,6 +1498,15 @@ def _scan_shell_words(command: str) -> list[list[_ShellWord]] | None:
                 position += 1
             elif command.startswith("$'", position):
                 return None
+            elif command.startswith("$((", position):
+                after = _shell_arithmetic_end(command, position)
+                if after is None:
+                    return None
+                if arithmetic_spans is not None:
+                    arithmetic_spans.append((position + 3, after - 2))
+                text.append("\x00")
+                in_word, plain_so_far = True, False
+                position = after
             elif command.startswith("$(", position):
                 after = scan(position + 2, True)
                 if after is None:
@@ -1450,40 +1558,22 @@ def _awk_inline_program_span(items: list[_ShellWord], index: int) -> tuple[tuple
     return None, index + 1
 
 
-def _awk_program_field_spans(command: str) -> list[tuple[int, int]]:
-    """Spans where ``$NAME/`` is an awk field reference rather than a path.
-
-    Only the single-quoted inline program of an awk-family command qualifies:
-    bash performs no expansion inside single quotes and awk reads ``$`` as its
-    field operator. The command word is found the way
-    ``_validate_local_bash_shell_tokens`` finds it (after separators,
-    assignments, prefix keywords and ``command``/``builtin``, reduced to its
-    basename), at the top level and inside every ``$(...)``. Text
-    re-interpreted by another shell (``sh -c '...'``, ``eval``, double-quoted
-    programs) never qualifies, because the command word there is not awk. The
-    exemption assumes the word ``awk`` runs the real awk, so a command that
-    defines or could redefine commands (``alias``, ``function``, ``name()``,
-    ``autoload``, zsh's ``functions[...]=`` / ``aliases[...]=`` arrays,
-    ``eval``, ``source``, ``hash``, ``enable``, ``PATH=``) gets no exemption
-    at all. That
-    list is best-effort, like the rest of this guard. Inside the program, awk string
-    literals are left out: ``system("cat $HOME/x")`` hands that text to a
-    shell. A program whose ``"`` may sit in a regex literal gets no exemption.
-    """
-    contexts = _scan_shell_words(command)
+def _shell_commands_for_exemptions(command: str, arithmetic_spans: list[tuple[int, int]] | None = None) -> list[tuple[str, list[_ShellWord]]] | None:
+    """Command names and arguments, unless shell syntax can redefine/re-read them."""
+    contexts = _scan_shell_words(command, arithmetic_spans)
     if contexts is None:
-        return []
+        return None
 
-    field_spans: list[tuple[int, int]] = []
+    commands: list[tuple[str, list[_ShellWord]]] = []
     for items in contexts:
         at_command_start = True
         index = 0
         while index < len(items):
             item = items[index]
             if item.text.startswith("PATH=") or (index + 1 < len(items) and items[index + 1].kind == "op" and items[index + 1].text.startswith("(")):
-                return []  # PATH rebind or ``name ()`` function definition
+                return None  # PATH rebind or ``name ()`` function definition
             if at_command_start and item.kind == "word" and _SHELL_ARRAY_ASSIGNMENT_PATTERN.match(item.text):
-                return []  # zsh ``functions[awk]=...`` / ``aliases[awk]=...``
+                return None  # zsh ``functions[awk]=...`` / ``aliases[awk]=...``
             if item.kind == "op":
                 at_command_start = True
                 index += 1
@@ -1502,12 +1592,27 @@ def _awk_program_field_spans(command: str) -> list[tuple[int, int]]:
                 index += 1
                 continue
             if name in _AWK_EXEMPTION_BLOCKING_COMMANDS:
-                return []
+                return None
             at_command_start = False
-            if name not in _AWK_COMMAND_NAMES:
-                index += 1
-                continue
-            program, index = _awk_inline_program_span(items, index + 1)
+            argument_end = index + 1
+            while argument_end < len(items) and items[argument_end].kind != "op":
+                argument_end += 1
+            commands.append((name, items[index + 1 : argument_end]))
+            index += 1
+    return commands
+
+
+def _awk_program_field_spans(command: str) -> list[tuple[int, int]]:
+    """Spans where ``$NAME/`` is an awk field reference rather than a path.
+
+    Only wholly single-quoted awk-family inline programs qualify. The shared
+    shell scanner rejects definitions, re-reading commands and uncertain shell
+    syntax. Awk string literals and ambiguous regex syntax remain checked.
+    """
+    field_spans: list[tuple[int, int]] = []
+    for name, arguments in _shell_commands_for_exemptions(command) or []:
+        if name in _AWK_COMMAND_NAMES:
+            program, _ = _awk_inline_program_span(arguments, 0)
             if program is None:
                 continue
             start, end = program
@@ -1790,12 +1895,51 @@ def _is_non_path_literal_fragment(fragment: str) -> bool:
     return False
 
 
+def _expression_division_spans(command: str) -> list[tuple[int, int]]:
+    """Verified inline-code and shell-arithmetic spans for closer division.
+
+    A shell word ending in a closer can still construct a path, including a
+    numeric filename or a variable-prefixed glob. Only simple shell arithmetic
+    and wholly single-quoted Python/Node/Perl program arguments qualify. The
+    existing conservative awk lexer also excludes double-quoted strings and
+    ambiguous regex syntax. Python triple quotes, JavaScript comments, backticks
+    and Perl alternative quoting forfeit the exemption because their lexical
+    rules differ. Single-quoted ``sh/bash -c`` arguments are
+    scanned as shell source, so their paths never become program expressions.
+    """
+    spans: list[tuple[int, int]] = []
+    commands = _shell_commands_for_exemptions(command, spans)
+    if commands is None:
+        return []
+    for name, arguments in commands:
+        if len(arguments) < 2 or arguments[0].kind != "word" or arguments[1].single_quoted is None:
+            continue
+        option = arguments[0].text
+        python = re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", name) and option == "-c"
+        node = name in {"node", "nodejs"} and option in {"-e", "--eval"}
+        perl = name == "perl" and re.fullmatch(r"-[alnpw]*e", option)
+        shell = name in {"sh", "bash"} and option == "-c"
+        start, end = arguments[1].single_quoted
+        program = command[start:end]
+        if shell:
+            spans.extend((start + left, start + right) for left, right in _expression_division_spans(program))
+        elif python or node or perl:
+            if "`" in program or (python and '"""' in program) or (node and ("/*" in program or "//" in program)) or (perl and re.search(r"\b(?:q[qrxw]?|m|s|tr|y)\b", program)):
+                continue
+            spans.extend(_awk_program_code_spans(program, start) or [])
+    return spans
+
+
+def _is_expression_division_after_closer(command: str, start: int, spans: list[tuple[int, int]]) -> bool:
+    """A single-segment slash after a closer must belong to verified code."""
+    return start > 0 and command[start - 1] in ")]}" and _is_in_spans(start - 1, spans) and _is_in_spans(start, spans)
+
+
 def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState | None) -> None:
     """Validate absolute paths in local-sandbox bash commands.
 
-    This validation is only a best-effort guard for the explicit
-    ``sandbox.allow_host_bash: true`` opt-in. It is not a secure sandbox
-    boundary and must not be treated as isolation from the host filesystem.
+    This compatibility helper checks literal paths in trusted local commands.
+    Agent shell commands are handled by a separate sandbox provider.
 
     In local mode, commands must use virtual paths under /mnt/user-data for
     user data access. Skills paths under /mnt/skills, ACP workspace paths
@@ -1813,6 +1957,10 @@ def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState
     exemption is withheld from any command that could redefine ``awk`` or
     re-read quoted text (see ``_awk_program_field_spans``);
     ``$PWD/...`` is checked like the relative path it is equivalent to.
+    Outside awk programs, a single-segment match directly after ``)``, ``]``
+    or ``}`` is exempt only in verified single-quoted interpreter code or
+    simple shell arithmetic. Shell path construction stays checked regardless
+    of whether the filename is numeric or follows a glob or substitution.
     A windows-incompatible segment still rejects a path that is not already
     stored on the host; an existing host file may be read or renamed.
     """
@@ -1837,6 +1985,7 @@ def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState
     # (``/2``, ``/n``, ``/NR``) is exempt, so anything shaped like ``/a/b``
     # is still rejected should the scanner ever misjudge a span.
     awk_field_spans: list[tuple[int, int]] | None = None
+    expression_spans: list[tuple[int, int]] | None = None
     for match in _ABSOLUTE_PATH_PATTERN.finditer(command):
         if _is_in_spans(match.start(), url_spans):
             continue
@@ -1844,6 +1993,10 @@ def validate_local_bash_command_paths(command: str, thread_data: ThreadDataState
             if awk_field_spans is None:
                 awk_field_spans = _awk_program_field_spans(command)
             if _is_in_spans(match.start(), awk_field_spans):
+                continue
+            if expression_spans is None:
+                expression_spans = _expression_division_spans(command)
+            if _is_expression_division_after_closer(command, match.start(), expression_spans):
                 continue
         absolute_path = match.group()
         if _is_non_path_literal_fragment(absolute_path):
@@ -1936,7 +2089,7 @@ def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState 
         # boundary above admits PATH-style concatenation, but a tail that ran
         # through the ``:`` swallowed every later entry of the list, leaving
         # those virtual paths unresolved in the command.
-        pattern = re.compile(rf"{PATH_START_BOUNDARY}{re.escape(VIRTUAL_PATH_PREFIX)}(?=/|$|[^\w./-])(/[^\s\"';&|<>():]*)?")
+        pattern = re.compile(rf"{PATH_START_BOUNDARY}{re.escape(VIRTUAL_PATH_PREFIX)}(?=/|$|[^\w./-])(/[^\s\"';&|<>():,]*)?")
 
         def replace_user_data_match(match: re.Match) -> str:
             resolved = replace_virtual_path(match.group(0), thread_data).replace("\\", "/")
@@ -1947,22 +2100,6 @@ def replace_virtual_paths_in_command(command: str, thread_data: ThreadDataState 
         result = pattern.sub(replace_user_data_match, result)
 
     return result
-
-
-def _apply_cwd_prefix(command: str, thread_data: ThreadDataState | None) -> str:
-    """Prepend 'cd <workspace> &&' so relative paths are anchored to the thread workspace.
-
-    Args:
-        command: The bash command to execute.
-        thread_data: The thread data containing the workspace path.
-
-    Returns:
-        The command prefixed with 'cd <workspace> &&' if workspace_path is available,
-        otherwise the original command unchanged.
-    """
-    if thread_data and (workspace := thread_data.get("workspace_path")):
-        return f"cd {shlex.quote(workspace)} && {command}"
-    return command
 
 
 def get_thread_data(runtime: Runtime | None) -> ThreadDataState | None:
@@ -2010,6 +2147,8 @@ def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
         raise SandboxRuntimeError("Tool runtime not available")
     if runtime.state is None:
         raise SandboxRuntimeError("Tool runtime state not available")
+    if isinstance(_resolve_runtime_thread_id(runtime), SkillSandboxScope):
+        return ensure_sandbox_initialized(runtime)
     # Read-only lookup: this only resolves the provider entry, and ownership
     # (release) stays with after_agent's short-circuit on the wrapped state.
     sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
@@ -2106,7 +2245,79 @@ def _resolve_runtime_thread_id(runtime: Runtime) -> str | None:
     thread_id = runtime.context.get("thread_id") if runtime.context else None
     if thread_id is None:
         thread_id = runtime.config.get("configurable", {}).get("thread_id") if runtime.config else None
-    return thread_id
+    return sandbox_thread_id(thread_id, runtime.context or {})
+
+
+def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
+    view = (runtime.context or {}).get(DEFERRED_SKILL_VIEW_KEY)
+    if not isinstance(view, DeferredSkillView):
+        return None
+    if view.scope != _resolve_runtime_thread_id(runtime) or view.user_id != resolve_runtime_user_id(runtime) or view.owner_id != sandbox_lease_owner(runtime.context):
+        raise SandboxRuntimeError("The isolated sandbox scope does not match the execution")
+    return view
+
+
+def _publish_runtime_instance(runtime: Runtime, ref: SandboxInstanceRef, *, borrowed: bool) -> Sandbox:
+    if not borrowed:
+        runtime.state["sandbox"] = {"sandbox_id": ref.sandbox_id}
+    if isinstance(runtime.context, MutableMapping):
+        runtime.context["sandbox_id"] = ref.sandbox_id
+    return ref.sandbox
+
+
+def _runtime_instance_request(runtime: Runtime, thread_id: str, provider: SandboxProvider) -> tuple[str | None, str | None, bool]:
+    state, borrowed = unwrap_sandbox(runtime.state.get("sandbox"))
+    borrowed = borrowed and not isinstance(thread_id, SkillSandboxScope)
+    return instance_lease_owner(runtime, provider), state.get("sandbox_id") if state else None, borrowed
+
+
+def _unowned_instance_lookup(provider: SandboxProvider, sandbox_id: str | None, *, thread_id: str, user_id: str, borrowed: bool) -> SandboxInstanceRef | None:
+    """Direct callers without a mutable execution context have no cleanup owner."""
+    if sandbox_id is None:
+        return None
+    sandbox = provider.get(sandbox_id) if borrowed else provider.get_scoped(sandbox_id, thread_id=thread_id, user_id=user_id)
+    return SandboxInstanceRef(sandbox_id, sandbox) if sandbox is not None else None
+
+
+def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id, provider)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None:
+            ref = provider.acquire_instance(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
+        if sandbox_id is None:
+            ref = manager.acquire_ref(graph_owner or owner, thread_id, user_id=user_id)
+        else:
+            ref = manager.reuse_or_acquire_ref(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            manager.retain(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
+
+
+async def _initialize_runtime_instance_async(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id, provider)
+    user_id = resolve_runtime_user_id(runtime)
+    if owner is None:
+        ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
+        if ref is None:
+            ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
+    else:
+        manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
+        if sandbox_id is None:
+            # A prewarm may have finished just before its generation was marked
+            # suspect. Re-enter the lease fast path to verify its captured client.
+            await claim_sandbox_prewarm(runtime, provider=provider)
+            ref = await manager.acquire_ref_async(graph_owner or owner, thread_id, user_id=user_id)
+        else:
+            ref = await manager.reuse_or_acquire_ref_async(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            await manager.retain_async(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
+    return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
 
 
 def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
@@ -2142,6 +2353,21 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
             app_config=safe_app_config(),
         )
 
+    admitted = _ADMITTED_SANDBOX.get()
+    if admitted is not None and admitted[0] is runtime:
+        return admitted[1]
+
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return view.initialize(runtime)
+
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return _initialize_runtime_instance(runtime, provider, thread_id)
+
     # Check if sandbox already exists in state. A fork-restored execution keeps
     # the wrapper so after_agent cannot park the parent's sandbox, but it still
     # binds a non-releasing holder: parent cleanup cannot close the client under
@@ -2150,54 +2376,38 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None:
-                            sandbox_id = provider.acquire(thread_id, user_id=user_id)
-                elif fork_restored:
-                    # Only the server-created fork wrapper may borrow a sandbox
-                    # from a different thread identity. Ordinary checkpoint ids
-                    # are resolved again from the authenticated user/thread.
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = provider.acquire(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = get_sandbox_lease_manager(provider).reuse_or_acquire(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
+                return sandbox
             # Missing thread scope or released sandbox: use the lazy path below.
 
     # Lazy acquisition: get thread_id and acquire sandbox
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     if owner_id is None:
@@ -2244,55 +2454,53 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
             app_config=await safe_app_config_async(),
         )
 
+    view = _deferred_skill_view(runtime)
+    if view is not None:
+        return await view.initialize_async(runtime)
+
+    thread_id = _resolve_runtime_thread_id(runtime)
+    if thread_id is None:
+        raise SandboxRuntimeError("Thread ID not available in runtime context")
+    provider = get_sandbox_provider()
+    if supports_instance_recovery(provider):
+        return await _initialize_runtime_instance_async(runtime, provider, thread_id)
+
     # Same borrowed-holder rule as the sync path above: keep the fork wrapper
     # while counting the child as an active client user.
     sandbox_state, fork_restored = unwrap_sandbox(runtime.state.get("sandbox"))
     if sandbox_state is not None:
         sandbox_id = sandbox_state.get("sandbox_id")
         if sandbox_id is not None:
-            provider = get_sandbox_provider()
             owner_id = sandbox_lease_owner(runtime.context)
-            thread_id = _resolve_runtime_thread_id(runtime)
+            fork_restored = fork_restored and not isinstance(thread_id, SkillSandboxScope)
             user_id = resolve_runtime_user_id(runtime)
-            if thread_id is not None:
-                if owner_id is None:
-                    if not fork_restored:
-                        scoped = provider.get_scoped(
-                            sandbox_id,
-                            thread_id=thread_id,
-                            user_id=user_id,
-                        )
-                        if scoped is None:
-                            sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
-                elif fork_restored:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                        release_on_last=False,
-                        allow_unscoped_borrow=True,
-                    )
-                else:
-                    sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
-                        owner_id,
-                        sandbox_id,
-                        thread_id=thread_id,
-                        user_id=user_id,
-                    )
+            if owner_id is None:
                 if not fork_restored:
-                    runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
-                sandbox = provider.get(sandbox_id)
-                if sandbox is not None:
-                    if runtime.context is not None:
-                        runtime.context["sandbox_id"] = sandbox_id
-                    return sandbox
+                    scoped = provider.get_scoped(
+                        sandbox_id,
+                        thread_id=thread_id,
+                        user_id=user_id,
+                    )
+                    if scoped is None:
+                        sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
+            else:
+                # Only the server-created fork wrapper may borrow from the parent.
+                sandbox_id = await get_sandbox_lease_manager(provider).reuse_or_acquire_async(
+                    owner_id,
+                    sandbox_id,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    release_on_last=not fork_restored,
+                    allow_unscoped_borrow=fork_restored,
+                )
+            if not fork_restored:
+                runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
+            sandbox = provider.get(sandbox_id)
+            if sandbox is not None:
+                if runtime.context is not None:
+                    runtime.context["sandbox_id"] = sandbox_id
+                return sandbox
 
-    thread_id = _resolve_runtime_thread_id(runtime)
-    if thread_id is None:
-        raise SandboxRuntimeError("Thread ID not available in runtime context")
-
-    provider = get_sandbox_provider()
     user_id = resolve_runtime_user_id(runtime)
     owner_id = sandbox_lease_owner(runtime.context)
     sandbox_id = await claim_sandbox_prewarm(runtime, provider=provider)
@@ -2318,28 +2526,73 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     return sandbox
 
 
+def _sandbox_capacity_result(runtime: Runtime, error: SandboxCapacityExceededError, tool_name: str | None) -> str | ToolMessage:
+    reason = {
+        "capacity": "The sandbox pool is busy",
+        "capacity_backend": "The sandbox capacity service is unavailable",
+        "capacity_initializing": "The sandbox capacity service is initializing",
+        "shutdown": "The sandbox provider is shutting down",
+    }.get(error.reason, "Sandbox capacity is temporarily unavailable")
+    retry_after = error.retry_after_seconds
+    content = f"Error: {reason}. Retry in about {retry_after:g} seconds. If the sandbox is still unavailable, tell the user to try again later."
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(call_id, str) or not call_id:
+        return content
+    return ToolMessage(
+        content=content,
+        name=tool_name,
+        tool_call_id=call_id,
+        status="error",
+        additional_kwargs={
+            TOOL_META_KEY: {
+                "status": "error",
+                "error_type": "capacity",
+                "recoverable_by_model": True,
+                "recommended_next_action": "retry_later",
+                "retry_after_seconds": retry_after,
+                "source": "tool_return",
+            }
+        },
+    )
+
+
 async def _run_sync_tool_after_async_sandbox_init(
-    func: Callable[..., str] | None,
+    func: Callable[..., str | ToolMessage] | None,
     runtime: Runtime,
     *args: object,
-) -> str:
+    _error_result: Callable[[str, BaseException | None], str | ToolMessage] | None = None,
+) -> str | ToolMessage:
     """Initialize lazily via async provider, then run sync tool body off-thread."""
     try:
         async with sandbox_authorization_scope_async(runtime):
             sandbox = await ensure_sandbox_initialized_async(runtime)
 
             if func is None:
-                return "Error: Tool implementation not available"
+                text = "Error: Tool implementation not available"
+                return _error_result(text, None) if _error_result else text
 
-            owner = sandbox_lease_owner(runtime.context)
+            owner = sandbox_tool_owner(runtime)
             signal_cancel = None
             if func is bash_tool.func and owner and getattr(sandbox, "supports_command_cancellation", False):
                 signal_cancel = partial(sandbox.request_command_cancel, owner)
+            if supports_instance_recovery(get_initialized_sandbox_provider()):
+                pin = _ADMITTED_SANDBOX.set((runtime, sandbox))
+                try:
+                    return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
+                finally:
+                    _ADMITTED_SANDBOX.reset(pin)
             return await run_sync_lifecycle_operation(func, runtime, *args, _on_cancel=signal_cancel)
+    except SandboxCapacityExceededError as e:
+        # Built-in tool callbacks are named <tool name>_tool.
+        tool_name = getattr(func, "__name__", "").removesuffix("_tool") or None
+        return _sandbox_capacity_result(runtime, e, tool_name)
     except SandboxError as e:
-        return f"Error: {e}"
+        text = f"Error: {e}"
+        return _error_result(text, e) if _error_result else text
     except Exception as e:
-        return f"Error: Unexpected error initializing sandbox: {_sanitize_error(e, runtime)}"
+        detail = await run_sync_lifecycle_operation(_sanitize_error, e, runtime)
+        text = f"Error: Unexpected error initializing sandbox: {detail}"
+        return _error_result(text, e) if _error_result else text
 
 
 def _execute_bash_command(
@@ -2349,9 +2602,12 @@ def _execute_bash_command(
     runtime: Runtime,
     env: dict[str, str] | None,
     timeout: float | None = None,
+    cwd: str | None = None,
 ) -> str:
     """Route subagent bash calls through their isolated shell-session scope."""
-    with command_owner(sandbox, sandbox_lease_owner(runtime.context)):
+    with command_owner(sandbox, sandbox_tool_owner(runtime, shell_client=sandbox)):
+        if cwd is not None and isinstance(sandbox, LocalSandbox):
+            return sandbox.execute_command(command, env=env, timeout=timeout, cwd=cwd)
         scope_id = sandbox_command_scope(runtime.context)
         scoped_execute = getattr(sandbox, "execute_command_in_scope", None)
         if scope_id is not None and callable(scoped_execute):
@@ -2672,10 +2928,6 @@ USER_ID_ENV = "DEERFLOW_USER_ID"
 _USER_ID_MAX_LEN = 256
 
 
-def _is_windows() -> bool:
-    return os.name == "nt"
-
-
 def _channel_identity_prefix(runtime: Runtime) -> str | None:
     """Build the command prefix that sets or clears the channel-user-id env var.
 
@@ -2746,8 +2998,7 @@ def _user_identity_prefix(runtime: Runtime) -> str:
     is a convenience for skill scripts — exactly like
     ``DEERFLOW_CHANNEL_USER_ID`` — not a credential and not proof of who is
     acting. Any bash command can overwrite its own environment, and anything the
-    command sources or launches (a dependency, a sourced rc file on the
-    host-bash path) can silently re-export a different id before a skill's
+    command sources or launches (such as a dependency or shell startup file) can silently re-export a different id before a skill's
     scoping logic reads it; only the outer prefix on the *next* ``bash_tool``
     call re-asserts the true value. Skills that need user-scoped *authorization*
     must resolve the identity server-side via ``resolve_runtime_user_id`` rather
@@ -2757,51 +3008,6 @@ def _user_identity_prefix(runtime: Runtime) -> str:
     if user_id is not None:
         return f"export {USER_ID_ENV}={shlex.quote(user_id)}; "
     return f"unset {USER_ID_ENV}; "
-
-
-def _github_env_from_runtime(runtime: Runtime) -> dict[str, str] | None:
-    """Build a per-call env overlay carrying a GitHub App installation token.
-
-    The GitHub channel mints a short-lived installation token in the
-    ``ChannelManager`` (app layer) and threads it through ``run_context``
-    so it lands in ``runtime.context["github_token"]``. We expose it to
-    the agent's bash as both ``GH_TOKEN`` (what the ``gh`` CLI reads) and
-    ``GITHUB_TOKEN`` (the conventional name). Returning ``None`` when no
-    token is present keeps non-GitHub runs identical to before.
-
-    The value at ``runtime.context["github_token"]`` may be either:
-
-    * a ``str`` — the captured token, the simple shape used by tests and
-      by older code paths that don't need refresh; or
-    * a zero-arg sync callable returning ``str`` — a provider that re-mints
-      transparently when the underlying installation token's 1h TTL is
-      nearing expiry. The provider's cache logic lives app-side (see
-      ``app.gateway.github.app_auth.mint_installation_token`` for the
-      cache + leeway semantics); the harness just calls it.
-
-    The callable path is what lets long autonomous runs survive past the
-    60-minute installation-token life: every bash invocation re-asks the
-    provider, which returns the cached token until ~55 min, then mints a
-    fresh one. Without this, a coder agent doing a multi-hour refactor
-    would do most of the work and then 401 on the final ``git push``.
-
-    The token still crosses the harness/app boundary as opaque data — the
-    harness never imports the app-layer minting code, preserving the
-    dependency firewall enforced by ``tests/test_harness_boundary.py``.
-    """
-    context = runtime.context if runtime.context is not None else None
-    value = context.get("github_token") if context else None
-    if callable(value):
-        try:
-            token = value()
-        except Exception:
-            logger.warning("github_token provider raised; skipping env overlay", exc_info=True)
-            return None
-    else:
-        token = value
-    if not isinstance(token, str) or not token:
-        return None
-    return {"GH_TOKEN": token, "GITHUB_TOKEN": token}
 
 
 _LARK_CLI_COMMAND_RE = re.compile(r"(?<![A-Za-z0-9_.-])lark-cli(?![A-Za-z0-9_.-])")
@@ -2832,19 +3038,13 @@ def _lark_cli_env_from_runtime(runtime: Runtime, command: str, *, sandbox_paths:
 
 
 @tool("bash", parse_docstring=True)
-def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
-    """Execute a bash command in the configured execution environment.
+def bash_tool(runtime: Runtime, command: str, description: str = "") -> str | ToolMessage:
+    """Execute a bash command in the configured isolated sandbox.
 
 
     - Use `python` to run Python code.
     - Prefer a thread-local virtual environment in `/mnt/user-data/workspace/.venv`.
     - Use `python -m pip` (inside the virtual environment) to install Python packages.
-    - When running against the local host via host bash, inspect the current environment instead of
-      guessing. For OS detection, start with `uname -s`; on Darwin follow with `sw_vers`. On Linux,
-      start with `uname -a` and read host system files such as `/etc/os-release` only when the active
-      sandbox policy permits it.
-    - If local host bash rejects a path, do not repeat the rejected command. For environment questions,
-      retry with command-only probes; otherwise use allowed virtual paths or explain the restriction.
     - To start a long-lived process such as a web server, ALWAYS run it in the background with its
       output redirected, e.g. `your-command > /mnt/user-data/workspace/server.log 2>&1 &`, then check
       the log file or poll the port. A long-lived process run in the foreground blocks the turn until
@@ -2857,68 +3057,16 @@ def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
     redaction_env = None
     try:
         sandbox = ensure_sandbox_initialized(runtime)
-        # Request-scoped secrets resolved for the active skill (#3861), plus a
-        # short-lived GitHub App installation token threaded through by the
-        # GitHub channel. Both are injected as per-call env into the subprocess,
-        # never placed in the command string.
+        if isinstance(sandbox, LocalSandbox) or is_local_sandbox(runtime):
+            return f"Error: {LOCAL_HOST_BASH_DISABLED_MESSAGE}"
+        # Only the active skill's explicitly resolved secrets belong here.
         injected_env = read_active_secrets(getattr(runtime, "context", None)) or None
         identity_prefix = _channel_identity_prefix(runtime)
         user_prefix = _user_identity_prefix(runtime)
-        github_env = _github_env_from_runtime(runtime)
-        lark_cli_env = _lark_cli_env_from_runtime(runtime, command, sandbox_paths=not is_local_sandbox(runtime), sandbox=sandbox)
-        if github_env:
-            injected_env = {**(injected_env or {}), **github_env}
+        lark_cli_env = _lark_cli_env_from_runtime(runtime, command, sandbox_paths=True, sandbox=sandbox)
         if lark_cli_env:
             injected_env = {**(injected_env or {}), **lark_cli_env}
         redaction_env = injected_env
-        if is_local_sandbox(runtime):
-            # Match the credential-name policy used for inherited host env.
-            # Keep benign operator settings readable and redact effective
-            # credentials before execution, including any exception output.
-            redaction_env = {name: value for name, value in (getattr(sandbox, "environment", None) or {}).items() if is_blocked_env_name(name)}
-            redaction_env.update(injected_env or {})
-            if not is_host_bash_allowed():
-                return f"Error: {LOCAL_HOST_BASH_DISABLED_MESSAGE}"
-            ensure_thread_directories_exist(runtime)
-            thread_data = get_thread_data(runtime)
-            validate_local_bash_command_paths(command, thread_data)
-            command = replace_virtual_paths_in_command(command, thread_data)
-            command = _apply_cwd_prefix(command, thread_data)
-            # POSIX-only: the Windows local sandbox may execute via
-            # PowerShell/cmd.exe where `export` is not valid syntax, so the id
-            # is published through the subprocess environment instead —
-            # LocalSandbox layers `env` into the per-process environment, and
-            # unlike AioSandbox it has no persistent shell session that could
-            # carry a stale value forward. Deliberately kept out of
-            # `injected_env`, which doubles as the secret-redaction set: an
-            # identifier is not a secret and must stay readable in output.
-            local_env = injected_env
-            if not _is_windows():
-                command = user_prefix + (identity_prefix or "") + command
-            else:
-                windows_user_id = _resolved_user_id(runtime)
-                if windows_user_id is not None:
-                    local_env = {**(injected_env or {}), USER_ID_ENV: windows_user_id}
-            try:
-                from deerflow.config.app_config import get_app_config
-
-                sandbox_cfg = get_app_config().sandbox
-                max_chars = sandbox_cfg.bash_output_max_chars if sandbox_cfg else 20000
-                command_timeout = sandbox_cfg.bash_command_timeout if sandbox_cfg else None
-            except Exception:
-                max_chars = 20000
-                command_timeout = None
-            output = _execute_bash_command(
-                sandbox,
-                command,
-                runtime=runtime,
-                env=local_env,
-                timeout=command_timeout,
-            )
-            return _truncate_bash_output(
-                mask_secret_values(mask_local_paths_in_output(output, thread_data), redaction_env),
-                max_chars,
-            )
         ensure_thread_directories_exist(runtime)
         command = f"cd {VIRTUAL_PATH_PREFIX}/workspace; {command}"
         command = user_prefix + (identity_prefix or "") + command
@@ -2931,19 +3079,17 @@ def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
         except Exception:
             max_chars = 20000
             command_timeout = None
-        return _truncate_bash_output(
-            mask_secret_values(
-                _execute_bash_command(
-                    sandbox,
-                    command,
-                    runtime=runtime,
-                    env=injected_env,
-                    timeout=command_timeout,
-                ),
-                injected_env,
-            ),
-            max_chars,
+        output = _execute_bash_command(
+            sandbox,
+            command,
+            runtime=runtime,
+            env=injected_env,
+            timeout=command_timeout,
         )
+        content = _truncate_bash_output(mask_secret_values(output, injected_env), max_chars)
+        return _bash_command_result(runtime, output, content)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "bash")
     except SandboxError as e:
         return mask_secret_values(f"Error: {e}", redaction_env)
     except PermissionError as e:
@@ -2952,7 +3098,33 @@ def bash_tool(runtime: Runtime, command: str, description: str = "") -> str:
         return mask_secret_values(f"Error: Unexpected error executing command: {_sanitize_error(e, runtime)}", redaction_env)
 
 
-async def _bash_tool_async(runtime: Runtime, command: str, description: str = "") -> str:
+def _bash_command_result(runtime: Runtime, output: str, content: str) -> str | ToolMessage:
+    """Stamp provider execution state before stdout can be interpreted as an error."""
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(output, CommandOutput) or not isinstance(call_id, str) or not call_id:
+        # Legacy providers retain their existing error envelopes; direct Python
+        # callers without a tool-call ID retain their string return contract.
+        return content
+    status = "error" if output.exit_code != 0 else "success"
+    return ToolMessage(
+        content=content,
+        name="bash",
+        tool_call_id=call_id,
+        status=status,
+        additional_kwargs={
+            "deerflow_tool_meta": {
+                "status": status,
+                "exit_code": output.exit_code,
+                "error_type": "unknown" if status == "error" else None,
+                "recoverable_by_model": True,
+                "recommended_next_action": "try_alternative" if status == "error" else "continue",
+                "source": "tool_return",
+            }
+        },
+    )
+
+
+async def _bash_tool_async(runtime: Runtime, command: str, description: str = "") -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(bash_tool.func, runtime, command, description)
 
 
@@ -2960,7 +3132,7 @@ bash_tool.coroutine = _bash_tool_async
 
 
 @tool("ls", parse_docstring=True)
-def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
+def ls_tool(runtime: Runtime, path: str, description: str = "") -> str | ToolMessage:
     """List the contents of a directory up to 2 levels deep in tree format.
 
     Args:
@@ -3001,7 +3173,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
             output = mask_local_paths_in_output(output, thread_data)
         # The gate above only covers `path` itself; the listing descends into
         # children, so a root above a disabled skill still exposes its files.
-        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id)
+        entries = _drop_disabled_skill_paths(output.splitlines(), user_id=user_id, sandbox=sandbox)
         if not entries:
             return "(empty)"
         output = "\n".join(entries)
@@ -3013,6 +3185,8 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
         except Exception:
             max_chars = 20000
         return _truncate_ls_output(output, max_chars)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "ls")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
@@ -3024,7 +3198,7 @@ def ls_tool(runtime: Runtime, path: str, description: str = "") -> str:
         return f"Error: Unexpected error listing directory: {_sanitize_error(e, runtime)}"
 
 
-async def _ls_tool_async(runtime: Runtime, path: str, description: str = "") -> str:
+async def _ls_tool_async(runtime: Runtime, path: str, description: str = "") -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(ls_tool.func, runtime, path, description)
 
 
@@ -3039,7 +3213,7 @@ def glob_tool(
     description: str = "",
     include_dirs: bool = False,
     max_results: int = _DEFAULT_GLOB_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     """Find files or directories that match a glob pattern under a root directory.
 
     Args:
@@ -3075,8 +3249,10 @@ def glob_tool(
             matches = [mask_local_paths_in_output(match, thread_data) for match in matches]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its files.
-        matches = _drop_disabled_skill_paths(matches, user_id=user_id)
+        matches = _drop_disabled_skill_paths(matches, user_id=user_id, sandbox=sandbox)
         return _format_glob_results(requested_path, matches, truncated)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "glob")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
@@ -3097,7 +3273,7 @@ async def _glob_tool_async(
     description: str = "",
     include_dirs: bool = False,
     max_results: int = _DEFAULT_GLOB_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(
         glob_tool.func,
         runtime,
@@ -3122,12 +3298,13 @@ def grep_tool(
     literal: bool = False,
     case_sensitive: bool = False,
     max_results: int = _DEFAULT_GREP_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     """Search for matching lines inside a text file or files under a root directory.
 
     Args:
         pattern: The string or regex pattern to search for.
-        path: The **absolute** file or root directory to search.
+        path: The **absolute** file or root directory to search. Naming a file
+            searches it at any size; a directory walk skips files over 1 MB.
         description: Optional short explanation of this search shown in the UI.
         glob: Optional glob filter for candidate files, for example `**/*.py`.
         literal: Whether to treat `pattern` as a plain string. Default is False.
@@ -3174,9 +3351,11 @@ def grep_tool(
             ]
         # The gate above only covers `path` itself; the search descends into it,
         # so a root above a disabled skill still surfaces its file contents.
-        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id))
+        allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id, sandbox=sandbox))
         matches = [match for match in matches if match.path in allowed]
         return _format_grep_results(requested_path, matches, truncated)
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "grep")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
@@ -3201,7 +3380,7 @@ async def _grep_tool_async(
     literal: bool = False,
     case_sensitive: bool = False,
     max_results: int = _DEFAULT_GREP_MAX_RESULTS,
-) -> str:
+) -> str | ToolMessage:
     return await _run_sync_tool_after_async_sandbox_init(
         grep_tool.func,
         runtime,
@@ -3255,6 +3434,49 @@ def _ranged_read_hits_a_line(runtime: Runtime | None, path: str, line: int) -> b
     return "\n" in _read_file_from_sandbox(runtime, path, start_line=line - 1, end_line=line)
 
 
+def _read_file_result(runtime: Runtime, content: str, *, status: str = "success", error_type: str | None = None) -> str | ToolMessage:
+    """Stamp execution state at the producer; file text is never a status signal."""
+    call_id = getattr(runtime, "tool_call_id", None)
+    if not isinstance(call_id, str) or not call_id:
+        # Keep direct Python callers that have no LangChain tool call compatible.
+        return content
+    return ToolMessage(
+        content=content,
+        name="read_file",
+        tool_call_id=call_id,
+        status="error" if status == "error" else "success",
+        additional_kwargs={
+            "deerflow_tool_meta": {
+                "status": status,
+                "error_type": error_type,
+                "recoverable_by_model": True,
+                "recommended_next_action": "try_alternative" if status == "error" else "continue",
+                "source": "tool_return",
+            }
+        },
+    )
+
+
+def _binary_file_error(requested_path: str) -> str:
+    """Actionable hint shared by read_file and str_replace for non-UTF-8 files."""
+    return (
+        f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
+        "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
+        "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
+    )
+
+
+def _read_file_failure(runtime: Runtime, content: str, exc: BaseException | None = None) -> str | ToolMessage:
+    category = "unknown"
+    if isinstance(exc, (FileNotFoundError, SandboxFileNotFoundError)):
+        category = "not_found"
+    elif isinstance(exc, (PermissionError, SandboxPermissionError, SandboxAuthorizationError)):
+        category = "permission"
+    elif isinstance(exc, (TimeoutError, ConnectionError)):
+        category = "transient"
+    return _read_file_result(runtime, content, status="error", error_type=category)
+
+
 @tool("read_file", parse_docstring=True)
 def read_file_tool(
     runtime: Runtime,
@@ -3262,8 +3484,11 @@ def read_file_tool(
     description: str = "",
     start_line: int | None = None,
     end_line: int | None = None,
-) -> str:
+) -> str | ToolMessage:
     """Read the contents of a text file. Use this to examine source code, configuration files, logs, or any text-based file.
+
+    Ranges returning 1-40 lines from uploads or workspace files show source line labels when the labeled output fits the budget.
+    For edits or writes, copy only the text after the first ' | ' on each labeled line.
 
     Args:
         path: The **absolute** path to the file to read.
@@ -3271,18 +3496,19 @@ def read_file_tool(
         start_line: Optional starting line number (1-indexed, inclusive). Omit to start at the first line.
         end_line: Optional ending line number (1-indexed, inclusive). Omit to read through the last line.
     """
+    requested_path = path
     try:
         # Block access to disabled skill files
         if _is_disabled_skill_path(path, user_id=resolve_runtime_user_id(runtime)):
             skill_name = _extract_skill_name_from_skills_path(path) or "unknown"
-            return f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it."
+            return _read_file_result(runtime, f"Error: Skill '{skill_name}' is disabled. Access to its files is blocked. Enable the skill in settings before using it.", status="error", error_type="permission")
         if start_line is not None and start_line < 1:
-            return READ_FILE_INVALID_START_LINE
+            return _read_file_failure(runtime, READ_FILE_INVALID_START_LINE)
         effective_start = start_line or 1
         if end_line is not None and end_line < 1:
-            return READ_FILE_INVALID_END_LINE
+            return _read_file_failure(runtime, READ_FILE_INVALID_END_LINE)
         if end_line is not None and effective_start > end_line:
-            return READ_FILE_INVALID_RANGE
+            return _read_file_failure(runtime, READ_FILE_INVALID_RANGE)
 
         requested_path = path
         use_line_range = start_line is not None or end_line is not None
@@ -3296,9 +3522,9 @@ def read_file_tool(
                 # tell them apart so a continuation named by a truncation
                 # marker is not reported as beyond the file.
                 if _ranged_read_hits_a_line(runtime, path, start_line):
-                    return READ_FILE_EMPTY
-                return READ_FILE_START_LINE_EXCEEDS
-            return READ_FILE_EMPTY
+                    return _read_file_result(runtime, READ_FILE_EMPTY)
+                return _read_file_failure(runtime, READ_FILE_START_LINE_EXCEEDS)
+            return _read_file_result(runtime, READ_FILE_EMPTY)
         try:
             from deerflow.config.app_config import get_app_config
 
@@ -3307,23 +3533,42 @@ def read_file_tool(
         except Exception:
             max_chars = 50000
         # Line numbers in the marker are file line numbers, so a ranged read passes its offset along.
-        return _truncate_read_file_output(content, max_chars, line_offset=effective_start - 1, joined_lines=use_line_range, ends_at_eof=end_line is None)
+        output = _truncate_read_file_output(content, max_chars, line_offset=effective_start - 1, joined_lines=use_line_range, ends_at_eof=end_line is None)
+        call_id = getattr(runtime, "tool_call_id", None)
+        # Leave in-band provider failures and range markers recognizable to consumers.
+        if (
+            use_line_range
+            and isinstance(call_id, str)
+            and call_id
+            and requested_path.startswith((f"{VIRTUAL_PATH_PREFIX}/uploads/", f"{VIRTUAL_PATH_PREFIX}/workspace/"))
+            and output == content
+            and not content.startswith("Error:")
+            and content.strip() not in READ_FILE_NO_CONTENT_RESULTS
+        ):
+            # A provider's ranged result joins source lines, including a trailing empty line.
+            lines = content.split("\n")
+            if 1 <= len(lines) <= READ_FILE_NUMBERED_MAX_LINES and (end_line is None or len(lines) <= end_line - effective_start + 1):
+                rows = "\n".join(f"{number} | {line}" for number, line in enumerate(lines, start=effective_start))
+                # Write tools accept literal 'N | ' text. A verbatim write-back of
+                # this display can therefore persist the labels as file content.
+                numbered = "Source lines (for exact edits, copy the text after the first ' | '):\n" + rows
+                if max_chars == 0 or len(numbered) <= max_chars:
+                    output = numbered
+        return _read_file_result(runtime, output, status="partial_success" if max_chars != 0 and len(content) > max_chars else "success")
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "read_file")
     except SandboxError as e:
-        return f"Error: {e}"
-    except FileNotFoundError:
-        return f"Error: File not found: {requested_path}"
-    except PermissionError:
-        return f"Error: Permission denied reading file: {requested_path}"
-    except IsADirectoryError:
-        return f"Error: Path is a directory, not a file: {requested_path}"
-    except UnicodeDecodeError:
-        return (
-            f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
-            "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
-            "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
-        )
+        return _read_file_failure(runtime, f"Error: {e}", e)
+    except FileNotFoundError as e:
+        return _read_file_failure(runtime, f"Error: File not found: {requested_path}", e)
+    except PermissionError as e:
+        return _read_file_failure(runtime, f"Error: Permission denied reading file: {requested_path}", e)
+    except IsADirectoryError as e:
+        return _read_file_failure(runtime, f"Error: Path is a directory, not a file: {requested_path}", e)
+    except UnicodeDecodeError as e:
+        return _read_file_failure(runtime, _binary_file_error(requested_path), e)
     except Exception as e:
-        return f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}"
+        return _read_file_failure(runtime, f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}", e)
 
 
 async def _read_file_tool_async(
@@ -3332,26 +3577,54 @@ async def _read_file_tool_async(
     description: str = "",
     start_line: int | None = None,
     end_line: int | None = None,
-) -> str:
-    return await _run_sync_tool_after_async_sandbox_init(read_file_tool.func, runtime, path, description, start_line, end_line)
+) -> str | ToolMessage:
+    return await _run_sync_tool_after_async_sandbox_init(read_file_tool.func, runtime, path, description, start_line, end_line, _error_result=partial(_read_file_failure, runtime))
 
 
 read_file_tool.coroutine = _read_file_tool_async
 
 
-def _reject_elision_placeholder_content(content: str) -> str | None:
-    """Reject a complete framework placeholder, allowing surrounding whitespace."""
-    pattern = re.escape(WRITE_ELISION_PLACEHOLDER_TEMPLATE).replace(re.escape("{chars}"), r"[0-9]+")
-    if re.fullmatch(pattern, content.strip()) is None:
-        return None
-    return (
-        "Error: write_file content is the tool-output elision placeholder, which is "
-        "framework-generated history text rather than file content. Nothing was written. "
-        "The placeholder stands in for a write_file payload that the harness removed from "
-        "the model-bound request because a later read or write superseded it; the real "
-        "content is the file on disk. Call read_file on the target path and write the "
-        "actual content."
-    )
+#: Placeholders that stand in for a write payload in the model-bound request,
+#: paired with why the harness produced that one and how the model recovers.
+#: Both are framework text the model can copy back out of its own history.
+_ELISION_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
+    (
+        WRITE_ELISION_PLACEHOLDER_TEMPLATE,
+        "It stands in for a write_file payload that the harness removed from the "
+        "model-bound request because a later read or write superseded it; the real "
+        "content is the file on disk. Call read_file on the target path and write "
+        "the actual content.",
+    ),
+    (
+        READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE,
+        "It stands in for the payload of a call the read-before-write gate blocked, so nothing was written and the file is unchanged. Call read_file on the target path, then re-issue the call with the actual content.",
+    ),
+)
+
+
+def _placeholder_pattern(template: str) -> str:
+    """Return a regex matching any rendering of ``template``."""
+    pattern = re.escape(template)
+    pattern = pattern.replace(re.escape("{chars}"), r"[0-9]+")
+    return pattern.replace(re.escape("{tool_name}"), r"(?:write_file|str_replace)")
+
+
+def elision_placeholder_error(value: str, *, argument: str = "write_file content") -> str | None:
+    """Reject a complete framework placeholder, allowing surrounding whitespace.
+
+    Two placeholders replace a blocked or superseded write payload in the
+    model-bound request: the tool-output budget's ``content elided`` text
+    (issues #5328, #7319) and the read-before-write gate's ``payload elided``
+    text (issue #8832). The model has copied back both, and either copy turns a
+    deliverable into one line of framework text, so both are refused here. A
+    placeholder quoted inside a larger document is real work and stays allowed.
+    """
+    stripped = value.strip()
+    for template, explanation in _ELISION_PLACEHOLDERS:
+        if re.fullmatch(_placeholder_pattern(template), stripped) is None:
+            continue
+        return f"Error: {argument} is the tool-call elision placeholder, which is framework-generated history text rather than file content. Nothing was written. {explanation}"
+    return None
 
 
 def _effective_write_file_max_bytes() -> int:
@@ -3378,7 +3651,7 @@ def write_file_tool(
     content: str,
     description: str = "",
     append: bool = False,
-) -> str:
+) -> str | ToolMessage:
     """Write text content to a file. By default this overwrites the target file; set append=True to add content to the end without replacing existing content.
 
     READ-BEFORE-WRITE (issue #3857): if the target file already exists (including
@@ -3407,11 +3680,12 @@ def write_file_tool(
     Operators can override the cap via env var `DEERFLOW_WRITE_FILE_MAX_BYTES`
     (0 disables the guard entirely). Raising it risks streaming timeouts.
 
-    PLACEHOLDER GUARD (issue #7319):
-    A call whose content is the tool-output budget middleware's elision
-    placeholder is rejected. That text is framework-owned history compression,
-    never file content: the model occasionally copies it out of its own elided
-    history and submits it as a write, which silently replaces a real
+    PLACEHOLDER GUARD (issues #7319, #8832):
+    A call whose content is a framework elision placeholder is rejected. Both
+    the tool-output budget middleware's ``content elided`` text and the
+    read-before-write gate's ``payload elided`` text are framework-owned history
+    compression, never file content: the model occasionally copies one out of
+    its own history and submits it as a write, which silently replaces a real
     deliverable with a ~200-byte placeholder. Re-read the source and write the
     actual content instead.
 
@@ -3421,7 +3695,7 @@ def write_file_tool(
         description: Optional short explanation of this write shown in the UI.
         append: Whether to append content to the end of the file instead of overwriting it. Defaults to False.
     """
-    placeholder_error = _reject_elision_placeholder_content(content)
+    placeholder_error = elision_placeholder_error(content)
     if placeholder_error is not None:
         return placeholder_error
     if not append:
@@ -3439,6 +3713,7 @@ def write_file_tool(
                 )
     try:
         requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
         if is_local_sandbox(runtime):
@@ -3450,6 +3725,8 @@ def write_file_tool(
         with get_file_operation_lock(sandbox, path):
             sandbox.write_file(path, content, append)
         return "OK"
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "write_file")
     except SandboxError as e:
         return _format_write_file_error(requested_path, e, runtime)
     except PermissionError:
@@ -3474,35 +3751,189 @@ async def _write_file_tool_async(
     content: str,
     description: str = "",
     append: bool = False,
-) -> str:
-    placeholder_error = _reject_elision_placeholder_content(content)
+) -> str | ToolMessage:
+    placeholder_error = elision_placeholder_error(content)
     if placeholder_error is not None:
         return placeholder_error
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return _truncate_write_file_error_detail(
+            f"Error: Permission denied writing to file: {path}",
+            _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS,
+        )
     return await _run_sync_tool_after_async_sandbox_init(write_file_tool.func, runtime, path, content, description, append)
 
 
 write_file_tool.coroutine = _write_file_tool_async
 
 
-def _to_crlf(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\n", "\r\n")
+def _replace_keeping_line_endings(content: str, old_str: str, new_str: str, replace_all: bool) -> str | None:
+    """Return ``content`` with ``old_str`` replaced, or None when it is absent.
 
+    A file without CRLF is matched and written literally. In a file with CRLF,
+    a CRLF is one line break, and a match never starts or ends between its
+    ``\\r`` and ``\\n``. An ``old_str`` without ``\\r\\n``, as a ranged read
+    (lines joined with ``\\n``) or the model writes it, matches with each
+    ``\\n`` read as an LF or a CRLF and every other character, ``\\r``
+    included, matching itself. An ``old_str`` with ``\\r\\n``, as copied from
+    a full read, matches as written or with every line break spelled CRLF; a
+    leading ``\\n`` may also be the LF of a CRLF.
+    Matches are taken in file order without overlapping, as ``str.replace``
+    takes them: the first one, or every one with ``replace_all``. The n-th line
+    break of ``new_str`` is written in the ending of the n-th line break inside
+    the match, and later ones in the ending of the last; a match without a line
+    break lends the ending of the line it is on (on a last line without one,
+    the line before). Everything outside the matches keeps its bytes.
 
-def _match_line_endings(content: str, old_str: str, new_str: str) -> tuple[str, str]:
-    """Spell ``old_str`` and ``new_str`` with the CRLF line endings ``content`` uses.
-
-    Full reads return line endings as stored, but the model tends to write
-    ``\\n`` (and ranged reads join lines with ``\\n``), so a multi-line
-    ``old_str`` would never match a CRLF file and inserted lines would be LF.
-    A CRLF-only file takes both strings in CRLF; a mixed file does so only
-    when the LF spelling is absent and the CRLF one is present.
+    Every search is a fixed number of forward scans of ``content``, so the
+    time is linear in the file and the snippet whatever they contain. That is why a snippet that
+    itself mixes ``\\r\\n`` and ``\\n`` does not also match lines that mix their
+    endings in another way: that search is a subset match, which no forward
+    scan does, and checking each overlapping candidate in turn is quadratic.
     """
-    if "\r\n" not in content:
-        return old_str, new_str
-    crlf_old = _to_crlf(old_str)
-    if content.count("\r\n") == content.count("\n") or (old_str not in content and crlf_old in content):
-        return crlf_old, _to_crlf(new_str)
-    return old_str, new_str
+    if not old_str:
+        # str_replace treats an empty old_str as a no-op edit.
+        return content
+    count = -1 if replace_all else 1
+    if "\r\n" not in content or not ("\r" in old_str or "\n" in old_str or "\n" in new_str):
+        # Without CRLF in the file, or without a line break or CR on either
+        # side, the rule above matches and writes exactly as str.replace.
+        return content.replace(old_str, new_str, count) if old_str in content else None
+    flat_old = old_str.replace("\r\n", "\n")
+    lf_new = new_str.replace("\r\n", "\n")
+    if content.count("\r\n") == content.count("\n") and not flat_old.endswith("\r"):
+        # Every line break is a CRLF, so the CRLF spelling of old_str finds the
+        # same matches in place. Only a trailing bare "\r" could differ, by
+        # matching the "\r" of a CRLF, and that case takes the general path.
+        crlf_old = flat_old.replace("\n", "\r\n")
+        return content.replace(crlf_old, lf_new.replace("\n", "\r\n"), count) if crlf_old in content else None
+    if "\r\n" not in old_str:
+        spans = _flat_spans(content, flat_old)
+    else:
+        spans = _spelled_spans(content, old_str, flat_old.replace("\n", "\r\n"))
+    return _splice_keeping_line_endings(content, spans, lf_new, count)
+
+
+def _flat_spans(content: str, flat_old: str) -> Iterator[tuple[int, int]]:
+    """Yield, in file order and without overlap, the spans of ``content`` that read as ``flat_old`` with CRLF read as LF."""
+    flat = content.replace("\r\n", "\n")
+    # content[:pos] reads as flat[:flat_pos]. Matches arrive in file order, so
+    # each step counts only the CRLFs since the previous one: linear time and
+    # no per-line bookkeeping.
+    pos = flat_pos = 0
+    index = flat.find(flat_old)
+    while index >= 0:
+        bounds = []
+        for target in (index, index + len(flat_old)):
+            while True:
+                end = pos + target - flat_pos
+                crlfs = content.count("\r\n", pos, end)
+                if end > pos and content[end - 1] == "\r" and content.startswith("\n", end):
+                    # A CRLF is one flat character: never stop between its \r and \n.
+                    crlfs += 1
+                    end += 1
+                flat_pos += end - pos - crlfs
+                pos = end
+                if not crlfs:
+                    break
+            bounds.append(pos)
+        yield bounds[0], bounds[1]
+        index = flat.find(flat_old, index + len(flat_old))
+
+
+def _spelled_spans(content: str, *spellings: str) -> Iterator[tuple[int, int]]:
+    """Yield, in file order and without overlap, the spans of ``content`` spelled as one of ``spellings``."""
+    finders = [_crlf_safe_finder(content, spelling) for spelling in dict.fromkeys(spellings)]
+    found = [find(0) for find in finders]
+    while spans := [span for span in found if span is not None]:
+        start, stop = min(spans)
+        yield start, stop
+        # Two spellings that match at the same offset match the same text:
+        # elsewhere they differ where one has "\n" and the other "\r\n". A
+        # finder searches again only when its next match overlaps the one
+        # just taken, from where that ends.
+        found = [span if span is None or span[0] >= stop else find(stop) for span, find in zip(found, finders)]
+
+
+def _crlf_safe_finder(content: str, spelling: str) -> Callable[[int], tuple[int, int] | None]:
+    """Return a function that finds ``spelling`` in ``content`` from an offset, never splitting a CRLF.
+
+    Inside a match, the spelling's own characters already tell a CRLF from a
+    bare ``\\r`` or LF; only its first and last character can meet half a
+    CRLF of the file. A leading ``\\n`` may be the LF of a CRLF, and the match
+    then starts at that CRLF's ``\\r``. A trailing ``\\r`` must not be the CR
+    of a CRLF.
+    """
+    if spelling.endswith("\r") and spelling + "\n" in content:
+        # Skipping a candidate that ends on the CR of a CRLF and searching
+        # again from the next offset rescans the overlap of every skipped
+        # candidate, which is quadratic. re scans a pattern whose literal
+        # prefix is the whole spelling with a KMP overlap table, and checks the
+        # lookahead once per candidate. Compiling costs time linear in the
+        # spelling, so plain str.find serves every file where no candidate
+        # can be skipped.
+        regex = re.compile(re.escape(spelling) + r"(?!\n)")
+
+        def locate(pos: int) -> int:
+            match = regex.search(content, pos)
+            return match.start() if match else -1
+
+    else:
+
+        def locate(pos: int) -> int:
+            return content.find(spelling, pos)
+
+    def find(pos: int) -> tuple[int, int] | None:
+        index = locate(pos)
+        if index < 0:
+            return None
+        start = index - 1 if spelling.startswith("\n") and index > 0 and content[index - 1] == "\r" else index
+        return start, index + len(spelling)
+
+    return find
+
+
+def _splice_keeping_line_endings(content: str, spans: Iterator[tuple[int, int]], lf_new: str, count: int) -> str | None:
+    """Replace the first ``count`` of ``spans`` (all when negative) with ``lf_new`` in their line endings."""
+    new_lines = lf_new.split("\n")
+    out = io.StringIO()
+    copied = 0
+    line_end = -1
+    line_crlf = False
+    found = False
+    for start, stop in spans:
+        found = True
+        endings: list[str] = []
+        at = start
+        while len(endings) < len(new_lines) - 1:
+            at = content.find("\n", at, stop) + 1
+            if not at:
+                break
+            endings.append("\r\n" if content[at - 2 : at] == "\r\n" else "\n")
+        if not endings and len(new_lines) > 1:
+            if start > line_end:
+                line_end = content.find("\n", start)
+                if line_end < 0:
+                    line_end = len(content)
+                    line_break = content.rfind("\n", 0, start)
+                else:
+                    line_break = line_end
+                line_crlf = line_break > 0 and content[line_break - 1] == "\r"
+            endings.append("\r\n" if line_crlf else "\n")
+        out.write(content[copied:start])
+        out.write(new_lines[0])
+        for n, line in enumerate(new_lines[1:]):
+            out.write(endings[min(n, len(endings) - 1)])
+            out.write(line)
+        copied = stop
+        count -= 1
+        if not count:
+            break
+    if not found:
+        return None
+    out.write(content[copied:])
+    return out.getvalue()
 
 
 @tool("str_replace", parse_docstring=True)
@@ -3513,12 +3944,17 @@ def str_replace_tool(
     new_str: str,
     description: str = "",
     replace_all: bool = False,
-) -> str:
+) -> str | ToolMessage:
     """Replace a substring in a file with another substring.
     If `replace_all` is False (default), the substring to replace must appear **exactly once** in the file.
 
     READ-BEFORE-WRITE (issue #3857): you must have read the file's CURRENT
     version with read_file first; any write invalidates earlier reads.
+
+    PLACEHOLDER GUARD (issue #8832): A framework elision placeholder is rejected
+    as ``new_str``. It can be used as ``old_str`` to replace a copy already in the
+    file. If it does not match, call read_file before retrying with the actual
+    text.
 
     Args:
         path: The **absolute** path to the file to replace the substring in.
@@ -3527,10 +3963,14 @@ def str_replace_tool(
         description: Optional short explanation of this replacement shown in the UI.
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
+    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
     try:
+        requested_path = path
+        _reject_readonly_virtual_write_path(path)
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        requested_path = path
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
@@ -3543,21 +3983,26 @@ def str_replace_tool(
                 # A no-op edit. str.replace("", new_str) would insert new_str at
                 # every character boundary, so this cannot fall through.
                 return "OK"
-            old_str, new_str = _match_line_endings(content, old_str, new_str)
-            if not content or old_str not in content:
+            replaced = _replace_keeping_line_endings(content, old_str, new_str, replace_all)
+            if replaced is None:
+                placeholder_error = elision_placeholder_error(old_str, argument="str_replace old_str")
+                if placeholder_error is not None:
+                    return placeholder_error
                 return f"Error: String to replace not found in file: {requested_path}"
-            if replace_all:
-                content = content.replace(old_str, new_str)
-            else:
-                content = content.replace(old_str, new_str, 1)
-            sandbox.write_file(path, content)
+            sandbox.write_file(path, replaced)
         return "OK"
+    except SandboxCapacityExceededError as e:
+        return _sandbox_capacity_result(runtime, e, "str_replace")
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:
         return f"Error: File not found: {requested_path}"
     except PermissionError:
         return f"Error: Permission denied accessing file: {requested_path}"
+    except UnicodeDecodeError:
+        # The read-before-write gate could not obtain text; writing anything
+        # would overwrite the original bytes with mojibake.
+        return _binary_file_error(requested_path)
     except Exception as e:
         return f"Error: Unexpected error replacing string: {_sanitize_error(e, runtime)}"
 
@@ -3569,7 +4014,14 @@ async def _str_replace_tool_async(
     new_str: str,
     description: str = "",
     replace_all: bool = False,
-) -> str:
+) -> str | ToolMessage:
+    placeholder_error = elision_placeholder_error(new_str, argument="str_replace new_str")
+    if placeholder_error is not None:
+        return placeholder_error
+    try:
+        await run_sync_lifecycle_operation(_reject_readonly_virtual_write_path, path)
+    except PermissionError:
+        return f"Error: Permission denied accessing file: {path}"
     return await _run_sync_tool_after_async_sandbox_init(
         str_replace_tool.func,
         runtime,

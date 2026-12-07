@@ -34,7 +34,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         user_id: str | None | _AutoSentinel,
         method_name: str,
     ) -> dict | None:
-        """Fetch a record and verify ownership. Returns a mutable copy, or None."""
+        """Fetch a shallow copy of an owned record for internal updates."""
         resolved = resolve_user_id(user_id, method_name=method_name)
         item = await self._store.aget(THREADS_NS, thread_id)
         if item is None:
@@ -82,8 +82,8 @@ class MemoryThreadMetaStore(ThreadMetaStore):
                 "created_at": now,
                 "updated_at": now,
             }
-            # Prepare the public receipt before publication: copy failure must
-            # not report a failed create after changing the stored row.
+            # Prepare the receipt before publishing so a copy failure leaves
+            # the previous row intact.
             result = deepcopy(record)
             await self._store.aput(THREADS_NS, thread_id, record)
             return result
@@ -111,6 +111,7 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         self,
         *,
         metadata: dict[str, Any] | None = None,
+        query: str | None = None,
         status: str | None = None,
         archived: bool | None = None,
         project_id: str | None | _ProjectFilterUnset = PROJECT_FILTER_UNSET,
@@ -121,8 +122,8 @@ class MemoryThreadMetaStore(ThreadMetaStore):
         """Search threads by materializing matches, then sorting in Python.
 
         The memory backend loads all matching rows in chunks before slicing so
-        it can mirror SQL's pinned-first ordering. Use the SQL store for
-        scalable paginated I/O.
+        it can mirror SQL's pinned-first ordering. Only the requested page
+        is deep-copied. Use the SQL store for scalable paginated I/O.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="MemoryThreadMetaStore.search")
         if not isinstance(project_id, _ProjectFilterUnset) and project_id is not None:
@@ -155,8 +156,10 @@ class MemoryThreadMetaStore(ThreadMetaStore):
             records = [record for record in records if isinstance(record.get("metadata"), dict) and all(json_value_matches(record["metadata"], key, value) for key, value in metadata.items())]
         if archived is not None:
             records = [record for record in records if ((record.get("metadata") or {}).get(THREAD_ARCHIVED_METADATA_KEY) is True) == archived]
+        if query and query.strip():
+            needle = query.strip().casefold()
+            records = [record for record in records if needle in (record.get("display_name") or "").casefold()]
         records.sort(key=self._sort_key, reverse=True)
-        # Filter/sort/page before copying; only returned rows need ownership.
         return [deepcopy(record) for record in records[offset : offset + limit]]
 
     async def check_access(self, thread_id: str, user_id: str, *, require_existing: bool = False) -> bool:

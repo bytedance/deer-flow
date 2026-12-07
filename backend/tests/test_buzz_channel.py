@@ -1069,6 +1069,7 @@ async def test_bound_pubkey_unmentioned_reply_follows_a_thread_the_manager_mappe
     assert len(captured) == 1 and captured[0].owner_user_id == "owner-bound"
     connection_id = captured[0].connection_id
     assert connection_id
+    assert await repo.get_binding_connection_id(owner_user_id="owner-bound", provider="buzz", attempt_id=repo.hash_state("tok-bind")) == connection_id
     await manager._store_thread_id(captured[0], "thread-1")
     assert await store.get_thread_id("buzz", CHANNEL, topic_id=root) is None  # the manager wrote the repo only
 
