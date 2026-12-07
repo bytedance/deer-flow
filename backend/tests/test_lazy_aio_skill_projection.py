@@ -267,12 +267,19 @@ async def test_lazy_aio_projects_before_first_tool_and_reuses_filtered_mounts(la
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("reuse", ["scoped-cache", "lease-binding", "restored-owner"])
+@pytest.mark.parametrize("reuse", ["scoped-cache", "lease-binding", "restored-owner", "isolated-skill-view"])
 async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, monkeypatch, async_init, reuse):
     env = lazy_aio_env
     thread_id = "thread-crashed"
     context = None if reuse == "scoped-cache" else {"thread_id": thread_id, "user_id": "alice", SANDBOX_LEASE_OWNER_CONTEXT_KEY: "test-owner"}
-    runtime = _tool_runtime({}, context)
+    state = {}
+    if reuse == "isolated-skill-view":
+        middleware = SandboxMiddleware(lazy_init=True, available_skills={"public-allowed"}, isolate_skill_files=True)
+        if async_init:
+            await middleware.abefore_agent(state, Runtime(context=context))
+        else:
+            middleware.before_agent(state, Runtime(context=context))
+    runtime = _tool_runtime(state, context)
     runtime.config["configurable"]["thread_id"] = thread_id
     first = await ensure_sandbox_initialized_async(runtime) if async_init else ensure_sandbox_initialized(runtime)
 
@@ -297,7 +304,46 @@ async def test_aio_replaces_crashed_sandbox_between_tool_calls(lazy_aio_env, mon
     if reuse == "restored-owner":
         manager.release("restored-owner")
     if context is not None:
-        manager.release("test-owner")
+        if reuse == "isolated-skill-view":
+            if async_init:
+                await middleware.aafter_agent(state, Runtime(context=context))
+            else:
+                middleware.after_agent(state, Runtime(context=context))
+        else:
+            manager.release("test-owner")
+
+
+@pytest.mark.anyio
+async def test_cached_probe_uses_owned_worker_when_default_executor_is_busy(lazy_aio_env):
+    env = lazy_aio_env
+    context = {"thread_id": "busy-executor", "user_id": "alice", SANDBOX_LEASE_OWNER_CONTEXT_KEY: "test-owner"}
+    runtime = _tool_runtime({}, context)
+    first = await ensure_sandbox_initialized_async(runtime)
+    manager = get_sandbox_lease_manager(env.provider)
+    loop = asyncio.get_running_loop()
+    worker_started = asyncio.Event()
+    release_worker = threading.Event()
+    previous_executor = loop._default_executor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loop.set_default_executor(pool)
+
+        def busy_worker():
+            loop.call_soon_threadsafe(worker_started.set)
+            release_worker.wait()
+
+        busy = asyncio.create_task(asyncio.to_thread(busy_worker))
+        reuse = None
+        try:
+            await asyncio.wait_for(worker_started.wait(), 5)
+            reuse = asyncio.create_task(manager.reuse_or_acquire_ref_async("test-owner", first.id, thread_id="busy-executor", user_id="alice"))
+            assert (await asyncio.wait_for(asyncio.shield(reuse), 5)).sandbox is first
+        finally:
+            release_worker.set()
+            await busy
+            if reuse is not None:
+                await reuse
+            loop._default_executor = previous_executor
+            await manager.release_async("test-owner")
 
 
 @pytest.mark.anyio

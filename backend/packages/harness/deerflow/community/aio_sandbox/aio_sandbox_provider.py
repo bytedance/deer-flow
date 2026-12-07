@@ -2150,10 +2150,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             if not auto_restart:
                 return self._backend.is_alive(info, check_liveness=False)
             return self._backend.is_alive(info)
+        except SandboxRecoveryDeferredError:
+            raise
         except Exception as exc:
+            logger.warning("Sandbox %s health check failed (%s)", sandbox_id, type(exc).__name__)
             if restricted:
                 raise SandboxPolicyReplacementDeferredError(sandbox_id, reason="has an unverified restricted network policy; retry shortly") from None
-            logger.warning("Sandbox %s health check failed (%s)", sandbox_id, type(exc).__name__)
             return None
 
     def check_cached_sandbox(self, ref: SandboxInstanceRef) -> bool:
@@ -2170,7 +2172,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             key = self._active_sandbox_identity.get(ref.sandbox_id)
         serializer = self._acquire_serializer.hold_async(key) if key is not None else contextlib.nullcontext()
         async with serializer:
-            return await run_sync_lifecycle_operation(self._probe_cached_sandbox, ref, key)
+            return await _run_started_acquire_worker(self._acquire_worker_executor, self._probe_cached_sandbox, ref, key)
 
     def _probe_cached_sandbox(self, ref: SandboxInstanceRef, key: tuple[str, str] | None) -> bool:
         self._raise_if_shutting_down()
@@ -2851,7 +2853,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 # Inspection recovers runtime identity, but replacement
                 # cleanup must also remove its previous policy resources.
                 current.requires_replacement = True
-                self._destroy_discovered_instance(current)
+                if isinstance(self._backend, RemoteSandboxBackend):
+                    self._backend.destroy_generation(current)
+                else:
+                    self._destroy_discovered_instance(current)
             # DELETE acceptance cannot prove the Pod/container vanished.
             # Also recheck when it disappeared between our observations.
             if current is not None and expected_remote_generation is not None and isinstance(self._backend, RemoteSandboxBackend):

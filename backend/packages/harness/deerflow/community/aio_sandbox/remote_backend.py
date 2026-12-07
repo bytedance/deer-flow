@@ -35,6 +35,7 @@ from deerflow.integrations.lark_cli import (
     invalidate_cached_lark_broker_mode,
 )
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 from deerflow.skills.storage import user_should_see_legacy_skills
 
 from .backend import InstanceProbe, SandboxBackend, SandboxCreationError, compare_generation, probe_endpoint
@@ -315,6 +316,25 @@ class RemoteSandboxBackend(SandboxBackend):
         """Destroy a sandbox Pod + Service via the provisioner."""
         self._provisioner_destroy(info.sandbox_id)
 
+    def destroy_generation(self, info: SandboxInfo) -> None:
+        """Delete a verified Pod and only the Service bound to that Pod UID."""
+        if not info.generation:
+            raise SandboxRecoveryDeferredError(info.sandbox_id, "could not verify the Pod UID for deletion")
+        try:
+            response = requests.delete(
+                f"{self._provisioner_url}/api/sandboxes/{info.sandbox_id}/recovery",
+                params={"pod_uid": info.generation},
+                headers=self._auth_headers(),
+                timeout=15,
+            )
+            if response.status_code == 404:
+                raise SandboxRecoveryDeferredError(info.sandbox_id, "requires an updated provisioner for generation-fenced recovery")
+            if response.status_code == 409:
+                raise SandboxRecoveryDeferredError(info.sandbox_id, "Pod or Service identity changed during recovery")
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Provisioner recovery delete failed for {info.sandbox_id}: {self._safe_error_text(exc)}") from None
+
     def is_alive(self, info: SandboxInfo) -> bool | None:
         """Check whether the sandbox Pod is running and its container is healthy."""
         return self._provisioner_is_alive(info.sandbox_id)
@@ -541,8 +561,12 @@ class RemoteSandboxBackend(SandboxBackend):
         data = self._read_provisioner_status(sandbox_id)
         if data is None:
             # A missing Service does not attest that the Pod is gone.
-            return False if self.is_absent(sandbox_id) else None
+            if self.is_absent(sandbox_id):
+                return False
+            raise SandboxRecoveryDeferredError(sandbox_id, "has a Pod but no ready Service")
         phase = data.get("status")
+        if phase in ("Pending", "Terminating"):
+            raise SandboxRecoveryDeferredError(sandbox_id, f"Pod is {phase.lower()}")
         if phase == "Running":
             return data.get("sandbox_crash_looping") is not True
         if phase in ("Failed", "Succeeded"):

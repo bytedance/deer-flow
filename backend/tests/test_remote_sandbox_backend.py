@@ -916,8 +916,6 @@ def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
         ({"status": "Running"}, True),
         ({"status": "Running", "sandbox_crash_looping": True}, False),
         ({"status": "Unknown", "sandbox_crash_looping": True}, None),
-        ({"status": "Pending"}, None),
-        ({"status": "Terminating"}, None),
         ({"status": "Failed"}, False),
         ({"status": "Succeeded"}, False),
     ],
@@ -929,8 +927,33 @@ def test_provisioner_distinguishes_failed_and_indeterminate_health(monkeypatch, 
     assert backend._provisioner_is_alive("abc123") is alive
 
 
+@pytest.mark.parametrize("phase", ["Pending", "Terminating"])
+def test_provisioner_defers_reuse_of_non_serving_pod(monkeypatch, phase):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload={"status": phase}))
+    with pytest.raises(SandboxRecoveryDeferredError, match=phase.lower()):
+        backend.is_alive(SandboxInfo("abc123", "http://sandbox"))
+
+
+@pytest.mark.parametrize("status", [404, 409])
+def test_generation_delete_does_not_fall_back_to_name_only(monkeypatch, status):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    delete = Mock(return_value=_StubResponse(status_code=status))
+    monkeypatch.setattr(requests, "delete", delete)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.destroy_generation(SandboxInfo("abc123", "http://sandbox", container_id="pod-uid"))
+    delete.assert_called_once_with("http://provisioner:8002/api/sandboxes/abc123/recovery", params={"pod_uid": "pod-uid"}, headers=backend._auth_headers(), timeout=15)
+
+
 @pytest.mark.parametrize("pod_exists", [False, True], ids=["pod-missing", "service-missing"])
 def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exists):
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -939,7 +962,11 @@ def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exis
         return _StubResponse(status_code=404)
 
     monkeypatch.setattr(requests, "get", mock_get)
-    assert backend._provisioner_is_alive("abc123") is (None if pod_exists else False)
+    if pod_exists:
+        with pytest.raises(SandboxRecoveryDeferredError, match="no ready Service"):
+            backend._provisioner_is_alive("abc123")
+    else:
+        assert backend._provisioner_is_alive("abc123") is False
 
 
 @pytest.mark.parametrize("absent", [False, True], ids=["still-present", "removed"])

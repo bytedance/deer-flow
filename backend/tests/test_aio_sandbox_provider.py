@@ -3356,7 +3356,8 @@ async def test_remote_acquire_retries_partial_crash_loop_teardown(failure_recove
 
     def delete(url, **_kwargs):
         nonlocal service_exists, pod_exists, generation
-        assert url.endswith(f"/api/sandboxes/{sid}")
+        assert url.endswith(f"/api/sandboxes/{sid}/recovery")
+        assert _kwargs["params"] == {"pod_uid": old.generation}
         lease = provider._ownership._leases[sid]
         assert lease.owner_id == provider._owner_id and lease.destroying
         assert sid in provider._local_teardown and store.contains_generation(old)
@@ -3386,7 +3387,7 @@ async def test_remote_acquire_retries_partial_crash_loop_teardown(failure_recove
             return await provider.acquire_async("thread-failure-recovery", user_id="alice")
         return await asyncio.to_thread(provider.acquire, "thread-failure-recovery", user_id="alice")
 
-    with pytest.raises(RuntimeError, match="Provisioner destroy failed"):
+    with pytest.raises(RuntimeError, match="Provisioner recovery delete failed"):
         await acquire()
     assert not service_exists and pod_exists
     assert deleted == [old.generation]
