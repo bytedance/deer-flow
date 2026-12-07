@@ -183,7 +183,7 @@ tools:
     api_key: $AUTOM_API_KEY
     # vertical: news   # 默认为普通 Google 搜索
 ```
-以 JSON 形式返回实时 Google 搜索结果。需要 [Autom](https://autom.dev) API Key。设置 `vertical: news` 可用同一个 Key 搜索 Google News；`gl` 和 `hl` 用于设置结果的国家和语言，`tbs`（例如 `qdr:w`）用于按时间筛选结果。详见 [Autom 文档](https://docs.autom.dev)。
+以 JSON 形式返回实时 Google 搜索结果。需要 [Autom](https://autom.dev) API Key。设置 `vertical: news` 可用同一个 Key 搜索 Google News；`gl` 和 `hl` 用于设置结果的国家和语言，`location`（例如 `Paris, France`）用于设置执行搜索的地点，`tbs`（例如 `qdr:w`）用于按时间筛选结果。详见 [Autom 文档](https://docs.autom.dev)。
 
 无需额外依赖。
 
