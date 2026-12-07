@@ -853,7 +853,7 @@ async def _call_wait_route(route_name: str, wait_for_run_completion: AsyncMock, 
     bridge = SimpleNamespace(supports_cross_process=True)
     manager = SimpleNamespace(
         get=AsyncMock(return_value=record),
-        cancel=AsyncMock(return_value=CancelOutcome.requested),
+        cancel_with_reason=AsyncMock(return_value=CancelOutcome.requested),
     )
     start = reporting_reuse(AsyncMock(return_value=record))
 

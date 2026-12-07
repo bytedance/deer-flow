@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 DEFERRED_SKILL_VIEW_KEY = "__deferred_sandbox_skill_view"
 SHARED_THREAD_SKILL_VIEW_KEY = "__shared_thread_skill_view"
+# The published projection revision behind SHARED_THREAD_SKILL_VIEW_KEY, so
+# durable batch items can verify and pin exactly that view later.
+SHARED_THREAD_SKILL_VIEW_REVISION_KEY = "__shared_thread_skill_view_revision"
 
 
 class DeferredSkillView:

@@ -5,6 +5,8 @@ import {
 } from "@/core/extensions/mentions";
 
 export const MAX_EXPLICIT_SKILLS = 16;
+export const REFERENCE_TRAILING_BREAK_ATTRIBUTE =
+  "data-reference-trailing-break";
 
 export type InlineReference = {
   kind: "skill" | "file" | "conversation" | "extension";
@@ -48,6 +50,22 @@ export function inlineReferences(text: string): InlineReference[] {
   return result;
 }
 
+export function findUniqueTextOutsideReferences(draft: string, text: string) {
+  if (!text) return;
+  const references = inlineReferences(draft);
+  let match: number | undefined;
+  let start = draft.indexOf(text);
+  while (start !== -1) {
+    const end = start + text.length;
+    if (!references.some((ref) => start < ref.end && end > ref.start)) {
+      if (match !== undefined) return;
+      match = start;
+    }
+    start = draft.indexOf(text, start + 1);
+  }
+  return match;
+}
+
 export function readableReferences(text: string) {
   let value = text;
   for (const reference of inlineReferences(text).reverse()) {
@@ -88,20 +106,37 @@ export function readReferenceEditor(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
   if (node instanceof HTMLElement) {
     if (node.dataset.reference) return node.dataset.reference;
-    if (node.tagName === "BR") return "\n";
+    if (node.tagName === "BR") {
+      return node.hasAttribute(REFERENCE_TRAILING_BREAK_ATTRIBUTE) ? "" : "\n";
+    }
   }
   return Array.from(node.childNodes, readReferenceEditor).join("");
 }
 
 export function referenceCaret(root: HTMLElement): number | null {
   const selection = window.getSelection();
-  if (!selection?.isCollapsed || !selection.rangeCount) return null;
+  return selection?.isCollapsed
+    ? (referenceSelection(root, selection)?.start ?? null)
+    : null;
+}
+
+export function referenceSelection(
+  root: HTMLElement,
+  selection = window.getSelection(),
+) {
+  if (!selection?.rangeCount) return;
   const range = selection.getRangeAt(0);
-  if (!root.contains(range.endContainer)) return null;
+  if (!root.contains(range.commonAncestorContainer)) return;
   const before = range.cloneRange();
   before.selectNodeContents(root);
-  before.setEnd(range.endContainer, range.endOffset);
-  return readReferenceEditor(before.cloneContents()).length;
+  before.setEnd(range.startContainer, range.startOffset);
+  const start = readReferenceEditor(before.cloneContents()).length;
+  return {
+    start,
+    end: range.collapsed
+      ? start
+      : start + readReferenceEditor(range.cloneContents()).length,
+  };
 }
 
 /** Select the adjacent object so native deletion also retains browser undo. */
@@ -129,23 +164,35 @@ export function selectReferenceForDeletion(
   return false;
 }
 
-export function focusReferenceAt(root: HTMLElement, offset: number) {
+function referencePositionAt(root: Node, offset: number): [Node, number] {
+  for (const [index, node] of Array.from(root.childNodes).entries()) {
+    const length = readReferenceEditor(node).length;
+    if (offset > length) {
+      offset -= length;
+      continue;
+    }
+    if (node.nodeType === Node.TEXT_NODE) return [node, offset];
+    if (
+      node instanceof HTMLElement &&
+      (node.dataset.reference || node.tagName === "BR")
+    ) {
+      return [root, offset === 0 ? index : index + 1];
+    }
+    return referencePositionAt(node, offset);
+  }
+  return [root, root.childNodes.length];
+}
+
+export function focusReferenceAt(
+  root: HTMLElement,
+  start: number,
+  end = start,
+) {
   root.focus();
   const range = document.createRange();
-  range.selectNodeContents(root);
-  range.collapse(false);
-  let remaining = offset;
-  for (const node of root.childNodes) {
-    const length = readReferenceEditor(node).length;
-    if (remaining <= length) {
-      if (node.nodeType === Node.TEXT_NODE) range.setStart(node, remaining);
-      else if (remaining === 0) range.setStartBefore(node);
-      else range.setStartAfter(node);
-      range.collapse(true);
-      break;
-    }
-    remaining -= length;
-  }
+  range.setStart(...referencePositionAt(root, start));
+  if (end === start) range.collapse(true);
+  else range.setEnd(...referencePositionAt(root, end));
   const selection = window.getSelection();
   selection?.removeAllRanges();
   selection?.addRange(range);
@@ -209,7 +256,12 @@ export function reconcileConversationReferences(
     isSuccess: boolean;
   },
   threadId: string,
-): { text: string; references: ConversationReference[] } {
+): {
+  text: string;
+  references: ConversationReference[];
+  edits: Array<{ start: number; end: number; delta: number }>;
+} {
+  const edits: Array<{ start: number; end: number; delta: number }> = [];
   // Only a successful discovery may destructively normalize the draft.
   // Preserve known metadata while pending/failed, including across editor changes.
   if (!capability.isSuccess || capability.isLoading) {
@@ -218,7 +270,11 @@ export function reconcileConversationReferences(
         .filter((ref) => ref.kind === "conversation")
         .map((ref) => ref.id),
     );
-    return { text, references: known.filter((ref) => ids.has(ref.threadId)) };
+    return {
+      text,
+      references: known.filter((ref) => ids.has(ref.threadId)),
+      edits,
+    };
   }
   const references = new Map<string, ConversationReference>();
   const limit = capability.enabled ? capability.maxReferences : 0;
@@ -243,10 +299,13 @@ export function reconcileConversationReferences(
   }
   // Disabled, self, and over-limit references become honest ordinary text.
   for (const ref of tokens.reverse()) {
-    if (!references.has(ref.id))
-      text = text.slice(0, ref.start) + `@${ref.label}` + text.slice(ref.end);
+    if (references.has(ref.id)) continue;
+    const { start, end, label } = ref;
+    const replacement = `@${label}`;
+    edits.push({ start, end, delta: replacement.length - (end - start) });
+    text = text.slice(0, start) + replacement + text.slice(end);
   }
-  return { text, references: [...references.values()] };
+  return { text, references: [...references.values()], edits };
 }
 
 /** Only references still present in the draft are submitted. */

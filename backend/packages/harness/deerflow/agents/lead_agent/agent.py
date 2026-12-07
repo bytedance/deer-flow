@@ -754,6 +754,17 @@ def build_middlewares(
         effective_max_subagents_per_run = max_total_subagents
         middlewares.append(SubagentLimitMiddleware(max_concurrent=max_concurrent_subagents, max_total=max_total_subagents))
 
+    from deerflow.runtime.runs.input_control import run_input_control
+
+    has_run_input_control = run_input_control(cfg) is not None
+    if has_run_input_control:
+        from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
+
+        # after_model runs in reverse order: replan after billable-token and
+        # finish-reason guards, but before SubagentLimit, LoopDetection,
+        # TokenUsage, Todo, and DurableContext record obsolete tool calls.
+        middlewares.append(RunInputReplanMiddleware())
+
     # TokenBudgetMiddleware - enforce per-run token limits
     token_budget_config = resolved_app_config.token_budget
     if token_budget_config.enabled:
@@ -762,9 +773,11 @@ def build_middlewares(
         middlewares.append(TokenBudgetMiddleware.from_config(token_budget_config))
 
     # https://docs.langchain.com/oss/python/langchain/middleware/custom#execution-order
-    # Backfill only completed child usage before budget enforcement. Keep
-    # current-step attribution after the guards that can change tool calls.
-    if not chat_mode and token_budget_config.enabled and resolved_app_config.token_usage.enabled:
+    # Backfill completed child usage before budget enforcement and before a
+    # steer replan can separate the child ToolMessage from its dispatch.
+    # Current-step attribution stays on TokenUsageMiddleware, outside the
+    # guards that can still change tool calls.
+    if not chat_mode and resolved_app_config.token_usage.enabled and (token_budget_config.enabled or has_run_input_control):
         middlewares.append(CompletedSubagentUsageMiddleware())
 
     # Downgrade persisted URL-sourced file/image blocks (pre-fix MCP
@@ -812,13 +825,9 @@ def build_middlewares(
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
 
-    from deerflow.runtime.runs.input_control import run_input_control
-
-    if run_input_control(cfg) is not None:
+    if has_run_input_control:
         from deerflow.agents.middlewares.run_input_middleware import RunInputAdmissionMiddleware, RunInputMiddleware
 
-        # New direct input goes through the ordinary sanitization chain.
-        middlewares.insert(0, RunInputAdmissionMiddleware())
         # after_agent runs in reverse order: decide whether to continue before
         # sandbox and other terminal cleanup hooks execute.
         middlewares.append(RunInputMiddleware())
@@ -831,13 +840,13 @@ def build_middlewares(
 
     from deerflow.extensions.stack import compose_with_extensions
 
-    build_context = None
+    extension_context = None
     if resolved_extensions.has_middleware_contributors:
         from deerflow_extension_api import AgentBuildContext
 
         from deerflow.extensions.policy import project_host_policy
 
-        build_context = AgentBuildContext(
+        extension_context = AgentBuildContext(
             scope=AgentScope.LEAD,
             agent_name=agent_name,
             model_name=model_name,
@@ -847,15 +856,21 @@ def build_middlewares(
                 max_subagents_per_run=effective_max_subagents_per_run,
             ),
         )
-    middlewares = compose_with_extensions(middlewares, AgentScope.LEAD, build_context, resolved_extensions)
+
+    stack = compose_with_extensions(middlewares, AgentScope.LEAD, extension_context, resolved_extensions)
     if chat_mode:
         from deerflow.agents.middlewares.chat_mode_middleware import ChatModeMiddleware
 
         # All Chat tools were assembled explicitly. Configured and contributed
         # middleware declarations would otherwise be appended by LangChain.
-        middlewares = apply_declared_tool_view(middlewares, authorized_names=frozenset())
-        middlewares.insert(0, ChatModeMiddleware())
-    return middlewares
+        stack = apply_declared_tool_view(stack, authorized_names=frozenset())
+        stack.insert(0, ChatModeMiddleware())
+    if has_run_input_control:
+        # Keep admission outside extensions too. Direct input goes through the
+        # normal sanitization chain, and the reverse after_model pass rechecks
+        # for a steer immediately before the graph routes to tools.
+        stack.insert(0, RunInputAdmissionMiddleware())
+    return stack
 
 
 def _available_skill_names(agent_config, is_bootstrap: bool) -> set[str] | None:
