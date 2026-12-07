@@ -4,6 +4,7 @@ import hashlib
 import logging
 import mimetypes
 import os
+import posixpath
 import secrets
 import stat
 import tempfile
@@ -278,16 +279,20 @@ def _extract_file_from_skill_archive(zip_path: Path, internal_path: str) -> byte
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zip_ref:
-            # List all files in the archive
-            infos_by_name = {info.filename: info for info in zip_ref.infolist()}
+            # A directory entry has no content to serve. Names are normalized as the
+            # installer extracts them, so "./skill-name/SKILL.md" keeps resolving.
+            infos_by_name = {posixpath.normpath(info.filename.replace("\\", "/")): info for info in zip_ref.infolist() if not info.is_dir()}
 
             # Try direct path first
             if internal_path in infos_by_name:
                 return _read_skill_archive_member(zip_ref, infos_by_name[internal_path])
 
-            # Try with any top-level directory prefix (e.g., "skill-name/SKILL.md")
+            # Then exactly one top-level directory prefix (e.g., "skill-name/SKILL.md"),
+            # the skill root the installer uses. A deeper entry that only shares the
+            # trailing path, such as an eval fixture's SKILL.md, is a different file.
             for name, info in infos_by_name.items():
-                if name.endswith("/" + internal_path) or name == internal_path:
+                _, separator, member_path = name.partition("/")
+                if separator and member_path == internal_path:
                     return _read_skill_archive_member(zip_ref, info)
 
             # Not found
@@ -309,9 +314,8 @@ def _load_skill_archive_member(actual_skill_path: Path, skill_file_path: str, in
         raise HTTPException(status_code=404, detail=f"Skill file not found: {skill_file_path}")
     if not actual_skill_path.is_file():
         raise HTTPException(status_code=400, detail=f"Path is not a file: {skill_file_path}")
-    # A trailing ".skill/" requests no member at all. Without this guard the
-    # archive lookup's fallback matches the first directory entry (name ends
-    # with "/") and returns its empty body with 200 instead of 404 (#8500).
+    # A trailing ".skill/" requests no member at all; report that distinctly
+    # instead of as a missing member (#8500).
     if not internal_path:
         raise HTTPException(status_code=404, detail=f"No skill archive member requested: {skill_file_path}")
     content = _extract_file_from_skill_archive(actual_skill_path, internal_path)
