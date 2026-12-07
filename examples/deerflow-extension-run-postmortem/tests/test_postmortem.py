@@ -281,3 +281,29 @@ def test_json_preserves_full_tool_names_and_structured_success():
     report = to_dict(build_postmortem(snapshot(event_count=len(events)), events))
     assert report["tool_failures"] == 0
     assert [(e["to_tool"], e["from_outcome"], e["count"]) for e in report["tool_transitions"] if e["from_tool"] == "read"] == [(prefix + "A", "success", 1), (prefix + "B", "success", 1)]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "is_error", "expected"),
+    [
+        ("Success", "ok", False, "success"),
+        ("SUCCESS", "Error: quoted log", False, "success"),
+        ("SUCCESS", "ok", True, "error"),
+    ],
+)
+def test_result_status_agrees_with_failure_count(status, body, is_error, expected):
+    call, _ = tool_turn(1, "fetch", "a")
+    result = event(2, "llm.tool.result", "message", {"tool_call_id": "a", "content": body, "status": status, "is_error": is_error})
+    report = build_postmortem(snapshot(event_count=4), [call, result, *tool_turn(3, "save", "b")])
+    assert report.tool_failures == int(expected == "error")
+    assert [edge.from_outcome for edge in report.tool_transitions] == [expected]
+
+
+@pytest.mark.parametrize("alias", ["fetch", "delete"])
+def test_result_tool_alias_matches_or_breaks_sequence(alias):
+    call, _ = tool_turn(1, "fetch", "a")
+    result = event(2, "llm.tool.result", "message", {"tool_call_id": "a", "tool": alias, "status": "success"})
+    events = [call, result, *tool_turn(3, "validate", "b"), *tool_turn(5, "save", "c")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    expected = [("fetch", "validate")] if alias == "fetch" else []
+    assert [(edge.from_tool, edge.to_tool) for edge in edges] == [*expected, ("validate", "save")]

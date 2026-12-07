@@ -150,21 +150,19 @@ def _message_summary(event_type: str, content: Any) -> str:
     return _text("user: " + _content_text(content))
 
 
-def _tool_failed(content: Any) -> bool:
-    """A tool result reports failure only through explicit markers."""
+def _tool_outcome(content: Any) -> str:
     if not isinstance(content, dict):
-        return False
-    status = content.get("status")
-    if isinstance(status, str) and status.lower() in _TOOL_FAILURE_STATUSES:
-        return True
+        return "unknown"
     if content.get("is_error") is True or content.get("error") is True:
-        return True
-    if status == "success":
-        return False
-    text = _content_text(content).lstrip()
-    # A bare "Error " prefix is prose ("Error handling in this tool ..."),
-    # not a marker; only the structured fields above and "Error:" signal it.
-    return text.startswith("Error:")
+        return "error"
+    status = content.get("status")
+    if isinstance(status, str):
+        status = status.lower()
+        if status in _TOOL_FAILURE_STATUSES:
+            return "error"
+        if status == "success":
+            return "success"
+    return "error" if _content_text(content).lstrip().startswith("Error:") else "unknown"
 
 
 @dataclass(frozen=True, order=True)
@@ -219,10 +217,10 @@ def _tool_transitions(events: list[CompletedRunEvent] | tuple[CompletedRunEvent,
             result_id = content.get("tool_call_id") if isinstance(content, dict) else None
             if isinstance(result_id, str) and result_id in foreign_ids:
                 continue
-            if pending is None or result_id != pending[0] or content.get("name") not in (None, pending[1]):
+            if pending is None or result_id != pending[0] or (content.get("name") or content.get("tool")) not in (None, pending[1]):
                 previous = pending = None
                 continue
-            outcome = "error" if _tool_failed(content) else "success" if content.get("status") == "success" else "unknown"
+            outcome = _tool_outcome(content)
             current = (pending[1], outcome)
             if previous is not None:
                 transitions.append(ToolTransition(*previous, *current))
@@ -311,7 +309,7 @@ def build_postmortem(snapshot: CompletedRunSnapshot, events: list[CompletedRunEv
             message_counts["assistant"] += 1
         elif event.event_type == "llm.tool.result":
             message_counts["tool_results"] += 1
-            if _tool_failed(content):
+            if _tool_outcome(content) == "error":
                 tool_failures += 1
         elif event.event_type == "run.delivery":
             delivery = _delivery_summary(content)
