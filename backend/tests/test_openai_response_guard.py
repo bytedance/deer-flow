@@ -152,8 +152,9 @@ def test_complete_tool_call_stream_still_runs(model_class):
     assert _after_model(message) is None
 
 
-def test_cut_tool_call_stream_with_length_is_handled_as_before():
-    message = _invoke(_tool_stream("cut_length"))
+@_STREAMING_ADAPTERS
+def test_cut_tool_call_stream_with_length_is_handled_as_before(model_class):
+    message = _invoke(_tool_stream("cut_length"), model_class=model_class)
 
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
     result = _after_model(message)
@@ -162,8 +163,9 @@ def test_cut_tool_call_stream_with_length_is_handled_as_before():
     assert result["messages"][0].additional_kwargs["model_length_termination"]["detector"] == "openai_compatible_length"
 
 
-def test_text_stream_without_finish_reason_is_not_marked():
-    message = _invoke(_text_stream_no_finish(), tools=False)
+@_STREAMING_ADAPTERS
+def test_text_stream_without_finish_reason_is_not_marked(model_class):
+    message = _invoke(_text_stream_no_finish(), tools=False, model_class=model_class)
 
     assert message.content == "Hello there"
     assert STREAM_TRUNCATED_METADATA_KEY not in message.response_metadata
