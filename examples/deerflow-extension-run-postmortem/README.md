@@ -111,8 +111,11 @@ uv run pytest -q
 The JSON report includes `tool_transitions`, and the Markdown export lists
 observed transitions and counts. Each edge connects consecutive single-tool
 model responses whose results match their tool call IDs. Outcomes are
-`success`, `error`, or `unknown`. New user turns, parallel tool batches,
-unmatched results, and truncated payloads break the sequence.
+`success`, `error`, or `unknown`. New user turns, model and run errors,
+parallel tool batches, unmatched results, and truncated payloads break the
+sequence. A new model response discards any call still awaiting a result.
+A call ID already declared in the retained evidence breaks the sequence
+when it is reused. Retries can contribute transitions when they use fresh IDs.
 
 This report adapts the explicit tool-transition representation from
 [PhGPO](https://arxiv.org/abs/2602.13691) and the distinction between successful

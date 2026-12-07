@@ -177,20 +177,31 @@ def _tool_transitions(events: list[CompletedRunEvent] | tuple[CompletedRunEvent,
     """Pair consecutive single-call turns by call ID, preserving observed outcomes."""
     previous = None
     pending = None
+    seen_ids: set[str] = set()
     transitions = []
     for event in events:
         if event.truncated or event.event_type in {"llm.human.input", "llm.error", "run.error"}:
             previous = pending = None
         elif event.event_type == "llm.ai.response":
             if pending is not None:
-                previous = None
+                previous = pending = None
             content = _loads(event.content_json, None)
             calls = content.get("tool_calls") if isinstance(content, dict) else None
-            call = calls[0] if isinstance(calls, list) and len(calls) == 1 else None
-            if isinstance(call, dict) and all(isinstance(call.get(key), str) and call[key] for key in ("id", "name")):
-                pending = (call["id"], _text(call["name"], 128))
-            else:
-                previous = pending = None
+            if not isinstance(calls, list):
+                previous = None
+                continue
+            call_ids = {call["id"] for call in calls if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]}
+            reused_ids = seen_ids.intersection(call_ids)
+            seen_ids.update(call_ids)
+            if len(calls) != 1 or not call_ids or reused_ids:
+                previous = None
+                continue
+            call = calls[0]
+            name = call.get("name")
+            if not isinstance(name, str) or not name:
+                previous = None
+                continue
+            pending = (call["id"], _text(name, 128))
         elif event.event_type == "llm.tool.result":
             content = _loads(event.content_json, None)
             if pending is None or not isinstance(content, dict) or content.get("tool_call_id") != pending[0]:

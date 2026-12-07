@@ -199,3 +199,27 @@ def test_tool_transitions_break_at_ambiguous_evidence(boundary):
     assert to_dict(report)["tool_transitions"] == [
         {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
     ]
+
+
+@pytest.mark.parametrize(
+    ("call_id", "result_id"),
+    [
+        pytest.param("fetch-id", "fetch-id", id="reused-call-id"),
+        pytest.param("lookup-id", "wrong-id", id="pending-result-id-mismatch"),
+    ],
+)
+def test_tool_transitions_resume_after_invalid_call_result_pair(call_id, result_id):
+    events = [
+        event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "fetch-id", "name": "fetch"}]}),
+        event(2, "llm.tool.result", "message", {"tool_call_id": "fetch-id", "status": "error"}),
+        event(3, "llm.ai.response", "message", {"tool_calls": [{"id": call_id, "name": "lookup"}]}),
+        event(4, "llm.tool.result", "message", {"tool_call_id": result_id, "status": "success"}),
+        event(5, "llm.ai.response", "message", {"tool_calls": [{"id": "parse-id", "name": "parse"}]}),
+        event(6, "llm.tool.result", "message", {"tool_call_id": "parse-id", "status": "success"}),
+        event(7, "llm.ai.response", "message", {"tool_calls": [{"id": "validate-id", "name": "validate"}]}),
+        event(8, "llm.tool.result", "message", {"tool_call_id": "validate-id", "status": "success"}),
+    ]
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
+    ]
