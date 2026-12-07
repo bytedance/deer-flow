@@ -6,6 +6,7 @@ import { VirtualMessageList } from "@/components/workspace/messages/virtual-mess
 import type { MessageGroup } from "@/core/messages/utils";
 
 const scrollContext = rs.hoisted(() => ({
+  contentRef: { current: null as HTMLDivElement | null },
   scrollRef: { current: null as HTMLDivElement | null },
   scrollToBottom: rs.fn(() => Promise.resolve(false)),
   stopScroll: rs.fn(),
@@ -13,6 +14,7 @@ const scrollContext = rs.hoisted(() => ({
 
 rs.mock("use-stick-to-bottom", () => ({
   useStickToBottomContext: () => ({
+    contentRef: scrollContext.contentRef,
     isAtBottom: true,
     scrollRef: scrollContext.scrollRef,
     scrollToBottom: scrollContext.scrollToBottom,
@@ -22,6 +24,7 @@ rs.mock("use-stick-to-bottom", () => ({
 
 afterEach(() => {
   cleanup();
+  scrollContext.contentRef.current = null;
   scrollContext.scrollRef.current = null;
   rs.restoreAllMocks();
 });
@@ -277,5 +280,102 @@ describe("VirtualMessageList pin spacer", () => {
     // Unmount resets via the latest callback ref.
     unmount();
     expect(thirdCallback).toHaveBeenCalledWith(0);
+  });
+
+  it("sizes the spacer from rendered content when a short thread fits in the viewport", () => {
+    const frames = mockAnimationFrames();
+    const onSpacerChange = rs.fn();
+
+    const { container, rerender } = render(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={false}
+        pinGroupKey={null}
+        onPinSpacerHeightChange={onSpacerChange}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", {
+      configurable: true,
+      value: 880,
+    });
+    // Non-overflowing viewport: scrollHeight equals clientHeight, including
+    // empty space below the rendered conversation content.
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      value: 880,
+    });
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      value: 0,
+      writable: true,
+    });
+    viewport.scrollTo = rs.fn();
+    viewport.getBoundingClientRect = () =>
+      ({
+        top: 40,
+        bottom: 920,
+        left: 0,
+        right: 1280,
+        width: 1280,
+        height: 880,
+        x: 0,
+        y: 40,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    scrollContext.scrollRef.current = viewport;
+
+    const content = document.createElement("div");
+    // Rendered content ends at y=560 (80px of trailing content after row bottom
+    // at 480), leaving 360px of empty viewport below it.
+    content.getBoundingClientRect = () =>
+      ({
+        top: 40,
+        bottom: 560,
+        left: 0,
+        right: 1280,
+        width: 1280,
+        height: 520,
+        x: 0,
+        y: 40,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    scrollContext.contentRef.current = content;
+
+    const row = container.querySelector<HTMLElement>(
+      '[data-message-group-index="1"]',
+    )!;
+    row.getBoundingClientRect = () =>
+      ({
+        top: 420,
+        bottom: 480,
+        left: 0,
+        right: 1280,
+        width: 1280,
+        height: 60,
+        x: 0,
+        y: 420,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    rerender(
+      <VirtualMessageList
+        groups={GROUPS}
+        isLoading={true}
+        pinGroupKey="local-human-2"
+        onPinSpacerHeightChange={onSpacerChange}
+        renderGroup={(group) => <div>{group.id}</div>}
+      />,
+    );
+
+    act(() => {
+      frames.runNext();
+    });
+
+    // Exact headroom is 880 - 60 - 16 - 80 = 724 (not 364 from counting the
+    // 360px of empty viewport space via scrollHeight).
+    expect(onSpacerChange).toHaveBeenCalledWith(724);
   });
 });

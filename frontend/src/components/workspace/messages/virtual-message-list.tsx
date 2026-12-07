@@ -97,7 +97,7 @@ export const VirtualMessageList = forwardRef<
   },
   ref,
 ) {
-  const { isAtBottom, scrollRef, scrollToBottom, stopScroll } =
+  const { contentRef, isAtBottom, scrollRef, scrollToBottom, stopScroll } =
     useStickToBottomContext();
   const listRef = useRef<HTMLDivElement | null>(null);
   const [pinSpacerHeight, setPinSpacerHeight] = useState(0);
@@ -203,17 +203,28 @@ export const VirtualMessageList = forwardRef<
     if (!row) {
       return;
     }
-    const viewportRect = viewport.getBoundingClientRect();
     const rowRect = row.getBoundingClientRect();
-    // Everything after the pinned row, excluding this spacer itself and the
-    // row's own height: the spacer must make up whatever is missing so the
-    // row can still reach the top of the viewport.
-    const rowBottomInContent =
-      viewport.scrollTop + rowRect.bottom - viewportRect.top;
-    const afterContent = Math.max(
-      0,
-      viewport.scrollHeight - pinSpacerHeightRef.current - rowBottomInContent,
-    );
+    const content = contentRef?.current;
+    // Measure trailing content against the rendered content wrapper when
+    // available; scrollHeight is clamped to at least clientHeight, which would
+    // count empty viewport space below a short thread as trailing content.
+    let afterContent: number;
+    if (content) {
+      afterContent = Math.max(
+        0,
+        content.getBoundingClientRect().bottom -
+          pinSpacerHeightRef.current -
+          rowRect.bottom,
+      );
+    } else {
+      const viewportRect = viewport.getBoundingClientRect();
+      const rowBottomInContent =
+        viewport.scrollTop + rowRect.bottom - viewportRect.top;
+      afterContent = Math.max(
+        0,
+        viewport.scrollHeight - pinSpacerHeightRef.current - rowBottomInContent,
+      );
+    }
     const needed = Math.max(
       0,
       viewport.clientHeight -
@@ -222,7 +233,7 @@ export const VirtualMessageList = forwardRef<
         afterContent,
     );
     reportPinSpacerHeight(needed);
-  }, [pinnedIndex, reportPinSpacerHeight, scrollRef]);
+  }, [contentRef, pinnedIndex, reportPinSpacerHeight, scrollRef]);
 
   // Runs the pin chain once per pin key: frame one sizes the spacer, frame
   // two aligns, then a few settle frames re-align (the virtualized branch
