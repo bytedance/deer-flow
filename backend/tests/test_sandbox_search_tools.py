@@ -12,8 +12,9 @@ from support.symlinks import symlink_or_skip
 
 from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 from deerflow.config.paths import Paths
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.search import GrepMatch, RegexSearchTimeoutError, find_glob_matches, find_grep_matches
+from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches
 from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
 
 
@@ -360,6 +361,13 @@ def test_grep_tool_reports_a_regex_search_out_of_budget(tmp_path, monkeypatch) -
         ("(?x) # [\n [[]", "["),
         ("(?x)(?-x:#[[:a:]])", "#a]"),
         ("(?x: a )# [[:a:]]", "a# a]"),
+        # An escaped ``)`` or newline does not end a comment.
+        (r"(?#\)[)[ab]", "a"),
+        ("(?x)a#\\\nb", "a"),
+        ("(?x)a # \\\n[\nb", "ab"),
+        # The verbose flag skips ASCII whitespace only; a no-break space stays.
+        ("(?x)a\u00a0b", "a\u00a0b"),
+        ("(?x)a\u00a0b", "ab"),
     ],
 )
 def test_regex_grep_keeps_the_match_re_gives(tmp_path, pattern, line) -> None:

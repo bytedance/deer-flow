@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import regex
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.sandbox.exceptions import SandboxError
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 
 # Repository noise: version-control metadata, dependency trees, build output
 # and editor scratch. These names are machinery, never user content.
@@ -92,10 +92,8 @@ _REPEAT_BRACE = re.compile(r"\{\d*(?:,\d*)?\}")
 # ``(?flags)`` or ``(?flags-flags:``. Group 1 holds the flags turned on, group 2
 # the flags turned off and group 3 says whether a scoped group starts.
 _FLAG_GROUP = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
-
-
-class RegexSearchTimeoutError(SandboxError):
-    """A regex search used up its matching budget. No partial result is returned."""
+# Under the verbose flag ``re`` skips only these; ``regex`` skips any Unicode space.
+_RE_VERBOSE_SPACE = frozenset(" \t\n\r\v\f")
 
 
 @dataclass(frozen=True)
@@ -397,6 +395,9 @@ def _pin_re_literals(pattern: str) -> str:
     follows ``re``'s rules for escapes, sets, ``(?#...)`` comments and ``#``
     comments under the verbose flag, so a ``[`` that ``re`` ignores is not
     mistaken for the start of a set.
+
+    Under the verbose flag, a Unicode space that ``re`` keeps as a literal is
+    escaped, because ``regex`` would skip it.
     """
     out: list[str] = []
     index, length = 0, len(pattern)
@@ -429,8 +430,7 @@ def _pin_re_literals(pattern: str) -> str:
         elif char == "(":
             flags = _FLAG_GROUP.match(pattern, index)
             if pattern.startswith("(?#", index):
-                close = pattern.find(")", index + 3)
-                end = length if close < 0 else close + 1
+                end = _skip_comment(pattern, index + 3, ")")
             elif flags is not None:
                 end = flags.end()
                 on = "x" in flags.group(1) or (verbose[-1] and "x" not in (flags.group(2) or ""))
@@ -448,8 +448,14 @@ def _pin_re_literals(pattern: str) -> str:
             if len(verbose) > 1:
                 verbose.pop()
         elif char == "#" and verbose[-1]:
-            close = pattern.find("\n", index)
-            end = length if close < 0 else close + 1
+            # ``regex`` would end the comment at an escaped newline, so its text is left out.
+            index = _skip_comment(pattern, index + 1, "\n")
+            out.append("#\n")
+            continue
+        elif verbose[-1] and char.isspace() and char not in _RE_VERBOSE_SPACE:
+            out.append(f"\\u{ord(char):04x}")
+            index += 1
+            continue
         elif char == "{":
             brace = _REPEAT_BRACE.match(pattern, index)
             if brace is not None and brace.group() != "{}":
@@ -461,6 +467,22 @@ def _pin_re_literals(pattern: str) -> str:
         out.append(pattern[index:end])
         index = end
     return "".join(out)
+
+
+def _skip_comment(pattern: str, index: int, terminator: str) -> int:
+    """Return the index after the comment that runs from ``index``.
+
+    Like ``re``, an escaped character never ends the comment.
+    """
+    length = len(pattern)
+    while index < length:
+        if pattern[index] == "\\":
+            index += 2
+        elif pattern[index] == terminator:
+            return index + 1
+        else:
+            index += 1
+    return length
 
 
 def _make_regex_matcher(pattern: str, *, case_sensitive: bool) -> Callable[[str], bool]:
