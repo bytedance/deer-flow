@@ -583,9 +583,11 @@ def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, 
 
     monkeypatch.setattr(slack._web_client, "_perform_urllib_http_request", post_reply)
 
-    def bind(code, workspace):
-        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "text": f"/connect {code}"}, team_id=workspace)
-        assert code not in replies.get(timeout=5)
+    def bind(code, workspace, *, ts="1710000000.000100"):
+        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "ts": ts, "text": f"/connect {code}"}, team_id=workspace)
+        reply = replies.get(timeout=5)
+        assert code not in reply
+        return reply
 
     try:
         with TestClient(app) as client:
@@ -614,9 +616,20 @@ def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, 
             assert poll(first) == {"connection_id": next(row["id"] for row in rows if row["workspace_id"] == "T1")}
             assert poll(second) == second_receipt
             assert poll(incomplete) == poll({"attempt_id": "unknown"}) == pending
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connected to DeerFlow."
+            assert poll(incomplete) == poll(first)
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connection request was already processed."
+            assert bind(incomplete["code"], "T1", ts="1710000000.000300") == "Slack connection code is invalid or expired."
             assert poll(first, "discord") == pending
+            original_user = user
             user = _user()
             assert poll(first) == pending
+            user = original_user
+            first_id = poll(first)["connection_id"]
+            assert client.delete(f"/api/channels/connections/{first_id}").status_code == 204
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connection request was already processed."
+            assert poll(incomplete) == pending
+            assert poll(second) == second_receipt
     finally:
         anyio.run(close_engine)
 

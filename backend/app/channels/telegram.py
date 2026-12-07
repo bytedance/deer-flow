@@ -1133,33 +1133,43 @@ class TelegramChannel(Channel):
         if self._connection_repo is None or not state_token:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="telegram", state=state_token)
-        if state is None:
-            text = await self._connect_reply_text("invalid_link")
-            await self._run_on_telegram_loop(update.message.reply_text(text))
+        message = update.message
+        if message is None:
+            return True
+        user = update.effective_user
+        chat = update.effective_chat
+        if not user or not isinstance(user.id, int) or not chat or not isinstance(chat.id, int):
+            text = await self._connect_reply_text("incomplete")
+            await self._run_on_telegram_loop(message.reply_text(text))
             return True
 
-        owner_user_id = state["owner_user_id"]
-        user_id = str(update.effective_user.id)
-        chat_id = str(update.effective_chat.id)
-        connection = await self._connection_repo.upsert_connection(
-            owner_user_id=owner_user_id,
-            binding_attempt_id=state.get("attempt_id"),
+        message_id = message.message_id
+        confirmation = await self._connection_repo.confirm_binding(
+            state=state_token,
             provider="telegram",
-            external_account_id=user_id,
-            external_account_name=self._telegram_display_name(update.effective_user),
-            workspace_id=chat_id,
-            workspace_name=None,
+            external_account_id=str(user.id),
+            external_account_name=self._telegram_display_name(user),
+            workspace_id=str(chat.id),
+            platform_event_id=str(message_id) if isinstance(message_id, int) and message_id > 0 else None,
             metadata={
-                "chat_id": chat_id,
-                "chat_type": update.effective_chat.type,
-                "telegram_username": getattr(update.effective_user, "username", None),
+                "chat_id": str(chat.id),
+                "chat_type": chat.type,
+                "telegram_username": getattr(user, "username", None),
             },
-            status="connected",
         )
-        logger.info("[Telegram] bound chat=%s user=%s to DeerFlow user=%s connection=%s", chat_id, user_id, owner_user_id, connection["id"])
-        text = await self._connect_reply_text("connected", owner_user_id=owner_user_id)
-        await self._run_on_telegram_loop(update.message.reply_text(text))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_link")
+        else:
+            if not confirmation.replayed:
+                logger.info(
+                    "[Telegram] bound chat=%s user=%s to DeerFlow user=%s connection=%s",
+                    chat.id,
+                    user.id,
+                    confirmation.owner_user_id,
+                    confirmation.connection_id,
+                )
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._run_on_telegram_loop(message.reply_text(text))
         return True
 
     async def _bind_connection_from_start_token(self, update, state_token: str) -> bool:

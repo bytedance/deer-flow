@@ -48,7 +48,7 @@ async def _await_connections(repo, owner_user_id: str, *, timeout: float = 2.0) 
 
     The bind runs as a scheduled task on the (test) main loop, so the test must
     yield until it completes. A deadline gives a loaded CI runner headroom for the
-    aiosqlite thread hops in consume_oauth_state / upsert_connection instead of a
+    aiosqlite thread hops during binding confirmation instead of a
     fixed iteration count that can time out and mask the real bind failure.
     """
     loop = asyncio.get_running_loop()
@@ -65,7 +65,7 @@ async def _await_connections(repo, owner_user_id: str, *, timeout: float = 2.0) 
 async def _await_reply(reply_text, *, timeout: float = 2.0) -> None:
     """Yield until the bind task has dispatched its reply (the task's final step).
 
-    The reply is sent right after the upsert, so the connection row can be visible
+    The reply is sent after commit, so the connection row can be visible
     before the reply has been awaited; wait for the reply explicitly instead of
     relying on an incidental extra await.
     """
@@ -93,6 +93,16 @@ async def test_start_with_deep_link_state_binds_telegram_chat(repo):
     context = MagicMock()
     context.args = [state]
 
+    user = update.effective_user
+    update.effective_user = None
+    await channel._cmd_start(update, context)
+    await _await_reply(update.message.reply_text)
+    update.message.reply_text.assert_awaited_once_with("Telegram connection could not be completed from this message.")
+    assert await repo.list_connections("deerflow-user-1") == []
+    assert await repo.count_oauth_states(owner_user_id="deerflow-user-1", provider="telegram", active_only=True) == 1
+
+    update.effective_user = user
+    update.message.reply_text.reset_mock()
     await channel._cmd_start(update, context)
     connections = await _await_connections(repo, "deerflow-user-1")
     await _await_reply(update.message.reply_text)
@@ -106,6 +116,12 @@ async def test_start_with_deep_link_state_binds_telegram_chat(repo):
     assert connections[0]["metadata"]["chat_type"] == "private"
     update.message.reply_text.assert_awaited_once()
     assert "connected" in update.message.reply_text.await_args.args[0].lower()
+
+    update.message.reply_text.reset_mock()
+    await channel._cmd_start(update, context)
+    await _await_reply(update.message.reply_text)
+    update.message.reply_text.assert_awaited_once_with("Telegram connection request was already processed.")
+    assert await repo.list_connections("deerflow-user-1") == connections
 
 
 @pytest.mark.anyio
