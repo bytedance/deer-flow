@@ -13,6 +13,7 @@ import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 
+from app.channels.base import Channel
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
 from app.gateway.auth.models import User
 from app.gateway.routers import channel_connections
@@ -90,6 +91,89 @@ def _channels(app) -> dict:
     result = dict((get_app_config().model_extra or {}).get("channels") or {})
     merge_runtime_channel_configs(result, app.state.channel_connections_config, store=app.state.channel_runtime_config_store)
     return result
+
+
+class _CatalogTextChannel(Channel):
+    def __init__(self, bus, config):
+        super().__init__("catalog-text", bus, config)
+
+    async def start(self):
+        self._running = True
+
+    async def stop(self):
+        self._running = False
+
+    async def send(self, msg):
+        return None
+
+    async def confirm(self, code):
+        repo = self._connection_repo
+        state = await repo.consume_oauth_state(provider=self.name, state=code)
+        assert state is not None
+        return await repo.upsert_connection(
+            provider=self.name,
+            owner_user_id=state["owner_user_id"],
+            external_account_id="catalog-account",
+            external_account_name="Catalog account",
+            binding_attempt_id=state["attempt_id"],
+        )
+
+
+def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatch):
+    import anyio
+
+    from app.channels import service as channels
+    from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelCredentialField, ChannelDefinition
+    from app.channels.store import JsonChannelStore
+    from deerflow.config.app_config import get_app_config
+
+    provider = "catalog-text"
+    monkeypatch.setitem(
+        CHANNEL_DEFINITIONS,
+        provider,
+        ChannelDefinition("Catalog Text", f"{__name__}:_CatalogTextChannel", credential_fields=(ChannelCredentialField("token", "Token", secret=True),)),
+    )
+    repo = anyio.run(_make_repo, tmp_path)
+    config = ChannelConnectionsConfig.model_validate({"enabled": True, provider: {"enabled": True}, "unregistered": {"enabled": True}, "github": {"enabled": True}})
+    runtime = {provider: {"enabled": True, "token": "local-fixture"}}
+    app = _make_app(config, repo, runtime, user_factory=_non_admin_user)
+    service = channels.ChannelService(runtime, connection_repo=repo, store=JsonChannelStore(tmp_path / "threads.json"))
+    monkeypatch.setattr(channels, "_channel_service", service)
+
+    try:
+        with TestClient(app) as client:
+            client.portal.call(service.start)
+            try:
+                assert channels.enabled_transport_providers(get_app_config().model_copy(update={"channel_connections": config})) == [provider]
+                transport = service.get_channel(provider)
+                assert isinstance(transport, _CatalogTextChannel) and transport.is_running
+                response = client.get("/api/channels/providers")
+                assert response.status_code == 200
+                [entry] = response.json()["providers"]
+                assert entry["provider"] == provider and entry["connectable"] and entry["setup_mode"] == "credentials"
+                assert entry["credential_values"] == {"token": "********"} and "adapter" not in entry
+                assert not entry["proactive_notifications"] and not entry["proactive_group_notifications"]
+                for other in ("unregistered", "github"):
+                    assert client.post(f"/api/channels/{other}/connect").status_code == 404
+                assert client.post(f"/api/channels/{provider}/connect", json={"group_name": "test group"}).status_code == 422
+                response = client.post(f"/api/channels/{provider}/connect")
+                assert response.status_code == 200
+                bind = response.json()
+                assert bind["mode"] == "binding_code"
+                receipt = f"/api/channels/{provider}/connect/{bind['attempt_id']}"
+                assert client.get(receipt).json() == {"connection_id": None}
+                connection = client.portal.call(transport.confirm, bind["code"])
+                assert client.get(receipt).json() == {"connection_id": connection["id"]}
+                [row] = client.get("/api/channels/connections").json()["connections"]
+                assert row["id"] == connection["id"] and row["external_account_name"] == "Catalog account"
+                assert client.delete(f"/api/channels/{provider}/runtime-config").status_code == 403
+                assert client.delete(f"/api/channels/connections/{row['id']}").status_code == 204
+                assert client.get(receipt).json() == {"connection_id": None}
+                assert service.get_channel(provider).is_running
+            finally:
+                client.portal.call(service.stop)
+    finally:
+        anyio.run(close_engine)
 
 
 def _enabled_connections_config() -> ChannelConnectionsConfig:

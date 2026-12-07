@@ -67,6 +67,14 @@ def test_provider_status_reports_disabled_and_unknown_providers():
     assert config.provider_status("unknown") == {"enabled": False, "configured": False}
 
 
+def test_provider_config_preserves_known_fields_and_validates_generic_binding_settings():
+    config = ChannelConnectionsConfig.model_validate({"enabled": True, "catalog-test": {"enabled": True}, "malformed": {"enabled": "invalid"}, "telegram": {"enabled": True, "bot_username": "fixture_bot"}})
+    assert config.provider_status("catalog-test") == {"enabled": True, "configured": True}
+    assert config.provider_status("malformed") == {"enabled": False, "configured": False}
+    assert config.provider_status("enabled") == {"enabled": False, "configured": False}
+    assert config.telegram.bot_username == "fixture_bot"
+
+
 def test_qq_connection_configuration_is_opt_in():
     assert ChannelConnectionsConfig().provider_status("qq") == {
         "enabled": False,

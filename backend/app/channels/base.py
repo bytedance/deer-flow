@@ -214,7 +214,7 @@ class Channel(ABC):
            (not connected, socket closed, timeout); any other exception counts
            against the retry budget;
         3. set ``proactive_notifications`` to ``True`` for that provider in
-           ``CHANNEL_CAPABILITIES`` (a test fails while the flag and this
+           the channel catalog (a test fails while the flag and this
            override disagree).
 
         The outbox, deduplication, retries, localized text and the Settings

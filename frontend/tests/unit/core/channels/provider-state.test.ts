@@ -7,6 +7,7 @@ import {
   providerCanConnect,
   providerCanEditRuntimeConfig,
   providerNeedsRuntimeConfig,
+  providerUsesWechatQr,
 } from "@/core/channels/provider-state";
 import type { ChannelConnection, ChannelProvider } from "@/core/channels/types";
 
@@ -30,6 +31,23 @@ function makeProvider(overrides: Partial<ChannelProvider>): ChannelProvider {
     ...overrides,
   };
 }
+
+it("uses setup metadata while preserving QR setup on older Gateways", () => {
+  expect(providerUsesWechatQr(makeProvider({ provider: "wechat" }))).toBe(true);
+  expect(
+    providerUsesWechatQr(
+      makeProvider({ provider: "wechat", setup_mode: "credentials" }),
+    ),
+  ).toBe(false);
+  expect(
+    providerUsesWechatQr(
+      makeProvider({ provider: "text-test", setup_mode: "wechat_qr" }),
+    ),
+  ).toBe(true);
+  expect(providerUsesWechatQr(makeProvider({ provider: "text-test" }))).toBe(
+    false,
+  );
+});
 
 describe("providerCanConnect", () => {
   it("allows connecting a configured, not yet connected provider", () => {

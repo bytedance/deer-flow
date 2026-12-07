@@ -17,6 +17,13 @@ export function channelProviderName(
     : provider.display_name;
 }
 
+/** Gateways from before the catalog recognize WeChat QR by provider ID. */
+export function providerUsesWechatQr(provider: ChannelProvider): boolean {
+  return provider.setup_mode === undefined
+    ? provider.provider === "wechat"
+    : provider.setup_mode === "wechat_qr";
+}
+
 export function channelConnectionLabel(connection: ChannelConnection): string {
   function identity(name?: string | null, id?: string | null) {
     if (!name) return id;
