@@ -94,6 +94,63 @@ reports failure and can be retried; retries verify the runtime identity and abse
 before completing cleanup. Healthy replacements with the same logical ID remain
 reusable, including after background recovery into the warm pool.
 
+For local Docker, explicit `destroy` and `shutdown` can clean up a container
+even when `GET /v1/sandbox` times out. The provider records the full container
+ID before issuing a stop and confirms its removal through Docker. Restricted
+sandboxes also record the physical IDs of their proxy and networks. An
+inconclusive Docker response leaves the cleanup pending. A retry uses the
+recorded IDs, and a partial shutdown retries its original targets.
+
+If a caller may repeat `destroy` after the original cleanup has already
+completed, pass `expected_container_id` with the original full Docker ID.
+Once the pending record has been cleared, a fresh `destroy(sandbox_id)`
+targets the currently tracked container, which may be a replacement.
+
+After an AIO command or file request loses its connection, new tool calls stop
+borrowing that client. The next acquisition for the same user and thread checks
+the runtime identity and its endpoint. A healthy runtime can serve the thread
+again. A confirmed exit or disappearance allows AIO to reclaim or create a
+sandbox. A late release from the old client affects only that instance, even
+when the replacement has the same sandbox ID.
+
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
+
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
+
+On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
+`deerflow.generation` label on each launch. After a connection failure, it checks
+that the same labelled instance owns the published API port before and after the
+health request. A same-name replacement gets a fresh client. Sandboxes created
+before launch labels were introduced can require operator inspection after a
+failure. Keep the label unique to each launch when recreating a sandbox manually.
+
+If verification is inconclusive, acquisition reports a retryable error and
+preserves the remote resource. Examples include an unreachable Docker daemon,
+a Pod in transition, and a missing Kubernetes Service for a Pod that still
+exists. An older provisioner or container runtime that cannot attest which
+generation is present can also require operator inspection. Recovery happens
+on demand. If the response to a submitted shell or Bash command is lost, or
+the server returns HTTP 2xx with an unreadable receipt, AIO reports the outcome
+as unknown and retires that session without resubmitting the command. Check the
+command's outputs before running it again. Files in persistent thread mounts
+remain available after a container replacement. Process memory and files held
+only inside the old container are lost.
+
+The instance recovery API is currently implemented by AIO. Other providers
+continue to use their existing acquisition, release and provider-specific
+reconnection behavior.
+
 See the [Sandbox Configuration Guide](../../backend/docs/CONFIGURATION.md#sandbox) to configure your preferred mode. For absolute skills paths and custom directory mappings on Linux, macOS, Windows, WSL, or a Docker Gateway, see [Skills and sandbox paths](../../backend/docs/CONFIGURATION.md#skills-and-sandbox-paths).
 
 Managed async AIO runs can opt into bounded sandbox prewarming to overlap startup
@@ -413,6 +470,8 @@ Each task gets its own execution environment with a full filesystem view — ski
 
 The read-before-write gate ties each read mark to that `read_file` call's result, including custom tools returning multi-message `Command` updates. An unrelated result cannot authorize a write after a failed read or hide a successful read.
 
+`write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
@@ -425,6 +484,8 @@ Ranged `read_file` calls count lines the same way on every sandbox provider: a l
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 
 On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+
+Local, E2B, boxd, BoxLite and Tenki `read_file` calls decode strictly as UTF-8. A file that is not valid UTF-8 raises instead of returning replacement characters: `read_file` reports the binary-file hint, and `str_replace` refuses the edit without writing, so the original bytes survive. AIO and OpenSandbox report an unreadable-file error string for the same file.
 
 The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 

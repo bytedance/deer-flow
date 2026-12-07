@@ -150,6 +150,9 @@ class OpenSandboxSandbox(Sandbox):
         self._operation_lock = threading.Lock()
         self._append_lock = threading.Lock()
         self._closed = False
+        # Signature of the thread skill view last installed here (the
+        # projection's view_signature), or None for any other or no view.
+        self.skill_view_signature: str | None = None
 
     @property
     def remote_id(self) -> str:

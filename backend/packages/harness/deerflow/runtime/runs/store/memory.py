@@ -678,6 +678,18 @@ class MemoryRunStore(RunStore):
             for r in candidates:
                 r["status"] = "interrupted"
                 r["error"] = "Cancelled by newer run"
+                if r.get("cancel_action") is None:
+                    # Only a same-worker claim can accept the requested
+                    # strategy: it signals the local task, which holds the
+                    # pre-run rollback point. Any foreign row reaching this
+                    # point is expired or lease-less (live foreign rows raised
+                    # in the scan above), so no task or rollback point exists
+                    # anywhere; accepting rollback there would advertise a
+                    # restore nobody can perform. Record the interrupt the
+                    # claim actually performs and let a rollback fail closed.
+                    # First action wins, as in request_cancel.
+                    r["cancel_action"] = multitask_strategy if r.get("owner_worker_id") == owner_worker_id else "interrupt"
+                    r["cancel_requested_at"] = now
                 r["owner_worker_id"] = owner_worker_id
                 r["updated_at"] = now
                 r["change_seq"] = change_seq

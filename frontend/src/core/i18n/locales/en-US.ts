@@ -1897,7 +1897,19 @@ export const enUS: Translations = {
     connect: "Connect",
     modify: "Modify",
     reconnect: "Reconnect",
-    disconnect: "Disconnect",
+    addConnection: "Add connection",
+    reconnectForNotifications: "Reconnect for notifications",
+    unlinkMyAccount: "Unlink my account",
+    accountUnlinked: "Account unlinked",
+    channelAdministration: "Channel administration",
+    disableChannel: "Disable channel",
+    disableTitle: (name: string) => `Disable the ${name} channel?`,
+    disableDescription: (name: string) =>
+      `This stops the ${name} bot, removes its runtime configuration, and unlinks all accounts connected to it on this server.`,
+    adminSetupRequired: "Ask an administrator to configure this channel.",
+    providerListUnavailable: "Could not load the list of channels.",
+    connectionListUnavailable: "Could not load your connected accounts.",
+    runtimeSaved: "Channel settings saved",
     connected: "Connected",
     notConnected: "Not connected",
     pending: "Pending",
@@ -1982,6 +1994,8 @@ export const enUS: Translations = {
       copyFailed: "Could not copy. Select and copy the command above.",
       expiresAt: (time: string) => `Expires at ${time}`,
       waiting: (provider: string) => `Waiting for your message in ${provider}…`,
+      checkConnections:
+        "After sending the command, check your connections in Settings.",
       connected: (provider: string) => `${provider} is connected`,
       done: "Done",
       expired: "This binding code has expired.",
@@ -2006,7 +2020,6 @@ export const enUS: Translations = {
       wechat: "WeChat iLink messages through your DeerFlow bot.",
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
-    connectedAs: (name: string) => `Connected as ${name}.`,
     scheduledUpdates: {
       supported:
         "Scheduled task updates: supported; manage in Notification settings",

@@ -1,0 +1,293 @@
+"""Website deployment: the veFaaS package, the release and rollback flow, and the workflow's secret boundary."""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import io
+import os
+import shutil
+import stat
+import sys
+import urllib.error
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "deploy_website.py"
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "website-deploy.yml"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses look their module up in sys.modules while the class is created.
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+deploy = _load("deploy_website", SCRIPT)
+scopes = _load("ci_changed_scopes_for_deploy", REPO_ROOT / "scripts" / "ci_changed_scopes.py")
+
+THREAD = "7cfa5f8f-a2f8-47ad-acbd-da7137baf990"
+BUILD_ID = "build-123"
+
+
+# --- package -------------------------------------------------------------------
+
+
+def _standalone(root: Path) -> Path:
+    build = root / "standalone-build"
+    files = {
+        "server.js": "require('next')",
+        ".next/BUILD_ID": BUILD_ID,
+        ".next/static/chunks/app.js": "console.log(1)",
+        f"public/demo/threads/{THREAD}/thread.json": "{}",
+        "node_modules/.pnpm/real/index.js": "module.exports = 1",
+        ".DS_Store": "finder",
+    }
+    for relative, text in files.items():
+        (build / relative).parent.mkdir(parents=True, exist_ok=True)
+        (build / relative).write_text(text, encoding="utf-8")
+    (build / "node_modules" / "linked-file.js").symlink_to(Path(".pnpm") / "real" / "index.js")
+    (build / "node_modules" / "linked-dir").symlink_to(Path(".pnpm") / "real", target_is_directory=True)
+    return build
+
+
+def test_package_puts_the_build_under_standalone_and_keeps_links(tmp_path: Path) -> None:
+    output = tmp_path / "site.zip"
+
+    deploy.package(_standalone(tmp_path), output)
+
+    with zipfile.ZipFile(output) as archive:
+        entries = {info.filename: info for info in archive.infolist()}
+        assert all(name.startswith("standalone/") for name in entries)
+        assert {"standalone/server.js", "standalone/.next/BUILD_ID", f"standalone/public/demo/threads/{THREAD}/thread.json"} <= set(entries)
+        assert "standalone/.DS_Store" not in entries
+        for link, target in (("standalone/node_modules/linked-file.js", ".pnpm/real/index.js"), ("standalone/node_modules/linked-dir", ".pnpm/real")):
+            assert stat.S_ISLNK(entries[link].external_attr >> 16)
+            assert archive.read(link).decode() == target
+        assert not any(name.startswith("standalone/node_modules/linked-dir/") for name in entries), "a linked directory is stored once, as a link"
+    assert deploy.read_package(output) == deploy.PackageFacts(build_id=BUILD_ID, demo_thread=THREAD)
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        pytest.param(Path("..") / ".." / "outside.js", "links outside the build", id="outside the build"),
+        pytest.param(Path(".pnpm") / "missing.js", "is not in the build", id="dangling inside the build"),
+    ],
+)
+def test_package_rejects_a_link_that_would_dangle_on_vefaas(tmp_path: Path, target: Path, message: str) -> None:
+    build = _standalone(tmp_path)
+    (tmp_path / "outside.js").write_text("x", encoding="utf-8")
+    (build / "node_modules" / "broken.js").symlink_to(target)
+
+    with pytest.raises(deploy.DeployError, match=message):
+        deploy.package(build, tmp_path / "site.zip")
+
+
+@pytest.mark.parametrize("missing", [".next/static", "public", ".next/BUILD_ID"])
+def test_package_rejects_a_build_without_the_copied_assets(tmp_path: Path, missing: str) -> None:
+    build = _standalone(tmp_path)
+    target = build / missing
+    shutil.rmtree(target) if target.is_dir() else target.unlink()
+
+    with pytest.raises(deploy.DeployError):
+        deploy.package(build, tmp_path / "site.zip")
+
+
+# --- release and rollback ------------------------------------------------------------
+
+
+class FakeClient:
+    """Records veFaaS calls; each GetReleaseStatus pops the next scripted status."""
+
+    def __init__(self, statuses: list[dict], failing_release: int | None = None) -> None:
+        self.statuses = statuses
+        self.failing_release = failing_release
+        self.calls: list[tuple[str, dict, str]] = []
+        self.uploads: list[tuple[str, int]] = []
+
+    def call(self, action: str, body: dict, version: str = deploy.API_VERSION) -> dict:
+        self.calls.append((action, body, version))
+        if action == "GetReleaseStatus":
+            return self.statuses.pop(0)
+        if action == "GetCodeUploadAddress":
+            return {"UploadAddress": "https://upload.example/presigned"}
+        if action == "Release":
+            if body["RevisionNumber"] == self.failing_release:
+                raise deploy.DeployError("Release failed: InternalError: busy")
+            return {"NewRevisionNumber": body["RevisionNumber"] or 8}
+        return {}
+
+    def upload(self, url: str, data: bytes) -> None:
+        self.uploads.append((url, len(data)))
+
+    def releases(self) -> list[int]:
+        return [body["RevisionNumber"] for action, body, _ in self.calls if action == "Release"]
+
+
+class Response(io.BytesIO):
+    def __init__(self, status: int, body: bytes) -> None:
+        super().__init__(body)
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def _site(serving_build: str = BUILD_ID, broken: BaseException | None = None):
+    """A fake site whose home page links one script and which serves one build's manifest."""
+
+    def urlopen(request, timeout=None):
+        path = request.full_url.split("://", 1)[1].split("/", 1)[1]
+        path = "/" + path
+        if broken is not None and path == "/en/docs":
+            raise broken
+        pages = {
+            "/": b'<html><script src="/_next/static/chunks/app.js"></script></html>',
+            "/_next/static/chunks/app.js": b"js",
+            f"/_next/static/{serving_build}/_buildManifest.js": b"manifest",
+            "/en/docs": b"docs",
+            f"/showcase/{THREAD}": b"showcase",
+            f"/demo/threads/{THREAD}/thread.json": b"{}",
+        }
+        if path not in pages:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        return Response(200, pages[path])
+
+    return urlopen
+
+
+def _settings(tmp_path: Path) -> object:
+    output = tmp_path / "site.zip"
+    deploy.package(_standalone(tmp_path), output)
+    return deploy.ReleaseSettings(function_id="fn", package=output, site_url="https://site.example", description="test", smoke_attempts=2, smoke_interval=0, poll_interval=0)
+
+
+STABLE_7 = {"Status": "done", "StableRevisionNumber": 7}
+DONE_8 = {"Status": "done", "StableRevisionNumber": 8, "NewRevisionNumber": 8}
+
+
+def test_release_uploads_publishes_and_checks_the_new_build(tmp_path: Path) -> None:
+    client = FakeClient([STABLE_7, {"Status": "inprogress"}, DONE_8])
+
+    revision = deploy.release(client, _settings(tmp_path), log=lambda _: None, urlopen=_site(), sleep=lambda _: None)
+
+    assert revision == 8
+    assert [action for action, _, _ in client.calls] == ["GetReleaseStatus", "GetCodeUploadAddress", "CodeUploadCallback", "Release", "GetReleaseStatus", "GetReleaseStatus"]
+    assert ("CodeUploadCallback", {"FunctionId": "fn"}, deploy.CALLBACK_API_VERSION) in client.calls
+    assert client.uploads and client.uploads[0][1] == (tmp_path / "site.zip").stat().st_size
+    assert client.releases() == [0], "only the new code is published; nothing is rolled back"
+
+
+def test_release_leaves_a_failed_rollout_to_vefaas(tmp_path: Path) -> None:
+    client = FakeClient([STABLE_7, {"Status": "failed", "StatusMessage": "pod ready timeout", "StableRevisionNumber": 7}])
+
+    with pytest.raises(deploy.DeployError, match="keeps revision 7 serving"):
+        deploy.release(client, _settings(tmp_path), log=lambda _: None, urlopen=_site(), sleep=lambda _: None)
+    assert client.releases() == [0]
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        pytest.param(_site(serving_build="old-build"), id="the old revision still serves"),
+        pytest.param(_site(broken=http.client.IncompleteRead(b"partial", 10)), id="a read breaks mid-response"),
+    ],
+)
+def test_release_restores_the_previous_revision_when_the_smoke_check_fails(tmp_path: Path, site) -> None:
+    client = FakeClient([STABLE_7, DONE_8, {"Status": "done", "StableRevisionNumber": 7}])
+
+    with pytest.raises(deploy.DeployError, match="revision 7 restored"):
+        deploy.release(client, _settings(tmp_path), log=lambda _: None, urlopen=site, sleep=lambda _: None)
+    assert client.releases() == [0, 7]
+
+
+@pytest.mark.parametrize(
+    ("client", "cause"),
+    [
+        pytest.param(FakeClient([STABLE_7, DONE_8], failing_release=7), "InternalError: busy", id="the rollback call fails"),
+        pytest.param(FakeClient([STABLE_7, DONE_8, {"Status": "inprogress"}]), "did not finish within", id="the rollback outlives the timeout"),
+    ],
+)
+def test_a_failed_rollback_still_reports_the_smoke_failure(tmp_path: Path, client: FakeClient, cause: str) -> None:
+    settings = _settings(tmp_path)
+    settings.release_timeout = 0
+
+    with pytest.raises(deploy.DeployError) as raised:
+        deploy.release(client, settings, log=lambda _: None, urlopen=_site(serving_build="old-build"), sleep=lambda _: None)
+    message = str(raised.value)
+    assert message.startswith("revision 8 failed the smoke check (GET /_next/static/build-123/_buildManifest.js returned 404)")
+    assert "restoring revision 7 failed" in message and cause in message
+
+
+def test_release_refuses_to_start_while_another_release_runs(tmp_path: Path) -> None:
+    client = FakeClient([{"Status": "inprogress", "StableRevisionNumber": 7}])
+
+    with pytest.raises(deploy.DeployError, match="already has a release in progress"):
+        deploy.release(client, _settings(tmp_path), log=lambda _: None, urlopen=_site(), sleep=lambda _: None)
+    assert client.uploads == []
+
+
+def test_release_reads_credentials_only_from_the_environment(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.delenv("BYTEPLUS_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("BYTEPLUS_SECRET_KEY", "secret-value")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    assert deploy.main(["release", "--package", os.devnull, "--site-url", "https://site.example", "--function-id", "fn"]) == 1
+    output = capsys.readouterr()
+    assert "BYTEPLUS_ACCESS_KEY" in output.err
+    assert "secret-value" not in output.out + output.err
+
+
+# --- the workflow keeps the key away from untrusted code -----------------------------
+
+
+def _workflow() -> dict:
+    # BaseLoader keeps GitHub's `on` key instead of reading it as YAML 1.1's True.
+    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def test_workflow_runs_only_for_main_and_manual_dispatch() -> None:
+    triggers = _workflow()["on"]
+
+    assert set(triggers) == {"push", "workflow_dispatch"}, "pull request events must never reach the deploy job"
+    assert triggers["push"]["branches"] == ["main"]
+
+
+def test_build_job_runs_project_code_without_secrets() -> None:
+    build = _workflow()["jobs"]["build"]
+
+    assert "environment" not in build
+    assert "secrets." not in yaml.safe_dump(build)
+
+
+def test_deploy_job_holds_the_key_and_runs_only_the_standard_library_script() -> None:
+    job = _workflow()["jobs"]["deploy"]
+
+    assert job["environment"]["name"] == "website-production"
+    assert job["concurrency"]["cancel-in-progress"] == "false"
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["sparse-checkout"] == "scripts/deploy_website.py"
+    commands = [step["run"] for step in job["steps"] if "run" in step]
+    assert commands and all(command.startswith("python3 scripts/deploy_website.py release") for command in commands)
+    assert "${{" not in "".join(commands), "pass workflow values through env, not into the shell command"
+
+
+def test_push_paths_cover_everything_the_frontend_build_reads() -> None:
+    paths = _workflow()["on"]["push"]["paths"]
+
+    for prefix in scopes.FRONTEND_PREFIXES:
+        expected = f"{prefix}**" if prefix.endswith("/") else prefix
+        assert expected in paths, f"{prefix} is in FRONTEND_PREFIXES but does not trigger a website deploy"
+    assert ".github/workflows/website-deploy.yml" in paths
+    assert "scripts/deploy_website.py" in paths

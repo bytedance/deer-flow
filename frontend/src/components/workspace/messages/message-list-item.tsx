@@ -201,10 +201,7 @@ export function MessageListItem({
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
   const trimmedDraft = draft.trim();
   const editSubmitDisabled =
-    isEditPending ||
-    isSubmittingEdit ||
-    trimmedDraft.length === 0 ||
-    trimmedDraft === editableText.trim();
+    isEditPending || isSubmittingEdit || trimmedDraft.length === 0;
 
   const startEditing = useCallback(() => {
     setDraft(editableText);

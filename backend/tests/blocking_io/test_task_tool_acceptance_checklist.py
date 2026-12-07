@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib
 from enum import Enum
 from pathlib import Path
+from threading import get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -159,8 +160,16 @@ async def test_acceptance_checklist_file_leaf_is_offloaded(monkeypatch, tmp_path
 
 @pytest.mark.parametrize("permitted", [True, False])
 @pytest.mark.parametrize("exists", [True, False])
-async def test_json_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitted, exists):
-    """Ordinary delegation authorizes JSON reads in a worker thread and reports an unverified verdict on denial."""
+@pytest.mark.parametrize(
+    ("filename", "content", "suffix", "family"),
+    [
+        ("report.json", b'{"ok": true}', "json-valid", "file_json_valid"),
+        ("report.json", b'{"ok": true}', 'json-keys:["ok"]', "file_json_keys"),
+        ("report.md", b"# ok\n", 'markdown-headings:["ok"]', "file_markdown_headings"),
+    ],
+)
+async def test_bounded_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitted, exists, filename, content, suffix, family):
+    """Ordinary delegation reads on a worker thread only after authorization."""
     from deerflow.authz.rbac import RbacAuthorizationProvider
     from deerflow.config.authorization_config import AuthorizationConfig
 
@@ -171,19 +180,35 @@ async def test_json_acceptance_check_is_offloaded(monkeypatch, tmp_path, permitt
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
     runtime.context.update(user_id="user-1", user_role="user")
     if exists:
-        (tmp_path / "user-data" / "outputs" / "report.json").write_bytes(b'{"ok": true}')
+        (tmp_path / "user-data" / "outputs" / filename).write_bytes(content)
     _patch_task_tool_boundary(monkeypatch, tmp_path)
+
+    from deerflow.subagents import acceptance_checks
+
+    loop_thread = get_ident()
+    read_threads = []
+    read = acceptance_checks._read_bounded_file_content
+
+    def tracked_read(*args, **kwargs):
+        read_threads.append(get_ident())
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(acceptance_checks, "_read_bounded_file_content", tracked_read)
     command = await task_tool_module.task_tool.coroutine(
         runtime=runtime,
         prompt="p",
         subagent_type="general-purpose",
-        tool_call_id="tc-json-check",
-        acceptance_criteria=["file:../outputs/report.json json-valid"],
+        tool_call_id="tc-bounded-check",
+        acceptance_criteria=[f"file:../outputs/{filename} {suffix}"],
     )
     verdict = command.update["messages"][0].additional_kwargs["subagent_acceptance_verdict"]
     assert verdict["all_hold"] is (permitted and exists)
-    assert verdict["leaves"][0]["family"] == "file_json_valid"
+    assert verdict["leaves"][0]["family"] == family
     assert verdict["leaves"][0]["checked"] is permitted
+    assert len(read_threads) == int(permitted and exists)
+    assert loop_thread not in read_threads
+    if not permitted:
+        assert verdict["unchecked"] == [f"file:../outputs/{filename} {suffix}"]
 
 
 @pytest.mark.parametrize("permitted", [True, False])

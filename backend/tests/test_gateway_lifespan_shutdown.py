@@ -656,7 +656,7 @@ async def test_lifespan_pins_batch_service_to_app_extensions(monkeypatch):
             assert app.state.subagent_batch_service._extensions is snapshot
 
 
-def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None):
+def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None, computer_manager=None):
     """Common patch set for driving the Gateway lifespan in a unit test."""
     channel_service = MagicMock()
     channel_service.get_status.return_value = {}
@@ -677,6 +677,13 @@ def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None
             patch(
                 "deerflow.community.browser_automation.get_browser_session_manager",
                 return_value=browser_manager,
+            )
+        )
+    if computer_manager is not None:
+        patches.append(
+            patch(
+                "deerflow.computer.get_computer_session_manager",
+                return_value=computer_manager,
             )
         )
     return patches
@@ -909,7 +916,135 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain():
                 await asyncio.gather(record.task, return_exceptions=True)
             await pool.close_all()
 
+
+def test_lifespan_closes_computer_sessions_and_isolates_mcp_and_computer_failures():
+    """Shutdown awaits computer session cleanup even when MCP close fails, and vice versa."""
+    from app.gateway.app import lifespan
+
+    async def run_case(*, pool_error: Exception | None, computer_error: Exception | None):
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+        pool = MagicMock(close_all=AsyncMock(side_effect=pool_error))
+        computer_manager = MagicMock(close_all=AsyncMock(side_effect=computer_error if computer_error is not None else [1]))
+        with ExitStack() as stack:
+            for patcher in _gateway_lifespan_patches(startup_config, pool=pool, computer_manager=computer_manager):
+                stack.enter_context(patcher)
+            async with lifespan(app):
+                pass
+        pool.close_all.assert_awaited_once()
+        computer_manager.close_all.assert_awaited_once()
+
+    asyncio.run(run_case(pool_error=None, computer_error=None))
+    asyncio.run(run_case(pool_error=RuntimeError("mcp boom"), computer_error=None))
+    asyncio.run(run_case(pool_error=None, computer_error=RuntimeError("computer boom")))
+
+
+def test_lifespan_closes_computer_sessions_created_during_run_drain():
+    """A Computer Use session opened while runs drain is still closed during shutdown."""
+    from app.gateway.app import lifespan
+    from deerflow.computer.fake import FakeComputerBackend
+    from deerflow.computer.session import ComputerScope, ComputerSessionKey, ComputerSessionManager
+    from deerflow.runtime import RunManager, RunStatus
+
+    async def scenario():
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+        manager = ComputerSessionManager()
+        backend = FakeComputerBackend(name="remote_cua", target_id="http://drain-box:3211")
+        run_manager = RunManager()
+        record = await run_manager.create("computer-shutdown-race")
+        await run_manager.set_status(record.run_id, RunStatus.running)
+        resume = asyncio.Event()
+        session_created = asyncio.Event()
+
+        async def active_run():
+            await resume.wait()
+            await manager.start(
+                ComputerSessionKey(user_id="u1", thread_id="t1", thread_incarnation="inc1"),
+                backend_factory=lambda _lease: backend,
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+            )
+            session_created.set()
+            await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def runtime(_app, _config):
+            record.task = asyncio.create_task(active_run())
+            try:
+                yield
+            finally:
+                await run_manager.shutdown(timeout=1.0)
+
+        async def shutdown_memory_backend(**_kwargs):
+            resume.set()
+            await asyncio.wait_for(session_created.wait(), timeout=5)
+
+        try:
+            with ExitStack() as stack:
+                for patcher in _gateway_lifespan_patches(startup_config, pool=MagicMock(close_all=AsyncMock()), computer_manager=manager):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
+                stack.enter_context(patch("app.gateway.app._shutdown_memory_backend", shutdown_memory_backend))
+                async with lifespan(app):
+                    pass
+
+            assert record.task is not None and record.task.done()
+            assert backend.closed is True
+            assert manager.peek(ComputerSessionKey(user_id="u1", thread_id="t1", thread_incarnation="inc1")) is None
+        finally:
+            resume.set()
+            if record.task is not None and not record.task.done():
+                record.task.cancel()
+                await asyncio.gather(record.task, return_exceptions=True)
+            await manager.close_all()
+
     asyncio.run(scenario())
+
+
+def test_lifespan_logs_mcp_close_failure_even_when_computer_close_times_out(caplog, monkeypatch):
+    """An immediate MCP close failure must still be logged if computer close exhausts the shared timeout."""
+    import app.gateway.app as gateway_app
+
+    monkeypatch.setattr(gateway_app, "_SHUTDOWN_HOOK_TIMEOUT_SECONDS", 0.05)
+
+    async def scenario():
+        app = FastAPI()
+        startup_config = MagicMock()
+        startup_config.log_level = "INFO"
+        startup_config.memory.enabled = False
+        startup_config.memory.shutdown_flush_timeout_seconds = 5.0
+
+        hang = asyncio.Event()
+
+        async def _slow_computer_close():
+            await hang.wait()
+
+        pool = MagicMock(close_all=AsyncMock(side_effect=RuntimeError("mcp immediate boom")))
+        computer_manager = MagicMock(close_all=AsyncMock(side_effect=_slow_computer_close))
+        try:
+            with caplog.at_level("WARNING", logger="app.gateway.app"):
+                with ExitStack() as stack:
+                    for patcher in _gateway_lifespan_patches(startup_config, pool=pool, computer_manager=computer_manager):
+                        stack.enter_context(patcher)
+                    async with gateway_app.lifespan(app):
+                        pass
+        finally:
+            hang.set()
+
+    asyncio.run(scenario())
+
+    assert "Failed to close MCP sessions" in caplog.text
+    assert "mcp immediate boom" in caplog.text
+    assert "MCP and computer session shutdown exceeded" in caplog.text
 
 
 # ── notification delivery worker wiring (issue #4254) ───────────────────────

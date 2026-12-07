@@ -35,6 +35,7 @@ class FakeAioSandbox:
         self.commands: list[str] = []
         self.uploaded_files: dict[str, bytes] = {}
         self.remote_outputs: dict[str, bytes] = {}
+        self.downloads: list[str] = []
         self.closed = False
         self.fail_upload_script = False
         self.fail_bootstrap = False
@@ -59,13 +60,14 @@ class FakeAioSandbox:
         if "UPLOAD_OK" in command:
             return "" if self.fail_upload_script else "UPLOAD_OK\n"
         if "find /mnt/user-data/outputs" in command:
-            return "\n".join(sorted(self.remote_outputs.keys()))
+            return "\n".join(self.remote_outputs)
         return ""
 
     def update_file(self, path: str, content: bytes) -> None:
         self.uploaded_files[path] = content
 
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
+        self.downloads.append(path)
         data = self.remote_outputs[path]
         if max_bytes is not None and len(data) > max_bytes:
             raise ValueError("download exceeded max_bytes")
@@ -118,6 +120,22 @@ class FakeVeFaaSServer:
         self.requests.append((action, payload, dict(request.headers)))
 
         if action == "CreateSandbox":
+            image_info = payload.get("InstanceImageInfo")
+            if image_info is not None:
+                port = image_info.get("Port") if isinstance(image_info, dict) else None
+                if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "ResponseMetadata": {
+                                "RequestId": "req-create-invalid-image-info",
+                                "Error": {
+                                    "Code": "InvalidParameter",
+                                    "Message": "InstanceImageInfo.Port is required when InstanceImageInfo is provided",
+                                },
+                            }
+                        },
+                    )
             snapshot_id = payload.get("SnapshotId")
             if self.validate_snapshot_on_create and snapshot_id and snapshot_id not in self.snapshots:
                 return httpx.Response(
@@ -135,6 +153,7 @@ class FakeVeFaaSServer:
                 "Metadata": dict(payload.get("Metadata") or {}),
                 "Envs": list(payload.get("Envs") or []),
                 "Timeout": payload.get("Timeout"),
+                "InstanceImageInfo": dict(image_info) if isinstance(image_info, dict) else None,
                 "InstanceTosMountConfig": payload.get("InstanceTosMountConfig"),
                 "SnapshotId": snapshot_id,
                 "AutoPauseConfig": payload.get("AutoPauseConfig"),
