@@ -557,6 +557,9 @@ class SubagentBatchService:
             batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
             spec = batch["execution_spec"]
+            deployment_only = spec.get("mcp_deployment_only", False)
+            if not isinstance(deployment_only, bool):
+                raise ValueError("Invalid MCP deployment scope in subagent batch snapshot")
             principal_resolver = self._bind_principal_resolver(batch)
             principal = await principal_resolver() if principal_resolver is not None else None
             config_data = spec["subagent_config"]
@@ -579,7 +582,7 @@ class SubagentBatchService:
                 get_available_tools,
                 groups=spec.get("tool_groups"),
                 mcp_plugins=spec.get("mcp_plugins"),
-                mcp_deployment_only=spec.get("mcp_deployment_only") is True,
+                mcp_deployment_only=deployment_only,
                 model_name=effective_model,
                 subagent_enabled=False,
                 include_upload_tool=False,

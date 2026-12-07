@@ -68,13 +68,16 @@ class FileManagedSubagentStore(ManagedSubagentStore):
         return self._replace(name, lambda: transform(self.get(name)))
 
     def _replace(self, name: str, replacement: Callable[[], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
-        path = get_paths().managed_subagent_file(_normalized_name(name))
+        normalized = _normalized_name(name)
+        path = get_paths().managed_subagent_file(normalized)
         if not path.is_file():
             raise FileNotFoundError(f"Managed subagent not found: {name}")
         with _write_lock, advisory_file_lock(path):
             if not path.is_file():
                 raise FileNotFoundError(f"Managed subagent not found: {name}")
             definition = replacement()
+            if definition.name != normalized:
+                raise ValueError("Managed subagent name cannot change during an update")
             self._atomic_write(path, definition)
             return definition
 

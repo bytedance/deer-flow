@@ -591,11 +591,19 @@ async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
         binding_statuses.setdefault(connection["provider"], []).append(connection["status"])
 
     enabled_providers = [provider for provider in _PROVIDER_META if config.provider_status(provider)["enabled"]]
+    store = await _get_runtime_config_store(request) if enabled_providers else None
+    # A SQL catalog is already shared and authoritative. Query and decrypt it
+    # once for the listing. JSON readiness must read inside the provider lock.
+    shared_channels = await _load_channels_config(request, config) if store is not None and not isinstance(store, ChannelRuntimeConfigStore) else None
 
     async def describe_provider(provider: str) -> ChannelProviderResponse:
         async with _runtime_config_mutation(request, provider):
-            current = await _get_channel_connections_config(request) if provider == "telegram" else config
-            channels_config = await _load_channels_config(request, current)
+            current = config
+            channels_config = shared_channels
+            if channels_config is None:
+                if provider == "telegram":
+                    current = await _get_channel_connections_config(request)
+                channels_config = await _load_channels_config(request, current)
             if _runtime_channel_configured(provider, channels_config):
                 await _ensure_runtime_channel_ready_if_available(provider, channels_config)
             return _provider_response(current, channels_config, provider, _PROVIDER_META[provider], binding_statuses.get(provider, ()))

@@ -1519,6 +1519,22 @@ async def test_recovered_batch_assembles_and_invokes_snapshotted_mcp_tools(monke
             assert not unused_log.exists()
         assert not (tmp_path / "other-owner-calls.txt").exists()
         assert not (tmp_path / "other-owner-calls.started").exists()
+
+        # A malformed scope on disk must fail before the worker runs the child.
+        invalid = _request(submission_key="invalid-mcp-scope")
+        invalid.execution_spec.update(
+            mcp_plugins=[],
+            mcp_deployment_only="invalid",
+            thread_incarnation="thread-1-incarnation",
+        )
+        stored = await service.submit(invalid)
+        await service.run_once(now=datetime.now(UTC))
+        await asyncio.wait_for(asyncio.gather(*service._executions.values()), timeout=20)
+        (item,) = await repository.list_items(stored["id"], user_id="user-1", include_result=True)
+        assert item["attempt"] == 1
+        assert item["status"] == "queued"
+        assert item["result"] is None
+        assert "Invalid MCP deployment scope" in item["error"]
     finally:
         await service.stop()
         await asyncio.to_thread(reset_mcp_tools_cache)

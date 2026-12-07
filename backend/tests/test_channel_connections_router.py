@@ -166,6 +166,44 @@ def test_get_providers_only_returns_enabled_channels_and_setup_fields(tmp_path):
     anyio.run(close_engine)
 
 
+@pytest.mark.asyncio
+async def test_provider_list_reads_one_encrypted_sql_catalog(tmp_path):
+    from cryptography.fernet import Fernet
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+
+    from app.channels.runtime_config_store import SqlChannelRuntimeConfigStore
+    from deerflow.config.credentials_key import CredentialsCipher
+    from deerflow.persistence.channel_runtime_configs import ChannelRuntimeConfigRow, SqlChannelRuntimeConfigRepository
+
+    config = ChannelConnectionsConfig.model_validate({"enabled": True, "slack": {"enabled": True}, "discord": {"enabled": True}})
+    engine = create_engine(f"sqlite:///{(tmp_path / 'runtime.db').as_posix()}")
+    reads = []
+    try:
+        ChannelRuntimeConfigRow.__table__.create(engine)
+        store = SqlChannelRuntimeConfigStore(
+            SqlChannelRuntimeConfigRepository(sessionmaker(engine)),
+            cipher=CredentialsCipher.from_keys([Fernet.generate_key()]),
+        )
+        store.set_provider_config("slack", {"enabled": True, "bot_token": "slack-fixture", "app_token": "app-fixture"})
+        store.set_provider_config("discord", {"enabled": True, "bot_token": "discord-fixture"})
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def record_catalog_read(_conn, _cursor, statement, _parameters, _context, _many):
+            if statement.lstrip().startswith("SELECT") and "FROM channel_runtime_configs" in statement:
+                reads.append(statement)
+
+        app = _make_app(config, None, runtime_config_store=store)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get("/api/channels/providers")
+
+        assert response.status_code == 200
+        assert {item["provider"] for item in response.json()["providers"] if item["configured"]} == {"slack", "discord"}
+        assert len(reads) == 1
+    finally:
+        engine.dispose()
+
+
 def test_get_providers_uses_existing_channels_config(tmp_path):
     import anyio
 

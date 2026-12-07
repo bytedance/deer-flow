@@ -834,7 +834,9 @@ For a symlinked runtime config, keep its destination directory writable. An upda
 after acquiring its sidecar lock and again before acknowledging the operation.
 If the link changed, the update reloads the live file under its own lock and
 applies the provider change there, including resolving masked fields against
-that file. If the selection changes while the transport operation runs, the
+that file. If the destination keeps changing, the Gateway stops retrying,
+attempts to restore its provisional writes, and reports a conflict with
+`503`. If the selection changes while the transport operation runs, the
 Gateway checks the effective configuration and reports a conflict with `503`
 when the active settings differ. A completed connection revocation stays in
 effect. A newly selected file that is unreadable or invalid is preserved and

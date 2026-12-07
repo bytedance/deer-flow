@@ -122,7 +122,7 @@ class ManagedSubagentStore(abc.ABC):
 
     @abc.abstractmethod
     def update_with(self, name: str, transform: Callable[[ManagedSubagentDefinition], ManagedSubagentDefinition]) -> ManagedSubagentDefinition:
-        """Transform and replace the current definition while holding the writer lock."""
+        """Transform the current definition under the writer lock, preserving its name."""
 
     @abc.abstractmethod
     def delete(self, name: str) -> bool:

@@ -508,7 +508,8 @@ MCP credential authority, user scope, and approval policies still apply.
 A selection saved on a managed definition uses the deployment catalog.
 It keeps that scope when a worker retries a batch. An inherited or YAML
 selection can include the run owner's personal installations. Batch recovery
-uses the owner's current personal catalog for those selections.
+uses the owner's current personal catalog for those selections. A malformed
+scope in the saved snapshot fails recovery before any MCP tools are assembled.
 
 Managed updates apply the supplied fields to the current stored definition.
 Concurrent updates to different fields preserve both changes when every

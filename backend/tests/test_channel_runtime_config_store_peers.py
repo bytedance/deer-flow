@@ -398,3 +398,49 @@ def test_symlink_rotation_during_publication_replays_only_the_provider_change(tm
     expected = {"slack": SLACK, "wecom": {"enabled": True}}
     assert ChannelRuntimeConfigStore(path).load_all() == expected
     assert store.load_all() == expected
+
+
+@pytest.mark.parametrize("phase", ["lock", "publication"])
+def test_runtime_publication_stops_when_destination_keeps_rotating(tmp_path, monkeypatch, phase):
+    path = _path(tmp_path)
+    old = path.with_name("old.json")
+    new = path.with_name("new.json")
+    ChannelRuntimeConfigStore(old).set_provider_config("telegram", TELEGRAM)
+    ChannelRuntimeConfigStore(new).set_provider_config("slack", SLACK)
+    symlink_or_skip(path, old)
+    store = ChannelRuntimeConfigStore(path)
+    seen = []
+
+    def rotate(target):
+        seen.append(target)
+        if len(seen) > 8:
+            pytest.fail("Publication attempted a ninth destination")
+        _rotate_link(path, new if target == old else old)
+
+    real_lock = runtime_config_store._runtime_config_file_lock
+    real_save = store._save
+
+    @contextmanager
+    def rotate_after_lock(target):
+        with real_lock(target):
+            rotate(target)
+            yield
+
+    def rotate_after_save(target, data):
+        revision = real_save(target, data)
+        if "wecom" in data:
+            rotate(target)
+        return revision
+
+    if phase == "lock":
+        monkeypatch.setattr(runtime_config_store, "_runtime_config_file_lock", rotate_after_lock)
+    else:
+        monkeypatch.setattr(store, "_save", rotate_after_save)
+
+    with pytest.raises(OSError, match="Channel runtime config destination kept changing"):
+        store.publish_for_live_update("wecom", lambda _: {"enabled": True})
+
+    assert seen == [old, new] * 4
+    assert path.resolve() == old
+    assert ChannelRuntimeConfigStore(old).load_all() == {"telegram": TELEGRAM}
+    assert ChannelRuntimeConfigStore(new).load_all() == {"slack": SLACK}

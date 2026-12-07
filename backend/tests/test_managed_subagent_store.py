@@ -244,6 +244,23 @@ def test_crud_and_signature(request, store_fixture):
 
 
 @pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+def test_managed_update_cannot_change_the_catalog_key(request, store_fixture):
+    store = request.getfixturevalue(store_fixture)
+    definition = _definition()
+    store.create(definition)
+    original_signature = store.signature()
+
+    with pytest.raises(ValueError, match="Managed subagent name cannot change"):
+        store.update_with("RESEARCHER", lambda _current: _definition("renamed"))
+
+    assert store.signature() == original_signature
+    assert store.get(definition.name) == definition
+    assert store.list() == [definition]
+    with pytest.raises(FileNotFoundError):
+        store.get("renamed")
+
+
+@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
 def test_legacy_definition_without_reasoning_fields_keeps_defaults(request, store_fixture, tmp_path):
     store = request.getfixturevalue(store_fixture)
     legacy = {"name": "researcher", "description": "Research", "system_prompt": "Research the task."}

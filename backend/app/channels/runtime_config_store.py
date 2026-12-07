@@ -55,6 +55,7 @@ RUNTIME_CHANNEL_DISABLED_FLAG = "_runtime_disabled"
 
 # About ten seconds at the shared helper's 0.2-second retry cadence.
 _LOCK_WAIT_WARNING_ATTEMPTS = 50
+_MAX_RUNTIME_CONFIG_DESTINATION_ATTEMPTS = 8
 
 
 def _resolve_runtime_config_target(path: Path) -> Path:
@@ -325,7 +326,7 @@ class ChannelRuntimeConfigStore:
     ) -> tuple[bool, dict[str, Any] | None]:
         """Apply one provider change to the destination still backing the configured path."""
         with self._lock:
-            while True:
+            for _ in range(_MAX_RUNTIME_CONFIG_DESTINATION_ATTEMPTS):
                 target = _resolve_runtime_config_target(self._path)
                 if not target.parent.is_dir():
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +368,7 @@ class ChannelRuntimeConfigStore:
                     if publications is None:
                         self._data, self._data_path = data, target
                     return changed, data.get(provider)
+        raise OSError("Channel runtime config destination kept changing during publication")
 
     def _restore_provider(self, target: Path, provider: str, publication: _RuntimeConfigPublication) -> bool:
         """Restore an active or retired destination while its publication is still ours."""
@@ -515,7 +517,7 @@ class SqlChannelRuntimeConfigStore:
             return 0
         # Import and remove the same file the JSON store wrote. Keep the
         # configured symlink so it can be used again after a rollback.
-        for _ in range(8):
+        for _ in range(_MAX_RUNTIME_CONFIG_DESTINATION_ATTEMPTS):
             selected = _resolve_legacy_import_target(configured)
             if selected is None:
                 cleanup_stale_credential_staging(configured)

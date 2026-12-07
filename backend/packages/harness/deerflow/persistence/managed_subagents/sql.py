@@ -87,6 +87,8 @@ class SqlManagedSubagentStore(ManagedSubagentStore):
             if row is None:
                 raise FileNotFoundError(f"Managed subagent not found: {name}")
             definition = replacement(row)
+            if definition.name != row.name:
+                raise ValueError("Managed subagent name cannot change during an update")
             row.definition = definition.model_dump(mode="json", exclude=definition.storage_exclude())
             # Peer registries key their snapshots by (id, updated_at), so
             # advance the stamp even when the wall clock stalls or moves back.
