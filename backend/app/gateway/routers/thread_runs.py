@@ -82,7 +82,7 @@ from deerflow.agents.middlewares.dynamic_context_middleware import strip_injecte
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
-from deerflow.runtime import CancelOutcome, ConflictError, RunRecord, RunStatus, ThreadOperationKind, serialize_channel_values_for_api
+from deerflow.runtime import CancelOutcome, ConflictError, RollbackRejection, RunRecord, RunStatus, ThreadOperationKind, serialize_channel_values_for_api
 from deerflow.runtime.goal import is_active_goal
 from deerflow.runtime.runs.store.base import format_run_cursor_created_at, normalize_run_created_at_iso
 from deerflow.runtime.secret_context import redact_config_secrets, redact_metadata_secrets
@@ -91,7 +91,6 @@ from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text
 from deerflow.utils.thread_id import ThreadId
-from deerflow.utils.time import is_lease_expired
 from deerflow.workspace_changes import get_workspace_changes_response
 
 logger = logging.getLogger(__name__)
@@ -440,42 +439,16 @@ def require_cancel_permission_when_action(request: Request, action: str | None) 
     require_cancel_permission_if(request, action is not None)
 
 
-def _cancel_conflict_detail(run_id: str, record: RunRecord, action: str | None = None, *, accepted_rollback: bool = False) -> str:
+def _cancel_conflict_detail(run_id: str, record: RunRecord, action: str, outcome: CancelOutcome | RollbackRejection) -> str:
+    if outcome == RollbackRejection.executor_unavailable:
+        return f"Run {run_id} has an accepted rollback whose executor is no longer alive; rollback is no longer available"
+    if outcome == RollbackRejection.not_accepted:
+        return f"Run {run_id} was already cancelled without an accepted rollback; rollback is no longer possible"
+    if action == "rollback" and outcome == CancelOutcome.unknown:
+        return f"Could not confirm whether rollback was accepted for run {run_id}. Retry the request."
     if record.status in (RunStatus.pending, RunStatus.running):
         return f"Run {run_id} is not active on this worker and cannot be cancelled"
-    if record.status == RunStatus.interrupted and action == "rollback":
-        if accepted_rollback:
-            # The rollback was durably accepted but its executor's lease has
-            # lapsed; terminal rows are never reclaimed, so nobody can run it.
-            return f"Run {run_id} has an accepted rollback whose executor is no longer alive; rollback is no longer available"
-        # The winning action is not always knowable here: hydrated snapshots
-        # drop cancel_action, and shutdown/failed-start rows record none. Do
-        # not attribute the cancellation to a specific requested action.
-        return f"Run {run_id} was already cancelled without an accepted rollback; rollback is no longer possible"
     return f"Run {run_id} is not cancellable (status: {record.status.value})"
-
-
-async def _rollback_was_accepted(run_mgr, record: RunRecord) -> bool:
-    """Whether a rejected rollback retry targets a durably accepted rollback
-    whose executor is gone.
-
-    Only the store-only path can answer this: hydrated snapshots drop
-    ``cancel_action``. The lease predicate mirrors ``cancel()``'s rejection:
-    a live lease means an executor can still finish the rollback, so a
-    rejection here (e.g. ``cancel()``'s own store read failed transiently)
-    must not claim the executor is dead — the next retry would succeed.
-    Read failures fall back to the generic detail.
-    """
-    if not record.store_only or getattr(run_mgr, "_store", None) is None:
-        return False
-    try:
-        row = await asyncio.wait_for(run_mgr._store.get(record.run_id), timeout=1.0)
-    except Exception:
-        # Fail-safe to the generic detail, but keep the failure observable:
-        # a 409 must not hang unboundedly or hide a store outage silently.
-        logger.warning("Could not re-read run %s to classify the rejected rollback retry", record.run_id, exc_info=True)
-        return False
-    return isinstance(row, dict) and row.get("cancel_action") == "rollback" and is_lease_expired(row.get("lease_expires_at"), grace_seconds=run_mgr.grace_seconds)
 
 
 def _compute_retry_after(lease_expires_at: str | None, grace_seconds: int) -> int | None:
@@ -1468,7 +1441,7 @@ async def cancel_run(
     if record is None or record.thread_id != thread_id:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
-    outcome = await run_mgr.cancel(run_id, action=action)
+    outcome = await run_mgr.cancel_with_reason(run_id, action=action)
 
     # Success paths — the run was cancelled locally, durably requested from
     # a live owner, or taken over from a dead worker.
@@ -1502,8 +1475,7 @@ async def cancel_run(
         await _raise_lease_valid_elsewhere(run_id, run_mgr, record)
 
     # not_cancellable, not_active_locally, unknown
-    accepted_rollback = action == "rollback" and record.status == RunStatus.interrupted and await _rollback_was_accepted(run_mgr, record)
-    raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, accepted_rollback=accepted_rollback))
+    raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, outcome))
 
 
 @router.get("/{thread_id}/runs/{run_id}/join")
@@ -1570,7 +1542,7 @@ async def _stream_existing_run(
 
     # Cancel if an action was requested (stop-button / interrupt flow)
     if action is not None:
-        outcome = await run_mgr.cancel(run_id, action=action)
+        outcome = await run_mgr.cancel_with_reason(run_id, action=action)
         if outcome == CancelOutcome.taken_over:
             # The run was on another worker and is now marked ``error`` in the
             # store.  There is no local stream to drain — return immediately so
@@ -1580,8 +1552,7 @@ async def _stream_existing_run(
         if outcome not in (CancelOutcome.cancelled, CancelOutcome.requested):
             if outcome == CancelOutcome.lease_valid_elsewhere:
                 await _raise_lease_valid_elsewhere(run_id, run_mgr, record)
-            accepted_rollback = action == "rollback" and record.status == RunStatus.interrupted and await _rollback_was_accepted(run_mgr, record)
-            raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, accepted_rollback=accepted_rollback))
+            raise HTTPException(status_code=409, detail=_cancel_conflict_detail(run_id, record, action, outcome))
         if outcome == CancelOutcome.requested and record.store_only and not bridge.supports_cross_process:
             # The request is durable, but this bridge cannot observe the
             # owner's stream. Returning 202 is safer than hanging forever on

@@ -1,9 +1,8 @@
 """Tests for idempotent run cancellation (issue #3055).
 
-RunManager.cancel() returns True when a run is already interrupted so that
-a second cancel request from the same worker is treated as a no-op success
-(202) rather than a conflict (409).  Both the POST cancel endpoint and the
-POST stream endpoint share this behaviour through the same cancel() call.
+The runtime accepts a retry when a run is already interrupted. Both the
+POST cancel endpoint and the POST stream endpoint use that decision to
+return a no-op 202 for retries of the accepted cancellation.
 
 The idempotency guarantee is scoped to the accepted cancel action: a
 rollback request on a run already cancelled with interrupt is a different
@@ -17,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 
@@ -432,7 +432,17 @@ class TestRollbackRetryRequiresLiveExecutor:
         peer = _make_durable_manager(store, "worker-b")
         client = _make_app(peer)
 
+        original_get = store.get
+        reads = []
+
+        async def track_get(run_id, **kwargs):
+            reads.append(run_id)
+            return await original_get(run_id, **kwargs)
+
+        store.get = track_get
+
         for route in ("cancel", "stream"):
+            reads.clear()
             resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-dead-rollback/{route}", params={"action": "rollback"})
             assert resp.status_code == 409, f"{route}: expected 409, got {resp.status_code}: {resp.text}"
             detail = resp.json()["detail"]
@@ -442,57 +452,12 @@ class TestRollbackRetryRequiresLiveExecutor:
             resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-dead-interrupt/{route}", params={"action": "rollback"})
             assert resp.status_code == 409
             assert "without an accepted rollback" in resp.json()["detail"]
+            # Hydration and the cancel decision each read once per request.
+            assert reads == ["run-dead-rollback"] * 2 + ["run-dead-interrupt"] * 2
 
-    def test_accepted_rollback_recheck_stays_bounded_and_logs_failure(self, caplog):
-        """The accepted-rollback re-read on the 409 path must not hang the
-        rejection under store pressure: a read slower than the bound (or a
-        failing one) falls back to False and the failure is logged. Exercised
-        on the helper directly — cancel() itself has pre-existing unbounded
-        store reads outside this change's scope."""
-        import logging
-        import time
-
-        store = MemoryRunStore()
-
-        async def run():
-            expired = (datetime.now(UTC) - timedelta(seconds=100)).isoformat()
-            await store.put(
-                "run-slow-recheck",
-                thread_id=THREAD_ID,
-                status="interrupted",
-                created_at=datetime.now(UTC).isoformat(),
-                owner_worker_id="dead-worker",
-                lease_expires_at=expired,
-            )
-            store._runs["run-slow-recheck"]["cancel_action"] = "rollback"
-            peer = _make_durable_manager(store, "worker-b")
-            record = await peer.get("run-slow-recheck")
-            assert record is not None and record.store_only
-
-            async def slow_get(run_id, **kwargs):
-                await asyncio.sleep(30)
-                return await MemoryRunStore.get(store, run_id, **kwargs)
-
-            store.get = slow_get
-            started = time.monotonic()
-            assert await thread_runs._rollback_was_accepted(peer, record) is False
-            elapsed = time.monotonic() - started
-            assert elapsed < 5.0, f"the recheck hung on an unbounded read ({elapsed:.2f}s)"
-
-            async def raising_get(run_id, **kwargs):
-                raise RuntimeError("store down")
-
-            store.get = raising_get
-            assert await thread_runs._rollback_was_accepted(peer, record) is False
-
-        with caplog.at_level(logging.WARNING, logger="app.gateway.routers.thread_runs"):
-            asyncio.run(run())
-        assert caplog.text.count("classify the rejected rollback retry") == 2, caplog.text
-
-    def test_http_detail_keeps_generic_wording_for_live_executor(self):
-        """A rejection caused by cancel()'s own transient store failure must
-        not claim the executor is dead: the row's lease is live, the very
-        next retry succeeds, so the detail keeps the generic wording."""
+    @pytest.mark.parametrize("route", ["cancel", "stream"])
+    def test_http_detail_is_retryable_when_rollback_status_is_unknown(self, route):
+        """A transient cancel read failure leaves rollback acceptance unknown."""
         store = MemoryRunStore()
 
         async def setup():
@@ -518,17 +483,17 @@ class TestRollbackRetryRequiresLiveExecutor:
             nonlocal calls
             calls += 1
             if calls == 2:
-                # Hydration succeeds; cancel()'s own read fails transiently
-                # (outcome unknown -> 409); the detail re-read succeeds.
+                # Hydration succeeds and the runtime's decision read fails.
                 raise RuntimeError("transient store failure")
             return await original_get(run_id, **kwargs)
 
         store.get = flaky_get
-        resp = client.post(f"/api/threads/{THREAD_ID}/runs/run-live-transient/cancel", params={"action": "rollback"})
+        url = f"/api/threads/{THREAD_ID}/runs/run-live-transient/{route}"
+        resp = client.post(url, params={"action": "rollback"})
         assert resp.status_code == 409, resp.text
-        detail = resp.json()["detail"]
-        assert "no longer alive" not in detail and "no longer available" not in detail, f"live executor declared dead: {detail}"
+        assert "Could not confirm whether rollback was accepted" in resp.json()["detail"]
+        assert "Retry the request" in resp.json()["detail"]
+        assert calls == 2
 
-        store.get = original_get
-        retry = client.post(f"/api/threads/{THREAD_ID}/runs/run-live-transient/cancel", params={"action": "rollback"})
-        assert retry.status_code == 202, f"the retry the detail declared impossible succeeded: {retry.status_code}"
+        retry = client.post(url, params={"action": "rollback"})
+        assert retry.status_code == 202, retry.text

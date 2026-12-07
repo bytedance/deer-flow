@@ -36,13 +36,15 @@ that worker can neither stream the shutdown nor confirm completion, so
 `wait=true` does not block. Read the run record or the thread state to
 observe the outcome in that case.
 
-To undo the effects of such a run, write the desired state explicitly:
-`POST /api/threads/{thread_id}/state` applies the `values` you supply as a new
-checkpoint — it does not rewind the thread on its own. Read the pre-run values
-from `POST /api/threads/{thread_id}/history` first. On delta threads, target
-the head rather than an older checkpoint; see
-[resume and rollback](../../frontend/src/content/en/harness/checkpoints/resume-and-rollback.mdx)
-for the delta write-ownership rules.
+You can manually restore selected writable fields if you know their pre-run
+values. `POST /api/threads/{thread_id}/state` applies the supplied `values`
+in a new checkpoint. Use `POST /api/threads/{thread_id}/history` for the fields
+it exposes. Older history entries include only limited state, such as the title.
+A manual update to the current head is a partial recovery. Omitted state,
+such as artifact references or extension channels, can still reflect the
+run. The update leaves sandbox files as they are. On delta threads, target
+the current head as described in
+[resume and rollback](../../frontend/src/content/en/harness/checkpoints/resume-and-rollback.mdx).
 
 ## Personal Access Tokens
 

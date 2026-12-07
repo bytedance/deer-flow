@@ -2011,7 +2011,7 @@ class RunManager:
         run_id: str,
         *,
         action: str,
-    ) -> tuple[CancelOutcome, str | None]:
+    ) -> tuple[CancelOutcome | RollbackRejection, str | None]:
         """Record cancellation and return the first action that won."""
         if self._store is None:
             return CancelOutcome.unknown, None
@@ -2056,7 +2056,7 @@ class RunManager:
         if fresh is None:
             return CancelOutcome.unknown, None
         if fresh.get("status") not in ("pending", "running"):
-            return CancelOutcome.not_cancellable, None
+            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.not_cancellable, None
         # A legacy/partial store implementation may decline the request while
         # the owner is still live. Preserve the former lease-conflict signal.
         return CancelOutcome.lease_valid_elsewhere, None
@@ -2066,7 +2066,7 @@ class RunManager:
         run_id: str,
         *,
         action: str,
-    ) -> CancelOutcome:
+    ) -> CancelOutcome | RollbackRejection:
         """Record cancellation for a run whose task belongs to another worker."""
         outcome, _ = await self._request_durable_cancel(
             run_id,
@@ -2106,8 +2106,22 @@ class RunManager:
             raise ConflictError("Run unavailable")
         await self._store.request_cancel(run_id, action="interrupt", execution_fence=execution_fence, user_id=user_id)
 
+    def _durable_rollback_rejection(self, row: Mapping[str, Any], action: str) -> RollbackRejection | None:
+        if action != "rollback" or row.get("status") != "interrupted":
+            return None
+        if row.get("cancel_action") != "rollback":
+            return RollbackRejection.not_accepted
+        if is_lease_expired(row.get("lease_expires_at"), grace_seconds=self.grace_seconds):
+            return RollbackRejection.executor_unavailable
+        return None
+
     async def cancel(self, run_id: str, *, action: str = "interrupt") -> CancelOutcome:
-        """Request cancellation of a run.
+        """Request cancellation and return the coarse outcome."""
+        outcome = await self.cancel_with_reason(run_id, action=action)
+        return CancelOutcome.not_cancellable if isinstance(outcome, RollbackRejection) else outcome
+
+    async def cancel_with_reason(self, run_id: str, *, action: str = "interrupt") -> CancelOutcome | RollbackRejection:
+        """Request cancellation, preserving a confirmed reason for rollback rejection.
 
         When the call lands on the owning worker the run is cancelled
         locally as before (in-memory abort + status persisted to store).
@@ -2134,7 +2148,7 @@ class RunManager:
                     reverts to pre-run state.
 
         Returns:
-            A :class:`CancelOutcome` enum describing what happened.
+            The cancellation outcome or a confirmed rollback rejection reason.
         """
         # ------------------------------------------------------------------
         # Local path — this worker owns the run in-memory.
@@ -2149,7 +2163,7 @@ class RunManager:
                     # stays idempotent for any cancelled run, and a rollback
                     # retry stays idempotent while its finalization is pending.
                     if action == "rollback" and record.abort_action != "rollback":
-                        return CancelOutcome.not_cancellable
+                        return RollbackRejection.not_accepted
                     return CancelOutcome.cancelled  # idempotent
                 if record.status not in (RunStatus.pending, RunStatus.running) and not record.scheduled_goal_cleanup_pending and (not self.heartbeat_enabled or self._store is None):
                     return CancelOutcome.not_cancellable
@@ -2254,12 +2268,7 @@ class RunManager:
             # owning worker is gone: terminal rows are never reclaimed, so a
             # rollback recorded there would stay "accepted" forever with
             # nobody left to restore the checkpoint. Both fail closed.
-            if action == "rollback":
-                if row.get("cancel_action") != "rollback":
-                    return CancelOutcome.not_cancellable
-                if is_lease_expired(row.get("lease_expires_at"), grace_seconds=self.grace_seconds):
-                    return CancelOutcome.not_cancellable
-            return CancelOutcome.requested
+            return self._durable_rollback_rejection(row, action) or CancelOutcome.requested
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable
 
@@ -2323,7 +2332,7 @@ class RunManager:
             if fresh_status == "error":
                 logger.info("Run %s takeover lost to another worker already at error", run_id)
                 return CancelOutcome.taken_over
-            return CancelOutcome.not_cancellable
+            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.not_cancellable
         # Row is still active — lease was renewed by the owner while the
         # takeover raced. Notify that owner instead of exposing routing as 409.
         return await self._request_remote_cancel(run_id, action=action)
@@ -3609,20 +3618,8 @@ class RunManager:
             )
 
     @staticmethod
-    def _consume_abandoned_reads(reads: list[asyncio.Task], pending: set[asyncio.Task]) -> None:
-        """Retrieve timed-out read outcomes so teardown sees no stray I/O.
-
-        A read that finished after its cancellation was requested may have
-        committed a row snapshot; the worker was already signalled with the
-        harvest-time winner, so the late result is dropped, not re-delivered.
-        Failures and reads still active past the budget are logged.
-        """
-        for task in reads:
-            if task in pending or not task.done():
-                logger.warning("Shutdown winner read still active after the drain budget; its store session may close during teardown")
-                continue
-            if task.cancelled():
-                continue
+    def _log_abandoned_read_failure(task: asyncio.Task) -> None:
+        if not task.cancelled():
             error = task.exception()
             if error is not None:
                 logger.warning("Shutdown winner read failed during drain: %r", error)
@@ -3697,10 +3694,13 @@ class RunManager:
                 done, _ = await asyncio.wait(reads.values(), timeout=lookup_budget)
             except BaseException:
                 for task in reads.values():
+                    task.add_done_callback(self._log_abandoned_read_failure)
                     task.cancel()
                 raise
             for run_id, task in reads.items():
                 if task not in done:
+                    # Collect failures even if cancellation cleanup outlasts shutdown.
+                    task.add_done_callback(self._log_abandoned_read_failure)
                     task.cancel()
                     # A timed-out read still owns store resources (an async
                     # SQL session). Keep it in the bounded drain below so
@@ -3820,7 +3820,8 @@ class RunManager:
         # before the Gateway disposes the persistence engine.
         if abandoned_reads:
             _, reads_pending = await asyncio.wait(abandoned_reads, timeout=max(0.0, deadline - loop.time()))
-            self._consume_abandoned_reads(abandoned_reads, reads_pending)
+            for _ in reads_pending:
+                logger.warning("Shutdown winner read still active after the drain budget; its store session may close during teardown")
         await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
 
 
@@ -3834,6 +3835,13 @@ class CancelOutcome(StrEnum):
     not_cancellable = "not_cancellable"
     not_active_locally = "not_active_locally"
     unknown = "unknown"
+
+
+class RollbackRejection(StrEnum):
+    """A confirmed reason that a rollback retry cannot proceed."""
+
+    not_accepted = "not_accepted"
+    executor_unavailable = "executor_unavailable"
 
 
 class ConflictError(Exception):

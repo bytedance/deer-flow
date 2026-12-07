@@ -1100,50 +1100,54 @@ async def test_shutdown_drains_read_cleanup_alongside_self_settling_worker():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_returns_bounded_when_read_cleanup_outlasts_budget(caplog):
-    """A read whose post-cancel cleanup outlasts the whole drain budget must
-    not hang shutdown: it stays pending, gets the still-active warning, and
-    the summary counts run tasks only — settled workers are not blamed on
-    checkpointer teardown because a store session lagged."""
+async def test_shutdown_collects_read_failure_after_drain_budget(caplog):
+    """Shutdown remains bounded and logs a read failure that arrives later."""
     from deerflow.config.run_ownership_config import RunOwnershipConfig
 
     read_cancelled = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+    read_finished = asyncio.Event()
+    read_task = None
 
     class _SlowCleanupStore(MemoryRunStore):
         async def get(self, run_id, **kwargs):
+            nonlocal read_task
+            read_task = asyncio.current_task()
+            read_task.add_done_callback(lambda _: read_finished.set())
             try:
-                await asyncio.sleep(3600)
+                await asyncio.Event().wait()
             except asyncio.CancelledError:
                 read_cancelled.set()
-                # Session close far beyond the remaining drain budget.
-                await asyncio.sleep(5)
-                raise
-            return await super().get(run_id, **kwargs)
+                await allow_cleanup.wait()
+                raise RuntimeError("late shutdown read cleanup failure")
 
     store = _SlowCleanupStore()
     rm = RunManager(store=store, worker_id="owner", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=0))
     record = await rm.create_or_reject("t-read-cleanup-overrun")
     await rm.set_status(record.run_id, RunStatus.running)
+    record.task = asyncio.create_task(asyncio.Event().wait())
 
-    async def worker() -> None:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            raise
-
-    record.task = asyncio.create_task(worker())
-    await asyncio.sleep(0)
-    loop = asyncio.get_running_loop()
-    started = loop.time()
     with caplog.at_level(logging.INFO, logger="deerflow.runtime.runs.manager"):
-        await rm.shutdown(timeout=0.5)
-    elapsed = loop.time() - started
-    assert read_cancelled.is_set(), "the timed-out read was never cancelled"
-    assert elapsed < 2.0, f"shutdown waited past its budget for read cleanup ({elapsed:.2f}s)"
-    assert record.status == RunStatus.interrupted
-    assert "still active after the drain budget" in caplog.text, caplog.text
-    assert "run task(s) still active" not in caplog.text, f"a lagging read was reported as an active run task: {caplog.text}"
-    assert any("1 settled within" in rec.getMessage() for rec in caplog.records), caplog.text
+        try:
+            await asyncio.wait_for(rm.shutdown(timeout=0.5), timeout=2.0)
+            assert read_cancelled.is_set()
+            assert not read_finished.is_set()
+            assert record.status == RunStatus.interrupted
+            assert "still active after the drain budget" in caplog.text
+            assert "run task(s) still active" not in caplog.text
+            assert any("1 settled within" in rec.getMessage() for rec in caplog.records)
+
+            allow_cleanup.set()
+            await asyncio.wait_for(read_finished.wait(), timeout=2.0)
+            assert caplog.text.count("Shutdown winner read failed during drain") == 1
+            assert "late shutdown read cleanup failure" in caplog.text
+        finally:
+            allow_cleanup.set()
+            record.task.cancel()
+            await asyncio.gather(record.task, return_exceptions=True)
+            if read_task is not None:
+                read_task.cancel()
+                await asyncio.gather(read_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
