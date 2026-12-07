@@ -107,9 +107,10 @@ def test_polish_input_uses_default_model_when_config_model_is_missing(monkeypatc
     assert create_chat_model.call_args.kwargs["name"] is None
 
 
-def test_polish_input_preserves_unicode_separators_in_fenced_json():
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_polish_input_handles_fenced_json_and_length_cap(finish_reason, caplog):
     draft = json.dumps({"text": "first\u0085second\u2028third\u2029last"}, ensure_ascii=False)
-    content = f"```json\n{draft}\n```"
+    content = "Truncated partial rewrite" if finish_reason == "length" else f"```json\n{draft}\n```"
     requests = []
 
     def respond(request):
@@ -121,7 +122,7 @@ def test_polish_input_preserves_unicode_separators_in_fenced_json():
                 "object": "chat.completion",
                 "created": 0,
                 "model": "offline-model",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
             },
         )
 
@@ -143,8 +144,16 @@ def test_polish_input_preserves_unicode_separators_in_fenced_json():
             )
             return await input_polish.polish_input.__wrapped__(input_polish.InputPolishRequest(text=draft), request=None, config=config)
 
-    result = asyncio.run(polish())
+    if finish_reason == "length":
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(polish())
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.detail == "Failed to polish input"
+        assert len(requests) == 1
+        assert any(record.name == input_polish.__name__ and record.levelname == "WARNING" for record in caplog.records)
+        return
 
+    result = asyncio.run(polish())
     assert len(requests) == 1
     assert requests[0]["model"] == "offline-model"
     assert draft in requests[0]["messages"][-1]["content"]
@@ -213,6 +222,55 @@ def test_polish_input_returns_503_on_model_error(monkeypatch):
         )
 
     assert exc_info.value.status_code == 503
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param({"finish_reason": "length"}, id="openai-chat"),
+        pytest.param({"stop_reason": "max_tokens"}, id="anthropic"),
+        pytest.param({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, id="openai-responses"),
+        pytest.param({"finish_reason": "MAX_TOKENS"}, id="gemini"),
+        pytest.param({"done_reason": "length"}, id="ollama"),
+    ],
+)
+def test_polish_input_returns_503_on_length_cap(monkeypatch, caplog, metadata):
+    response = AIMessage(content="Truncated partial rewrite", response_metadata=metadata)
+    model = FakeMessagesListChatModel(responses=[response])
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            input_polish.polish_input.__wrapped__(
+                input_polish.InputPolishRequest(text="summarize report", thread_id="thread-1"),
+                request=None,
+                config=_config(),
+            ),
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "Failed to polish input"
+    [record] = [record for record in caplog.records if record.name == input_polish.__name__]
+    assert record.levelname == "WARNING"
+    assert "thread_id=thread-1" in record.getMessage()
+    assert record.exc_info is None
+
+
+@pytest.mark.parametrize("metadata", [{"finish_reason": "stop"}, {"stop_reason": "end_turn"}])
+def test_polish_input_accepts_normal_completion(monkeypatch, metadata):
+    response = AIMessage(content="Please summarize the report.", response_metadata=metadata)
+    model = FakeMessagesListChatModel(responses=[response])
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    result = asyncio.run(
+        input_polish.polish_input.__wrapped__(
+            input_polish.InputPolishRequest(text="summarize report"),
+            request=None,
+            config=_config(),
+        ),
+    )
+
+    assert result == input_polish.InputPolishResponse(rewritten_text="Please summarize the report.", changed=True)
 
 
 def test_polish_input_rejects_whitespace_only_draft(monkeypatch):
