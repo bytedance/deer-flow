@@ -18,7 +18,14 @@ from langchain_core.messages import AIMessage
 # Reasons that describe the endpoint rather than this item. ``quota`` and
 # ``auth`` also need a human, but waiting does not fix them, and
 # ``empty_response`` is about one reply instead of the provider.
-PROVIDER_OUTAGE_REASONS = frozenset({"busy", "transient"})
+#
+# This is the *item*-level judgement: it answers "is a later attempt worth
+# making". A rate limit lands here too — the middleware reports it as
+# ``transient`` — and that is deliberate, because the item really can wait it
+# out. Whether the whole batch should pause is a stronger claim, and it is
+# decided by ``batch_service._has_provider_unavailable_fallback``, which also
+# weighs the status code and the provider's error code.
+PROVIDER_OUTAGE_REASONS = frozenset({"busy", "transient", "circuit_open"})
 
 
 def llm_error_reason(final_state: Any) -> str | None:
@@ -55,12 +62,16 @@ def llm_error_reason(final_state: Any) -> str | None:
 
 
 def is_provider_outage(final_state: Any) -> bool:
-    """Whether the terminal LLM fallback was the provider being unavailable.
+    """Whether the terminal LLM fallback is worth another attempt later.
+
+    This is the item-level question only: it reads the reason and nothing else,
+    so a rate limit counts (the item can wait it out). Pausing the batch needs
+    the stricter judgement in ``batch_service``.
 
     Args:
         final_state (`Any`): The subagent's terminal graph state.
 
     Returns:
-        `bool`: True for the ``busy`` / ``transient`` reasons.
+        `bool`: True for the ``busy`` / ``transient`` / ``circuit_open`` reasons.
     """
     return llm_error_reason(final_state) in PROVIDER_OUTAGE_REASONS

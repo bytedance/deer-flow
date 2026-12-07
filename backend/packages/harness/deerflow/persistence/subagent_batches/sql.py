@@ -78,13 +78,6 @@ _PROVIDER_BACKOFF_BASE_SECONDS = 30
 _PROVIDER_BACKOFF_MAX_SECONDS = 1800
 MAX_ITEM_PROVIDER_RETRIES = 12
 
-# An item that waits is only half the story: with one execution slot the next
-# item starts on the very next tick and hits the same dead endpoint, so a batch
-# spends itself item by item while every single item looks patient. The streak
-# that stops it lives in ``execution_spec``, and the requeue below records it
-# through the same helper ``finalize_item`` uses — one count, whichever path
-# saw the outage, written in the transaction that also hands the item back.
-
 
 def provider_backoff_delay(retries: int) -> timedelta:
     """Return the wait before an attempt that follows ``retries`` outages.

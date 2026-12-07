@@ -912,20 +912,42 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
     assert repository.finalized is False
 
 
+@pytest.mark.parametrize(
+    ("status_code", "error_code", "pauses_batch"),
+    [
+        (None, None, True),
+        (429, "rate_limit_exceeded", False),
+    ],
+)
 @pytest.mark.asyncio
-async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch) -> None:
+async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch) -> None:
     """A provider outage is requeued with a wait, not finalized as a failure.
 
     The item did nothing wrong: the shared endpoint was down. Finalizing it
     would charge the outage against the item's attempts, which is how #8972
     lost 66 items in 11 minutes.
+
+    A rate limit is the same for the item and different for the batch: this
+    item should wait, but the endpoint answered, so the other items keep their
+    turn. ``pauses_batch`` carries that split to the write that records it.
     """
     result = SimpleNamespace(
         status=FakeStatus.FAILED,
         result=None,
         error="The configured LLM provider is temporarily unavailable after multiple retries.",
         stop_reason=None,
-        token_usage_records=None,
+        token_usage_records=[{"model_name": "model-a", "input_tokens": 13, "output_tokens": 7, "total_tokens": 20}],
+        ai_messages=[
+            {
+                "type": "ai",
+                "additional_kwargs": {
+                    "deerflow_error_fallback": True,
+                    "error_reason": "transient",
+                    "error_status_code": status_code,
+                    "error_code": error_code,
+                },
+            }
+        ],
         admission_failure=False,
         provider_outage=True,
     )
@@ -990,6 +1012,11 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
     assert repository.requeued is not None
     assert repository.requeued[0] == "item-1"
     assert repository.requeued[1]["error"] == result.error
+    assert repository.requeued[1]["pauses_batch"] is pauses_batch
+    # The turn that did run before the outage spent real tokens; handing the
+    # attempt back must not lose them from the usage views.
+    assert repository.requeued[1]["token_usage"]["input_tokens"] == 13
+    assert repository.requeued[1]["token_usage"]["output_tokens"] == 7
     assert repository.finalized is False
 
 

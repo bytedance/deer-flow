@@ -20,7 +20,11 @@ from deerflow.persistence.engine import close_engine, get_engine, get_session_fa
 from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
-from deerflow.persistence.subagent_batches.sql import MAX_ITEM_PROVIDER_RETRIES, provider_backoff_delay
+from deerflow.persistence.subagent_batches.sql import (
+    _PROVIDER_UNAVAILABLE_STREAK_KEY,
+    MAX_ITEM_PROVIDER_RETRIES,
+    provider_backoff_delay,
+)
 from deerflow.subagents.provider_failures import is_provider_outage
 
 _MISSING = object()
@@ -1118,6 +1122,79 @@ async def test_a_streak_of_outages_pauses_the_batch_in_the_same_write(tmp_path) 
     claim = await _claim_one(repo, at, owner="worker-2")
     assert len(claim) == 1
     assert claim[0]["id"] not in backed_off
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_item_waits_without_pausing_the_batch(tmp_path) -> None:
+    """The wait is about this item; the pause is a claim about the endpoint.
+
+    A 429 says this item can come back later. It does not say the endpoint is
+    down for everyone, so the batch keeps handing out its other items while
+    this one waits — the two judgements are separate on purpose.
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=4, max_live=4, max_running=1, max_attempts=2)
+    at = datetime.now(UTC)
+
+    for _ in range(3):
+        claim = await _claim_one(repo, at)
+        assert len(claim) == 1
+        assert await repo.requeue_item_after_provider_outage(
+            claim[0]["id"],
+            lease_owner="worker-1",
+            error="Rate limit exceeded",
+            now=at,
+            pauses_batch=False,
+        )
+        at = at + timedelta(seconds=1)
+
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    assert batch is not None
+    assert batch["status"] == "running"
+    async with repo._sf() as session:
+        row = await session.get(SubagentBatchRow, "batch-1")
+        spec = dict(row.execution_spec or {})
+    assert _PROVIDER_UNAVAILABLE_STREAK_KEY not in spec
+
+    # The fourth item still gets its turn: three rate limits did not stop the
+    # queue, they only made three items wait.
+    assert len(await _claim_one(repo, at)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_tokens_spent_before_the_outage_survive_the_requeue(tmp_path) -> None:
+    """A tool turn that ran, then a 502 on the next one, still cost tokens.
+
+    The requeue returns before ``finalize_item``, and ``finalize_item`` is the
+    only other writer of usage — so without this write the usage views show an
+    attempt that never ran, while the provider billed for it.
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1)
+    now = datetime.now(UTC)
+    item = (await _claim_one(repo, now))[0]
+
+    assert await repo.requeue_item_after_provider_outage(
+        item["id"],
+        lease_owner="worker-1",
+        error="502 Bad Gateway",
+        now=now,
+        token_usage={
+            "input_tokens": 13,
+            "output_tokens": 7,
+            "total_tokens": 20,
+            "by_model": {"model-a": {"input_tokens": 13, "output_tokens": 7, "total_tokens": 20}},
+        },
+        model_name="model-a",
+    )
+
+    state = await item_state(repo._sf, item["id"])
+    assert (state["status"], state["provider_retries"]) == ("queued", 1)
+
+    entries = await repo.list_item_token_usage(user_id="user-1")
+    spent = [entry for entry in entries if entry["item_id"] == item["id"]]
+    assert [(entry["input_tokens"], entry["output_tokens"]) for entry in spent] == [(13, 7)]
+    assert spent[0]["model_name"] == "model-a"
 
 
 @pytest.mark.asyncio

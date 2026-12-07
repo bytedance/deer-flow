@@ -728,6 +728,12 @@ class SubagentBatchService:
                     lease_owner=lease.owner,
                     error=result.error,
                     now=datetime.now(UTC),
+                    token_usage=_usage(result.token_usage_records, effective_model),
+                    model_name=effective_model,
+                    # Waiting out a rate limit is about this item; pausing the
+                    # batch is a claim the endpoint is down for everyone, and it
+                    # uses the same classification as the pause below.
+                    pauses_batch=_has_provider_unavailable_fallback(result),
                 )
                 return
             truncated = len(raw_result) > self._config.max_result_chars
