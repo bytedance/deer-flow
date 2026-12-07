@@ -80,6 +80,28 @@ async def test_document_search_without_room_for_a_query_term_keeps_the_head_path
 
 
 @pytest.mark.asyncio
+async def test_document_search_redacts_the_key_before_any_excerpt_or_budget_cut(graph, monkeypatch):
+    import deerflow_extension_lightrag.provider as lightrag_provider
+
+    provider, _, state = graph
+    filler = "Crews logged weather and staffing for the shift. " * 60
+    state["chunks"][0]["file_path"] = "vault/synthetic-key.md"
+    state["chunks"][0]["content"] = f"{filler}Rotate synthetic-key first. Cedar seedlings need 14 litres of water per week. Spare synthetic-key. {filler}"
+    fragments = {"synthetic-key"[index : index + 4] for index in range(len("synthetic-key") - 3)}
+    budgets = range(1, 160)
+    redacted = 0
+    for chars in budgets:
+        monkeypatch.setattr(lightrag_provider, "_EXCERPT_CHARS", chars)
+        result = await provider.search_scoped("How much water do cedar seedlings need?", context=KnowledgeRequestContext("alice"))
+        excerpted = json.dumps(format_result(result, max_chars_per_chunk=chars))
+        budgeted = json.dumps(format_result(result, max_chars_per_chunk=100_000, max_total_chars=chars))
+        assert not [fragment for fragment in fragments if fragment in excerpted or fragment in budgeted], chars
+        redacted += "[REDACTED]" in excerpted
+    # The key did reach the excerpts, as the marker, under most budgets.
+    assert redacted > len(budgets) // 2
+
+
+@pytest.mark.asyncio
 async def test_graph_rejects_scope_and_identity_before_network(graph):
     provider, calls, _ = graph
     with pytest.raises(PermissionError):

@@ -573,6 +573,31 @@ async def test_the_smallest_query_excerpt_still_cites_retrieved_text(monkeypatch
     assert text.endswith("\n…7…")
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("with_sources", [False, True], ids=["text", "sources"])
+# Every 3-character run of these keys holds a non-hex character, so a citation
+# hash cannot match one by chance.
+@pytest.mark.parametrize("api_key", ["sk-LR-QZ9xW-Tv8M", "QZx9"], ids=["long-key", "short-key"])
+async def test_no_excerpt_or_budget_cut_leaves_part_of_the_api_key(monkeypatch: pytest.MonkeyPatch, with_sources: bool, api_key: str) -> None:
+    # The key sits in the title and twice beside the answer, so some budgets
+    # open the excerpt inside it and others end the whole response inside it.
+    content = f"{_KESTREL_FILLER}Rotate {api_key} first. The calibration constant of the Kestrel Array is K7-4471-QX. Spare {api_key}. {_KESTREL_FILLER}"
+    chunks = [{**_KESTREL_CHUNK, "content": content, "file_path": f"vault/{api_key}.md"}]
+    fragments = {api_key[index : index + 3] for index in range(len(api_key) - 2)}
+    budgets = [{"max_chars_per_chunk": chars} for chars in range(1, 160)] + [{"max_chars_per_chunk": 100_000, "max_total_chars": chars} for chars in range(1, 100)]
+    redacted = 0
+    for budget in budgets:
+        _install_transport(monkeypatch, chunks, config=_config(api_key=api_key, extra=budget))
+
+        result = await lightrag_tools._search(_KESTREL_QUERY, with_sources=with_sources)
+
+        output = json.dumps(result, ensure_ascii=False)
+        assert not [fragment for fragment in fragments if fragment in output], budget
+        redacted += "[REDACTED]" in output
+    # The key did reach the output, as the marker, under many budgets.
+    assert redacted > len(budgets) // 2
+
+
 @pytest.mark.parametrize(
     ("query", "content", "expected"),
     [
