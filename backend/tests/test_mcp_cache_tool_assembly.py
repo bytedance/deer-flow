@@ -124,6 +124,31 @@ def test_mcp_selection_respects_config_order_after_partial_cache_refresh(collisi
     assert unprefixed is one
 
 
+def test_mcp_selection_keeps_catalog_and_cache_on_the_same_revision(collision_servers, monkeypatch):
+    from deerflow.mcp import cache
+
+    servers, write_config = collision_servers
+    (original,) = _mcp_tools(["installation-one"])
+    _assert_lookup(original, "one", "catalog-one")
+    replacement = {
+        **servers["one"],
+        "args": [servers["one"]["args"][0], "catalog-replacement"],
+        "capability": {"id": "installation-replacement"},
+    }
+    lookup = cache.get_cached_mcp_tools
+
+    def update_before_cache_lookup(**kwargs):
+        write_config({**servers, "one": replacement})
+        return lookup(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "get_cached_mcp_tools", update_before_cache_lookup)
+        assert _mcp_tools(["installation-one"]) == []
+
+    (current,) = _mcp_tools(["installation-replacement"])
+    _assert_lookup(current, "one", "catalog-replacement")
+
+
 def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch):
     from langchain_core.tools import StructuredTool
 

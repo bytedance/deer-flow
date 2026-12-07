@@ -297,7 +297,7 @@ def get_available_tools(
     if include_mcp:
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
-            from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
+            from deerflow.mcp.cache import McpCacheRevisionMismatch, get_cached_mcp_tools, refresh_mcp_cache_if_active
 
             extensions_config = None
             if mcp_plugins == []:
@@ -329,7 +329,7 @@ def get_available_tools(
                         ]
                         mcp_discovery_status["complete"] = not expected_user_servers
 
-                    mcp_tools = list(get_cached_mcp_tools() if mcp_plugins is None else get_cached_mcp_tools(include_duplicate_names=True))
+                    mcp_tools = list(get_cached_mcp_tools() if mcp_plugins is None else get_cached_mcp_tools(include_duplicate_names=True, expected_config=extensions_config))
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 
@@ -401,6 +401,10 @@ def get_available_tools(
                     mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
         except ImportError:
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
+        except McpCacheRevisionMismatch:
+            if mcp_discovery_status is not None:
+                mcp_discovery_status["complete"] = False
+            logger.info("MCP catalog changed while assembling an installation selection. Skipping MCP tools for this assembly.")
         except Exception:
             # Tool caching, pool cleanup and plugin filtering raise ordinary
             # exceptions whose messages are safe and needed for debugging.

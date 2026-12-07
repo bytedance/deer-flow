@@ -25,6 +25,7 @@ from deerflow.mcp.lifecycle import (
 from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
+    from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.mcp.session_pool import MCPSessionPool
 
 logger = logging.getLogger(__name__)
@@ -1194,13 +1195,19 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return []
 
 
-def _published_tools_locked(include_duplicate_names: bool) -> list[BaseTool]:
+class McpCacheRevisionMismatch(Exception):
+    """The caller's catalog and the published deployment tools disagree."""
+
+
+def _published_tools_locked(include_duplicate_names: bool, expected_snapshot: str | None) -> list[BaseTool]:
+    if expected_snapshot is not None and expected_snapshot != _mcp_config_snapshot:
+        raise McpCacheRevisionMismatch
     if include_duplicate_names:
         return [tool for entry in _server_tool_cache.values() for tool in entry.result.tools]
     return _mcp_tools_cache or []
 
 
-def get_cached_mcp_tools(*, include_duplicate_names: bool = False) -> list[BaseTool]:
+def get_cached_mcp_tools(*, include_duplicate_names: bool = False, expected_config: "ExtensionsConfig | None" = None) -> list[BaseTool]:
     """Get cached MCP tools with lazy initialization.
 
     If tools are not initialized, automatically initializes them.
@@ -1211,11 +1218,14 @@ def get_cached_mcp_tools(*, include_duplicate_names: bool = False) -> list[BaseT
     Gateway API are reflected in the Gateway-embedded LangGraph runtime.
 
     Agent assembly can include duplicate names so it can select installations
-    before deduplicating the tool names visible to that agent.
+    before deduplicating the tool names visible to that agent. Pass the config
+    used to resolve a selection to ensure the cache is from the same MCP
+    snapshot. A mismatch raises `McpCacheRevisionMismatch`.
 
     Returns:
         List of cached MCP tools.
     """
+    expected_snapshot = _effective_mcp_config_snapshot(expected_config) if expected_config is not None else None
     while True:
         retired_pool = None
         waiting_generation = None
@@ -1231,7 +1241,7 @@ def get_cached_mcp_tools(*, include_duplicate_names: bool = False) -> list[BaseT
             # Applying a plan always clears the published cache, so this return
             # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _published_tools_locked(include_duplicate_names)
+                return _published_tools_locked(include_duplicate_names, expected_snapshot)
 
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
@@ -1280,7 +1290,7 @@ def get_cached_mcp_tools(*, include_duplicate_names: bool = False) -> list[BaseT
 
         with _init_lock:
             if _cache_initialized:
-                return _published_tools_locked(include_duplicate_names)
+                return _published_tools_locked(include_duplicate_names, expected_snapshot)
 
 
 def refresh_mcp_cache_if_active() -> bool:

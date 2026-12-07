@@ -503,7 +503,9 @@ tools. An existing `tools` allowlist
 still matches exact tool names, including selected MCP tools, and
 `disallowed_tools` takes precedence. If two deployment installations in the
 shared MCP cache expose the same tool name, selecting only one retains its
-version of that tool. The parent tool groups, tool permissions,
+version of that tool. If tool assembly detects that its deployment catalog
+changed during lookup, that assembly can omit MCP tools until the next run.
+The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
 A selection saved on a managed definition uses the deployment catalog.
 It keeps that scope when a worker retries a batch. An inherited or YAML
