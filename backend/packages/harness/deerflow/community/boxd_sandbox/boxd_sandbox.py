@@ -355,7 +355,12 @@ class BoxdSandbox(Sandbox):
     ) -> str:
         try:
             resolved = self._guard_path(path)
-            content = self._read_bytes(resolved, _MAX_READ_FILE_SIZE).decode("utf-8", errors="replace")
+            content = self._read_bytes(resolved, _MAX_READ_FILE_SIZE).decode("utf-8")
+        except UnicodeDecodeError:
+            # The broad handler below would turn the strict decode failure into
+            # an "Error: ..." string, so re-raise it for the tool layer's binary
+            # hint; otherwise str_replace could write U+FFFD over the bytes.
+            raise
         except Exception as e:
             if isinstance(e, OSError) and e.errno == errno.EFBIG:
                 # Raise instead of returning an error string: str_replace

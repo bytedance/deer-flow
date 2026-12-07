@@ -16,6 +16,13 @@ pip install "deerflow-harness[boxd]"
 export BOXD_API_KEY=...   # an API key from the boxd console
 ```
 
+Instead of `pip install`, you can add `boxd` to `UV_EXTRAS`, in `.env` for
+`make dev`, `make docker-start` and `make up` or as a build arg for your own
+image; the next `uv sync` then keeps the SDK, at the version in
+`backend/uv.lock`. `BOXD_API_KEY` is still
+required. A non-empty `UV_EXTRAS` replaces the extras detected from `config.yaml`, so
+list every extra you need, e.g. `UV_EXTRAS=postgres,boxd`.
+
 ```yaml
 sandbox:
   use: deerflow.community.boxd_sandbox:BoxdSandboxProvider

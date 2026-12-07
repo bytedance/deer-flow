@@ -889,7 +889,7 @@ def _ai_no_tool_calls():
 
 def _ai_stopped_by(stop_reason):
     """The response a guard leaves behind: provider stops also mark the message."""
-    marker = {"safety_capped": "safety_termination", "model_length_capped": "model_length_termination"}.get(stop_reason)
+    marker = {"safety_capped": "safety_termination", "model_length_capped": "model_length_termination", "model_stream_interrupted": "model_length_termination"}.get(stop_reason)
     return AIMessage(content="I'm done!", additional_kwargs={marker: {"suppressed_tool_call_count": 0}} if marker else {})
 
 
@@ -1263,7 +1263,7 @@ class TestAfterModel:
         assert mw._pending_completion_reminders == {}
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_recognized_stop_reason_suppresses_completion_reminders(self, invoke_async, stop_reason):
         mw = TodoMiddleware()
         runtime = _make_runtime()
@@ -1278,7 +1278,7 @@ class TestAfterModel:
         assert state["todos"] == _incomplete_todos()
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["loop_capped", "token_capped", "safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_hard_stop_takes_precedence_over_base_jump(self, monkeypatch, invoke_async, stop_reason):
         base_hook = MagicMock(return_value={"jump_to": "model"})
         monkeypatch.setattr(TodoListMiddleware, "after_model", base_hook)
@@ -1299,7 +1299,7 @@ class TestAfterModel:
         base_hook.assert_not_called()
 
     @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
-    @pytest.mark.parametrize("stop_reason", ["safety_capped", "model_length_capped"])
+    @pytest.mark.parametrize("stop_reason", ["safety_capped", "model_length_capped", "model_stream_interrupted"])
     def test_earlier_provider_stop_in_context_keeps_completion_reminders(self, invoke_async, stop_reason):
         # Goal continuation turns share the run's context, which keeps the first
         # cap for the run record. A complete later response is not capped.

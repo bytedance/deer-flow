@@ -625,6 +625,51 @@ def test_delete_thread_route_closes_browser_session(tmp_path):
     manager.close_session.assert_awaited_once_with("thread-browser")
 
 
+def test_delete_thread_route_closes_computer_sessions(tmp_path):
+    """Deleting a thread tears down its process-local Computer Use sessions across all incarnations."""
+    paths = Paths(tmp_path)
+    owner = User(email="computer-owner@example.com", password_hash="x")
+
+    app = make_authed_test_app(user_factory=lambda: owner, bind_current_user=True)
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(return_value=1))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer")
+
+    assert response.status_code == 200
+    manager.close_thread.assert_awaited_once_with(
+        user_id=str(owner.id),
+        thread_id="thread-computer",
+    )
+
+
+def test_delete_thread_route_isolates_failing_computer_cleanup(tmp_path):
+    """A failing Computer Use teardown stays best-effort and never turns thread deletion into 500."""
+    paths = Paths(tmp_path)
+
+    app = make_authed_test_app()
+    app.state.run_manager = _ThreadTestRunManager()
+    app.include_router(threads.router)
+
+    manager = SimpleNamespace(close_thread=AsyncMock(side_effect=RuntimeError("simulated computer teardown failure")))
+    with (
+        patch("app.gateway.routers.threads.get_paths", return_value=paths),
+        patch("deerflow.computer.get_computer_session_manager", return_value=manager),
+    ):
+        with TestClient(app) as client:
+            response = client.delete("/api/threads/thread-computer-fail")
+
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "message": "Deleted local thread data for thread-computer-fail"}
+    manager.close_thread.assert_awaited_once()
+
+
 def test_delete_thread_route_closes_mcp_sessions(tmp_path):
     """Deleting a thread tears down its persistent MCP sessions so a later
     caller who reuses the id gets fresh MCP server state instead of a retained

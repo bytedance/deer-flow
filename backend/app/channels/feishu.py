@@ -326,6 +326,15 @@ def _post_link_text(element: dict) -> str:
     return f"[{label}]({destination})"
 
 
+def _post_mention_text(element: dict) -> str:
+    """Render a post ``at`` element as the ``@_user_N`` key a text message carries; unlike ``user_name`` it has no whitespace, so a leading mention still strips cleanly."""
+    text = element.get("text")
+    if isinstance(text, str) and text:
+        return text
+    user_id = element.get("user_id")
+    return user_id if isinstance(user_id, str) else ""
+
+
 def _post_code_block_text(element: dict) -> str:
     """Render a post ``code_block`` element as a fenced block that the code's own backticks cannot close."""
     code = element.get("text")
@@ -2182,6 +2191,7 @@ class FeishuChannel(Channel):
 
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="feishu",
             external_account_id=user_id,
             workspace_id=chat_id,
@@ -2241,11 +2251,14 @@ class FeishuChannel(Channel):
                     paragraph_text_parts: list[str] = []
                     for element in paragraph:
                         if isinstance(element, dict):
-                            # Include both normal text and @ mentions
-                            if element.get("tag") in ("text", "at"):
+                            if element.get("tag") == "text":
                                 text_value = element.get("text", "")
                                 if text_value:
                                     paragraph_text_parts.append(text_value)
+                            elif element.get("tag") == "at":
+                                mention_text = _post_mention_text(element)
+                                if mention_text:
+                                    paragraph_text_parts.append(mention_text)
                             elif element.get("tag") == "a":
                                 link_text = _post_link_text(element)
                                 if link_text:

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -40,6 +40,10 @@ except ImportError:
 
 # Cache directory for persistent DuckDB databases
 CACHE_DIR = os.path.join(tempfile.gettempdir(), ".data-analysis-cache")
+
+
+class ExportOverInputError(ValueError):
+    """The export destination refers to one of the source files."""
 
 
 def compute_files_hash(files: list[str]) -> str:
@@ -477,6 +481,8 @@ def action_query(
     sql: str,
     table_map: dict[str, str],
     output_file: str | None = None,
+    *,
+    input_files: Sequence[str] = (),
 ) -> str:
     """Execute a SQL query and return/export results."""
     try:
@@ -502,7 +508,7 @@ def action_query(
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file)
+        return _export_results(columns, rows, output_file, input_files=input_files)
 
     # Print as table
     return _format_table(columns, rows)
@@ -555,9 +561,27 @@ def _markdown_cell(value: object) -> str:
     )
 
 
-def _export_results(columns: list[str], rows: list[tuple], output_file: str) -> str:
+def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
+    if not input_files or not os.path.exists(output_file):
+        return
+    for file_path in input_files:
+        if os.path.exists(file_path) and os.path.samefile(output_file, file_path):
+            raise ExportOverInputError(
+                f"--output-file {output_file} refers to input file {file_path}"
+            )
+
+
+def _export_results(
+    columns: list[str],
+    rows: list[tuple],
+    output_file: str,
+    *,
+    input_files: Sequence[str] = (),
+) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    # Preparing the parent can make a previously unresolved target reachable.
+    _validate_export_target(output_file, input_files)
     ext = os.path.splitext(output_file)[1].lower()
 
     if ext == ".csv":
@@ -770,13 +794,20 @@ def main():
         parser.error("--table is required for 'summary' action")
 
     try:
+        if args.action == "query" and args.output_file:
+            _validate_export_target(args.output_file, args.files)
+
         with open_analysis_cache(args.files) as (con, table_map):
             if args.action == "inspect":
                 action_inspect(con, table_map)
             elif args.action == "query":
-                action_query(con, args.sql, table_map, args.output_file)
+                action_query(
+                    con, args.sql, table_map, args.output_file, input_files=args.files
+                )
             elif args.action == "summary":
                 action_summary(con, args.table, table_map)
+    except ExportOverInputError as exc:
+        parser.error(str(exc))
     except ValueError as exc:
         logger.error("Error: %s", exc)
         sys.exit(1)

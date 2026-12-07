@@ -56,6 +56,10 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
   const question = { type: "human", id: "human-1", content: "Sum the totals" };
   const answer = { type: "ai", id: "ai-1", content: "The totals add up." };
   let joins = 0;
+  let releaseFirstJoin!: () => void;
+  const firstJoinPending = new Promise<void>((resolve) => {
+    releaseFirstJoin = resolve;
+  });
   let historyReads = 0;
   let historyReadsAtLastJoin = Infinity;
   let finished = false;
@@ -93,12 +97,14 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     ),
     (route) => route.fulfill({ json: run() }),
   );
-  // Every rejoin loses its connection.
+  // Every rejoin loses its connection. Hold the first attempt open so the
+  // browser can assert the running state before the connection fails.
   await page.route(
     new RegExp(`/api/langgraph/threads/${MOCK_THREAD_ID}/runs/${runId}/stream`),
-    (route) => {
-      joins += 1;
-      if (joins === 3) historyReadsAtLastJoin = historyReads;
+    async (route) => {
+      const attempt = ++joins;
+      if (attempt === 1) await firstJoinPending;
+      if (attempt === 3) historyReadsAtLastJoin = historyReads;
       return route.abort("connectionrefused");
     },
   );
@@ -124,10 +130,14 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     },
   );
 
-  await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
-  await expect(
-    page.getByRole("button", { name: "Stop current task" }),
-  ).toBeVisible();
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect(
+      page.getByRole("button", { name: "Stop current task" }),
+    ).toBeVisible();
+  } finally {
+    releaseFirstJoin();
+  }
   await expect.poll(() => joins, { timeout: 15_000 }).toBe(3);
   // The last failure has reloaded history. Only then does the run end, so no
   // reload that the failure itself triggers can pick up the answer.

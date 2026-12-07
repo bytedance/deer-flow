@@ -1,5 +1,7 @@
 """MCP client using langchain-mcp-adapters."""
 
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -7,6 +9,24 @@ from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.headers import illegal_header_value_reason
 
 logger = logging.getLogger(__name__)
+
+
+def without_env_var(connection: dict[str, Any], env_var: str) -> dict[str, Any]:
+    """Copy a stdio connection without a case-insensitive environment key."""
+    result = dict(connection)
+    result["env"] = {name: value for name, value in (connection.get("env") or {}).items() if name.casefold() != env_var.casefold()}
+    return result
+
+
+def stdio_binding_fingerprint(connection: dict[str, Any], env_var: str | None = None) -> str:
+    """Identify the launch settings and credential policy without user secrets."""
+    from deerflow.mcp.session_pool import normalized_connection_fingerprint
+
+    if env_var is None:
+        return normalized_connection_fingerprint(connection)
+    launch_fingerprint = normalized_connection_fingerprint(without_env_var(connection, env_var))
+    identity = json.dumps([launch_fingerprint, "user_auth", env_var], ensure_ascii=True)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, Any]:

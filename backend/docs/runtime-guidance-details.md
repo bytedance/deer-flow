@@ -139,6 +139,10 @@ one accumulated receipt across multiple goal-continuation `_stream_once` calls;
 journal tests drive LangChain's real async callback dispatcher against a single
 journal to pin serialized, deduplicated parallel tool callbacks.
 
+The goal evaluator accepts a single JSON verdict with surrounding prose and
+citations, including a verdict in a JSON code fence. Multiple JSON payloads
+trigger the existing format retry when the model completes normally.
+
 A satisfied goal evaluation remains a run-local completion candidate until
 delivery, receipt persistence and terminal cancellation arbitration finish.
 The worker confirms successful status persistence before clearing the goal;

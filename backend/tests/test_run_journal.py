@@ -2952,7 +2952,7 @@ class TestChatModelStartHumanMessage:
         assert not any(e["event_type"] == "llm.human.input" for e in events)
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network"])
+    @pytest.mark.parametrize("source", ["ask_clarification", "sandbox_network", "computer_takeover"])
     async def test_hidden_human_input_response_is_captured(self, journal_setup, source):
         """Hidden HumanInputCard replies are user-authored and must survive compaction."""
         from langchain_core.messages import HumanMessage

@@ -141,7 +141,7 @@ class _ScriptedAgent:
                 state["title"] = self.title
 
             if self.checkpointer is not None:
-                await _write_checkpoint(self.checkpointer, thread_id=thread_id, state=state)
+                await _write_checkpoint(self.checkpointer, thread_id=thread_id, state=state, metadata=config["metadata"])
             self.controller.checkpoint_written.set()
 
             yield _stream_item_for_mode(stream_mode, state)
@@ -492,7 +492,7 @@ def _last_human_text(graph_input: dict) -> str:
     return str(content)
 
 
-async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[str, Any]) -> None:
+async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[str, Any], metadata: dict[str, Any] | None = None) -> None:
     from langgraph.checkpoint.base import empty_checkpoint
 
     checkpoint = empty_checkpoint()
@@ -500,6 +500,7 @@ async def _write_checkpoint(checkpointer: Any, *, thread_id: str, state: dict[st
     checkpoint["channel_versions"] = {key: 1 for key in state}
     config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
     metadata = {
+        **(metadata or {}),
         "source": "loop",
         "step": 1,
         "writes": {"scripted_agent": {"title": state.get("title"), "message_count": len(state.get("messages", []))}},
@@ -872,6 +873,40 @@ def test_static_breakpoint_resumes_with_null_input(isolated_app, checkpoint_mode
         replies = [message["content"] for message in state["values"]["messages"] if message["type"] == "ai"]
         assert replies == ["One model call."]
         assert "failed to project MCP task state" not in caplog.text
+
+
+@pytest.mark.parametrize("route", ["thread", "stateless"])
+@pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
+def test_wait_returns_own_checkpoint_after_next_run(isolated_app, monkeypatch, route, checkpoint_mode):
+    from starlette.testclient import TestClient
+
+    from app.gateway.routers import runs, thread_runs
+    from deerflow.config.app_config import get_app_config
+
+    get_app_config().database.checkpoint_channel_mode = checkpoint_mode
+    model = FakeToolCallingModel(responses=[AIMessage(content="Answer A"), AIMessage(content="Answer B")])
+    with patch("deerflow.agents.lead_agent.agent.create_chat_model", return_value=model), TestClient(isolated_app) as client:
+        headers = {"X-CSRF-Token": _register_user(client)}
+        thread_id = _create_thread(client, headers["X-CSRF-Token"])
+        path = f"/api/threads/{thread_id}/runs/wait" if route == "thread" else "/api/runs/wait"
+        body = _run_body(config={"configurable": {"thread_id": thread_id}}, context={"thinking_enabled": False, "subagent_enabled": False})
+        router = thread_runs if route == "thread" else runs
+        wait = router.wait_for_run_completion
+
+        async def finish_b_before_a_reads(*args, **kwargs):
+            completed = await wait(*args, **kwargs)
+            monkeypatch.setattr(router, "wait_for_run_completion", wait)
+            second = await asyncio.to_thread(client.post, path, json=body, headers=headers)
+            assert second.status_code == 200, second.text
+            assert second.json()["messages"][-1]["content"] == "Answer B"
+            return completed
+
+        monkeypatch.setattr(router, "wait_for_run_completion", finish_b_before_a_reads)
+        first = client.post(path, json=body, headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["messages"][-1]["content"] == "Answer A"
+        head = client.get(f"/api/threads/{thread_id}/state").json()
+        assert head["values"]["messages"][-1]["content"] == "Answer B"
 
 
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
@@ -1294,6 +1329,32 @@ def _recorded_waits():
 
 
 @contextmanager
+def _recorded_streams():
+    """Record each ``/runs/stream`` handler's consumer; its result is recorded once it has closed."""
+    from app.gateway import services
+    from app.gateway.routers import runs as runs_router
+    from app.gateway.routers import thread_runs
+
+    recorder = _HandlerRecorder()
+    sse_consumer = services.sse_consumer
+
+    async def recording(*args, **kwargs):
+        recorder.entered(kwargs)
+        consumer = sse_consumer(*args, **kwargs)
+        try:
+            async for frame in consumer:
+                yield frame
+        finally:
+            # Close the real consumer here, so its on_disconnect cleanup has
+            # finished before the test reads the outcome.
+            await consumer.aclose()
+            recorder.returned(None)
+
+    with patch.object(thread_runs, "sse_consumer", recording), patch.object(runs_router, "sse_consumer", recording):
+        yield recorder
+
+
+@contextmanager
 def _recorded_wait_outcomes():
     """Record what each ``/wait`` handler's completion wait returned."""
     with _recorded_waits() as recorder:
@@ -1543,3 +1604,94 @@ def test_stream_disconnect_cancels_creator_but_not_join(isolated_app):
 
         controller.release.set()
         assert _wait_for_status(client, joined_thread, joined_run, "success")["status"] == "success"
+
+
+@pytest.mark.parametrize("creator", ["background", "stream"])
+def test_stream_idempotent_retry_disconnect_keeps_original_run(isolated_app, creator):
+    """Closing a same-key ``/runs/stream`` retry only stops that stream.
+
+    The retry gets the original run's local record on the owning worker. The
+    run must keep going and succeed, whether its creator was a background
+    ``POST /runs`` or a ``/runs/stream`` that is still connected.
+    """
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Idempotent stream", answer="Original answer", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _recorded_streams() as streams,
+        _live_gateway(isolated_app, controller=controller) as client,
+        ExitStack() as cleanup,
+    ):
+        csrf_token = _register_user(client, email=f"stream-idempotent-{creator}@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": f"stream-retry-{creator}"}
+        stream_path = f"/api/threads/{thread_id}/runs/stream"
+
+        original = None
+        if creator == "background":
+            created = client.post(f"/api/threads/{thread_id}/runs", json=_run_body(), headers=headers)
+            assert created.status_code == 200, created.text
+            run_id = created.json()["run_id"]
+        else:
+            original = cleanup.enter_context(client.stream("POST", stream_path, json=_run_body(), headers=headers))
+            assert original.status_code == 200, original.read()
+            streams.next_entry()
+            run_id = _run_id_from_response(original)
+        # Drop the retry once the agent is parked after its checkpoint.
+        assert controller.checkpoint_written.wait(_LIVE_DEADLINE), "fake agent never wrote checkpoint"
+
+        with client.stream("POST", stream_path, json=_run_body(), headers=headers) as retry:
+            assert retry.status_code == 200, retry.read()
+            assert _run_id_from_response(retry) == run_id
+            streams.next_entry()
+            next(retry.iter_bytes())
+        streams.next_outcome()
+        # The retry's cleanup has run; the original run must be untouched.
+        assert _run_status(client, thread_id, run_id) == "running"
+        assert _only_run_id(client, thread_id) == run_id
+
+        controller.release.set()
+        if original is not None:
+            events = _parse_sse(_drain_stream(original, timeout=_LIVE_DEADLINE))
+            assert events[-1]["event"] == "end", events
+        assert _wait_for_status(client, thread_id, run_id, "success", timeout=_LIVE_DEADLINE)["status"] == "success"
+        assert not controller.cancelled.is_set()
+
+
+def test_stream_creator_disconnect_cancels_after_a_same_key_retry_matched(isolated_app):
+    """A retry that matched the run does not take on_disconnect away from its creator.
+
+    The retry sets ``idempotency_reused`` on the shared cached record while
+    the creating ``/runs/stream`` is still open. Closing the creator after
+    that still cancels the run, and the retry, still connected, sees it end.
+    """
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="Stream creator keeps policy", answer="unused", block_after_first_chunk=True)
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        _recorded_streams() as streams,
+        _live_gateway(isolated_app, controller=controller) as client,
+    ):
+        csrf_token = _register_user(client, email="stream-creator-after-retry@example.com")
+        thread_id = _create_thread(client, csrf_token)
+        headers = {"X-CSRF-Token": csrf_token, "Idempotency-Key": "stream-creator-after-retry"}
+        stream_path = f"/api/threads/{thread_id}/runs/stream"
+
+        with client.stream("POST", stream_path, json=_run_body(), headers=headers) as creator:
+            assert creator.status_code == 200, creator.read()
+            streams.next_entry()
+            run_id = _run_id_from_response(creator)
+            assert controller.checkpoint_written.wait(_LIVE_DEADLINE), "fake agent never wrote checkpoint"
+            with client.stream("POST", stream_path, json=_run_body(), headers=headers) as retry:
+                assert retry.status_code == 200, retry.read()
+                streams.next_entry()
+                creator.close()
+                streams.next_outcome()
+                assert controller.cancelled.wait(_LIVE_DEADLINE), "the creator's disconnect did not cancel the run"
+                assert _wait_for_status(client, thread_id, run_id, "interrupted", timeout=_LIVE_DEADLINE)["status"] == "interrupted"
+                events = _parse_sse(_drain_stream(retry, timeout=_LIVE_DEADLINE))
+                assert events[-1]["event"] == "end", events
+            streams.next_outcome()
+        assert _only_run_id(client, thread_id) == run_id
