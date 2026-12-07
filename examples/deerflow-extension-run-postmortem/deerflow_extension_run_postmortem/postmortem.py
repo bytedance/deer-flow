@@ -8,6 +8,7 @@ HTTP surface stay thin and the derivation stays unit-testable without a host.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -74,6 +75,7 @@ class Postmortem:
     caveats: tuple[str, ...] = ()
     snapshot_ref: str = ""
     evidence_revision: str = ""
+    tool_transitions: tuple[ToolTransition, ...] = ()
 
     @property
     def verdict(self) -> str:
@@ -161,6 +163,45 @@ def _tool_failed(content: Any) -> bool:
     # A bare "Error " prefix is prose ("Error handling in this tool ..."),
     # not a marker; only the structured fields above and "Error:" signal it.
     return text.startswith("Error:")
+
+
+@dataclass(frozen=True, order=True)
+class ToolTransition:
+    from_tool: str
+    from_outcome: str
+    to_tool: str
+    to_outcome: str
+
+
+def _tool_transitions(events: list[CompletedRunEvent] | tuple[CompletedRunEvent, ...]) -> tuple[ToolTransition, ...]:
+    """Pair consecutive single-call turns by call ID, preserving observed outcomes."""
+    previous = None
+    pending = None
+    transitions = []
+    for event in events:
+        if event.truncated or event.event_type in {"llm.human.input", "llm.error", "run.error"}:
+            previous = pending = None
+        elif event.event_type == "llm.ai.response":
+            if pending is not None:
+                previous = None
+            content = _loads(event.content_json, None)
+            calls = content.get("tool_calls") if isinstance(content, dict) else None
+            call = calls[0] if isinstance(calls, list) and len(calls) == 1 else None
+            if isinstance(call, dict) and all(isinstance(call.get(key), str) and call[key] for key in ("id", "name")):
+                pending = (call["id"], _text(call["name"], 128))
+            else:
+                previous = pending = None
+        elif event.event_type == "llm.tool.result":
+            content = _loads(event.content_json, None)
+            if pending is None or not isinstance(content, dict) or content.get("tool_call_id") != pending[0]:
+                previous = pending = None
+                continue
+            outcome = "error" if _tool_failed(content) else "success" if content.get("status") == "success" else "unknown"
+            current = (pending[1], outcome)
+            if previous is not None:
+                transitions.append(ToolTransition(*previous, *current))
+            previous, pending = current, None
+    return tuple(transitions)
 
 
 def _delivery_summary(content: Any) -> DeliverySummary:
@@ -324,6 +365,7 @@ def build_postmortem(snapshot: CompletedRunSnapshot, events: list[CompletedRunEv
         timeline=tuple(timeline),
         anomalies=tuple(anomalies),
         caveats=tuple(caveats),
+        tool_transitions=_tool_transitions(events),
         snapshot_ref=snapshot.snapshot_ref,
         evidence_revision=snapshot.evidence_revision,
     )
@@ -347,6 +389,7 @@ def to_dict(postmortem: Postmortem) -> dict[str, Any]:
         "counts_by_type": dict(postmortem.counts_by_type),
         "message_counts": dict(postmortem.message_counts),
         "tool_failures": postmortem.tool_failures,
+        "tool_transitions": [{"from_tool": edge.from_tool, "from_outcome": edge.from_outcome, "to_tool": edge.to_tool, "to_outcome": edge.to_outcome, "count": count} for edge, count in sorted(Counter(postmortem.tool_transitions).items())],
         "delivery": {
             "satisfied": postmortem.delivery.satisfied,
             "presented": postmortem.delivery.presented,
@@ -399,6 +442,10 @@ def render_markdown(postmortem: Postmortem) -> str:
     delivery = postmortem.delivery
     if delivery.satisfied is not None:
         lines.append(f"- Delivery: satisfied={delivery.satisfied}, presented={delivery.presented}, produced={delivery.produced}")
+    if postmortem.tool_transitions:
+        lines.extend(["", "## Observed tool transitions", "", "Outcomes describe tool results. A transition records sequence, without establishing recovery or task success.", ""])
+        for edge, count in sorted(Counter(postmortem.tool_transitions).items()):
+            lines.append(f"- {edge.from_tool} ({edge.from_outcome}) → {edge.to_tool} ({edge.to_outcome}), {count} observed")
     lines.extend(["", "## Timeline", "", "| # | Event | Summary |", "| --- | --- | --- |"])
     if postmortem.timeline:
         for entry in postmortem.timeline:

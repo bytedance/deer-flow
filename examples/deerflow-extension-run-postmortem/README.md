@@ -105,3 +105,20 @@ else answers `404`, never `403`, so the route does not disclose existence.
 cd examples/deerflow-extension-run-postmortem
 uv run pytest -q
 ```
+
+## Observed tool transitions
+
+The JSON report includes `tool_transitions`, and the Markdown export lists
+observed transitions and counts. Each edge connects consecutive single-tool
+model responses whose results match their tool call IDs. Outcomes are
+`success`, `error`, or `unknown`. New user turns, parallel tool batches,
+unmatched results, and truncated payloads break the sequence.
+
+This report adapts the explicit tool-transition representation from
+[PhGPO](https://arxiv.org/abs/2602.13691) and the distinction between successful
+and failed actions from *Learning from Failures: Heterogeneous Graph Memory for
+Small Language Model Tool-Using Agents* (Jiaxing Li et al.). Use the counts to
+identify sequences for inspection. A tool success status records the tool
+result, and a later success following an error still requires independent
+verification before treating the sequence as a repair. Counts cover the
+retained evidence read for the run.

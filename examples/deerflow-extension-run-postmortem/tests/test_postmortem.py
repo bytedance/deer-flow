@@ -149,3 +149,39 @@ def test_prose_starting_with_error_is_not_a_tool_failure():
 
     assert prose_only.tool_failures == 0
     assert marker_only.tool_failures == 1
+
+
+def test_tool_transitions_keep_error_success_and_unknown_outcomes():
+    events = []
+    for index, (name, status) in enumerate([("fetch", "error"), ("fetch", "success"), ("parse", None)]):
+        seq = 2 * index + 1
+        call_id = f"call-{index}"
+        events.extend(
+            [
+                event(seq, "llm.ai.response", "message", {"tool_calls": [{"id": call_id, "name": name}]}),
+                event(seq + 1, "llm.tool.result", "message", {"tool_call_id": call_id, "status": status}),
+            ]
+        )
+
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "fetch", "from_outcome": "error", "to_tool": "fetch", "to_outcome": "success", "count": 1},
+        {"from_tool": "fetch", "from_outcome": "success", "to_tool": "parse", "to_outcome": "unknown", "count": 1},
+    ]
+    assert "fetch (error) → fetch (success)" in render_markdown(report)
+
+
+def test_tool_transitions_break_on_parallel_calls_unmatched_results_and_new_turns():
+    for boundary in [
+        event(3, "llm.human.input", "message", {"content": "new task"}),
+        event(3, "llm.tool.result", "message", {"tool_call_id": "unmatched"}),
+        event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "x", "name": "x"}, {"id": "y", "name": "y"}]}),
+    ]:
+        events = [
+            event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "a", "name": "fetch"}]}),
+            event(2, "llm.tool.result", "message", {"tool_call_id": "a", "status": "error"}),
+            boundary,
+            event(4, "llm.ai.response", "message", {"tool_calls": [{"id": "b", "name": "parse"}]}),
+            event(5, "llm.tool.result", "message", {"tool_call_id": "b", "status": "success"}),
+        ]
+        assert not build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
