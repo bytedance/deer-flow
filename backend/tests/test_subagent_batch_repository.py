@@ -1071,6 +1071,56 @@ async def test_each_consecutive_outage_doubles_the_wait(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_streak_of_outages_pauses_the_batch_in_the_same_write(tmp_path) -> None:
+    """Three outages in a row stop the queue, not just the item that hit them.
+
+    One execution slot is the shape that hid this: the failed item was handed
+    back with a wait, and the next item started on the very next tick against
+    the same dead endpoint. The batch streak and the item backoff therefore have
+    to be written together — an item that waits without the streak looks
+    patient while the batch spends itself one item at a time.
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=4, max_live=4, max_running=1, max_attempts=2)
+    at = datetime.now(UTC)
+    backed_off: list[str] = []
+
+    for outage in range(1, 4):
+        claim = await _claim_one(repo, at)
+        assert len(claim) == 1, f"one slot means one item per tick: {claim}"
+        backed_off.append(claim[0]["id"])
+        assert await repo.requeue_item_after_provider_outage(
+            claim[0]["id"],
+            lease_owner="worker-1",
+            error="The configured LLM provider is temporarily unavailable.",
+            now=at,
+        )
+        waiting = await item_state(repo._sf, claim[0]["id"])
+        assert (waiting["status"], waiting["attempt"]) == ("queued", 0)
+        assert waiting["not_before"] is not None
+
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        # Two outages are a blip; the third is a service that is not coming back.
+        assert (batch["status"] == "paused") is (outage == 3)
+        at = at + timedelta(seconds=1)
+
+    # Paused is not a hint: the fourth item does not start even once every
+    # wait has elapsed, because the batch itself is out of the queue.
+    assert await _claim_one(repo, at + timedelta(hours=1), owner="worker-2") == []
+
+    resumed = await repo.resume_batch("batch-1", user_id="user-1")
+    assert resumed is not None
+    assert resumed["status"] == "queued"
+
+    # The first three are still inside their waits, so resume hands out the
+    # item that never ran instead of replaying the ones that already failed.
+    claim = await _claim_one(repo, at, owner="worker-2")
+    assert len(claim) == 1
+    assert claim[0]["id"] not in backed_off
+
+
+@pytest.mark.asyncio
 async def test_a_dead_provider_still_terminalizes_the_item(tmp_path) -> None:
     repo = await _repo(tmp_path)
     await _create(repo, count=1, max_live=1, max_running=1, max_attempts=2)
@@ -1078,6 +1128,11 @@ async def test_a_dead_provider_still_terminalizes_the_item(tmp_path) -> None:
 
     for _ in range(MAX_ITEM_PROVIDER_RETRIES):
         claim = await _claim_one(repo, at)
+        if not claim:
+            # The batch paused on the streak, which is the whole point: the
+            # item only keeps counting because a resume puts it back in play.
+            assert await repo.resume_batch("batch-1", user_id="user-1") is not None
+            claim = await _claim_one(repo, at)
         assert claim
         item_id = claim[0]["id"]
         assert await repo.requeue_item_after_provider_outage(item_id, lease_owner="worker-1", error="provider unavailable", now=at)
@@ -1087,6 +1142,9 @@ async def test_a_dead_provider_still_terminalizes_the_item(tmp_path) -> None:
     assert (survived["status"], survived["attempt"]) == ("queued", 0)
 
     claim = await _claim_one(repo, at)
+    if not claim:
+        assert await repo.resume_batch("batch-1", user_id="user-1") is not None
+        claim = await _claim_one(repo, at)
     assert claim
     assert await repo.requeue_item_after_provider_outage(item_id, lease_owner="worker-1", error="provider unavailable", now=at)
 

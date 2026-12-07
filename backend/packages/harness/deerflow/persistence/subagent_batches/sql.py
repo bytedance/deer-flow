@@ -78,6 +78,13 @@ _PROVIDER_BACKOFF_BASE_SECONDS = 30
 _PROVIDER_BACKOFF_MAX_SECONDS = 1800
 MAX_ITEM_PROVIDER_RETRIES = 12
 
+# An item that waits is only half the story: with one execution slot the next
+# item starts on the very next tick and hits the same dead endpoint, so a batch
+# spends itself item by item while every single item looks patient. The streak
+# that stops it lives in ``execution_spec``, and the requeue below records it
+# through the same helper ``finalize_item`` uses — one count, whichever path
+# saw the outage, written in the transaction that also hands the item back.
+
 
 def provider_backoff_delay(retries: int) -> timedelta:
     """Return the wait before an attempt that follows ``retries`` outages.
@@ -915,21 +922,7 @@ class SubagentBatchRepository:
                 # refresh the parent before reading a peer's committed streak.
                 await session.refresh(batch)
                 if not cancelled:
-                    spec = dict(batch.execution_spec or {})
-                    previous_streak = spec.get(_PROVIDER_UNAVAILABLE_STREAK_KEY, 0)
-                    if not isinstance(previous_streak, int) or isinstance(previous_streak, bool) or previous_streak < 0:
-                        previous_streak = 0
-                    provider_streak = previous_streak + 1 if provider_unavailable and not succeeded else 0
-                    if provider_streak:
-                        spec[_PROVIDER_UNAVAILABLE_STREAK_KEY] = provider_streak
-                    else:
-                        spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
-                    if provider_streak >= _PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD and batch.status in ("queued", "running"):
-                        spec[_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY] = _PROVIDER_UNAVAILABLE_PAUSE_REASON
-                        batch.status = "paused"
-                    elif batch.status != "paused":
-                        spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
-                    batch.execution_spec = spec
+                    self._record_provider_unavailability(batch, provider_unavailable=provider_unavailable, succeeded=succeeded)
                 await session.flush()
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
@@ -955,6 +948,39 @@ class SubagentBatchRepository:
             await session.commit()
             return True
 
+    @staticmethod
+    def _record_provider_unavailability(batch: SubagentBatchRow, *, provider_unavailable: bool, succeeded: bool) -> None:
+        """Count one attempt against the batch's outage streak, or clear it.
+
+        The count and the pause live in one place so both paths that can end an
+        attempt record them the same way: ``finalize_item``, and the requeue an
+        outage goes through instead, which hands the attempt back. One batch
+        therefore keeps one streak whichever path saw the outage.
+        """
+        spec = dict(batch.execution_spec or {})
+        previous_streak = spec.get(_PROVIDER_UNAVAILABLE_STREAK_KEY, 0)
+        if not isinstance(previous_streak, int) or isinstance(previous_streak, bool) or previous_streak < 0:
+            previous_streak = 0
+        provider_streak = previous_streak + 1 if provider_unavailable and not succeeded else 0
+        if provider_streak:
+            spec[_PROVIDER_UNAVAILABLE_STREAK_KEY] = provider_streak
+        else:
+            spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
+        if provider_streak >= _PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD and batch.status in ("queued", "running"):
+            spec[_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY] = _PROVIDER_UNAVAILABLE_PAUSE_REASON
+            batch.status = "paused"
+        elif batch.status != "paused":
+            spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
+        batch.execution_spec = spec
+
+    @staticmethod
+    def _clear_provider_outage(batch: SubagentBatchRow) -> None:
+        """Drop the streak after an attempt that says the provider is back."""
+        spec = dict(batch.execution_spec or {})
+        spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
+        spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
+        batch.execution_spec = spec
+
     async def requeue_item_after_provider_outage(
         self,
         item_id: str,
@@ -962,6 +988,9 @@ class SubagentBatchRepository:
         lease_owner: str,
         error: str | None,
         now: datetime,
+        token_usage: dict[str, Any] | None = None,
+        model_name: str | None = None,
+        pauses_batch: bool = True,
     ) -> bool:
         """Release an attempt the shared provider outage ended, and back off.
 
@@ -976,6 +1005,16 @@ class SubagentBatchRepository:
         ``MAX_ITEM_PROVIDER_RETRIES`` consecutive outages land on the same
         item, the provider is not coming back within any useful window and the
         item fails normally, so a batch cannot stay open forever.
+
+        ``token_usage`` is what the attempt spent before the endpoint went away
+        — a tool call that ran, then a 502 on the next turn. Returning before
+        ``finalize_item`` would otherwise drop it: no other write records it,
+        and the usage views would price the batch as if that turn never ran.
+
+        ``pauses_batch`` is separate from the backoff on purpose. A rate limit
+        is worth waiting out on this item, but it is not evidence the endpoint
+        is down for the batch — the caller passes the same classification it
+        uses for its own pause decision, so only a real outage counts here.
         """
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
@@ -983,6 +1022,8 @@ class SubagentBatchRepository:
                 return False
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
             values: dict[str, Any] = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
+            if token_usage:
+                values["token_usage"] = _accumulate_token_usage(item.token_usage, token_usage, at=now, model_name=model_name)
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None)
             else:
@@ -1004,6 +1045,8 @@ class SubagentBatchRepository:
                 # A SQLite parent read has no row lock: preserve a concurrent
                 # pause before deriving the batch projection under our write lock.
                 await session.refresh(batch)
+                if not cancelled:
+                    self._record_provider_unavailability(batch, provider_unavailable=pauses_batch, succeeded=False)
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
             return True
@@ -1051,9 +1094,9 @@ class SubagentBatchRepository:
                 batch.status = "queued"
                 spec = dict(batch.execution_spec or {})
                 outage_pause = isinstance(spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY), str)
-                spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
-                spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
-                batch.execution_spec = spec
+                # A resume is a statement that the endpoint is expected back:
+                # start the streak over instead of re-pausing on the next blip.
+                self._clear_provider_outage(batch)
             elif action == "cancel" and batch.status not in BATCH_TERMINAL_STATUSES:
                 batch.status = "cancelled"
                 batch.completed_at = now
