@@ -216,7 +216,7 @@ export async function prepareHtmlPreview(
     resolveRelative = false,
     integrity?: string,
   ): Promise<{ url: string; browserLoaded: boolean }> {
-    if (!value || trimURLWhitespace(value).startsWith("#"))
+    if (!value || isFragmentLink(value))
       return { url: value, browserLoaded: true };
     let target: URL | null;
     try {
@@ -332,11 +332,14 @@ export async function prepareHtmlPreview(
         if (isFragmentLink(href)) continue;
         link.setAttribute("href", absolutePreviewUrl(href, base));
       }
-      // Nested frames stay browser-loaded and need a URL they can navigate to.
-      for (const frame of document.querySelectorAll("iframe[src]")) {
-        const src = frame.getAttribute("src")!;
-        if (trimURLWhitespace(src))
-          frame.setAttribute("src", absolutePreviewUrl(src, base));
+      // Embedded documents stay browser-loaded and need absolute URLs here.
+      for (const element of document.querySelectorAll(
+        "iframe[src], object[data]",
+      )) {
+        const attribute = element.localName === "iframe" ? "src" : "data";
+        const value = element.getAttribute(attribute)!;
+        if (trimURLWhitespace(value))
+          element.setAttribute(attribute, absolutePreviewUrl(value, base));
       }
     }
     for (const element of document.querySelectorAll(
