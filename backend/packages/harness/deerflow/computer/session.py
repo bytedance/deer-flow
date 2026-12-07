@@ -647,6 +647,7 @@ class ComputerSessionManager:
                     else:
                         reopen_existing = self._sessions.pop(key)
                         self._cancel_expiry_timer_locked(key)
+                        self._mark_closing_locked(reopen_existing.backend.target_id)
                         reopen_op = _InFlightOpen(key=key, target_id=reopen_existing.backend.target_id)
                         self._opening[reopen_op.target_id] = reopen_op
                 else:
@@ -662,7 +663,7 @@ class ComputerSessionManager:
 
         if reopen_existing is not None and reopen_op is not None:
             try:
-                await self._close_session_backend(reopen_existing, release_closing_target=False)
+                await asyncio.shield(self._start_close_session_task(reopen_existing, release_closing_target=True, track_in_cleanup=True))
             except BaseException:
                 with self._lock:
                     if self._opening.get(reopen_op.target_id) is reopen_op:
@@ -704,7 +705,7 @@ class ComputerSessionManager:
 
         if replace_existing is not None and replace_op is not None:
             try:
-                await self._start_close_session_task(replace_existing, release_closing_target=True, track_in_cleanup=False)
+                await asyncio.shield(self._start_close_session_task(replace_existing, release_closing_target=True, track_in_cleanup=True))
             except BaseException:
                 with self._lock:
                     if self._replacing.get(key) is replace_op:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 
@@ -15,6 +16,10 @@ from deerflow.knowledge.sources import redact_strings
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
 _SUPPORTS_EVIDENCE_DEPENDENCIES = "depends_on" in RetrievalHit.model_fields
+# Hosts before the query excerpt keep cutting long chunks at their head.
+_SUPPORTS_QUERY_EXCERPT = "excerpt_chars" in inspect.signature(normalize_retrieval_result).parameters
+# The host formats provider results with format_result's default per-chunk budget.
+_EXCERPT_CHARS = 800
 
 
 class Settings(BaseModel):
@@ -148,7 +153,10 @@ class LightRAGProvider:
         return redact_strings(payload["data"], key)
 
     async def search_scoped(self, query: str, *, context: KnowledgeRequestContext) -> RetrievalResult:
-        return normalize_retrieval_result(await self._data(query, context))
+        data = await self._data(query, context)
+        if _SUPPORTS_QUERY_EXCERPT:
+            return normalize_retrieval_result(data, query=query, excerpt_chars=_EXCERPT_CHARS)
+        return normalize_retrieval_result(data)
 
     async def relations_search(self, query: str, *, context: KnowledgeRequestContext) -> RetrievalResult:
         return normalize_relations(await self._data(query, context))

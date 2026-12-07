@@ -2162,6 +2162,8 @@ sandbox:
 # Requires no extra cloud SDK dependency (uses httpx + SigV4 directly).
 # sandbox:
 #   use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+#   # image: enterprise-public-ap-southeast-1.cr.volces.com/vefaas-public/all-in-one-sandbox:1.11.0  # optional; requires sandbox.port
+#   # port: 8080                                            # required when sandbox.image or vefaas.command is set (InstanceImageInfo.Port)
 #   vefaas:
 #     region: ap-southeast-1
 #     endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
@@ -2174,7 +2176,8 @@ sandbox:
 #     # cpu_milli: 1000                                     # 250..16000
 #     # memory_mb: 2048                                     # 512..131072
 #     # timeout_minutes: 60                                 # 3..1440
-#     # ready_timeout: 60                                   # seconds to wait for Running + HTTP readiness
+#     # ready_timeout: 60                                   # seconds to wait for Ready/Running + HTTP readiness
+#     # command: 'sh -c "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs /mnt/skills && chown -R 1000:1000 /mnt/user-data /mnt/skills && exec /opt/gem/run.sh"'  # optional image-based startup override; requires sandbox.port; snapshot restores inherit the snapshot's command
 #     # snapshot_id: ""                                     # optional pre-baked base snapshot for new sandboxes
 #     # pause_on_idle: false                                # pause warm sandboxes on idle/eviction instead of killing
 #     # auto_pause: false                                   # pass AutoPauseConfig on CreateSandbox
