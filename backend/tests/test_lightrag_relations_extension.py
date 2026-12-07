@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from deerflow.community.lightrag.formatting import normalize_retrieval_result
 from deerflow.knowledge import KnowledgeRequestContext, format_result, sources_from_messages
 
 pytestmark = pytest.mark.bundled_extension
@@ -60,6 +61,22 @@ async def test_document_search_excerpts_long_chunks_around_the_query(graph):
     assert "14 litres" in content
     excerpt = artifact["knowledge_sources"][0]["excerpt"]
     assert len(excerpt) <= 800 and excerpt.strip("…") in state["chunks"][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("excerpt_chars", [1, 2, 3])
+async def test_document_search_without_room_for_a_query_term_keeps_the_head_path(graph, monkeypatch, excerpt_chars):
+    import deerflow_extension_lightrag.provider as lightrag_provider
+
+    provider, _, state = graph
+    monkeypatch.setattr(lightrag_provider, "_EXCERPT_CHARS", excerpt_chars)
+    filler = "Crews logged weather and staffing for the shift. " * 60
+    state["chunks"][0]["content"] = f"{filler}Cedar seedlings need 14 litres of water per week. {filler}"
+    content, artifact = format_result(await provider.search_scoped("How much water do cedar seedlings need?", context=KnowledgeRequestContext("alice")), max_chars_per_chunk=excerpt_chars)
+    # No term fits, so the result matches the head path that never cites a bare ellipsis.
+    assert (content, artifact) == format_result(normalize_retrieval_result(state), max_chars_per_chunk=excerpt_chars)
+    if excerpt_chars == 1:
+        assert artifact["knowledge_sources"] == []
 
 
 @pytest.mark.asyncio

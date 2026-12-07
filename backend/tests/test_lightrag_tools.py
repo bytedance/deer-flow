@@ -1,3 +1,5 @@
+import functools
+import json
 import logging
 import re
 from pathlib import Path
@@ -5,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -12,9 +15,10 @@ from pydantic import ValidationError
 
 import deerflow.community.lightrag.formatting as lightrag_formatting
 import deerflow.community.lightrag.tools as lightrag_tools
-from deerflow.community.lightrag.client import LightRAGAPIError, LightRAGConnectionError
-from deerflow.community.lightrag.formatting import format_retrieval_result
+from deerflow.community.lightrag.client import LightRAGAPIError, LightRAGClient, LightRAGConnectionError
+from deerflow.community.lightrag.formatting import format_retrieval_result, normalize_retrieval_result
 from deerflow.config.tool_config import ToolConfig
+from deerflow.knowledge import format_result
 from deerflow.knowledge.sources import truncate
 from deerflow.tools.tools import get_available_tools
 
@@ -486,31 +490,87 @@ def test_lightrag_boolean_setting_reports_invalid_configuration(monkeypatch: pyt
     assert error == "Error: Invalid LightRAG settings for knowledge_search; check config.yaml."
 
 
+_KESTREL_QUERY = "What is the calibration constant of the Kestrel Array?"
+_KESTREL_FILLER = "Operators reviewed telemetry and staffing for the quarter. " * 60
+# LightRAG's default chunk is ~1200 tokens; the answer sits far past the 800-char head.
+_KESTREL_CHUNK = {"content": f"{_KESTREL_FILLER}The calibration constant of the Kestrel Array is K7-4471-QX. {_KESTREL_FILLER}", "file_path": "kestrel.md", "chunk_id": CHUNK_ID}
+
+
+def _install_transport(monkeypatch: pytest.MonkeyPatch, chunks: list[dict[str, Any]], *, config: SimpleNamespace | None = None) -> list[httpx.Request]:
+    """Serve one /query/data payload under the real tool settings, builder and client."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "success", "message": None, "data": _data(chunks=chunks)})
+
+    monkeypatch.setattr(lightrag_tools, "get_app_config", lambda: config or _config())
+    monkeypatch.setattr(lightrag_tools, "LightRAGClient", functools.partial(LightRAGClient, transport=httpx.MockTransport(handler)))
+    return requests
+
+
+def _assert_one_query_data_request(requests: list[httpx.Request], query: str) -> None:
+    assert len(requests) == 1
+    assert requests[0].method == "POST"
+    assert requests[0].url == httpx.URL("http://lightrag.test/query/data")
+    assert requests[0].headers["X-API-Key"] == "lightrag-secret"
+    assert json.loads(requests[0].content) == {"query": query, "mode": "mix", "top_k": 60}
+
+
 @pytest.mark.anyio
 async def test_long_chunk_is_excerpted_around_the_query_not_cut_at_its_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    # LightRAG's default chunk is ~1200 tokens; the answer sits far past the 800-char head.
-    filler = "Operators reviewed telemetry and staffing for the quarter. " * 60
-    content = f"{filler}The calibration constant of the Kestrel Array is K7-4471-QX. {filler}"
-    fake = FakeLightRAGClient(data=_data(chunks=[{"content": content, "file_path": "kestrel.md", "chunk_id": CHUNK_ID}]))
-    _install(monkeypatch, fake)
+    requests = _install_transport(monkeypatch, [_KESTREL_CHUNK])
 
-    text, artifact = await lightrag_tools._search("What is the calibration constant of the Kestrel Array?", with_sources=True)
+    text, artifact = await lightrag_tools._search(_KESTREL_QUERY, with_sources=True)
 
+    _assert_one_query_data_request(requests, _KESTREL_QUERY)
     assert "K7-4471-QX" in text
-    assert len(artifact["knowledge_sources"][0]["excerpt"]) <= 800
-    assert artifact["knowledge_sources"][0]["excerpt"].startswith("…")
-    assert artifact["knowledge_sources"][0]["excerpt"].strip("…") in content
+    [source] = artifact["knowledge_sources"]
+    assert source["title"] == "kestrel.md"
+    assert len(source["excerpt"]) <= 800
+    assert source["excerpt"].startswith("…")
+    assert source["excerpt"].strip("…") in _KESTREL_CHUNK["content"]
 
 
 @pytest.mark.anyio
 async def test_legacy_text_path_excerpts_long_chunks_around_the_query(monkeypatch: pytest.MonkeyPatch) -> None:
-    filler = "Operators reviewed telemetry and staffing for the quarter. " * 60
-    content = f"{filler}The calibration constant of the Kestrel Array is K7-4471-QX. {filler}"
-    _install(monkeypatch, FakeLightRAGClient(data=_data(chunks=[{"content": content, "file_path": "kestrel.md", "chunk_id": CHUNK_ID}])))
+    requests = _install_transport(monkeypatch, [_KESTREL_CHUNK])
 
-    text = await lightrag_tools.knowledge_search("What is the calibration constant of the Kestrel Array?")
+    text = await lightrag_tools.knowledge_search(_KESTREL_QUERY)
 
+    _assert_one_query_data_request(requests, _KESTREL_QUERY)
     assert "K7-4471-QX" in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("max_chars", "query"),
+    [(1, _KESTREL_QUERY), (2, _KESTREL_QUERY), (3, _KESTREL_QUERY), (1, "Which seal fits pump 7?"), (2, "Which seal fits pump 7?")],
+)
+async def test_a_budget_without_room_for_a_query_term_keeps_the_head_path(monkeypatch: pytest.MonkeyPatch, max_chars: int, query: str) -> None:
+    # No term fits, so the whole chunk reaches format_result, which cuts its head
+    # and never cites a bare ellipsis, exactly as without the query excerpt.
+    chunks = [{**_KESTREL_CHUNK, "content": _KESTREL_CHUNK["content"].replace("K7-4471-QX", "pump 7")}]
+    requests = _install_transport(monkeypatch, chunks, config=_config(extra={"max_chars_per_chunk": max_chars}))
+
+    text, artifact = await lightrag_tools._search(query, with_sources=True)
+
+    _assert_one_query_data_request(requests, query)
+    assert (text, artifact) == format_result(normalize_retrieval_result(_data(chunks=chunks)), max_chars_per_chunk=max_chars, max_total_chars=8000)
+    if max_chars == 1:
+        assert artifact["knowledge_sources"] == []
+        assert text == "[1] Unattributed content\n…"
+
+
+@pytest.mark.anyio
+async def test_the_smallest_query_excerpt_still_cites_retrieved_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    chunks = [{**_KESTREL_CHUNK, "content": _KESTREL_CHUNK["content"].replace("K7-4471-QX", "pump 7")}]
+    _install_transport(monkeypatch, chunks, config=_config(extra={"max_chars_per_chunk": 3}))
+
+    text, artifact = await lightrag_tools._search("Which seal fits pump 7?", with_sources=True)
+
+    assert [source["excerpt"] for source in artifact["knowledge_sources"]] == ["…7…"]
+    assert text.endswith("\n…7…")
 
 
 @pytest.mark.parametrize(
@@ -533,6 +593,21 @@ def test_query_excerpt_keeps_the_matching_slice(query: str, content: str, expect
 
     assert expected in excerpt
     assert len(excerpt) <= 800
+
+
+@pytest.mark.parametrize(
+    ("content", "query", "max_chars", "expected"),
+    [
+        # "240" is nested in "PUMP-240-AX-17", whose end lies past the window:
+        # the long match must not stretch the run that covers the short one.
+        ("x" * 100 + "gas oil  PUMP-240-AX-17" + "x" * 100, "gas oil 240 PUMP-240-AX-17", 20, "gas oil  PUMP-240"),
+        # Only the second, overlapping "aaa" in "aaaa" fits beside "pump".
+        ("aaaapump" + "x" * 20, "pump aaa", 9, "aaapump"),
+    ],
+    ids=["nested-terms", "overlapping-occurrences"],
+)
+def test_query_excerpt_covers_every_term_one_window_can_hold(content: str, query: str, max_chars: int, expected: str) -> None:
+    assert expected in lightrag_formatting.query_excerpt(content, query, max_chars)
 
 
 def test_query_excerpt_without_a_matching_term_is_the_old_head() -> None:
@@ -564,3 +639,31 @@ def test_query_excerpt_is_a_bounded_verbatim_slice_holding_a_query_term(content:
     middle = excerpt.removeprefix("…").removesuffix("…")
     assert middle in content
     assert any(re.search(re.escape(term), middle, re.IGNORECASE) for term in terms)
+
+
+def _most_terms_in_one_window(content: str, terms: list[str], size: int) -> int:
+    """Reference model: try every window of ``size`` characters."""
+    return max(sum(1 for term in terms if re.search(re.escape(term), content[start : start + size], re.IGNORECASE)) for start in range(len(content) - size + 1))
+
+
+# "240" and "pump" sit inside "PUMP-240-AX-17"; "aaa" occurs twice, overlapping, in "aaaa".
+_NESTED_TERMS = ["PUMP-240-AX-17", "240", "pump", "gas", "oil", "aaa"]
+
+
+@settings(max_examples=600, deadline=None)
+@given(
+    content=st.lists(st.sampled_from([*_NESTED_TERMS, " ", "a"]), min_size=1, max_size=10).map("".join),
+    query=st.permutations(_NESTED_TERMS).map(" ".join),
+)
+def test_query_excerpt_covers_as_many_terms_as_the_best_window(content: str, query: str) -> None:
+    # Every budget, so the window edge falls inside each long match at least once.
+    for max_chars in range(3, len(content)):
+        size = max_chars - 2
+        terms = [term for term in lightrag_formatting._query_terms(query) if len(term) <= size]
+        if not any(re.search(re.escape(term), content, re.IGNORECASE) for term in terms):
+            continue
+
+        middle = lightrag_formatting.query_excerpt(content, query, max_chars).removeprefix("…").removesuffix("…")
+
+        assert len(middle) <= size and middle in content
+        assert sum(1 for term in terms if re.search(re.escape(term), middle, re.IGNORECASE)) >= _most_terms_in_one_window(content, terms, size)

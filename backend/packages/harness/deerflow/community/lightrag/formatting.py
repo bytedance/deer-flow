@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -37,6 +36,51 @@ def _query_terms(query: str) -> set[str]:
     return terms
 
 
+def _covering_run(hits: list[tuple[int, int, str]], size: int) -> tuple[int, int]:
+    """Return the shortest span that holds the most distinct terms within ``size``.
+
+    A best window can slide right until it opens at a hit without losing a
+    covered hit, so every hit start is a candidate left edge. Hits join in
+    order of their end and leave once the left edge passes their start, so a
+    long match such as "pump-240-ax-17" cannot stretch a run that already
+    covers a term nested in it, such as "240".
+    """
+    anchors = sorted({start for start, _, _ in hits})
+    by_end = sorted(range(len(hits)), key=lambda index: hits[index][1])
+
+    def sweep(target: int) -> tuple[int, tuple[int, int]]:
+        most, best = 0, (0, 0)
+        counts: dict[str, int] = {}
+        # 0: not joined yet, 1: covered, 2: starts before the left edge.
+        state = [0] * len(hits)
+        passed = joined = 0
+        for anchor in anchors:
+            while hits[passed][0] < anchor:
+                if state[passed] == 1:
+                    term = hits[passed][2]
+                    counts[term] -= 1
+                    if not counts[term]:
+                        del counts[term]
+                state[passed] = 2
+                passed += 1
+            while joined < len(by_end) and len(counts) < target and hits[by_end[joined]][1] <= anchor + size:
+                index = by_end[joined]
+                if not state[index]:
+                    state[index] = 1
+                    counts[hits[index][2]] = counts.get(hits[index][2], 0) + 1
+                joined += 1
+            covered_end = hits[by_end[joined - 1]][1] if joined else anchor
+            if len(counts) > most or (len(counts) == most and covered_end - anchor < best[1] - best[0]):
+                most, best = len(counts), (anchor, covered_end)
+        return most, best
+
+    # The first sweep finds the most terms one window can hold. The second
+    # stops growing each window once it holds that many, so the run it
+    # records for every left edge is the shortest one.
+    most, _ = sweep(len(hits) + 1)
+    return sweep(most)[1]
+
+
 def query_excerpt(content: str, query: str, max_chars: int) -> str:
     """Return at most ``max_chars`` of ``content`` around the query terms.
 
@@ -44,39 +88,24 @@ def query_excerpt(content: str, query: str, max_chars: int) -> str:
     several times the per-chunk budget, so keeping only the head drops most
     retrieved evidence. The excerpt is the verbatim slice that covers the most distinct
     query terms, marked with an ellipsis on each elided side. Without a
-    matching term it is exactly the head ``truncate`` keeps.
+    matching term that fits the budget it is exactly the head ``truncate``
+    keeps.
     """
+    return _query_slice(content, query, max_chars) or _truncate(content, max_chars)
+
+
+def _query_slice(content: str, query: str, max_chars: int) -> str | None:
+    """Return the query excerpt, or ``None`` when no query term fits the budget."""
     if len(content) <= max_chars:
         return content
     size = max_chars - 2 * len(_ELLIPSIS)
     # Search the original text case-insensitively: lowercasing first can change
-    # the length of some characters and shift every offset after them.
-    hits = sorted((match.start(), match.end(), term) for term in _query_terms(query) if len(term) <= size for match in re.finditer(re.escape(term), content, re.IGNORECASE))
-    if size <= 0 or not hits:
-        return _truncate(content, max_chars)
-    # Shortest run of hits that covers the most distinct terms within one
-    # window: slide the right end, drop left hits that overflow the window or
-    # whose term recurs later in the run, and track the run's furthest end.
-    best: tuple[int, int] | None = None
-    counts: dict[str, int] = {}
-    furthest: deque[int] = deque()
-    left = 0
-    for right, (_, end, term) in enumerate(hits):
-        counts[term] = counts.get(term, 0) + 1
-        while furthest and hits[furthest[-1]][1] <= end:
-            furthest.pop()
-        furthest.append(right)
-        while hits[furthest[0]][1] - hits[left][0] > size or counts[hits[left][2]] > 1:
-            dropped = hits[left][2]
-            counts[dropped] -= 1
-            if not counts[dropped]:
-                del counts[dropped]
-            if furthest[0] == left:
-                furthest.popleft()
-            left += 1
-        score = (len(counts), hits[left][0] - hits[furthest[0]][1])
-        if best is None or score > best:
-            best, covered_start, covered_end = score, hits[left][0], hits[furthest[0]][1]
+    # the length of some characters and shift every offset after them. The
+    # lookahead also finds overlapping occurrences, such as both "aa" in "aaa".
+    hits = sorted((match.start(), match.start() + len(term), term) for term in _query_terms(query) if len(term) <= size for match in re.finditer(f"(?={re.escape(term)})", content, re.IGNORECASE))
+    if not hits:
+        return None
+    covered_start, covered_end = _covering_run(hits, size)
     # Keep a little context before the first term; most of the room follows it.
     slack = size - (covered_end - covered_start)
     start = max(0, min(covered_start - slack // 4, len(content) - size))
@@ -94,7 +123,10 @@ def normalize_retrieval_result(result: Mapping[str, Any], *, query: str | None =
     """Use /query/data chunks and joined references, never graph summaries.
 
     With ``query`` and ``excerpt_chars``, a chunk longer than the budget is
-    reduced to the query-relevant slice instead of being cut at its head.
+    reduced to the query-relevant slice instead of being cut at its head. A
+    chunk without a matching term that fits the budget stays whole, so
+    ``format_result`` still sees the original text when it cuts the head and
+    decides whether a bare ellipsis can carry a citation.
     """
     references = _reference_file_paths(result.get("references"))
     hits = []
@@ -104,7 +136,7 @@ def normalize_retrieval_result(result: Mapping[str, Any], *, query: str | None =
             continue
         content = content.strip()[:100_000]
         if query and excerpt_chars:
-            content = query_excerpt(content, query, excerpt_chars)
+            content = _query_slice(content, query, excerpt_chars) or content
         title = chunk.get("file_path")
         if not isinstance(title, str) or not title.strip():
             title = references.get(str(chunk.get("reference_id")))

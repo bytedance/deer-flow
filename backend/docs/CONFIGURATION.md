@@ -771,7 +771,8 @@ message. `max_chars_per_chunk` / `max_total_chars` bound the model-visible
 output size. A chunk longer than `max_chars_per_chunk` is reduced to the
 verbatim slice that covers the most query terms, marked with `…` on each elided
 side, instead of to its head, because LightRAG's default chunk of 1200 tokens is
-several times that budget. Without a matching term the head is kept as before.
+several times that budget. Without a matching term that fits the budget the head
+is kept as before.
 
 `api_key` is optional because LightRAG may run without authentication. Only
 omit it for loopback or trusted-network deployments — a network-exposed
