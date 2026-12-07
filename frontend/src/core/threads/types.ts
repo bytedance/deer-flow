@@ -97,7 +97,19 @@ export interface AgentThreadContext extends Record<string, unknown> {
   client?: AgentClientContext;
 }
 
+export type ThreadExecutionStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "waiting"
+  | "stopped";
+
 export interface AgentThread extends Thread<AgentThreadState> {
+  /** Thread search only. Missing or null when no owned run is known. */
+  execution_status?: ThreadExecutionStatus | null;
+  /** Latest owned run admission, used to distinguish newer chat turns from scheduler events. */
+  execution_created_at?: string | null;
   context?: AgentThreadContext;
   /**
    * Thread search only: a server-originated run of the viewer (schedule, IM,

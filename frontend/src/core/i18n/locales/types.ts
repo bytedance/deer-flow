@@ -1,5 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 
+import type { ThreadExecutionStatus } from "@/core/threads/types";
+
 export interface Translations {
   sharing: {
     title: string;
@@ -1514,6 +1516,10 @@ export interface Translations {
 
   // Chats
   chats: {
+    runStatus: Record<
+      Exclude<ThreadExecutionStatus, "stopped"> | "scheduled",
+      string
+    >;
     deleteChat: string;
     deleteConfirm: (title: string) => string;
     deleteFailed: string;

@@ -56,6 +56,28 @@ with references. A draft restored by undo survives an older send of identical
 text. Polishing preserves the field or keeps the original draft if the rewrite
 cannot identify it. Choosing a new template cancels the current polish request.
 
+### Run status in the sidebar
+
+Recent chats and chats grouped under projects have one status slot on the right.
+Hover over a marker for its label; screen readers can read the label too.
+
+| Marker | Meaning |
+| --- | --- |
+| Thin rotating ring | A chat run is queued or a run is in progress. Hover to distinguish the two; with reduced motion enabled the ring stays still. |
+| Small gray clock | A scheduled task is configured and waiting to run. |
+| Amber question bubble | Waiting for your answer or approval. Open the chat to respond. |
+| Solid blue dot | Completed. |
+| Solid red dot | Failed or timed out. |
+
+Chat-created schedules appear on their chat's row. Schedules without a chat
+link to task details until the first launch creates a chat. Opening a chat
+from the sidebar clears its current blue or red dot in this browser without
+changing the run's recorded outcome. A later run can show a new dot. Runs
+stopped from the composer have no status marker.
+
+Only structured requests show the reply marker. Older runs recorded as
+successful before this feature are not backfilled.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and

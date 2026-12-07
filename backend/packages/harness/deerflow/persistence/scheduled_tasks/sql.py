@@ -225,10 +225,20 @@ class ScheduledTaskRepository:
             return self._row_to_dict(row) if row is not None else None
 
     async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
-        stmt = select(ScheduledTaskRow).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
+        # A recurring task stays enabled between occurrences, even after a
+        # failure. Read the newest outcome (including never-launched failures)
+        # from the occurrence itself, not a guessed result from the parent.
+        latest_status = (
+            select(ScheduledTaskRunRow.status)
+            .where(ScheduledTaskRunRow.task_id == ScheduledTaskRow.id)
+            .order_by(ScheduledTaskRunRow.occurrence_seq.desc().nulls_last(), ScheduledTaskRunRow.created_at.desc(), ScheduledTaskRunRow.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        stmt = select(ScheduledTaskRow, latest_status).where(ScheduledTaskRow.user_id == user_id).order_by(ScheduledTaskRow.created_at.desc(), ScheduledTaskRow.id.desc())
         async with self._sf() as session:
             result = await session.execute(stmt)
-            return [self._row_to_dict(row) for row in result.scalars()]
+            return [{**self._row_to_dict(row), "latest_occurrence_status": status} for row, status in result]
 
     async def get_active_run_status(self, task_id: str) -> str | None:
         stmt = (

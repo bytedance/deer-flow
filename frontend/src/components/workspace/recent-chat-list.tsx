@@ -13,7 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import Link from "next/link";
-import { useParams, usePathname } from "next/navigation";
+import { useParams, usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -51,6 +51,8 @@ import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import { useI18n } from "@/core/i18n/hooks";
 import { useProjects } from "@/core/projects";
+import { taskPagePath } from "@/core/scheduled-tasks/events";
+import type { UnattachedSidebarTask } from "@/core/scheduled-tasks/sidebar-status";
 import { useLocalSettings } from "@/core/settings";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { exportThread, type ThreadExportFormat } from "@/core/threads/export";
@@ -80,12 +82,17 @@ import { isIMEComposing } from "@/lib/ime";
 
 import { MoveToProjectMenu, NewProjectDialog } from "./move-to-project-menu";
 import {
+  useSidebarThreadStatus,
+  useUnattachedSidebarTasks,
+} from "./sidebar-schedule-status";
+import {
   ThreadOriginIcon,
   ThreadUnreadDot,
   unreadLabelOfThread,
 } from "./thread-channel-source";
 import { useThreadDeleteDialog } from "./thread-delete-dialog";
 import { VirtualThreadList } from "./thread-list-virtualizer";
+import { ThreadRunStatusIndicator } from "./thread-run-status-indicator";
 import { ThreadShareDialog } from "./thread-share-dialog";
 import { useThreadArchiveAction } from "./use-thread-archive-action";
 
@@ -215,9 +222,26 @@ export function ThreadSidebarItem({
   const branchLabel = parentTitle
     ? t.chats.branchLabel(title, parentTitle)
     : undefined;
-  // The open thread is being read, so it never shows the dot (the chat page
-  // clears its server-side unread state).
-  const unread = thread.unread === true && !isActive;
+  const {
+    state: current,
+    viewed,
+    markViewed,
+  } = useSidebarThreadStatus(thread, user?.id);
+  // A locally acknowledged result must not fall back to the old unread dot.
+  const unread = thread.unread === true && !isActive && !viewed;
+  // Old search responses have no execution status. Keep the schedule's origin
+  // clock only then; it must never compete with a known run's status.
+  const legacyClock = current == null && origin?.kind === "schedule";
+  const status = legacyClock
+    ? "scheduled"
+    : current === "stopped" || viewed
+      ? null
+      : current;
+  const statusLabel = legacyClock
+    ? t.threads.origin.schedule
+    : status && Object.hasOwn(t.chats.runStatus, status)
+      ? t.chats.runStatus[status]
+      : undefined;
   const rowLabel = unread
     ? unreadLabelOfThread(branchLabel ?? title, t, origin)
     : branchLabel;
@@ -226,14 +250,27 @@ export function ThreadSidebarItem({
     <SidebarMenuItem className="group/side-menu-item">
       <SidebarMenuButton isActive={isActive} asChild>
         <Link
-          aria-label={rowLabel}
-          className="text-muted-foreground min-w-0 whitespace-nowrap group-hover/side-menu-item:overflow-hidden"
+          aria-label={
+            rowLabel && statusLabel && !legacyClock
+              ? `${rowLabel} · ${statusLabel}`
+              : rowLabel
+          }
+          className="text-muted-foreground min-w-0 whitespace-nowrap md:pr-2! md:group-focus-within/side-menu-item:pr-8! md:group-hover/side-menu-item:pr-8! md:group-has-[[data-state=open]]/side-menu-item:pr-8!"
           data-unread={unread ? "true" : undefined}
           data-branch-depth={
             branchEntry && branchEntry.depth > 0 ? branchEntry.depth : undefined
           }
           data-branch-parent-id={branchEntry?.parentThread?.thread_id}
           href={pathOfThread(thread)}
+          onClick={(event) => {
+            if (
+              !event.defaultPrevented &&
+              event.button === 0 &&
+              !event.altKey
+            ) {
+              markViewed();
+            }
+          }}
           title={branchLabel}
         >
           {branchEntry && branchEntry.depth > 0 && (
@@ -248,7 +285,7 @@ export function ThreadSidebarItem({
               {branchEntry.isLastSibling ? "└─" : "├─"}
             </span>
           )}
-          <ThreadOriginIcon origin={origin} />
+          {origin?.kind !== "schedule" && <ThreadOriginIcon origin={origin} />}
           {pinned && (
             <Pin
               aria-hidden="true"
@@ -256,7 +293,7 @@ export function ThreadSidebarItem({
             />
           )}
           <span className="min-w-0 truncate">{title}</span>
-          {(channelSource !== null || unread) && (
+          {(channelSource !== null || unread || statusLabel) && (
             <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
               {channelSource && (
                 <span
@@ -266,7 +303,11 @@ export function ThreadSidebarItem({
                   <span className="truncate">{channelSource.label}</span>
                 </span>
               )}
-              {unread && <ThreadUnreadDot />}
+              {status && statusLabel ? (
+                <ThreadRunStatusIndicator status={status} label={statusLabel} />
+              ) : unread ? (
+                <ThreadUnreadDot />
+              ) : null}
             </span>
           )}
         </Link>
@@ -410,7 +451,39 @@ export function ThreadSidebarItem({
   );
 }
 
+/** Page-created fresh schedules have no chat to link to until first launch. */
+function UnattachedScheduleItem({ task }: { task: UnattachedSidebarTask }) {
+  const { t } = useI18n();
+  const path = usePathname();
+  const params = useSearchParams();
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton
+        asChild
+        isActive={
+          path === "/workspace/scheduled-tasks" &&
+          params.get("task_id") === task.id
+        }
+      >
+        <Link
+          className="text-muted-foreground min-w-0"
+          href={taskPagePath(task.id)}
+        >
+          <span className="min-w-0 truncate">{task.title}</span>
+          <span className="ml-auto inline-flex shrink-0">
+            <ThreadRunStatusIndicator
+              status={task.state}
+              label={t.chats.runStatus[task.state]}
+            />
+          </span>
+        </Link>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  );
+}
+
 export function RecentChatList() {
+  const unattachedTasks = useUnattachedSidebarTasks();
   const { t } = useI18n();
   const pathname = usePathname();
   const { thread_id: threadIdFromPath } = useParams<{
@@ -428,10 +501,10 @@ export function RecentChatList() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-  } = useInfiniteThreads({
-    archived:
-      env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ? undefined : false,
-  });
+  } = useInfiniteThreads(
+    { archived: isStaticWebsiteOnly() ? undefined : false },
+    { watchExecution: !isStaticWebsiteOnly() },
+  );
   // Project discovery doubles as the exclusion oracle for grouped mode: an
   // assigned thread may leave this flat list ONLY when its project group can
   // actually render in `ProjectsSection`. Any query error (or not-yet-loaded
@@ -535,6 +608,7 @@ export function RecentChatList() {
   // exist on the server. Keep the pagination controls mounted then; flat mode
   // keeps the original "empty list renders nothing" behavior.
   if (
+    unattachedTasks.length === 0 &&
     visibleThreads.length === 0 &&
     !(grouped && hasNextPage && threadListModel.canLoadMore)
   ) {
@@ -554,6 +628,9 @@ export function RecentChatList() {
             className="flex w-full flex-col gap-1"
             style={{ overflowAnchor: "none" }}
           >
+            {unattachedTasks.map((task) => (
+              <UnattachedScheduleItem key={task.id} task={task} />
+            ))}
             <VirtualThreadList
               estimateSize={36}
               gap={4}

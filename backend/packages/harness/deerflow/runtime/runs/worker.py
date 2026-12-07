@@ -1238,6 +1238,7 @@ async def run_agent(
     delivery_content: dict[str, Any] | None = None
     goal_completion: _GoalCompletionCandidate | None = None
     pending_pause = False
+    detected_input_request: dict[str, Any] | None = None
     streamed_interrupts: list[Any] = []
     input_control = None
     approval_runtime = None
@@ -2167,6 +2168,18 @@ async def run_agent(
                 delivery_error = _delivery_error(delivery_content)
             if not delivery_error:
                 await _pin_run_checkpoint(record, checkpointer, invocation_id)
+                if not pending_pause and accessor is not None and not record.abort_event.is_set() and not record.ownership_lost:
+                    # Clarification ends the graph in success, unlike a LangGraph
+                    # interrupt. Index it before terminal visibility so a sidebar
+                    # leaving its running poll never latches a false completion.
+                    try:
+                        from deerflow.agents.human_input import extract_unanswered_human_input_request
+
+                        detected_input_request = record.human_input_request or extract_unanswered_human_input_request(await _materialized_checkpoint_messages(accessor, thread_id))
+                        if detected_input_request:
+                            await run_manager.index_input_request(run_id)
+                    except Exception:
+                        logger.debug("Failed to inspect trailing human_input_request for run %s (non-fatal)", run_id, exc_info=True)
             cancel_action = await run_manager.set_status_if_not_cancelled(
                 run_id,
                 RunStatus.error if delivery_error else (RunStatus.waiting_for_input if pending_pause else RunStatus.success),
@@ -2534,13 +2547,10 @@ async def run_agent(
                     except Exception:
                         logger.debug("Failed to update thread_meta status for %s (non-fatal)", thread_id)
 
-                if started and not record.ownership_lost and accessor is not None and record.status == RunStatus.success and not record.abort_event.is_set() and record.human_input_request is None:
-                    try:
-                        from deerflow.agents.human_input import extract_unanswered_human_input_request
-
-                        record.human_input_request = extract_unanswered_human_input_request(await _materialized_checkpoint_messages(accessor, thread_id))
-                    except Exception:
-                        logger.debug("Failed to inspect trailing human_input_request for run %s (non-fatal)", run_id, exc_info=True)
+                # Cancellation or final delivery checks may have superseded
+                # the staged success. Only forward a question on actual success.
+                if detected_input_request is not None and record.status == RunStatus.success and not record.abort_event.is_set() and not record.ownership_lost:
+                    record.human_input_request = detected_input_request
 
                 if not record.ownership_lost and not getattr(record, "terminal_status_persisted", True):
                     try:

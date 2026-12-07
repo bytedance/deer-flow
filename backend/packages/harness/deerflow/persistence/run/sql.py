@@ -19,12 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime.run_origin import origin_kind_of
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
     LeaseRenewal,
     RunIdempotencyConflict,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     normalize_run_created_at_iso,
 )
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
@@ -93,6 +95,21 @@ class RunRepository(RunStore):
                 query = query.where(scope_filter(RunRow.user_id, user_id))
             rows = await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(limit))
             return [self._row_to_dict(row) for row in rows.scalars()]
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        if not thread_ids:
+            return {}
+        # Rank only IDs; read the tiny projection (including one JSON key)
+        # from the winning rows, not the transcripts or metadata of every run.
+        ranked = (
+            select(RunRow.run_id, func.row_number().over(partition_by=RunRow.thread_id, order_by=(RunRow.created_at.desc(), RunRow.run_id.desc())).label("rank"))
+            .where(RunRow.thread_id.in_(thread_ids), RunRow.user_id == user_id, RunRow.operation_kind == "run")
+            .subquery()
+        )
+        query = select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at).join(ranked, ranked.c.run_id == RunRow.run_id).where(ranked.c.rank == 1)
+        async with self._sf() as session:
+            rows = await session.execute(query)
+            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at)) for thread_id, status, reason, has_request, created_at in rows}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         async with self._sf() as session:

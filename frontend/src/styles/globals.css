@@ -213,6 +213,8 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-run-attention: var(--run-attention);
+  --color-run-completed: var(--run-completed);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -286,6 +288,8 @@
   --border: oklch(0.922 0.0098 87.47);
   --input: oklch(0.88 0.0098 87.47);
   --ring: oklch(0.58 0.18 255);
+  --run-attention: oklch(0.52 0.12 65);
+  --run-completed: #3a83f7;
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -347,6 +351,8 @@ html.dark .shiki span {
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.74 0.16 255);
+  --run-attention: oklch(0.8 0.13 75);
+  --run-completed: oklch(0.74 0.16 255);
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
   --chart-3: oklch(0.769 0.188 70.08);

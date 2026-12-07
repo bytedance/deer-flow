@@ -1687,6 +1687,44 @@ async def test_terminal_cycle_collection_is_coalesced_contextless_and_off_loop(m
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("heartbeat", [False, True])
+async def test_successful_run_indexes_unanswered_input_without_storing_question_text(heartbeat):
+    runs = MemoryRunStore()
+    at_terminal_write = []
+
+    class InspectingManager(RunManager):
+        async def set_status_if_not_cancelled(self, run_id, status, **kwargs):
+            if status == RunStatus.success and not at_terminal_write:
+                at_terminal_write.append(copy.deepcopy(await runs.get(run_id)))
+            return await super().set_status_if_not_cancelled(run_id, status, **kwargs)
+
+    class Agent:
+        async def astream(self, *_args, **_kwargs):
+            yield {"messages": []}
+
+        async def aget_state(self, _config):
+            return SimpleNamespace(values={"messages": [{"type": "tool", "artifact": {"human_input": {"kind": "human_input_request", "question": "Which city?"}}}]})
+
+    manager = InspectingManager(store=runs, worker_id="worker-1", run_ownership_config=RunOwnershipConfig(heartbeat_enabled=heartbeat, lease_seconds=30, grace_seconds=10))
+    record = await manager.create("ask", user_id="alice", metadata={"deerflow_pending_input_run": "forged"})
+    assert "deerflow_pending_input_run" not in record.metadata
+    await run_agent(
+        SimpleNamespace(publish=AsyncMock(), publish_end=AsyncMock(), cleanup=AsyncMock()),
+        manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=lambda **_kwargs: Agent(),
+        graph_input={},
+        config={},
+    )
+    assert record.status == RunStatus.success
+    assert record.human_input_request["question"] == "Which city?"
+    assert at_terminal_write[0]["status"] == "running"
+    assert at_terminal_write[0]["metadata"]["deerflow_pending_input_run"] == record.run_id
+    assert "Which city?" not in str(at_terminal_write[0]["metadata"])
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("fail_checkpoint_inspection", [False, True])
 async def test_run_agent_releases_terminal_runtime_callbacks(caplog, fail_checkpoint_inspection):
     from deerflow.runtime.journal import RunJournal

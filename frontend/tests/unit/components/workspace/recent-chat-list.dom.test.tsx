@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 
 const nav = rs.hoisted(() => ({ activeThreadId: null as string | null }));
 
@@ -17,11 +23,13 @@ rs.mock("next/navigation", () => ({
 
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { RecentChatList } from "@/components/workspace/recent-chat-list";
+import { SidebarScheduleProvider } from "@/components/workspace/sidebar-schedule-status";
 import { ThreadDeleteDialogProvider } from "@/components/workspace/thread-delete-dialog";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import type { User } from "@/core/auth/types";
 import type { Locale } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 import {
   INFINITE_THREADS_QUERY_KEY_PREFIX,
   type InfiniteThreadsData,
@@ -79,7 +87,13 @@ const THREADS: AgentThread[] = [
 
 const clients: QueryClient[] = [];
 
-function renderList(locale: Locale, activeThreadId: string | null = null) {
+function renderList(
+  locale: Locale,
+  activeThreadId: string | null = null,
+  threads: AgentThread[] = THREADS,
+  schedules: ScheduledTask[] = [],
+  userId = "user-1",
+) {
   nav.activeThreadId = activeThreadId;
   document.cookie = `locale=${locale}; path=/`;
   // Cached thread pages never go stale, so the list renders them without a
@@ -88,15 +102,16 @@ function renderList(locale: Locale, activeThreadId: string | null = null) {
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   clients.push(queryClient);
+  queryClient.setQueryData(["scheduled-tasks"], schedules);
   queryClient.setQueryData<InfiniteThreadsData>(
     [...INFINITE_THREADS_QUERY_KEY_PREFIX, { archived: false }],
     {
-      pages: [{ threads: THREADS, hiddenCount: 0, hasMore: false }],
+      pages: [{ threads, hiddenCount: 0, hasMore: false }],
       pageParams: [0],
     },
   );
   const user = {
-    id: "user-1",
+    id: userId,
     email: "user@example.test",
     system_role: "user",
   } as User;
@@ -106,7 +121,9 @@ function renderList(locale: Locale, activeThreadId: string | null = null) {
         <AuthProvider initialUser={user}>
           <SidebarProvider>
             <ThreadDeleteDialogProvider>
-              <RecentChatList />
+              <SidebarScheduleProvider>
+                <RecentChatList />
+              </SidebarScheduleProvider>
             </ThreadDeleteDialogProvider>
           </SidebarProvider>
         </AuthProvider>
@@ -123,15 +140,24 @@ function rowLink(threadId: string): HTMLElement {
   return link!;
 }
 
+function openRow(link: HTMLElement) {
+  // Exercise the real link handler without leaving the test document.
+  document.body.addEventListener("click", (event) => event.preventDefault(), {
+    once: true,
+  });
+  fireEvent.click(link);
+}
+
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   nav.activeThreadId = null;
   document.cookie = "locale=; max-age=0; path=/";
   clients.splice(0).forEach((client) => client.clear());
 });
 
 describe("RecentChatList origin markers and unread state", () => {
-  test("an unread scheduled run shows the clock, its title and the dot", async () => {
+  test("a legacy scheduled run shows a single clock and keeps its unread label", async () => {
     renderList("en-US");
     const link = await screen.findByRole("link", {
       name: "Scheduled run, Release checklist reminder · 10-05 20:21, unread",
@@ -140,9 +166,7 @@ describe("RecentChatList origin markers and unread state", () => {
     expect(
       within(link).getByRole("img", { name: "Scheduled run" }),
     ).not.toBeNull();
-    const dot = within(link).getByTestId("thread-unread-dot");
-    expect(dot.textContent).toBe("Unread");
-    expect(dot.querySelector('[aria-hidden="true"]')).not.toBeNull();
+    expect(within(link).queryByTestId("thread-unread-dot")).toBeNull();
   });
 
   test("an IM thread shows its provider icon, chip and dot; a read thread has no dot", async () => {
@@ -193,9 +217,7 @@ describe("RecentChatList origin markers and unread state", () => {
       name: "定时运行，Release checklist reminder · 10-05 20:21，未读",
     });
     expect(within(run).getByRole("img", { name: "定时运行" })).not.toBeNull();
-    expect(within(run).getByTestId("thread-unread-dot").textContent).toBe(
-      "未读",
-    );
+    expect(within(run).queryByTestId("thread-unread-dot")).toBeNull();
     const feishu = screen.getByRole("link", {
       name: "来自飞书，Weekly numbers，未读",
     });
@@ -218,5 +240,232 @@ describe("RecentChatList origin markers and unread state", () => {
     expectNoRawIdentifiers(container);
     expect(container.textContent).not.toContain("feishu");
     expect(container.textContent).not.toContain("channel");
+  });
+});
+
+describe("RecentChatList execution status", () => {
+  const statuses = [
+    ["queued", "Queued", "排队中"],
+    ["running", "Running", "运行中"],
+    ["waiting", "Waiting for your reply", "等你回复"],
+    ["failed", "Run failed", "执行失败"],
+    ["completed", "Completed", "已完成"],
+  ] as const;
+
+  test.each([
+    ["completed", "Completed"],
+    ["failed", "Run failed"],
+  ] as const)(
+    "opening a %s chat dismisses just that result for this browser account",
+    (state, label) => {
+      const result = {
+        ...thread(OWN_THREAD, "Daily summary", {}, true),
+        execution_status: state,
+        execution_created_at: "2026-12-08T09:45:00Z",
+      };
+      const list = renderList("en-US", null, [result]);
+      const row = rowLink(OWN_THREAD);
+      expect(within(row).getByRole("img", { name: label })).not.toBeNull();
+
+      openRow(row);
+      expect(within(row).queryByRole("img", { name: label })).toBeNull();
+      expect(within(row).queryByTestId("thread-unread-dot")).toBeNull();
+      list.unmount();
+
+      const reopened = renderList("en-US", null, [
+        { ...result, updated_at: "2026-12-08T10:30:00Z" },
+      ]);
+      expect(
+        within(rowLink(OWN_THREAD)).queryByRole("img", { name: label }),
+      ).toBeNull();
+      reopened.unmount();
+
+      const otherAccount = renderList("en-US", null, [result], [], "user-2");
+      expect(
+        within(rowLink(OWN_THREAD)).getByRole("img", { name: label }),
+      ).not.toBeNull();
+      otherAccount.unmount();
+
+      renderList("en-US", null, [
+        { ...result, execution_created_at: "2026-12-08T11:00:00Z" },
+      ]);
+      expect(
+        within(rowLink(OWN_THREAD)).getByRole("img", { name: label }),
+      ).not.toBeNull();
+    },
+  );
+
+  test("future or unrecognized statuses leave the chat link usable", () => {
+    const unknown = ["future_status", "constructor"].map(
+      (execution_status) => ({
+        ...thread(execution_status, "Old client", {}, false),
+        execution_status,
+      }),
+    ) as unknown as AgentThread[];
+    renderList("en-US", null, unknown);
+    for (const row of unknown) {
+      const link = rowLink(row.thread_id);
+      expect(link.textContent).toBe("Old client");
+      expect(within(link).queryByRole("img")).toBeNull();
+    }
+  });
+
+  test("stopping a chat leaves its title and unread dot, without a stop badge", () => {
+    const stopped = {
+      ...thread("stopped", "Research", {}, true),
+      execution_status: "stopped" as const,
+    };
+    renderList("en-US", null, [stopped]);
+    const link = screen.getByRole("link", { name: "Research, unread" });
+    expect(within(link).queryByRole("img")).toBeNull();
+    expect(within(link).getByTestId("thread-unread-dot")).not.toBeNull();
+  });
+
+  test("a scheduled chat uses only its latest run marker, never a clock next to a terminal dot", () => {
+    const source = { deerflow_origin: { kind: "schedule" } };
+    const rows = statuses.map(([execution_status]) => ({
+      ...thread(execution_status, "Daily summary", source, true),
+      execution_status,
+    }));
+    renderList("en-US", null, rows);
+    for (const [status, label] of statuses) {
+      const row = rowLink(status);
+      const marker = within(row).getByRole("img", { name: label });
+      expect(within(row).getAllByRole("img")).toHaveLength(1);
+      expect(row.querySelector('[data-origin-kind="schedule"]')).toBeNull();
+      expect(within(row).queryByTestId("thread-unread-dot")).toBeNull();
+      expect(row.getAttribute("aria-label")).toContain("unread");
+      expect(row.textContent).not.toMatch(/\d+:\d+/);
+      if (status === "running") {
+        expect(marker.querySelector("svg circle")).not.toBeNull();
+        expect(marker.querySelector("svg path")).not.toBeNull();
+      }
+    }
+  });
+
+  for (const locale of ["en-US", "zh-CN"] as const) {
+    test(`shows the latest run without hiding unread or older chats (${locale})`, () => {
+      const rows = statuses.map(([execution_status], index) => ({
+        ...thread(`status-${index}`, `Report ${index}`, {}, true),
+        execution_status,
+      }));
+      renderList(locale, null, [...rows, ...THREADS]);
+      for (const [index, [status, en, zh]] of statuses.entries()) {
+        const label = locale === "en-US" ? en : zh;
+        const link = screen.getByRole("link", { name: new RegExp(label) });
+        expect(link.getAttribute("href")).toBe(
+          `/workspace/chats/status-${index}`,
+        );
+        const marker = within(link).getByRole("img", { name: label });
+        expect(marker.title).toBe(label);
+        expect(marker.tabIndex).toBe(-1);
+        if (status === "completed" || status === "failed") {
+          const dot = marker.querySelector('[aria-hidden="true"]')!;
+          expect(dot.classList.contains("size-2")).toBe(true);
+          expect(dot.classList.contains("rounded-full")).toBe(true);
+          expect(
+            dot.classList.contains(
+              status === "completed" ? "bg-run-completed" : "bg-destructive",
+            ),
+          ).toBe(true);
+        } else {
+          const svg = marker.querySelector("svg")!;
+          expect(svg.getAttribute("aria-hidden")).toBe("true");
+          expect(svg.classList.contains("motion-safe:animate-spin")).toBe(
+            status === "running" || status === "queued",
+          );
+        }
+        expect(within(link).queryByTestId("thread-unread-dot")).toBeNull();
+        expect(link.getAttribute("aria-label")).toContain(
+          locale === "en-US" ? "unread" : "未读",
+        );
+        expect(
+          within(link.closest("li")!).getByRole("button", {
+            name: locale === "en-US" ? "More" : "更多",
+          }),
+        ).not.toBeNull();
+      }
+      // An old idle thread with no run evidence isn't a successful run.
+      expect(within(rowLink(OWN_THREAD)).queryByRole("img")).toBeNull();
+    });
+  }
+});
+
+describe("configured schedule rows", () => {
+  const scheduled: ScheduledTask = {
+    id: "plan",
+    title: "Daily report",
+    prompt: "Prepare the report",
+    assistant_id: null,
+    origin_thread_id: null,
+    thread_id: null,
+    context_mode: "fresh_thread_per_run",
+    schedule_type: "interval",
+    schedule_spec: {},
+    timezone: "UTC",
+    status: "enabled",
+    run_count: 0,
+    next_run_at: "2027-01-01T10:00:00Z",
+    last_run_id: null,
+    last_run_at: null,
+    last_thread_id: null,
+    last_error: null,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+  };
+  test("a page-created schedule is available before there are chats and links to the actual task", () => {
+    renderList("en-US", null, [], [scheduled]);
+    const link = screen.getByRole("link", { name: "Daily report Scheduled" });
+    expect(link.getAttribute("href")).toBe(
+      "/workspace/scheduled-tasks?task_id=plan",
+    );
+    expect(within(link).getAllByRole("img")).toHaveLength(1);
+  });
+  test("acknowledging a linked schedule survives task edits, not a new occurrence", () => {
+    const chat = thread(OWN_THREAD, "Daily report", {}, false);
+    const task = {
+      ...scheduled,
+      origin_thread_id: OWN_THREAD,
+      latest_occurrence_status: "success" as const,
+      last_run_id: "first",
+    };
+    const first = renderList("en-US", null, [chat], [task]);
+    const row = rowLink(OWN_THREAD);
+    expect(within(row).getByRole("img", { name: "Completed" })).not.toBeNull();
+    openRow(row);
+    expect(within(row).queryByRole("img", { name: "Completed" })).toBeNull();
+    first.unmount();
+
+    const edited = { ...task, updated_at: "2026-12-08T11:30:00Z" };
+    const second = renderList("en-US", null, [chat], [edited]);
+    expect(
+      within(rowLink(OWN_THREAD)).queryByRole("img", { name: "Completed" }),
+    ).toBeNull();
+    second.unmount();
+
+    renderList("en-US", null, [chat], [{ ...edited, last_run_id: "second" }]);
+    expect(
+      within(rowLink(OWN_THREAD)).getByRole("img", { name: "Completed" }),
+    ).not.toBeNull();
+  });
+
+  test("a chat-created schedule replaces the setup turn's completed dot, without adding a second row", () => {
+    const own = {
+      ...thread(OWN_THREAD, "Daily report", {}, false),
+      execution_status: "completed" as const,
+      execution_created_at: "2026-12-01T09:59:50Z",
+    };
+    renderList(
+      "en-US",
+      null,
+      [own],
+      [{ ...scheduled, origin_thread_id: OWN_THREAD }],
+    );
+    const link = rowLink(OWN_THREAD);
+    expect(within(link).getByRole("img", { name: "Scheduled" })).not.toBeNull();
+    openRow(link);
+    expect(within(link).getByRole("img", { name: "Scheduled" })).not.toBeNull();
+    expect(within(link).queryByRole("img", { name: "Completed" })).toBeNull();
+    expect(screen.getAllByRole("link")).toHaveLength(1);
   });
 });

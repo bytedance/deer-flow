@@ -4,16 +4,24 @@ import {
   QueryClientProvider,
   type Query,
 } from "@tanstack/react-query";
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 
 rs.mock("@/core/scheduled-tasks/api", () => ({
   fetchScheduledTask: rs.fn(),
+  triggerScheduledTask: rs.fn(),
 }));
 
 import { GatewayApiError, parseGatewayApiError } from "@/core/api/errors";
-import { fetchScheduledTask } from "@/core/scheduled-tasks/api";
-import { useScheduledTask } from "@/core/scheduled-tasks/hooks";
+import { I18nProvider } from "@/core/i18n/context";
+import {
+  fetchScheduledTask,
+  triggerScheduledTask,
+} from "@/core/scheduled-tasks/api";
+import {
+  useScheduledTask,
+  useTriggerScheduledTask,
+} from "@/core/scheduled-tasks/hooks";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 
 const fetchTask = rs.mocked(fetchScheduledTask);
@@ -24,7 +32,9 @@ function setup() {
   const client = new QueryClient();
   clients.push(client);
   const wrapper = ({ children }: PropsWithChildren) => (
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en-US">{children}</I18nProvider>
+    </QueryClientProvider>
   );
   return { client, wrapper };
 }
@@ -130,4 +140,20 @@ describe("useScheduledTask", () => {
     await waitFor(() => expect(result.current[1].isSuccess).toBe(true));
     expect(fetchTask).toHaveBeenCalledTimes(1);
   });
+});
+
+it("refreshes the sidebar immediately after Run once now launches an occurrence", async () => {
+  const { client, wrapper } = setup();
+  const sidebarKey = ["threads", "searchInfinite", { archived: false }];
+  client.setQueryData(sidebarKey, { pages: [], pageParams: [] });
+  const { result } = renderHook(() => useTriggerScheduledTask(), { wrapper });
+  rs.mocked(triggerScheduledTask).mockResolvedValue({
+    id: "task-1",
+    triggered: true,
+    outcome: "launched",
+    thread_id: "scheduled-chat",
+  });
+
+  await act(() => result.current.mutateAsync("task-1"));
+  expect(client.getQueryState(sidebarKey)?.isInvalidated).toBe(true);
 });

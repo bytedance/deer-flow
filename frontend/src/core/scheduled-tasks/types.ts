@@ -46,6 +46,8 @@ export type ScheduledTask = {
    * must read this field too (see `isTaskBusy` / `hasActiveRun`).
    */
   active_run_status?: ScheduledTaskActiveRunStatus | null;
+  /** List projection. The latest occurrence, including trials and launch failures. */
+  latest_occurrence_status?: ScheduledTaskRun["status"] | null;
   created_at: string;
   updated_at: string;
 };

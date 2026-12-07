@@ -14,6 +14,7 @@ import { WorkspaceChannelsList } from "./channels/workspace-channels-list";
 import { PluginNavigation } from "./plugin-navigation";
 import { ProjectsSection } from "./projects-section";
 import { RecentChatList } from "./recent-chat-list";
+import { SidebarScheduleProvider } from "./sidebar-schedule-status";
 import { ThreadDeleteDialogProvider } from "./thread-delete-dialog";
 import { WorkspaceHeader } from "./workspace-header";
 import { WorkspaceNavChatList } from "./workspace-nav-chat-list";
@@ -52,10 +53,10 @@ function WorkspaceSidebarContents() {
         <PluginNavigation />
         <WorkspaceChannelsList />
         {isSidebarOpen && (
-          <>
+          <SidebarScheduleProvider>
             <ProjectsSection />
             <RecentChatList />
-          </>
+          </SidebarScheduleProvider>
         )}
       </SidebarContent>
       <SidebarFooter>

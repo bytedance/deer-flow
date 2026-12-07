@@ -91,6 +91,7 @@ import {
   buildThreadsSearchQueryOptions,
   DEFAULT_THREAD_SEARCH_PARAMS,
   filterThreadSearchResults,
+  THREAD_SEARCH_REFETCH_INTERVAL_MS,
   type ThreadSearchParams,
 } from "./thread-search-query";
 import {
@@ -4407,7 +4408,10 @@ export function useInfiniteThreads(
     sortOrder: "desc",
     select: ["thread_id", "updated_at", "values", "metadata"],
   },
-  { enabled = true }: { enabled?: boolean } = {},
+  {
+    enabled = true,
+    watchExecution = false,
+  }: { enabled?: boolean; watchExecution?: boolean } = {},
 ) {
   const apiClient = getAPIClient();
   return useInfiniteQuery<
@@ -4429,7 +4433,21 @@ export function useInfiniteThreads(
     getNextPageParam: (lastPage, allPages) =>
       getInfiniteThreadsNextPageParam(lastPage, allPages),
     select: selectInfiniteThreads,
-    refetchOnWindowFocus: false,
+    // The workspace sidebar outlives the stream when the user opens another
+    // chat. Refresh its shared list, not one runs endpoint per sidebar row.
+    refetchInterval: watchExecution
+      ? (query) =>
+          query.state.data?.pages.some((page) =>
+            page.threads.some(
+              ({ execution_status }) =>
+                execution_status === "running" || execution_status === "queued",
+            ),
+          )
+            ? THREAD_SEARCH_REFETCH_INTERVAL_MS
+            : false
+      : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: watchExecution,
     enabled,
   });
 }
