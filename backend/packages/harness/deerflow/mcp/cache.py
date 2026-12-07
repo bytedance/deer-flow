@@ -261,8 +261,14 @@ def _effective_mcp_config_snapshot(config) -> str:
     The result may embed resolved credentials. It stays in process memory and
     is never logged or written back to disk.
     """
+    from deerflow.capabilities.runtime import unambiguous_mcp_installation_ids
+
+    enabled = config.get_enabled_mcp_servers()
+    # A disabled entry can make a live installation ID ambiguous. Include
+    # just the resulting selectable IDs, even if tool discovery is unchanged.
+    installation_ids = unambiguous_mcp_installation_ids(config)
     relevant = {
-        "enabled_servers": [(name, normalize_mcp_server_config(server)) for name, server in config.get_enabled_mcp_servers().items()],
+        "enabled_servers": [(name, normalize_mcp_server_config(server), sorted(installation_ids[name])) for name, server in enabled.items()],
         "mcpInterceptors": normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors")),
     }
     return json.dumps(relevant, sort_keys=True, ensure_ascii=False)

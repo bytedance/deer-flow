@@ -67,10 +67,11 @@ mcp.run(transport="stdio")
         reset_mcp_tools_cache()
 
 
-def _mcp_tools(selection):
+def _mcp_tools(selection, *, deployment_only=False):
     from deerflow.tools.mcp_metadata import is_mcp_tool
 
-    return [tool for tool in get_available_tools(app_config=_make_config(), groups=["mcp"], mcp_plugins=selection, mcp_user_id="fixture-owner") if is_mcp_tool(tool)]
+    tools = get_available_tools(app_config=_make_config(), groups=["mcp"], mcp_plugins=selection, mcp_user_id="fixture-owner", mcp_deployment_only=deployment_only)
+    return [tool for tool in tools if is_mcp_tool(tool)]
 
 
 def _assert_lookup(tool, server, catalog, *, name="lookup"):
@@ -147,6 +148,42 @@ def test_mcp_selection_keeps_catalog_and_cache_on_the_same_revision(collision_se
 
     (current,) = _mcp_tools(["installation-replacement"])
     _assert_lookup(current, "one", "catalog-replacement")
+
+
+def test_managed_selection_does_not_follow_legacy_alias_after_removal(collision_servers, monkeypatch):
+    servers, write_config = collision_servers
+    (original,) = _mcp_tools(["installation-one"], deployment_only=True)
+    _assert_lookup(original, "one", "catalog-one")
+    monkeypatch.setenv("ROLLOUT_CATALOG_ID", "installation-one")
+    replacement = {**servers["two"], "capability": {"id": "$ROLLOUT_CATALOG_ID"}}
+    write_config({"two": replacement})
+
+    assert _mcp_tools(["installation-one"], deployment_only=True) == []
+    (literal,) = _mcp_tools(["$ROLLOUT_CATALOG_ID"], deployment_only=True)
+    _assert_lookup(literal, "two", "catalog-two")
+    (inherited,) = _mcp_tools(["installation-one"])
+    assert inherited is literal
+
+
+def test_mcp_selection_detects_a_disabled_id_collision_during_cache_lookup(collision_servers, monkeypatch):
+    from deerflow.mcp import cache
+
+    servers, write_config = collision_servers
+    (original,) = _mcp_tools(["installation-one"])
+    _assert_lookup(original, "one", "catalog-one")
+    disabled = {**servers["one"], "enabled": False}
+    lookup = cache.get_cached_mcp_tools
+
+    def update_before_cache_lookup(**kwargs):
+        write_config({**servers, "disabled": disabled})
+        return lookup(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "get_cached_mcp_tools", update_before_cache_lookup)
+        assert _mcp_tools(["installation-one"]) == []
+    assert _mcp_tools(["installation-one"]) == []
+    (unrelated,) = _mcp_tools(["installation-two"])
+    _assert_lookup(unrelated, "two", "catalog-two")
 
 
 def test_stdio_assembly_uses_explicit_owner_and_keeps_the_deployment_cache_private(monkeypatch):

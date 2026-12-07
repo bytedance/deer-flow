@@ -320,7 +320,7 @@ def get_available_tools(
                         from deerflow.capabilities.runtime import selected_mcp_server_names
                         from deerflow.runtime.user_context import resolve_runtime_user_id
 
-                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
+                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config, canonical_only=mcp_deployment_only)
                         discovery_user_id = mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None)
                         expected_user_servers = [
                             name
@@ -362,7 +362,7 @@ def get_available_tools(
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
                     from deerflow.runtime.user_context import resolve_runtime_user_id
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
+                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config, canonical_only=mcp_deployment_only)
                     if mcp_discovery_status is not None:
                         mcp_discovery_status["complete"] = False
                     try:
@@ -392,13 +392,13 @@ def get_available_tools(
                     from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
+                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config, canonical_only=mcp_deployment_only)
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
                 extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
                 if mcp_plugins is not None:
                     from deerflow.capabilities.runtime import filter_mcp_plugins
 
-                    mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
+                    mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config, canonical_only=mcp_deployment_only)
         except ImportError:
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
         except McpCacheRevisionMismatch:

@@ -507,7 +507,9 @@ version of that tool. If tool assembly detects that its deployment catalog
 changed during lookup, that assembly can omit MCP tools until the next run.
 The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
-A selection saved on a managed definition uses the deployment catalog.
+A selection saved on a managed definition uses canonical installation IDs
+from the deployment catalog. Removing such an installation leaves the
+selection without that tool even if another installation has a matching legacy alias.
 It keeps that scope when a worker retries a batch. An inherited or YAML
 selection can include the run owner's personal installations. Batch recovery
 uses the owner's current personal catalog for those selections. A malformed

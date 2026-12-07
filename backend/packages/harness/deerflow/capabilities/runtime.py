@@ -46,22 +46,22 @@ def ambiguous_installation_ids(servers: Mapping[str, Mapping[str, Any]], *, lega
     return ambiguous
 
 
-def unambiguous_mcp_installation_ids(config: ExtensionsConfig) -> dict[str, set[str]]:
-    """IDs by server, including legacy aliases and disabled installations."""
+def unambiguous_mcp_installation_ids(config: ExtensionsConfig, *, canonical_only: bool = False) -> dict[str, set[str]]:
+    """IDs by server, checking ambiguity against legacy aliases and disabled entries."""
     servers = {name: server.model_dump() for name, server in config.mcp_servers.items()}
     legacy_ids = {name: server.legacy_installation_id for name, server in config.mcp_servers.items() if server.legacy_installation_id is not None}
     ambiguous = ambiguous_installation_ids(servers, legacy_ids=legacy_ids)
-    return {name: _installation_ids(name, server, legacy_ids.get(name)) - ambiguous for name, server in servers.items()}
+    return {name: _installation_ids(name, server, None if canonical_only else legacy_ids.get(name)) - ambiguous for name, server in servers.items()}
 
 
-def selected_mcp_server_names(selected: list[str], config: ExtensionsConfig) -> set[str]:
-    ids = unambiguous_mcp_installation_ids(config)
+def selected_mcp_server_names(selected: list[str], config: ExtensionsConfig, *, canonical_only: bool = False) -> set[str]:
+    ids = unambiguous_mcp_installation_ids(config, canonical_only=canonical_only)
     wanted = set(selected)
     return {name for name in config.get_enabled_mcp_servers() if ids[name] & wanted}
 
 
-def filter_mcp_plugins(tools: list[Any], selected: list[str] | None, config: ExtensionsConfig) -> list[Any]:
+def filter_mcp_plugins(tools: list[Any], selected: list[str] | None, config: ExtensionsConfig, *, canonical_only: bool = False) -> list[Any]:
     if selected is None:
         return tools
-    servers = selected_mcp_server_names(selected, config)
+    servers = selected_mcp_server_names(selected, config, canonical_only=canonical_only)
     return [tool for tool in tools if not is_mcp_tool(tool) or (get_mcp_source(tool) or {}).get("server_name") in servers]
