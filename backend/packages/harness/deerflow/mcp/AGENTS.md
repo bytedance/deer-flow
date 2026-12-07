@@ -17,6 +17,15 @@ make test-blocking-io
 
 ## Sessions and cache
 
+- **Streamable HTTP reuse is opt-in and run-local.** `run_agent` binds a host-only
+  `run_http_session_scope` around graph execution and goal continuations. Same-loop
+  tool tasks share that run's pool. A final adapter interceptor runs after all
+  credential interceptors and keys on the discovery binding and effective HTTP
+  headers. Keep the session context enter/exit in the owner task. A disconnected
+  session is retired by identity and an ambiguous tool call is never replayed.
+  Scope exit fences new acquisitions and drains owners on success, error and
+  cancellation. Personal connections, browser OAuth, and durable task calls
+  have their own lifecycle paths.
 - **A stdio session belongs to one event loop and one ownership domain.** The pool
   key contains the server, the scope, the owning loop and the domain
   (`deployment` or `personal`). A session is never shared across loops, and two
