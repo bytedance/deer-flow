@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
+import pytest
 from deerflow_extension_api import CompletedRunEvent, CompletedRunSnapshot
 
 from deerflow_extension_run_postmortem.postmortem import build_postmortem, render_markdown, to_dict
@@ -171,17 +173,29 @@ def test_tool_transitions_keep_error_success_and_unknown_outcomes():
     assert "fetch (error) → fetch (success)" in render_markdown(report)
 
 
-def test_tool_transitions_break_on_parallel_calls_unmatched_results_and_new_turns():
-    for boundary in [
-        event(3, "llm.human.input", "message", {"content": "new task"}),
-        event(3, "llm.tool.result", "message", {"tool_call_id": "unmatched"}),
-        event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "x", "name": "x"}, {"id": "y", "name": "y"}]}),
-    ]:
-        events = [
-            event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "a", "name": "fetch"}]}),
-            event(2, "llm.tool.result", "message", {"tool_call_id": "a", "status": "error"}),
-            boundary,
-            event(4, "llm.ai.response", "message", {"tool_calls": [{"id": "b", "name": "parse"}]}),
-            event(5, "llm.tool.result", "message", {"tool_call_id": "b", "status": "success"}),
-        ]
-        assert not build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        pytest.param(event(3, "llm.human.input", "message", {"content": "new task"}), id="new-user-turn"),
+        pytest.param(event(3, "llm.tool.result", "message", {"tool_call_id": "unmatched"}), id="unmatched-result"),
+        pytest.param(event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "x", "name": "x"}, {"id": "y", "name": "y"}]}), id="parallel-calls"),
+        pytest.param(event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "lost", "name": "lookup"}]}), id="missing-result"),
+        pytest.param(event(3, "llm.error", "error", {}), id="model-error"),
+        pytest.param(event(3, "run.error", "error", {}), id="run-error"),
+        pytest.param(replace(event(3, "workspace_changes", "outputs", {}), truncated=True), id="truncated-payload"),
+    ],
+)
+def test_tool_transitions_break_at_ambiguous_evidence(boundary):
+    events = [
+        event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "a", "name": "fetch"}]}),
+        event(2, "llm.tool.result", "message", {"tool_call_id": "a", "status": "error"}),
+        boundary,
+        event(4, "llm.ai.response", "message", {"tool_calls": [{"id": "b", "name": "parse"}]}),
+        event(5, "llm.tool.result", "message", {"tool_call_id": "b", "status": "success"}),
+        event(6, "llm.ai.response", "message", {"tool_calls": [{"id": "c", "name": "validate"}]}),
+        event(7, "llm.tool.result", "message", {"tool_call_id": "c", "status": "success"}),
+    ]
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
+    ]
