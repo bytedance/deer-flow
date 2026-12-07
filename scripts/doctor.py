@@ -279,12 +279,30 @@ def check_nginx() -> CheckResult:
 CONFIG_LOCATION_ENV_VARS = ("DEER_FLOW_CONFIG_PATH", "DEER_FLOW_PROJECT_ROOT")
 
 
-def _unquoted_dotenv_keys(env_path: Path) -> set[str]:
-    """Return the ``.env`` keys whose value is written without quotes."""
-    from dotenv.parser import parse_stream
+def _launcher_dotenv_values(env_path: Path, project_root: Path, inherited: dict[str, str] | None = None) -> dict[str, str]:
+    """Return ``.env`` as `serve.sh` exports it, not as python-dotenv reads it.
 
-    with open(env_path, encoding="utf-8") as stream:
-        return {binding.key for binding in parse_stream(stream) if binding.key and binding.original.string.split("=", 1)[-1].lstrip()[:1] not in ("'", '"')}
+    `serve.sh` runs `scripts/dotenv_exports.py`, which expands ``$PWD`` and
+    ``$NAME`` references against the checkout. `dotenv_values` leaves them
+    literal, so a `DEER_FLOW_CONFIG_PATH=$PWD/active.yaml` would hand the
+    resolver the unexpanded string and look for a file by that name.
+
+    ``inherited`` is the environment the launcher started from, before any
+    ``.env`` load; references resolve against it so a later assignment in the
+    file cannot change an earlier one's expansion.
+    """
+    from dotenv_exports import parse_dotenv
+
+    scope = dict(os.environ if inherited is None else inherited)
+    scope["PWD"] = str(project_root)
+    values = dict(parse_dotenv(env_path.read_text(encoding="utf-8-sig"), scope))
+    # The Gateway resolves a relative selector from its working directory,
+    # `backend/`, not from wherever the doctor started.
+    for name in CONFIG_LOCATION_ENV_VARS:
+        value = values.get(name)
+        if value and not Path(value).is_absolute():
+            values[name] = str(project_root / "backend" / value)
+    return values
 
 
 def resolve_config_path() -> tuple[Path, CheckResult | None]:
@@ -485,13 +503,13 @@ def _resolves_to_builtin_openviking(manager_class: str) -> bool:
 def _memory_backend_config_fix(detail: str) -> str | None:
     """Remediation matched to the validator's failure modes; None lets the
     verbatim error speak for itself."""
-    if "USER API key is missing; set" in detail:
-        var = detail.rsplit("set ", 1)[-1].strip().rstrip(".")
+    if "USER API key is missing" in detail and "; set " in detail:
+        var = detail.rsplit("; set ", 1)[-1].strip().rstrip(".")
         return f"Add {var}=<your-key> to your .env file"
     if "Unknown OpenViking backend_config fields" in detail:
         return "Remove the fields named in the error from memory.backend_config, or switch manager_class back"
     if "trusted mode is no longer supported" in detail:
-        return "Use a USER API key (api_key_env) and configure owner_user_id instead of auth_mode/account"
+        return "Use a USER API key and configure owner_user_id, user_credentials, or credential_provider instead of auth_mode/account"
     if "custom HTTP client fields are no longer supported" in detail:
         return "Remove the custom HTTP client fields from memory.backend_config"
     return None
@@ -963,24 +981,13 @@ def check_sandbox(config_path: Path) -> list[CheckResult]:
 
         if "LocalSandboxProvider" in sandbox_use:
             results.append(CheckResult("sandbox configured", "ok", "Local sandbox"))
-            has_bash_tool = "bash" in tool_names
-            allow_host_bash = bool(sandbox.get("allow_host_bash", False))
-            if has_bash_tool and not allow_host_bash:
+            if "bash" in tool_names or sandbox.get("allow_host_bash"):
                 results.append(
                     CheckResult(
                         "bash compatibility",
                         "warn",
-                        "bash tool configured but host bash is disabled",
-                        fix="Enable host bash only in a fully trusted environment, or switch to container sandbox",
-                    )
-                )
-            elif allow_host_bash:
-                results.append(
-                    CheckResult(
-                        "bash compatibility",
-                        "warn",
-                        "host bash enabled on LocalSandboxProvider",
-                        fix="Use container sandbox for stronger isolation when bash is required",
+                        "local sandbox supports workspace file tools",
+                        fix="Select an isolated sandbox provider to use Bash",
                     )
                 )
         elif "AioSandboxProvider" in sandbox_use:
@@ -1033,28 +1040,50 @@ def main() -> int:
 
     project_root = Path(__file__).resolve().parents[1]
 
+    # The support bundle resolves the launcher view and hands it over whole
+    # (`DEER_FLOW_LAUNCHER_VIEW_RESOLVED`): the selectors and the selected env
+    # file are already expanded against the checkout the launcher saw, and the
+    # runtime root is the one the bundle defaulted. Re-reading `.env` here would
+    # re-expand `${DEER_FLOW_PROJECT_ROOT:-profile}` against that default and
+    # name a different config file than the archive. Trust the handover.
+    launcher_resolved = os.environ.get("DEER_FLOW_LAUNCHER_VIEW_RESOLVED") == "1"
+
     # Load .env early so key checks work
     try:
-        from dotenv import dotenv_values, load_dotenv
+        from dotenv import load_dotenv
 
         env_path = project_root / ".env"
-        if env_path.exists():
-            load_dotenv(env_path, override=False)
+        if launcher_resolved:
+            # Only the non-selector credentials still come from the checkout
+            # `.env`; a real key check reads them after this load.
+            if env_path.exists():
+                load_dotenv(env_path, override=False)
+        elif env_path.exists():
             # `make dev` (scripts/serve.sh) sources .env over the shell, so
-            # for the variables that choose the config file, .env wins.
-            unquoted = _unquoted_dotenv_keys(env_path)
-            for name, value in dotenv_values(env_path).items():
-                if name in CONFIG_LOCATION_ENV_VARS and value is not None:
-                    # `source` expands an unquoted leading `~`, not a quoted one.
-                    os.environ[name] = os.path.expanduser(value) if name in unquoted else value
+            # for the variables that choose the config file, .env wins. Expand
+            # them the way the launcher and the Gateway do, not the raw text
+            # python-dotenv keeps; otherwise the doctor names a file that does
+            # not exist. Resolve them against the inherited environment: the
+            # `load_dotenv` below would otherwise let a later `.env` assignment
+            # fill a reference the launcher left at its default.
+            launcher_values = _launcher_dotenv_values(env_path, project_root, dict(os.environ))
+            load_dotenv(env_path, override=False)
+            for name in CONFIG_LOCATION_ENV_VARS:
+                value = launcher_values.get(name)
+                if value is not None:
+                    os.environ[name] = value
     except ImportError:
         pass
 
     # serve.sh then replaces an unset or empty runtime root with the
     # checkout, so config resolution and the loadable check see what the
-    # Gateway sees.
+    # Gateway sees. A relative runtime root is resolved from the Gateway's
+    # working directory, `backend/`; leaving it relative would resolve it from
+    # whatever directory ran the doctor instead.
     if not os.environ.get("DEER_FLOW_PROJECT_ROOT"):
         os.environ["DEER_FLOW_PROJECT_ROOT"] = str(project_root)
+    elif not Path(os.environ["DEER_FLOW_PROJECT_ROOT"]).is_absolute():
+        os.environ["DEER_FLOW_PROJECT_ROOT"] = str(project_root / "backend" / os.environ["DEER_FLOW_PROJECT_ROOT"])
     config_path, config_failure = resolve_config_path()
 
     print()

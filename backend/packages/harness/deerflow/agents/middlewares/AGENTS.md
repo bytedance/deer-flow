@@ -33,6 +33,10 @@ make test-blocking-io
   sees the result that error handling produced.
 - **Progress tracking fences late results and hint retries by graph entry**, also
   within one run.
+- **A model retry runs the inner wraps again.** LLM error handling retries a call
+  that raised and a call that returned an empty stop response
+  (`model_response.is_empty_stop_response`). A wrap that takes a queued hint for
+  one call puts it back in both cases, or the retry goes out without it.
 
 ## Rules for a middleware that changes messages
 
@@ -49,6 +53,9 @@ make test-blocking-io
 - **State and UI keep the raw result.** The model-facing projection of a tool
   result (metadata envelope, shortening) is built per request. Receipt hashes and
   the UI read the stored value.
+- **Content compatibility rewrites replay Responses history.** Clear OpenAI
+  response chain IDs from the model request copy so the provider sees the
+  projected messages. Checkpoints retain the original content and IDs.
 - **Persisted metadata is untrusted.** Checkpoints written by older versions and
   by direct integrations contain malformed values. Every history reader validates
   what it reads, and a bad value must not abort compaction or a model call.
@@ -86,6 +93,10 @@ make test-blocking-io
 - Durable context (delegations, loaded skill names) is captured before compaction
   and re-enters through the durable-context channel. Recalled memory enters
   through the dynamic-context channel. Summaries do not carry either.
+- A durable-context update is persisted as a hidden message right before the
+  reply that follows a tool batch. It is not a turn boundary, so code that walks
+  back from a new AIMessage to its tool results steps over it with
+  `is_durable_context_data`.
 - Fraction-based triggers follow the model that runs the turn. A separate summary
   model only generates the summary.
 - Superseded-write elision is opt-in, because it rewrites earlier request prefixes.

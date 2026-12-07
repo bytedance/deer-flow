@@ -9,6 +9,7 @@
 #   deploy.sh down               — stop and remove containers
 #
 # Sandbox mode (local / aio / provisioner) is auto-detected from config.yaml.
+# Set DEER_FLOW_COMPOSE_POSTGRES=1 in the deployment env file to include PostgreSQL.
 #
 # Examples:
 #   deploy.sh                    # build + start
@@ -42,7 +43,8 @@ esac
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-ENV_FILE="${DEER_FLOW_COMPOSE_ENV_FILE:-$REPO_ROOT/.env}"
+ENV_FILE_SELECTOR="${DEER_FLOW_COMPOSE_ENV_FILE:-}"
+ENV_FILE="${ENV_FILE_SELECTOR:-$REPO_ROOT/.env}"
 # Docker Compose's interpolation file and service env_file must select the same
 # host file. Relative selectors are rooted at this checkout, not docker/.
 if command -v cygpath >/dev/null 2>&1; then
@@ -50,12 +52,13 @@ if command -v cygpath >/dev/null 2>&1; then
 elif [[ "$ENV_FILE" != /* ]]; then
     ENV_FILE="$REPO_ROOT/$ENV_FILE"
 fi
-if [ -n "${DEER_FLOW_COMPOSE_ENV_FILE:-}" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ] || [ ! -r "$ENV_FILE" ]; }; then
+if [ -n "$ENV_FILE_SELECTOR" ] && [ "$CMD" != "down" ] && { [ ! -f "$ENV_FILE" ] || [ ! -r "$ENV_FILE" ]; }; then
     echo "DEER_FLOW_COMPOSE_ENV_FILE must name a readable file: $ENV_FILE" >&2
     exit 1
 fi
 export DEER_FLOW_COMPOSE_ENV_FILE="$ENV_FILE"
 DOCKER_DIR="$REPO_ROOT/docker"
+source "$REPO_ROOT/scripts/compose-dotenv.sh"
 COMPOSE_ENV_FILE_ARGS=()
 if [ -f "$ENV_FILE" ]; then
     COMPOSE_ENV_FILE_ARGS=(--env-file "$ENV_FILE")
@@ -124,12 +127,125 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
+# ── Runtime paths ────────────────────────────────────────────────────────────
+# Compose interpolates DEER_FLOW_HOME, DEER_FLOW_CONFIG_PATH and
+# DEER_FLOW_EXTENSIONS_CONFIG_PATH into the bind mounts from the shell first and
+# --env-file second. This script creates the home, persists secrets in it and
+# seeds the config files before Compose runs, so it must use the same paths:
+# exporting a default while $ENV_FILE sets the key would replace the operator's
+# value. Each path is the shell value, else what Compose resolves from $ENV_FILE,
+# else the default. A relative path is rooted at this checkout, like the
+# DEER_FLOW_COMPOSE_ENV_FILE selector, and exported absolute so the script and
+# the mounts name one location (Compose would root it at docker/).
+
+# Set _DOTENV_PATH to the value Compose interpolates for one key, read from the
+# JSON rendering of a stub project: the YAML rendering may quote a value, and a
+# path is used verbatim. `config` writes every `$` as `$$` so its output stays
+# literal, and the JSON string escapes `"`, `\`, `&`, `<`, `>`, control
+# characters and U+2028/U+2029. Undo both, so the path is the one a direct
+# `--env-file` run mounts. A NUL, which no environment variable can hold, fails.
+# The function sets a variable instead of printing, because command
+# substitution would drop a trailing newline.
+compose_dotenv_path() {
+    local key="$1"
+    local dollar='$'
+    local rest=""
+    local char=""
+    local code=""
+
+    rest="$(compose_dotenv_json_value "$key" "$ENV_FILE" docker compose)" || exit 1
+    rest="${rest//"$dollar$dollar"/$dollar}"
+
+    _DOTENV_PATH=""
+    while [[ "$rest" == *\\* ]]; do
+        _DOTENV_PATH+="${rest%%\\*}"
+        rest="${rest#*\\}"
+        char="${rest:0:1}"
+        rest="${rest:1}"
+        case "$char" in
+            \" | \\ | /) _DOTENV_PATH+="$char" ;;
+            b) _DOTENV_PATH+=$'\b' ;;
+            f) _DOTENV_PATH+=$'\f' ;;
+            n) _DOTENV_PATH+=$'\n' ;;
+            r) _DOTENV_PATH+=$'\r' ;;
+            t) _DOTENV_PATH+=$'\t' ;;
+            u)
+                code="${rest:0:4}"
+                rest="${rest:4}"
+                # NUL and lone UTF-16 surrogates have no byte form to export.
+                if [[ "$code" != [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f] ]] || [ "$((16#$code))" -eq 0 ] \
+                    || { [ "$((16#$code))" -ge 55296 ] && [ "$((16#$code))" -le 57343 ]; }; then
+                    echo -e "${RED}✗ $key in $ENV_FILE contains a NUL character.${NC}" >&2
+                    exit 1
+                fi
+                code=$((16#$code))
+                # Encode the code point as UTF-8 through octal printf escapes,
+                # which Bash 3.2 supports where `\u` does not.
+                if [ "$code" -lt 128 ]; then
+                    printf -v char "\\$(printf '%03o' "$code")"
+                elif [ "$code" -lt 2048 ]; then
+                    printf -v char "\\$(printf '%03o' $((192 | code >> 6)))\\$(printf '%03o' $((128 | code & 63)))"
+                else
+                    printf -v char "\\$(printf '%03o' $((224 | code >> 12)))\\$(printf '%03o' $((128 | (code >> 6) & 63)))\\$(printf '%03o' $((128 | code & 63)))"
+                fi
+                _DOTENV_PATH+="$char"
+                ;;
+            *)
+                echo -e "${RED}✗ docker compose rendered $key with an escape this script cannot read: \\$char${NC}" >&2
+                exit 1
+                ;;
+        esac
+    done
+    _DOTENV_PATH+="$rest"
+}
+
+if [ "$CMD" = "down" ]; then
+    # Stop the project's bundled service even if its opt-in env file is gone.
+    compose_postgres=1
+else
+    compose_postgres="$(compose_postgres_mode "$ENV_FILE" docker compose)"
+fi
+if [ "$compose_postgres" = "1" ]; then
+    COMPOSE_CMD+=(-f "$DOCKER_DIR/docker-compose.postgres.yaml")
+fi
+
+resolve_runtime_path() {
+    local key="$1"
+    local value="${!1:-}"
+
+    # A dotenv entry spells out its key, so a file that never names the key
+    # cannot set it, and the common case needs no Compose call.
+    if [ -z "$value" ] && [ -f "$ENV_FILE" ] && grep -qF -- "$key" "$ENV_FILE"; then
+        compose_dotenv_path "$key"
+        value="$_DOTENV_PATH"
+    fi
+    value="${value:-$2}"
+    if command -v cygpath >/dev/null 2>&1; then
+        value="$(cygpath -au -- "$value")"
+    elif [[ "$value" != /* ]]; then
+        value="$REPO_ROOT/$value"
+    fi
+    export "$key=$value"
+}
+
+resolve_runtime_path DEER_FLOW_HOME "$REPO_ROOT/backend/.deer-flow"
+echo -e "${BLUE}DEER_FLOW_HOME=$DEER_FLOW_HOME${NC}"
+export DEER_FLOW_REPO_ROOT="$REPO_ROOT" # Skills host path in DooD.
+resolve_runtime_path DEER_FLOW_CONFIG_PATH "$REPO_ROOT/config.yaml"
+resolve_runtime_path DEER_FLOW_EXTENSIONS_CONFIG_PATH "$REPO_ROOT/extensions_config.json"
+
+if [ "$CMD" = "down" ]; then
+    # Compose needs the resolved paths to parse the project even if those
+    # mounts are unavailable. The placeholders are only for interpolation.
+    export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
+    export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
+    export DEER_FLOW_POSTGRES_PASSWORD=placeholder
+    "${COMPOSE_CMD[@]}" down
+    exit 0
+fi
+
 # ── DEER_FLOW_HOME ────────────────────────────────────────────────────────────
 
-if [ -z "$DEER_FLOW_HOME" ]; then
-    export DEER_FLOW_HOME="$REPO_ROOT/backend/.deer-flow"
-fi
-echo -e "${BLUE}DEER_FLOW_HOME=$DEER_FLOW_HOME${NC}"
 mkdir -p "$DEER_FLOW_HOME"
 
 # ── DEER_FLOW_HOME writability preflight ─────────────────────────────────────
@@ -147,21 +263,13 @@ fail_home_permission() {
     exit 1
 }
 
-if [ "$CMD" != "down" ] && [ ! -w "$DEER_FLOW_HOME" ]; then
+if [ ! -w "$DEER_FLOW_HOME" ]; then
     fail_home_permission "$DEER_FLOW_HOME" writable
 fi
 
-# ── DEER_FLOW_REPO_ROOT (for skills host path in DooD) ───────────────────────
-
-export DEER_FLOW_REPO_ROOT="$REPO_ROOT"
-
 # ── config.yaml ───────────────────────────────────────────────────────────────
 
-if [ -z "$DEER_FLOW_CONFIG_PATH" ]; then
-    export DEER_FLOW_CONFIG_PATH="$REPO_ROOT/config.yaml"
-fi
-
-if  [ "$CMD" != "down" ] && [ ! -f "$DEER_FLOW_CONFIG_PATH" ]; then
+if [ ! -f "$DEER_FLOW_CONFIG_PATH" ]; then
     # Try to seed from repo (config.example.yaml is the canonical template)
     if [ -f "$REPO_ROOT/config.example.yaml" ]; then
         cp "$REPO_ROOT/config.example.yaml" "$DEER_FLOW_CONFIG_PATH"
@@ -179,10 +287,6 @@ else
 fi
 
 # ── extensions_config.json ───────────────────────────────────────────────────
-
-if [ -z "$DEER_FLOW_EXTENSIONS_CONFIG_PATH" ]; then
-    export DEER_FLOW_EXTENSIONS_CONFIG_PATH="$REPO_ROOT/extensions_config.json"
-fi
 
 if [ ! -f "$DEER_FLOW_EXTENSIONS_CONFIG_PATH" ]; then
     if [ -f "$REPO_ROOT/extensions_config.json" ]; then
@@ -239,9 +343,9 @@ dotenv_provides_secret() {
 # sessions survive container restarts.
 
 _secret_file="$DEER_FLOW_HOME/.better-auth-secret"
-if [ "$CMD" != "down" ] && [ -z "$BETTER_AUTH_SECRET" ] && dotenv_provides_secret BETTER_AUTH_SECRET; then
+if [ -z "$BETTER_AUTH_SECRET" ] && dotenv_provides_secret BETTER_AUTH_SECRET; then
     echo -e "${GREEN}✓ BETTER_AUTH_SECRET loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$BETTER_AUTH_SECRET" ]; then
+elif [ -z "$BETTER_AUTH_SECRET" ]; then
     if [ -f "$_secret_file" ]; then
         # A writable directory can still contain a root-owned, unreadable file.
         # Persisted secrets are only read; read-only files and overrides are valid.
@@ -278,9 +382,9 @@ fi
 # APIs even when the request is handled by a different Uvicorn worker.
 
 _internal_auth_token_file="$DEER_FLOW_HOME/.internal-auth-token"
-if [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ] && dotenv_provides_secret DEER_FLOW_INTERNAL_AUTH_TOKEN; then
+if [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ] && dotenv_provides_secret DEER_FLOW_INTERNAL_AUTH_TOKEN; then
     echo -e "${GREEN}✓ DEER_FLOW_INTERNAL_AUTH_TOKEN loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ]; then
+elif [ -z "$DEER_FLOW_INTERNAL_AUTH_TOKEN" ]; then
     if [ -f "$_internal_auth_token_file" ]; then
         if [ ! -r "$_internal_auth_token_file" ]; then
             fail_home_permission "$_internal_auth_token_file" readable
@@ -319,9 +423,9 @@ fi
 # create: when a concurrent run wins, its key is read back instead of ours.
 
 _credentials_key_file="$DEER_FLOW_HOME/.credentials_key"
-if [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_CREDENTIALS_KEY" ] && dotenv_provides_secret DEER_FLOW_CREDENTIALS_KEY; then
+if [ -z "$DEER_FLOW_CREDENTIALS_KEY" ] && dotenv_provides_secret DEER_FLOW_CREDENTIALS_KEY; then
     echo -e "${GREEN}✓ DEER_FLOW_CREDENTIALS_KEY loaded from $ENV_FILE${NC}"
-elif [ "$CMD" != "down" ] && [ -z "$DEER_FLOW_CREDENTIALS_KEY" ]; then
+elif [ -z "$DEER_FLOW_CREDENTIALS_KEY" ]; then
     _generated_credentials_key=""
     if [ ! -f "$_credentials_key_file" ]; then
         # urlsafe base64 of 32 random bytes, the Fernet key format.
@@ -362,7 +466,7 @@ fi
 # adds the --extra prefix itself. Convert the detector's uv flag string
 # ("--extra postgres --extra discord") to a comma-joined name token.
 
-if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ]; then
+if [ -z "$UV_EXTRAS" ]; then
     _detect_python=""
     for _python in python3 python; do
         if command -v "$_python" >/dev/null 2>&1 && \
@@ -373,7 +477,7 @@ if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ]; then
     done
 fi
 
-if [ "$CMD" != "down" ] && [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
+if [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
     _uv_extras_flags="$("$_detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py" 2>/dev/null || true)"
     _uv_extras=""
     set -- $_uv_extras_flags
@@ -400,21 +504,6 @@ fi
 detect_sandbox_mode() {
     bash "$REPO_ROOT/scripts/sandbox-mode.sh" "$DEER_FLOW_CONFIG_PATH"
 }
-
-# ── down ──────────────────────────────────────────────────────────────────────
-
-if [ "$CMD" = "down" ]; then
-    # Set minimal env var defaults so docker compose can parse the file without
-    # warning about unset variables that appear in volume specs.
-    export DEER_FLOW_HOME="${DEER_FLOW_HOME:-$REPO_ROOT/backend/.deer-flow}"
-    export DEER_FLOW_CONFIG_PATH="${DEER_FLOW_CONFIG_PATH:-$DEER_FLOW_HOME/config.yaml}"
-    export DEER_FLOW_EXTENSIONS_CONFIG_PATH="${DEER_FLOW_EXTENSIONS_CONFIG_PATH:-$DEER_FLOW_HOME/extensions_config.json}"
-    export DEER_FLOW_REPO_ROOT="${DEER_FLOW_REPO_ROOT:-$REPO_ROOT}"
-    export BETTER_AUTH_SECRET="${BETTER_AUTH_SECRET:-placeholder}"
-    export DEER_FLOW_INTERNAL_AUTH_TOKEN="${DEER_FLOW_INTERNAL_AUTH_TOKEN:-placeholder}"
-    "${COMPOSE_CMD[@]}" down
-    exit 0
-fi
 
 # ── build ────────────────────────────────────────────────────────────────────
 # Build produces mode-agnostic images. No --gateway or sandbox detection needed.
@@ -496,6 +585,11 @@ echo ""
 # ── Start / Up ───────────────────────────────────────────────────────────────
 
 report_startup_failure() {
+    local log_services=(gateway)
+    if [ "$compose_postgres" = "1" ]; then
+        log_services+=(postgres)
+    fi
+
     echo -e "${RED}✗ DeerFlow services failed to become ready.${NC}" >&2
     echo '  If Docker Compose reports "unknown flag: --wait", upgrade to a version that' >&2
     echo '  supports `docker compose up --wait`.' >&2
@@ -503,8 +597,8 @@ report_startup_failure() {
     echo "  Container status:" >&2
     "${COMPOSE_CMD[@]}" ps >&2 || true
     echo "" >&2
-    echo "  Recent Gateway logs:" >&2
-    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 gateway >&2 || true
+    echo "  Recent service logs (${log_services[*]}):" >&2
+    "${COMPOSE_CMD[@]}" logs --no-color --tail 100 "${log_services[@]}" >&2 || true
 }
 
 if [ "$CMD" = "start" ]; then
@@ -552,6 +646,11 @@ else
 fi
 echo ""
 echo "  Manage:"
-echo "    make down        — stop and remove containers"
-echo "    make docker-logs — view logs"
+echo "    make down — stop and remove containers"
+echo "    Follow production logs"
+if [ -n "$ENV_FILE_SELECTOR" ]; then
+    printf '      DEER_FLOW_COMPOSE_ENV_FILE=%q make prod-logs\n' "$ENV_FILE_SELECTOR"
+else
+    echo "      make prod-logs"
+fi
 echo ""

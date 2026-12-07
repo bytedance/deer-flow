@@ -213,3 +213,9 @@ def test_positional_message_becomes_initial_tui_prompt():
 
 def test_plan_is_a_launch_plan_instance():
     assert isinstance(plan([]), LaunchPlan)
+
+
+def test_headless_help_uses_the_resume_equals_form_for_dash_ids():
+    from deerflow.tui.cli import _HEADLESS_HELP
+
+    assert "--resume=THREAD" in _HEADLESS_HELP

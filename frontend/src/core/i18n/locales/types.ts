@@ -1,6 +1,47 @@
 import type { LucideIcon } from "lucide-react";
 
 export interface Translations {
+  sharing: {
+    title: string;
+    description: string;
+    scope: string;
+    expiry: string;
+    hour: string;
+    day: string;
+    week: string;
+    month: string;
+    create: string;
+    working: string;
+    link: string;
+    copy: string;
+    copied: string;
+    links: string;
+    noLinks: string;
+    revoke: string;
+    revoked: string;
+    expired: string;
+    expires: string;
+    loading: string;
+    failed: string;
+    unavailable: string;
+    conflict: string;
+    tooLarge: string;
+    readOnly: string;
+    fork: string;
+    forking: string;
+    missing: string;
+    retry: string;
+    artifacts: string;
+    download: string;
+    preview: string;
+    close: string;
+    you: string;
+    assistant: string;
+    tool: string;
+    noPreview: string;
+    previewNote: string;
+    previewLimited: string;
+  };
   usage: {
     title: string;
     description: string;
@@ -92,10 +133,39 @@ export interface Translations {
       noPageHint: string;
       guideHint: string;
       technicalDetails: string;
+      category: string;
       package: string;
       namespace: string;
       refresh: string;
       refreshHint: string;
+    };
+    directory: {
+      allCategories: string;
+      installed: string;
+      installedTitle: string;
+      installedHint: string;
+      installedEmpty: string;
+      installedFilteredEmpty: string;
+      catalogTitle: string;
+      catalogHint: string;
+      examplesTitle: string;
+      examplesHint: string;
+      openAction: string;
+      categories: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        examples: string;
+        other: string;
+      };
+      hints: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        other: string;
+      };
     };
     catalog: Record<
       | "officePreview"
@@ -112,6 +182,8 @@ export interface Translations {
       | "knowledgeManagement"
       | "knowledgePlatform"
       | "knowledgeCenter"
+      | "skillEvolution"
+      | "runPostmortem"
       | "weknora"
       | "lightrag"
       | "example",
@@ -133,6 +205,21 @@ export interface Translations {
 
   capabilities: {
     toolsAndIntegrations: string;
+    mcpConnections: {
+      title: string;
+      action: (action: string, name: string) => string;
+      disconnect: string;
+      reconnect: string;
+      actionFailed: string;
+      loadFailed: string;
+      status: {
+        disconnected: string;
+        connected: string;
+        reconnect_required: string;
+        removed: string;
+        unavailable: string;
+      };
+    };
     icon: {
       title: string;
       upload: string;
@@ -318,6 +405,19 @@ export interface Translations {
     linkCopied: string;
   };
 
+  artifactSelection: {
+    rewrite: string;
+    instructions: string;
+    exactRequired: string;
+    review: string;
+    original: string;
+    replacement: string;
+    apply: string;
+    applied: string;
+    changed: string;
+    limit: string;
+  };
+
   artifactEditing: {
     unsaved: string;
     saving: string;
@@ -469,11 +569,14 @@ export interface Translations {
     voiceInputStart: string;
     voiceInputStop: string;
     voiceInputListening: string;
+    voiceInputStarting: string;
+    voiceInputFinishing: string;
+    voiceInputCancel: string;
     voiceInputUnsupported: string;
     voiceInputPermissionDenied: string;
     voiceInputMicrophoneUnavailable: string;
-    voiceInputUnsupportedLanguage: string;
-    voiceInputNetworkError: string;
+    voiceInputTooLarge: string;
+    voiceInputUnavailable: string;
     voiceInputNoSpeech: string;
     voiceInputFailed: string;
     mode: string;
@@ -580,6 +683,7 @@ export interface Translations {
         }
     )[];
     pleaseWaitStreaming: string;
+    send: string;
     runInputMode: string;
     queueMode: string;
     steerMode: string;
@@ -587,6 +691,7 @@ export interface Translations {
     steerModeHelp: string;
     runInputSend: string;
     runInputTextOnly: string;
+    runInputUnsupported: string;
     runInputUnavailable: string;
     stopRun: string;
     runInputQueued: string;
@@ -652,6 +757,11 @@ export interface Translations {
     instructionsTooLong: (max: number) => string;
     instructionsSaved: string;
     instructionsSaveFailed: string;
+    instructionsConflict: string;
+    instructionsReloadRequired: string;
+    instructionsReload: string;
+    instructionsEmpty: string;
+    instructionsReviewed: string;
     // Project page — Documents tab shelf (Phase 2 Slice E)
     documentsShelf: string;
     documentsShelfHint: string;
@@ -694,6 +804,31 @@ export interface Translations {
     memorySaveFirst: string;
     memoryLoadFailed: string;
     memoryActionFailed: string;
+    ruleTracking: {
+      track: string;
+      tracked: string;
+      history: string;
+      pending: string;
+      pendingHint: string;
+      current: string;
+      quote: string;
+      effectiveDate: string;
+      retirementDate: string;
+      replacement: string;
+      replacementHint: string;
+      replace: string;
+      withdraw: string;
+      ignore: string;
+      more: string;
+      unavailable: string;
+      active: string;
+      superseded: string;
+      withdrawn: string;
+      delete: string;
+      deleteLabel: (content: string | null) => string;
+      deleteTitle: string;
+      deleteDescription: string;
+    };
   };
 
   // Trash view (Projects Phase 2)
@@ -1371,6 +1506,7 @@ export interface Translations {
     branchCreated: string;
     branchFailed: string;
     streamReplayGap: string;
+    sandboxBusy: string;
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;
@@ -1469,7 +1605,18 @@ export interface Translations {
     connect: string;
     modify: string;
     reconnect: string;
-    disconnect: string;
+    addConnection: string;
+    reconnectForNotifications: string;
+    unlinkMyAccount: string;
+    accountUnlinked: string;
+    channelAdministration: string;
+    disableChannel: string;
+    disableTitle: (name: string) => string;
+    disableDescription: (name: string) => string;
+    adminSetupRequired: string;
+    providerListUnavailable: string;
+    connectionListUnavailable: string;
+    runtimeSaved: string;
     connected: string;
     notConnected: string;
     pending: string;
@@ -1543,6 +1690,7 @@ export interface Translations {
       copyFailed: string;
       expiresAt: (time: string) => string;
       waiting: (provider: string) => string;
+      checkConnections: string;
       connected: (provider: string) => string;
       done: string;
       expired: string;
@@ -1554,7 +1702,6 @@ export interface Translations {
     saveAndConnect: string;
     saveChanges: string;
     descriptions: Record<string, string>;
-    connectedAs: (name: string) => string;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       supported: string;

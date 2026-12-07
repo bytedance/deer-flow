@@ -18,6 +18,7 @@ from app.gateway.auth.models import User
 from app.gateway.routers import channel_connections
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
+from deerflow.persistence.engine import close_engine
 
 
 @pytest.fixture(autouse=True)
@@ -65,8 +66,9 @@ def _make_app(
     *,
     runtime_config_store: ChannelRuntimeConfigStore | None = None,
     set_channels_config_state: bool = True,
+    user_factory=_user,
 ):
-    app = make_authed_test_app(user_factory=_user)
+    app = make_authed_test_app(user_factory=user_factory)
     app.state.channel_connections_config = config
     app.state.channel_connection_repo = repo
     if set_channels_config_state:
@@ -154,7 +156,7 @@ def test_get_providers_only_returns_enabled_channels_and_setup_fields(tmp_path):
         },
     ]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_uses_existing_channels_config(tmp_path):
@@ -171,6 +173,7 @@ def test_get_providers_uses_existing_channels_config(tmp_path):
     assert body["enabled"] is True
     by_provider = {item["provider"]: item for item in body["providers"]}
     assert set(by_provider) == {"telegram", "slack", "discord", "feishu", "dingtalk", "wechat", "wecom"}
+    assert all(provider["personal_binding_enabled"] for provider in by_provider.values())
     assert by_provider["telegram"]["configured"] is True
     assert by_provider["telegram"]["auth_mode"] == "deep_link"
     assert by_provider["telegram"]["credential_values"] == {
@@ -221,7 +224,7 @@ def test_get_providers_uses_existing_channels_config(tmp_path):
         "wecom": True,
     }
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_degrades_when_persistence_is_unavailable(monkeypatch):
@@ -245,6 +248,11 @@ def test_get_providers_reports_connected_without_binding_in_auth_disabled_mode(t
     monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     repo = anyio.run(_make_repo, tmp_path)
+
+    async def seed_history():
+        await repo.upsert_connection(owner_user_id=str(_user().id), provider="slack", external_account_id="U-old", status="revoked")
+
+    anyio.run(seed_history)
     app = _make_app(_enabled_connections_config(), repo, _channels_config())
 
     with TestClient(app) as client:
@@ -254,10 +262,11 @@ def test_get_providers_reports_connected_without_binding_in_auth_disabled_mode(t
     by_provider = {item["provider"]: item for item in response.json()["providers"]}
     # Auth-disabled local mode routes channel messages to the default user, so
     # a configured running channel is effectively connected without a binding.
+    assert all(not provider["personal_binding_enabled"] for provider in by_provider.values())
     assert by_provider["slack"]["connection_status"] == "connected"
     assert by_provider["feishu"]["connection_status"] == "connected"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_reports_unconfigured_when_runtime_channel_is_missing(tmp_path):
@@ -286,7 +295,7 @@ def test_get_providers_reports_unconfigured_when_runtime_channel_is_missing(tmp_
     assert by_provider["wecom"]["configured"] is False
     assert "WeCom credentials" in by_provider["wecom"]["unavailable_reason"]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_reports_configured_channel_not_running(tmp_path, monkeypatch):
@@ -317,7 +326,7 @@ def test_get_providers_reports_configured_channel_not_running(tmp_path, monkeypa
     assert by_provider["feishu"]["connection_status"] == "not_connected"
     assert "configured but is not running" in by_provider["feishu"]["unavailable_reason"]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_provider_unavailable_overrides_stale_connected_row(tmp_path):
@@ -352,7 +361,7 @@ def test_get_providers_provider_unavailable_overrides_stale_connected_row(tmp_pa
     assert by_provider["slack"]["connection_status"] == "not_connected"
     assert "Slack credentials" in by_provider["slack"]["unavailable_reason"]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_restarts_configured_channel_when_service_can_reconcile(tmp_path, monkeypatch):
@@ -406,10 +415,11 @@ def test_get_providers_restarts_configured_channel_when_service_can_reconcile(tm
     assert by_provider["feishu"]["unavailable_reason"] is None
     assert reconciled == [("feishu", channels_config["feishu"])]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
-def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
+@pytest.mark.parametrize("newest_status", ["connected", "pending"])
+def test_get_providers_uses_newest_connection_status_per_provider(tmp_path, newest_status):
     import anyio
 
     repo = anyio.run(_make_repo, tmp_path)
@@ -428,7 +438,7 @@ def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
             provider="slack",
             external_account_id="U-new",
             workspace_id="T-new",
-            status="connected",
+            status=newest_status,
         )
 
     anyio.run(seed_connections)
@@ -439,9 +449,29 @@ def test_get_providers_uses_newest_connection_status_per_provider(tmp_path):
 
     assert response.status_code == 200
     by_provider = {item["provider"]: item for item in response.json()["providers"]}
-    assert by_provider["slack"]["connection_status"] == "connected"
+    assert by_provider["slack"]["connection_status"] == newest_status
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
+
+
+def test_get_providers_stays_connected_until_the_last_workspace_is_unlinked(tmp_path):
+    import anyio
+
+    repo = anyio.run(_make_repo, tmp_path)
+    app = _make_app(_enabled_connections_config(), repo, _channels_config(), user_factory=_non_admin_user)
+
+    async def bind(workspace):
+        return await repo.upsert_connection(owner_user_id=str(_non_admin_user().id), provider="slack", external_account_id="U1", workspace_id=workspace)
+
+    try:
+        with TestClient(app) as client:
+            bindings = [client.portal.call(bind, workspace) for workspace in ("T1", "T2")]
+            for binding, expected in zip(bindings, ("connected", "revoked"), strict=True):
+                assert client.delete(f"/api/channels/connections/{binding['id']}").status_code == 204
+                providers = client.get("/api/channels/providers").json()["providers"]
+                assert next(item["connection_status"] for item in providers if item["provider"] == "slack") == expected
+    finally:
+        anyio.run(close_engine)
 
 
 def test_get_connections_returns_current_user_connections_only(tmp_path):
@@ -477,7 +507,7 @@ def test_get_connections_returns_current_user_connections_only(tmp_path):
     assert body["connections"][0]["provider"] == "telegram"
     assert body["connections"][0]["external_account_id"] == "42"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_connect_telegram_returns_deep_link_and_persists_state(tmp_path):
@@ -502,7 +532,7 @@ def test_connect_telegram_returns_deep_link_and_persists_state(tmp_path):
 
     assert anyio.run(count_states) == 1
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_connect_slack_returns_binding_command_and_persists_state(tmp_path):
@@ -515,6 +545,7 @@ def test_connect_slack_returns_binding_command_and_persists_state(tmp_path):
         response = client.post("/api/channels/slack/connect")
 
     assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
     body = response.json()
     assert body["provider"] == "slack"
     assert body["mode"] == "binding_code"
@@ -527,7 +558,67 @@ def test_connect_slack_returns_binding_command_and_persists_state(tmp_path):
 
     assert anyio.run(count_states) == 1
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
+
+
+def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, monkeypatch):
+    from queue import Queue
+
+    import anyio
+    from slack_sdk import WebClient
+
+    from app.channels.message_bus import MessageBus
+    from app.channels.slack import SlackChannel
+
+    repo = anyio.run(_make_repo, tmp_path)
+    user = _non_admin_user()
+    app = _make_app(_enabled_connections_config(), repo, _channels_config(), user_factory=lambda: user)
+    slack = SlackChannel(bus=MessageBus(), config={"connection_repo": repo})
+    slack._web_client = WebClient(token="offline")
+    replies = Queue()
+
+    def post_reply(url, args):
+        replies.put(args["json"]["text"])
+        return {"status": 200, "headers": {}, "body": '{"ok": true}'}
+
+    monkeypatch.setattr(slack._web_client, "_perform_urllib_http_request", post_reply)
+
+    def bind(code, workspace):
+        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "text": f"/connect {code}"}, team_id=workspace)
+        assert code not in replies.get(timeout=5)
+
+    try:
+        with TestClient(app) as client:
+            slack._loop = client.portal.call(asyncio.get_running_loop)
+
+            def poll(attempt, provider="slack"):
+                response = client.get(f"/api/channels/{provider}/connect/{attempt['attempt_id']}")
+                assert response.status_code == 200
+                assert response.headers["cache-control"] == "no-store"
+                return response.json()
+
+            first, second, incomplete = [client.post("/api/channels/slack/connect").json() for _ in range(3)]
+            assert first["code"] != first["attempt_id"]
+            pending = {"connection_id": None}
+            bind(first["attempt_id"], "T1")
+            assert poll(first) == pending
+            bind(second["code"], "T2")
+            rows = client.get("/api/channels/connections").json()["connections"]
+            assert [row["workspace_id"] for row in rows] == ["T2"]
+            second_receipt = {"connection_id": rows[0]["id"]}
+            assert poll(second) == second_receipt
+            assert poll(first) == pending
+            bind(first["code"], "T1")
+            bind(incomplete["code"], "")
+            rows = client.get("/api/channels/connections").json()["connections"]
+            assert poll(first) == {"connection_id": next(row["id"] for row in rows if row["workspace_id"] == "T1")}
+            assert poll(second) == second_receipt
+            assert poll(incomplete) == poll({"attempt_id": "unknown"}) == pending
+            assert poll(first, "discord") == pending
+            user = _user()
+            assert poll(first) == pending
+    finally:
+        anyio.run(close_engine)
 
 
 def test_connect_binding_code_caps_pending_states_per_provider(tmp_path):
@@ -548,7 +639,7 @@ def test_connect_binding_code_caps_pending_states_per_provider(tmp_path):
 
     assert anyio.run(count_states) == 5
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_connect_discord_returns_binding_command_and_persists_state(tmp_path):
@@ -573,7 +664,7 @@ def test_connect_discord_returns_binding_command_and_persists_state(tmp_path):
 
     assert anyio.run(count_states) == 1
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_connect_existing_binding_code_channels_return_command_and_persist_state(tmp_path):
@@ -606,7 +697,7 @@ def test_connect_existing_binding_code_channels_return_command_and_persist_state
 
         assert anyio.run(count_states) == 1
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 @pytest.mark.parametrize("provider", ["qq", "wecom"])
@@ -647,8 +738,13 @@ def test_browser_group_names_survive_state_consumption_and_bind_two_groups(tmp_p
         assert len({row["id"] for row in rows}) == 2
         assert len({row["workspace_id"] for row in rows}) == 2
         assert {row["workspace_name"] for row in rows} == {"Release team", "Support team"}
+        with TestClient(app) as client:
+            for response, name in zip(responses, ("Release team", "Support team"), strict=True):
+                attempt_id = response.json()["attempt_id"]
+                receipt = client.get(f"/api/channels/{provider}/connect/{attempt_id}").json()
+                assert receipt["connection_id"] == next(row["id"] for row in rows if row["workspace_name"] == name)
     finally:
-        anyio.run(repo.close)
+        anyio.run(close_engine)
 
 
 def test_connect_unconfigured_runtime_channel_returns_400(tmp_path):
@@ -663,7 +759,7 @@ def test_connect_unconfigured_runtime_channel_returns_400(tmp_path):
     assert response.status_code == 400
     assert "Slack credentials" in response.json()["detail"]
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 @pytest.mark.parametrize("provider", ["enabled", "require_bound_identity", "provider_status", "unknown_provider"])
@@ -686,7 +782,7 @@ def test_connect_rejects_non_provider_config_attribute_with_404(tmp_path, provid
     assert response.status_code == 404
     assert response.json()["detail"] == "Unknown channel provider"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_credentials_enables_connect_without_file_edits(tmp_path):
@@ -722,7 +818,7 @@ def test_configure_provider_runtime_credentials_enables_connect_without_file_edi
     assert connect_response.status_code == 200
     assert connect_response.json()["provider"] == "slack"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_runtime_config_endpoints_require_admin(tmp_path):
@@ -757,7 +853,7 @@ def test_runtime_config_endpoints_require_admin(tmp_path):
     # Read-only provider listing stays available to regular users.
     assert providers_response.status_code == 200
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tmp_path, monkeypatch):
@@ -805,7 +901,7 @@ def test_configure_provider_runtime_rolls_back_visible_state_when_start_fails(tm
     assert _channels(app)["slack"] == existing_runtime_config
     assert runtime_config_store.get_provider_config("slack") == existing_runtime_config
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_telegram_runtime_uses_new_bot_username_for_deep_link_without_mutating_config(tmp_path):
@@ -834,7 +930,7 @@ def test_configure_telegram_runtime_uses_new_bot_username_for_deep_link_without_
     # The original config object cached by get_app_config() must stay untouched.
     assert config.telegram.bot_username == "old_bot"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_credentials_survive_local_restart(tmp_path):
@@ -884,7 +980,7 @@ def test_configure_provider_runtime_credentials_survive_local_restart(tmp_path):
         "app_token": "xapp-ui",
     }
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_runtime_config_saved_on_peer_workers_both_survive_restart(tmp_path):
@@ -916,7 +1012,7 @@ def test_runtime_config_saved_on_peer_workers_both_survive_restart(tmp_path):
         "slack": {"enabled": True, "bot_token": "xoxb-ui", "app_token": "xapp-ui"},
     }
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_runtime_disconnect_on_one_worker_is_not_undone_by_a_peer_save(tmp_path):
@@ -944,7 +1040,7 @@ def test_runtime_disconnect_on_one_worker_is_not_undone_by_a_peer_save(tmp_path)
     assert persisted["slack"] == {"enabled": False, "_runtime_disabled": True}
     assert persisted["telegram"]["bot_token"] == "tg-token"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_credentials_preserves_masked_secrets(tmp_path):
@@ -1000,7 +1096,7 @@ def test_configure_provider_runtime_credentials_preserves_masked_secrets(tmp_pat
         "app_secret": "********",
     }
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 @pytest.mark.asyncio
@@ -1107,7 +1203,7 @@ def test_disconnect_provider_runtime_config_clears_connected_state(tmp_path):
     by_provider = {item["provider"]: item for item in providers_response.json()["providers"]}
     assert by_provider["slack"]["connection_status"] == "not_connected"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_disconnect_provider_runtime_config_suppresses_file_config_and_stops_channel(tmp_path, monkeypatch):
@@ -1180,7 +1276,7 @@ def test_disconnect_provider_runtime_config_suppresses_file_config_and_stops_cha
     assert by_provider["feishu"]["configured"] is False
     assert by_provider["feishu"]["connection_status"] == "not_connected"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_disconnect_provider_runtime_config_revokes_all_provider_connections(tmp_path):
@@ -1239,7 +1335,7 @@ def test_disconnect_provider_runtime_config_revokes_all_provider_connections(tmp
     assert statuses["other"]["slack"] == "revoked"
     assert statuses["other"]["telegram"] == "connected"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_get_providers_preserves_revoked_status_when_provider_unavailable(tmp_path):
@@ -1276,7 +1372,7 @@ def test_get_providers_preserves_revoked_status_when_provider_unavailable(tmp_pa
     # even when the runtime provider is currently unavailable.
     assert by_provider["slack"]["connection_status"] == "revoked"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_configure_provider_runtime_does_not_clobber_concurrent_config_update(tmp_path, monkeypatch):
@@ -1313,7 +1409,7 @@ def test_configure_provider_runtime_does_not_clobber_concurrent_config_update(tm
     assert _channels(app)["slack"]["bot_token"] == "xoxb-ui"
     assert _channels(app)["telegram"]["bot_token"] == "tg-token"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_disconnect_provider_runtime_keeps_state_consistent_when_revoke_fails(tmp_path):
@@ -1352,7 +1448,7 @@ def test_disconnect_provider_runtime_keeps_state_consistent_when_revoke_fails(tm
         "app_token": "xapp-ui",
     }
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_disconnect_connection_revokes_current_user_connection(tmp_path):
@@ -1382,7 +1478,7 @@ def test_disconnect_connection_revokes_current_user_connection(tmp_path):
 
     assert anyio.run(get_connection_status) == "revoked"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
 def test_disconnect_connection_is_current_user_scoped(tmp_path):
@@ -1412,14 +1508,14 @@ def test_disconnect_connection_is_current_user_scoped(tmp_path):
 
     assert anyio.run(get_connection_status) == "connected"
 
-    anyio.run(repo.close)
+    anyio.run(close_engine)
 
 
-@pytest.mark.parametrize("worker_env", [{}, {"GATEWAY_WORKERS": "1"}, {"WEB_CONCURRENCY": "1"}, {"GATEWAY_WORKERS": ""}])
-def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, worker_env):
+@pytest.mark.parametrize("environment", [{}, {"GATEWAY_WORKERS": "1"}, {"WEB_CONCURRENCY": "1"}, {"GATEWAY_WORKERS": ""}, {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_ENV": "local", "ENVIRONMENT": "local"}])
+def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, environment):
     from app.channels.wechat_qr_login import WechatQRLogin
 
-    for name, value in worker_env.items():
+    for name, value in environment.items():
         monkeypatch.setenv(name, value)
     app = _make_app(_enabled_connections_config(), None, {})
     login = WechatQRLogin()
@@ -1436,6 +1532,7 @@ def test_wechat_qr_login_saves_credentials_without_exposing_token(monkeypatch, w
         confirmed = client.post(f"{url}/poll")
         assert confirmed.status_code == 200
         assert confirmed.json()["status"] == "confirmed"
+        assert confirmed.json()["provider"]["personal_binding_enabled"] is (environment.get("DEER_FLOW_AUTH_DISABLED") != "1")
         assert confirmed.json()["provider"]["credential_values"]["bot_token"] == "********"
         assert "new-secret" not in confirmed.text
         assert _channels(app)["wechat"]["bot_token"] == "new-secret"
@@ -1653,7 +1750,7 @@ def test_qq_provider_exposes_binding_flow_and_masks_secret(tmp_path):
         assert state["owner_user_id"] == str(_user().id)
         assert anyio.run(consume) is None
     finally:
-        anyio.run(repo.close)
+        anyio.run(close_engine)
 
 
 def test_qq_runtime_credentials_can_be_configured_from_browser(tmp_path):
@@ -1679,4 +1776,4 @@ def test_qq_runtime_credentials_can_be_configured_from_browser(tmp_path):
             assert _channels(app)["qq"]["client_secret"] == "fixture-private-secret"
             assert client.post("/api/channels/qq/connect").status_code == 200
     finally:
-        anyio.run(repo.close)
+        anyio.run(close_engine)

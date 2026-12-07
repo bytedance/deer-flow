@@ -3,8 +3,8 @@
 **Getters** (used by routers): raise 503 when a required dependency is
 missing, except ``get_store`` which returns ``None``.
 
-``AppConfig`` is intentionally *not* cached on ``app.state``. Routers and the
-run path resolve it through :func:`deerflow.config.app_config.get_app_config`,
+Routers and the run path resolve request configuration through
+:func:`deerflow.config.app_config.get_app_config`,
 which performs mtime-based hot reload, so edits to ``config.yaml`` take
 effect on the next request without a process restart. The engines created in
 :func:`langgraph_runtime` (stream bridge, persistence, checkpointer, store,
@@ -52,6 +52,30 @@ logger = logging.getLogger(__name__)
 # them together if their sum must stay within the server's graceful-shutdown
 # timeout.
 _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
+
+# Upper bound (seconds) a delegated-restore call may wait for the AgentRuns
+# host to be installed during Gateway startup. Startup normally signals within
+# its first seconds; the bound only fails a stuck startup instead of leaving
+# unattended recovery hanging, and per-record failures keep manual recovery.
+_EXTENSION_RESTORE_READY_TIMEOUT_SECONDS = 60.0
+
+
+async def _agent_runs_host_after_install(app, installed: asyncio.Event):
+    """Resolve the AgentRuns host once startup has installed it.
+
+    Extension services start before the run-admission stack (thread store, run
+    manager, AgentRuns host) exists, and unattended restoration can run during
+    that window, so wait for the explicit installation signal instead of
+    failing the whole recovery scan.
+    """
+    try:
+        await asyncio.wait_for(installed.wait(), _EXTENSION_RESTORE_READY_TIMEOUT_SECONDS)
+    except TimeoutError:
+        pass
+    host = getattr(app.state, "agent_runs_host", None)
+    if host is None:
+        raise RuntimeError("Agent run host unavailable")
+    return host
 
 
 def _browser_tools_enabled_in_config(config: AppConfig) -> bool:
@@ -168,6 +192,8 @@ def _enforce_postgres_for_multi_worker(config: AppConfig) -> None:
        the second poller with 409, Discord answers every message twice).
        ``auto`` (the default) and ``true`` hand each provider's connection to
        the one instance holding its ``channel_leases`` row.
+    9. ``computer_use.enabled`` must not be ``true``: desktop sessions and
+       consent leases are process-local and a request can land on any instance.
 
     On a single instance only one lease rule applies: an explicit
     ``channels.leader_lease.enabled: true`` needs a SQL database for its lease
@@ -218,6 +244,12 @@ def _enforce_postgres_for_multi_worker(config: AppConfig) -> None:
         if workers > 1 and multi_instance_declaration(config) is None:
             raise SystemExit(browser_multi_worker_error(workers))
         raise SystemExit(f"{reason} cannot enable agentic browser tools: browser sessions are process-local and a request can land on any instance. {rollback} or disable the browser_navigate tool.")
+
+    from deerflow.config.computer_use_config import ComputerUseConfig
+
+    computer_cfg = getattr(config, "computer_use", None)
+    if isinstance(computer_cfg, ComputerUseConfig) and computer_cfg.enabled is True:
+        raise SystemExit(f"{reason} cannot enable computer_use: desktop sessions and consent leases are process-local and a request can land on any instance. {rollback} or set computer_use.enabled=false.")
 
     if backend != "postgres":
         raise SystemExit(f"{reason} requires database.backend='postgres', but database.backend is '{backend}'. SQLite cannot support concurrent multi-process access. {rollback} or switch to Postgres.")
@@ -313,6 +345,8 @@ def credentials_key_consumers(config: AppConfig) -> list[str]:
     if extensions is not None:
         # deerflow.mcp.oauth_store keeps rotating refresh tokens in the database.
         for name, server in extensions.get_enabled_mcp_servers().items():
+            if server.uses_browser_oauth:
+                consumers.append(f"mcpServers.{name}.user_oauth.enabled=true")
             oauth = server.oauth
             if oauth is not None and oauth.enabled and oauth.grant_type == "refresh_token":
                 consumers.append(f"mcpServers.{name}.oauth.enabled=true")
@@ -383,6 +417,33 @@ def _validate_agent_storage(config: AppConfig) -> None:
             "across workers/nodes. Set agent_storage.backend='db' to share them.",
             signal[0],
         )
+
+
+def _validate_provisioner_environment(config: AppConfig) -> None:
+    """Refuse a ``sandbox.environment`` map the provisioner would reject.
+
+    The sandbox provider is built lazily, so the map used to pass startup and
+    fail on the first sandbox create instead: no Pod appeared, the upload path
+    turned the resulting ``ValueError`` into a 400 against a request that was
+    fine, and ``/health/ready`` still reported ready. The limits checked here
+    are the provisioner's own, applied to the same filtered map the backend
+    forwards, and sandbox allocation itself stays lazy.
+    """
+    from app.gateway.health import resolve_provisioner_url
+
+    sandbox = getattr(config, "sandbox", None)
+    if resolve_provisioner_url(config) is None or not str(getattr(sandbox, "use", "")).endswith(":AioSandboxProvider"):
+        return
+    environment = dict(getattr(sandbox, "environment", None) or {})
+    if not environment:
+        return
+
+    from deerflow.community.aio_sandbox.remote_backend import check_provisioner_environment, operator_provisioner_environment
+
+    try:
+        check_provisioner_environment(operator_provisioner_environment(environment))
+    except ValueError as exc:
+        raise SystemExit(f"{exc}. Correct sandbox.environment in config.yaml, or remove it to use the image defaults.") from None
 
 
 def _probe_managed_subagent_file_storage() -> None:
@@ -526,8 +587,35 @@ async def _retry_recovered_run_stream_end(
     *,
     retry_delay: float,
     cleanup_delay: float,
+    stream_was_present: bool | None = None,
 ) -> None:
     await asyncio.sleep(max(0.0, retry_delay))
+    if stream_was_present is True:
+        stream_exists = getattr(bridge, "stream_exists", None)
+        if callable(stream_exists):
+            try:
+                if not await stream_exists(run_id):
+                    cleanup_expired_producer = getattr(bridge, "cleanup_expired_producer", None)
+                    if callable(cleanup_expired_producer):
+                        try:
+                            await cleanup_expired_producer(run_id)
+                        except Exception:
+                            logger.warning(
+                                "Failed to clean expired stream producer marker after retry for %s",
+                                run_id,
+                                exc_info=True,
+                            )
+                    logger.debug(
+                        "Skipping recovered stream end retry for %s: stream expired during retry delay",
+                        run_id,
+                    )
+                    return
+            except Exception:
+                logger.debug(
+                    "Failed to recheck recovered stream existence for %s",
+                    run_id,
+                    exc_info=True,
+                )
     await bridge.publish_end(run_id)
     await bridge.cleanup(run_id, delay=cleanup_delay)
 
@@ -542,7 +630,7 @@ async def _publish_recovered_run_stream_end(
     """Terminate retained streams for runs recovered as orphaned."""
     cleanup_tasks: list[tuple[str, asyncio.Task[None]]] = []
 
-    def schedule_retry(record: RunRecord) -> bool:
+    def schedule_retry(record: RunRecord, *, stream_was_present: bool | None = None) -> bool:
         retry_delay = getattr(
             bridge,
             "producer_lease_retry_delay_seconds",
@@ -556,6 +644,7 @@ async def _publish_recovered_run_stream_end(
                 record.run_id,
                 retry_delay=float(retry_delay),
                 cleanup_delay=cleanup_delay,
+                stream_was_present=stream_was_present,
             )
         )
         task.add_done_callback(
@@ -571,9 +660,11 @@ async def _publish_recovered_run_stream_end(
 
     for record in recovered_runs:
         stream_exists = getattr(bridge, "stream_exists", None)
+        stream_was_present: bool | None = None
         if stream_exists is not None:
             try:
-                if not await stream_exists(record.run_id):
+                stream_was_present = bool(await stream_exists(record.run_id))
+                if not stream_was_present:
                     logger.debug("Skipping recovered stream end for %s: stream already expired", record.run_id)
                     cleanup_expired_producer = getattr(
                         bridge,
@@ -591,10 +682,12 @@ async def _publish_recovered_run_stream_end(
                             )
                             cleaned = False
                         if not cleaned:
-                            schedule_retry(record)
+                            schedule_retry(record, stream_was_present=False)
                     continue
             except Exception:
                 logger.debug("Failed to check recovered stream existence for %s", record.run_id, exc_info=True)
+                schedule_retry(record, stream_was_present=stream_was_present)
+                continue
         try:
             await bridge.publish_end(record.run_id)
         except Exception:
@@ -603,7 +696,7 @@ async def _publish_recovered_run_stream_end(
                 record.run_id,
                 exc_info=True,
             )
-            schedule_retry(record)
+            schedule_retry(record, stream_was_present=stream_was_present)
             continue
         task = asyncio.create_task(bridge.cleanup(record.run_id, delay=cleanup_delay))
         task.add_done_callback(lambda task, run_id=record.run_id: _log_recovered_stream_cleanup_result(task, run_id))
@@ -737,11 +830,9 @@ def get_config() -> AppConfig:
 
     Routes through :func:`deerflow.config.app_config.get_app_config`, which
     honours runtime ``ContextVar`` overrides and reloads ``config.yaml`` from
-    disk when its mtime changes. ``AppConfig`` is not cached on ``app.state``
-    at all — the only startup-time snapshot lives as a local
-    ``startup_config`` variable inside ``lifespan()`` and is passed
-    explicitly into :func:`langgraph_runtime` for the engines that are
-    restart-required by design. Routing every request through
+    disk when its mtime changes. The lifespan passes its startup
+    snapshot to :func:`langgraph_runtime` for restart-required infrastructure.
+    Routing requests through
     :func:`get_app_config` closes the bytedance/deer-flow issue #3107 BUG-001
     split-brain where the worker / lead-agent thread saw a stale startup
     snapshot.
@@ -810,6 +901,10 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     # Reject agent_storage.backend='db' on a non-durable database, and warn on
     # node-divergent file storage under multi-worker Postgres.
     _validate_agent_storage(startup_config)
+    # Reject a sandbox.environment map the provisioner cannot accept while the
+    # provider is still unbuilt, so the failure lands on the setting upstream of
+    # the first sandbox create instead of on a request that did nothing wrong.
+    _validate_provisioner_environment(startup_config)
     if getattr(getattr(startup_config, "agent_storage", None), "backend", None) == "file":
         await asyncio.to_thread(_probe_managed_subagent_file_storage)
     # Warn when login lockouts stay per-process under several Gateway processes.
@@ -860,6 +955,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             stack.push_async_callback(reset_notify_loop_safely)
 
         config = startup_config
+        # Retained files may need cleanup before the first sandbox acquire.
+        # Bind that cold path to the same configuration as the Gateway startup.
+        app.state.thread_workspace_config = config if getattr(getattr(config, "sandbox", None), "thread_workspace", None) is not None else None
         app.state.checkpoint_channel_mode = freeze_checkpoint_channel_mode(config.database.checkpoint_channel_mode)
         app.state.checkpoint_snapshot_frequency = freeze_checkpoint_snapshot_frequency(config.database.checkpoint_delta.snapshot_frequency)
 
@@ -873,6 +971,11 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         await init_engine_from_config(config.database)
 
         app.state.checkpointer = await stack.enter_async_context(make_checkpointer(config))
+        # The peer is closed before the parent saver, including partial
+        # startup failure. Its own shutdown fences and drains isolated tasks.
+        from deerflow.subagents.checkpoints import subagent_checkpoint_runtime
+
+        await stack.enter_async_context(subagent_checkpoint_runtime(config, app.state.checkpointer))
         app.state.store = await stack.enter_async_context(make_store(config))
 
         # Record the checkpointer/Store backend and the provisioner endpoint
@@ -890,7 +993,9 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Initialize repositories — one get_session_factory() call for all.
         sf = get_session_factory()
         from deerflow.approvals.store import ApprovalStore
+        from deerflow.persistence.thread_meta.directory_upgrade import upgrade_user_thread_directories
 
+        await upgrade_user_thread_directories(sf)
         app.state.approval_store = ApprovalStore(sf)
 
         # The login throttle store is resolved once per process from the startup
@@ -914,6 +1019,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         else:
             from deerflow.runtime.runs.store.memory import MemoryRunStore
 
+            app.state.coordination_workers = None
             app.state.run_store = MemoryRunStore()
             app.state.feedback_repo = None
             # Memory backend has no durable PAT store, so Bearer credentials
@@ -983,6 +1089,13 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Register cleanup before starting: start() can partially acquire
         # resources and then fail or be cancelled.
         stack.push_async_callback(stop_extension_services)
+
+        agent_runs_host_installed = asyncio.Event()
+
+        async def restore_agent_runs_authority(*, user_id: str, grant: dict, validator=None, plugin_namespace: str | None = None):
+            host = await _agent_runs_host_after_install(app, agent_runs_host_installed)
+            return await host.restore_delegated_authority(user_id=user_id, grant=grant, validator=validator, plugin_namespace=plugin_namespace)
+
         record_runtime_diagnostics(
             await start_services(
                 extensions,
@@ -991,6 +1104,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 run_evidence_reader=app.state.run_evidence_reader,
                 host_capabilities=host_capabilities.bindings,
                 attempted_services=attempted_services,
+                agent_runs_restore=restore_agent_runs_authority,
             )
         )
 
@@ -1088,6 +1202,16 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
         app.state.agent_runs_host = GatewayAgentRunsHost(app, load_user=SQLiteUserRepository(sf).get_user_by_id if sf is not None else None)
         stack.callback(app.state.agent_runs_host.close)
+        if sf is not None:
+            from app.gateway.coordination_workers import CoordinationWorkers
+            from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
+            from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
+
+            app.state.coordination_workers = CoordinationWorkers(CoordinationWorkerRepository(sf), app.state.agent_runs_host, ChannelConnectionRepository(sf))
+            stack.push_async_callback(app.state.coordination_workers.close)
+        # Extension unattended recovery waits on this before restoring grants;
+        # past it, the whole run-admission stack above is ready.
+        agent_runs_host_installed.set()
 
         # Start the lease heartbeat if enabled (multi-worker deployments).
         await app.state.run_manager.start_heartbeat()
@@ -1290,6 +1414,13 @@ def _run_completion_hook(*, scheduled_task_service: Any | None, batch_continuati
     return handle
 
 
+def get_agent_runs(request: Request):
+    """Return the host-bound AgentRuns capability for *request*, or ``None``."""
+    host = getattr(request.app.state, "agent_runs_host", None)
+    # Internal/channel and PAT runs deliberately receive no retained delegation.
+    return host.bind(request) if host is not None else None
+
+
 def get_run_context(request: Request) -> RunContext:
     """Build a :class:`RunContext` from ``app.state`` singletons.
 
@@ -1299,10 +1430,12 @@ def get_run_context(request: Request) -> RunContext:
     ``event_store`` / ``run_events_config`` pair stays frozen to the snapshot
     captured in :func:`langgraph_runtime` so callers never see a store bound to
     one backend paired with a config pointing at another.
+
+    Loading ``app_config`` stats and hashes ``config.yaml`` (and reparses it
+    after an edit), so async callers build the context with
+    ``asyncio.to_thread``.
     """
-    host = getattr(request.app.state, "agent_runs_host", None)
-    # Internal/channel and PAT runs deliberately receive no retained delegation.
-    agent_runs = host.bind(request) if host is not None else None
+    agent_runs = get_agent_runs(request)
     checkpointer = get_checkpointer(request)
     scheduled_task_service = getattr(request.app.state, "scheduled_task_service", None)
     return RunContext(
@@ -1484,13 +1617,24 @@ async def is_admin_user(request: Request) -> bool:
     return getattr(user, "system_role", None) == "admin"
 
 
-async def require_admin_user(request: Request, *, detail: str) -> None:
+async def require_admin_user(request: Request, *, detail: str, pat_scope: str | None = None) -> None:
     """Require the authenticated caller to be an admin user.
 
     ``detail`` is the route-specific 403 message. The shared predicate keeps
     read-side redaction and write authorization on the same admin definition.
-    """
 
+    ``pat_scope`` names the one opt-in exception to "PATs never carry admin
+    capability": a route that passes it also admits a PAT whose owner is an
+    admin *and* which holds that scope. Only routes that pass it are affected;
+    ``is_admin_user`` stays False for every PAT.
+    """
+    from app.gateway.auth_disabled import AUTH_SOURCE_PAT
+
+    if pat_scope is not None and getattr(request.state, "auth_source", None) == AUTH_SOURCE_PAT:
+        user = getattr(request.state, "user", None)
+        if pat_scope in getattr(request.state, "pat_scopes", frozenset()) and getattr(user, "system_role", None) == "admin":
+            return
+        raise HTTPException(status_code=403, detail=detail)
     if not await is_admin_user(request):
         raise HTTPException(status_code=403, detail=detail)
 
