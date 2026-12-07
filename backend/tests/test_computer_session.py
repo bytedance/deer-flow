@@ -1479,7 +1479,7 @@ async def test_cancelled_start_during_expired_open_keeps_backend_close_tracked()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close_mode", ["close", "close_thread"])
-async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel(close_mode: str):
+async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel(close_mode: str, monkeypatch: pytest.MonkeyPatch):
     manager = ComputerSessionManager(close_wait_timeout_seconds=0.01, shutdown_wait_timeout_seconds=2.0)
     key = _key(user="u1", thread=f"t-revoked-open-cancel-{close_mode}")
     target_id = f"https://desktop-revoked-open-{close_mode}.internal:3211"
@@ -1487,6 +1487,8 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
     open_gate = asyncio.Event()
     close_started = asyncio.Event()
     close_gate = asyncio.Event()
+    shutdown_waiting_on_op = asyncio.Event()
+    follow_up_collected = asyncio.Event()
     close_cancelled = False
 
     class _GatedOpenAndCloseBackend(FakeComputerBackend):
@@ -1520,18 +1522,33 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
     close_task: asyncio.Task[object] | None = None
     try:
         await asyncio.wait_for(open_started.wait(), timeout=2.0)
+        op = manager._opening[target_id]
+        orig_wait_done = op.wait_done
+
+        async def _observed_wait_done() -> None:
+            shutdown_waiting_on_op.set()
+            await orig_wait_done()
+
+        monkeypatch.setattr(op, "wait_done", _observed_wait_done)
+
+        collect_attr = "_collect_key_closing_tasks_locked" if close_mode == "close" else "_collect_thread_closing_tasks_locked"
+        orig_collect = getattr(manager, collect_attr)
+
+        def _observed_collect(*args, **kwargs):
+            tasks = orig_collect(*args, **kwargs)
+            if op.is_done:
+                follow_up_collected.set()
+            return tasks
+
+        monkeypatch.setattr(manager, collect_attr, _observed_collect)
+
         if close_mode == "close":
             close_task = asyncio.create_task(manager.close(key))
         else:
             close_task = asyncio.create_task(manager.close_thread(user_id=key.user_id, thread_id=key.thread_id))
 
-        # Deterministically wait until close/close_thread has revoked the in-flight open.
-        for _ in range(50):
-            op = manager._opening.get(target_id)
-            if op is not None and op.revoked:
-                break
-            await asyncio.sleep(0)
-        assert manager._opening[target_id].revoked is True
+        await asyncio.wait_for(shutdown_waiting_on_op.wait(), timeout=2.0)
+        assert op.revoked is True
 
         open_gate.set()
         await asyncio.wait_for(close_started.wait(), timeout=2.0)
@@ -1541,8 +1558,9 @@ async def test_close_waits_for_shielded_revoked_open_teardown_after_start_cancel
         with pytest.raises(asyncio.CancelledError):
             await start_task
 
-        # Allow a few loop turns: close/close_thread must still wait for the shielded backend.close().
-        await asyncio.sleep(0.02)
+        # Wait for shutdown to observe op.mark_done() and collect the follow-up close task;
+        # close/close_thread must still remain blocked while close_gate holds backend.close().
+        await asyncio.wait_for(follow_up_collected.wait(), timeout=2.0)
         assert close_cancelled is False
         assert backend.closed is False
         assert close_task.done() is False
