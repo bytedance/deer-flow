@@ -3,10 +3,11 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, NotRequired, override
+from typing import TYPE_CHECKING, Annotated, Any, NotRequired, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.graph import END
 from langgraph.prebuilt.tool_node import ToolCallRequest
@@ -70,7 +71,7 @@ class SandboxMiddlewareState(AgentState):
 
 # Keep the checkpointed skill policy out of user-writable state channels. Add
 # the literal key after class creation so TypedDict does not name-mangle it.
-SandboxMiddlewareState.__annotations__[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = NotRequired[list[str] | None]
+SandboxMiddlewareState.__annotations__[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = NotRequired[Annotated[list[str] | None, PrivateStateAttr]]
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):

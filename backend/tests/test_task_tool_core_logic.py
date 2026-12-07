@@ -17,7 +17,7 @@ from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.status_contract import (
@@ -769,7 +769,7 @@ def test_task_tool_recovers_parent_skill_view_after_resume(monkeypatch, context_
     if context_view is not None:
         runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = context_view
     if checkpoint_view is not None:
-        runtime.state[SHARED_THREAD_SKILL_VIEW_KEY] = checkpoint_view
+        runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = checkpoint_view
     captured = {}
 
     class DummyExecutor:

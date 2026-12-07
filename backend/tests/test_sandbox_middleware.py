@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import get_type_hints
 
 import pytest
+from langchain.agents.factory import _resolve_schemas
 from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -203,6 +204,10 @@ def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
 
     assert middleware_hints["sandbox"] == thread_hints["sandbox"]
     assert SHARED_THREAD_SKILL_VIEW_STATE_KEY in middleware_hints
+    state_schema, input_schema, output_schema = _resolve_schemas([SandboxMiddlewareState, ThreadState])
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY in get_type_hints(state_schema, include_extras=True)
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY not in get_type_hints(input_schema, include_extras=True)
+    assert SHARED_THREAD_SKILL_VIEW_STATE_KEY not in get_type_hints(output_schema, include_extras=True)
 
 
 @pytest.mark.anyio
@@ -253,6 +258,21 @@ async def test_before_agent_persists_shared_skill_view_for_resumed_tool_node(mon
 
     assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["skill-a", "skill-b"]}
     assert runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] == ("skill-a", "skill-b")
+
+
+def test_before_agent_clears_checkpointed_view_when_policy_has_no_shared_view(monkeypatch) -> None:
+    middleware = SandboxMiddleware()
+    monkeypatch.setattr(middleware, "_prepare_projection_and_shared_view", lambda *_args, **_kwargs: (None, None))
+    monkeypatch.setattr(middleware, "_can_defer_sandbox_acquisition", lambda *_args, **_kwargs: True)
+    runtime = Runtime(context={"thread_id": "thread-1", "user_id": "owner-1"})
+
+    update = middleware.before_agent(
+        {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["old-allowed-skill"]},
+        runtime,
+    )
+
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None}
+    assert SHARED_THREAD_SKILL_VIEW_KEY not in runtime.context
 
 
 def test_persisted_shared_skill_view_is_not_user_writable() -> None:
