@@ -76,8 +76,9 @@ _UNREADABLE = object()
 _MODEL_REBUILD_RETRY_SECONDS = 60.0
 _MAX_MODEL_FAILURE_SETS = 32
 # A lookup whose backend is retired by ``reset_memory_manager()`` re-reads the
-# singleton and retries. Bounded so a reset storm cannot spin one lookup through
-# judge and client rebuilds.
+# singleton and retries. Bounded so a reset storm cannot repeat the judge refresh
+# and the client build once per reset on a thread that holds no lock; the lookup
+# then serves the current instance unrefreshed.
 _LOOKUP_REFRESH_ATTEMPTS = 3
 
 
@@ -1381,6 +1382,13 @@ def get_memory_manager() -> MemoryManager:
     :func:`_resolve_manager_class`. The instance is cached; call
     :func:`reset_memory_manager` to force re-resolution (tests / runtime
     backend switching).
+
+    A lookup keeps its own reference across the judge and model refreshes, so a
+    reset landing mid-refresh cannot hand it the cleared singleton. When
+    ``reset_memory_manager()`` retires that reference the lookup retries on the
+    singleton, bounded by ``_LOOKUP_REFRESH_ATTEMPTS``: on exhaustion it serves
+    the current instance unrefreshed (one warning) and the next lookup finishes
+    the work, rather than spinning through the rebuild a reset keeps discarding.
     """
     global _memory_manager, _memory_judge_signature, _memory_model_armed_signature
     for _ in range(_LOOKUP_REFRESH_ATTEMPTS):
@@ -1409,12 +1417,18 @@ def get_memory_manager() -> MemoryManager:
                 continue
         return manager
 
-    if _memory_manager is not None:
-        # Every attempt lost to another reset. Serve the current singleton
+    # The loop leaves two ways: it found no singleton (``manager`` is ``None``,
+    # so the build below is the ordinary path) or it ran out of attempts while
+    # ``manager`` was still live (every refresh lost to another reset). Test the
+    # local copy, not the global: a replacement another thread built since then
+    # is not this lookup's storm.
+    if manager is not None:
+        # Every attempt lost to another reset. Serve the current instance
         # unrefreshed rather than retrying forever: the next lookup finishes the
         # judge refresh and the re-arm this one lost, and spinning here would
-        # only repeat the rebuild the reset keeps throwing away.
-        logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the current instance")
+        # only repeat the rebuild the reset keeps throwing away. It may be
+        # replaced again before the lock below, which then builds the normal way.
+        logger.warning("Memory manager kept being reset while a lookup refreshed it; serving the instance that is current")
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
     # the update queue fires on a Timer thread, and gateway/agent threads all

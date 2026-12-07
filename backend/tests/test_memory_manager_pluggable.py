@@ -1005,7 +1005,9 @@ def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
     monkeypatch.setattr(manager_module, "_build_host_llm", lambda app_config=None: host_llm)
     get_memory_manager()
 
-    storm_limit = 10
+    # Twice the budget: every attempt still loses (an unbounded retry would need
+    # more resets than this), and the fake stops on its own past it.
+    storm_limit = manager_module._LOOKUP_REFRESH_ATTEMPTS * 2
     refreshes: list = []
     original = manager_module._refresh_judge_for_reloaded_config
 
@@ -1029,7 +1031,13 @@ def test_a_reset_storm_stops_retrying_the_lookup(monkeypatch, caplog) -> None:
         worker.join(10)
 
     assert not worker.is_alive(), "the lookup never returned"
-    assert 1 < len(refreshes) <= 5, f"the lookup retried {len(refreshes)} times; the bound must stay small"
+    # Exact budget, not "small enough": widening it must be a deliberate edit
+    # here too, or a retry loop that quietly got cheaper to lose a reset to
+    # passes unnoticed. The storm stops only past ``storm_limit``, so an
+    # unbounded retry still terminates and fails this count, not the suite.
+    budget = manager_module._LOOKUP_REFRESH_ATTEMPTS
+    assert budget == 3, "raise the retry budget deliberately: this test and its storm_limit track it"
+    assert len(refreshes) == budget, f"the lookup retried {len(refreshes)} times against a budget of {budget}"
     assert any("kept being reset" in record.getMessage() for record in caplog.records)
     settled = results[0]
     assert settled is manager_module._memory_manager
