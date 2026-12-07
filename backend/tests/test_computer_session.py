@@ -623,6 +623,83 @@ async def test_b2_target_id_change_reopens_instead_of_in_place_renewal():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement_target",
+    ["https://desktop-a.internal:3211", "https://desktop-b.internal:3211"],
+    ids=["same-target-renewal", "endpoint-replacement"],
+)
+async def test_cancelled_start_keeps_old_backend_close_tracked(replacement_target: str):
+    manager = ComputerSessionManager(close_wait_timeout_seconds=0.01)
+    key = _key(thread="t1")
+    old_target = "https://desktop-a.internal:3211"
+    close_started = asyncio.Event()
+    close_gate = asyncio.Event()
+
+    class _BlockingCloseBackend(FakeComputerBackend):
+        @property
+        def supports_in_place_renewal(self) -> bool:
+            return False
+
+        async def close(self) -> None:
+            close_started.set()
+            await close_gate.wait()
+            await super().close()
+
+    old_backend = _BlockingCloseBackend(name="remote_cua", target_id=old_target)
+    await manager.start(
+        key,
+        backend_factory=lambda _lease: old_backend,
+        backend_name="remote_cua",
+        scope=ComputerScope.FULL,
+        ttl_seconds=60,
+        idle_timeout_seconds=60,
+        target_id=old_target,
+    )
+
+    replacement = FakeComputerBackend(name="remote_cua", target_id=replacement_target)
+    start_task = asyncio.create_task(
+        manager.start(
+            key,
+            backend_factory=lambda _lease: replacement,
+            backend_name="remote_cua",
+            scope=ComputerScope.FULL,
+            ttl_seconds=60,
+            idle_timeout_seconds=60,
+            target_id=replacement_target,
+        )
+    )
+    contender = FakeComputerBackend(name="remote_cua", target_id=old_target)
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=2.0)
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        with pytest.raises(ComputerError) as exc_info:
+            await manager.start(
+                _key(thread="t2"),
+                backend_factory=lambda _lease: contender,
+                backend_name="remote_cua",
+                scope=ComputerScope.FULL,
+                ttl_seconds=60,
+                idle_timeout_seconds=60,
+                target_id=old_target,
+            )
+        assert exc_info.value.code is ComputerErrorCode.CAPACITY_EXHAUSTED
+        assert contender.opened is False
+        assert old_backend.closed is False
+    finally:
+        close_gate.set()
+        if not start_task.done():
+            start_task.cancel()
+        await asyncio.gather(start_task, *list(manager._cleanup_tasks), return_exceptions=True)
+
+    assert old_backend.closed is True
+    assert manager._closing_targets == {}
+    await manager.close_all()
+
+
+@pytest.mark.asyncio
 async def test_f3_close_thread_revokes_in_flight_replacement_during_old_close():
     manager = ComputerSessionManager(shutdown_wait_timeout_seconds=0.05)
     key = _key(user="u1", thread="t1", inc="inc1")

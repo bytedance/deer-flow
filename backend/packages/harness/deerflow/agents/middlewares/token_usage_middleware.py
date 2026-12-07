@@ -12,6 +12,7 @@ from langchain.agents.middleware.todo import Todo
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_data
 from deerflow.subagents.status_contract import SUBAGENT_TOKEN_USAGE_KEY, normalize_token_usage
 
 logger = logging.getLogger(__name__)
@@ -321,6 +322,12 @@ def _attribute_completed_subagent_usage(messages: list[Any]) -> dict[int, AIMess
     state_updates: dict[int, AIMessage | ToolMessage] = {}
     if len(messages) >= 2:
         idx = len(messages) - 2
+        # DurableContextMiddleware persists its hidden update right before the
+        # reply that follows a tool batch. It is not a turn boundary, so step
+        # over it. A genuine user message still ends the walk: a steered task's
+        # usage is charged by attribute_deferred_subagent_usage instead.
+        while idx >= 0 and is_durable_context_data(messages[idx]):
+            idx -= 1
         while idx >= 0:
             tool_msg = messages[idx]
             if not isinstance(tool_msg, ToolMessage) or not tool_msg.tool_call_id:
