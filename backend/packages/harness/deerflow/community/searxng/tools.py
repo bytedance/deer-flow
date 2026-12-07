@@ -86,6 +86,9 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
             search_kwargs["time_range"] = time_range
         results = await client.search(query, **search_kwargs)
 
+        if include_domains or exclude_domains:
+            results = [row for row in results if matches_domain_scope(row.get("url"), include_domains, exclude_domains)]
+
         normalized = [
             {
                 "title": r.get("title", ""),
@@ -94,8 +97,6 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
             }
             for r in results
         ]
-        if include_domains or exclude_domains:
-            normalized = [row for row in normalized if matches_domain_scope(row["url"], include_domains, exclude_domains)]
         return json.dumps(normalized, indent=2, ensure_ascii=False)
     except SearxngResponseError:
         return _unexpected_format_error(query)

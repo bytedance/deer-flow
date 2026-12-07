@@ -46,7 +46,8 @@ def _searxng_pages(pages: dict[int, list[dict]]):
 def search_requests(monkeypatch):
     from deerflow.community.searxng import searxng_client
 
-    rows = [{"title": host, "url": f"https://{host}/page", "content": "Snippet"} for host in ("docs.example.com", "ads.example.com", "example.com.evil.test", "example.com")]
+    hosts = ("docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost")
+    rows = [{"title": host, "url": f"https://{host}/page", "content": "Snippet"} for host in hosts]
     requests = []
 
     def respond(request):
@@ -391,19 +392,20 @@ class TestSearxngTools:
     @pytest.mark.parametrize(
         ("filters", "expected_hosts"),
         [
-            ({}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com"]),
-            ({"include_domains": [], "exclude_domains": []}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com"]),
+            ({}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost"]),
+            ({"include_domains": [], "exclude_domains": []}, ["docs.example.com", "ads.example.com", "example.com.evil.test", "example.com", "search.localhost"]),
             ({"include_domains": ["EXAMPLE.COM."], "exclude_domains": ["ads.example.com"]}, ["docs.example.com", "example.com"]),
-            ({"exclude_domains": ["example.com"]}, ["example.com.evil.test"]),
+            ({"exclude_domains": ["example.com"]}, ["example.com.evil.test", "search.localhost"]),
+            ({"include_domains": ["search.localhost"]}, ["search.localhost"]),
             ({"include_domains": ["other.example"]}, []),
         ],
     )
     async def test_web_search_tool_domain_filters(self, monkeypatch, search_requests, filters, expected_hosts):
-        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {"max_results": 4, **filters})
+        monkeypatch.setattr(tools, "_get_tool_config", lambda _: {"max_results": 5, **filters})
 
         result = await tools.web_search_tool.ainvoke({"query": "test query", "time_range": "week"})
 
-        assert json.loads(result) == [{"title": host, "url": f"https://{host}/page", "snippet": "Snippet"} for host in expected_hosts]
+        assert json.loads(result) == [{"title": host, "url": "" if host == "search.localhost" else f"https://{host}/page", "snippet": "Snippet"} for host in expected_hosts]
         (request,) = search_requests
         assert request.url.params["q"] == "test query"
         assert request.url.params["pageno"] == "1"

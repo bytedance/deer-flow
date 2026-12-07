@@ -1393,8 +1393,9 @@ lists report a configuration error before SearXNG receives a request.
 
 DeerFlow filters SearXNG's collected results in their original order after
 applying the existing pagination and `max_results` rules. A search can return
-fewer than `max_results` entries, including an empty JSON list. These settings
-control search sources. URL fetches still apply their own network policy.
+fewer than `max_results` entries, including an empty JSON list. Domain matching
+uses the original result URL. DeerFlow blanks URLs that fail public URL
+screening in the returned rows. URL fetches still apply their own network policy.
 
 #### Serper source filters
 
