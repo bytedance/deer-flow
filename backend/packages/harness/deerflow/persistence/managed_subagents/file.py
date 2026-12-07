@@ -40,25 +40,32 @@ class FileManagedSubagentStore(ManagedSubagentStore):
     def list(self) -> list[ManagedSubagentDefinition]:
         return self._read_snapshot()[1]
 
-    def _read_snapshot(
-        self,
-    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+    def _read_payloads(self) -> tuple[Hashable, list[tuple[Path, bytes]]]:
         root = get_paths().managed_subagents_dir
         if not root.exists():
             return (), []
         signature: list[tuple[str, bytes]] = []
-        definitions: list[ManagedSubagentDefinition] = []
+        payloads: list[tuple[Path, bytes]] = []
         for path in sorted(root.glob("*.json")):
             try:
                 payload = path.read_bytes()
             except OSError:
                 continue
             signature.append((path.name, hashlib.sha256(payload).digest()))
+            payloads.append((path, payload))
+        return tuple(signature), payloads
+
+    def _read_snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        signature, payloads = self._read_payloads()
+        definitions: list[ManagedSubagentDefinition] = []
+        for path, payload in payloads:
             try:
                 definitions.append(ManagedSubagentDefinition.model_validate_json(payload))
             except Exception:  # noqa: BLE001 - one corrupt definition must not hide the catalog
                 logger.warning("Skipping invalid managed subagent definition %s", path, exc_info=True)
-        return tuple(signature), sorted(definitions, key=lambda item: item.name)
+        return signature, sorted(definitions, key=lambda item: item.name)
 
     def create(self, definition: ManagedSubagentDefinition) -> None:
         normalize_managed_subagent_name(definition.name, for_creation=True)
@@ -88,7 +95,7 @@ class FileManagedSubagentStore(ManagedSubagentStore):
             return True
 
     def signature(self) -> Hashable:
-        return self._read_snapshot()[0]
+        return self._read_payloads()[0]
 
     def snapshot(
         self,

@@ -162,6 +162,17 @@ def test_file_signature_detects_same_size_update_with_unchanged_mtime(
     assert file_store.signature() != before
 
 
+def test_file_signature_hashes_without_parsing_catalog(file_store, monkeypatch):
+    file_store.create(_definition())
+    monkeypatch.setattr(
+        ManagedSubagentDefinition,
+        "model_validate_json",
+        lambda *_args, **_kwargs: pytest.fail("signature must not parse definitions"),
+    )
+
+    assert file_store.signature()
+
+
 def test_registry_does_not_mix_file_snapshot_with_a_concurrent_edit(
     file_store,
     tmp_path,
