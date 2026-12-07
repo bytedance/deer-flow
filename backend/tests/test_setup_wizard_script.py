@@ -197,3 +197,15 @@ async def test_native_gemini_default_round_trips_tool_call_ids(wizard_checkout, 
         {"id": "call-b", "name": "lookup", "response": {"output": "XYZ"}},
         {"id": "call-a", "name": "lookup", "response": {"output": "ABC"}},
     ]
+
+
+def test_inference_net_provider_registered_in_wizard():
+    provider = next((p for p in LLM_PROVIDERS if p.name == "inference_net"), None)
+    assert provider is not None
+    assert provider.display_name == "Inference.net"
+    assert provider.use == "langchain_openai:ChatOpenAI"
+    assert provider.env_var == "INFERENCE_API_KEY"
+    assert provider.default_model == "moonshotai/kimi-k3.1-pro"
+    assert provider.extra_config["base_url"] == "https://api.inference.net/v1"
+    assert provider.model_vision_overrides["moonshotai/kimi-k3.1-pro"] is True
+    assert provider.extra_config["supports_vision"] is False

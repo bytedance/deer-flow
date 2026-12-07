@@ -335,6 +335,14 @@ fences, including unclosed fences, in complete and streamed replies.
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
 
+     - name: inference-net-kimi-k3.1-pro
+       display_name: Kimi K3.1 Pro (Inference.net)
+       use: langchain_openai:ChatOpenAI
+       model: moonshotai/kimi-k3.1-pro
+       api_key: $INFERENCE_API_KEY
+       base_url: https://api.inference.net/v1
+       supports_vision: true
+
      - name: nvidia-nemotron-3.5-super-vl
        display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
        use: langchain_openai:ChatOpenAI

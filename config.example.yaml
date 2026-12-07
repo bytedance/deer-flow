@@ -818,6 +818,24 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.7
 
+  # Example: Inference.net (OpenAI-compatible)
+  # Inference.net serves open-weight models (Kimi, DeepSeek, GLM) behind an
+  # OpenAI-compatible endpoint with automatic prefix caching and Zero Data
+  # Retention defaults for new teams. Browse live model ids at
+  # https://api.inference.net/v1/models. See https://inference.net
+  # - name: inference-net-kimi-k3.1-pro
+  #   display_name: Kimi K3.1 Pro (Inference.net)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: moonshotai/kimi-k3.1-pro
+  #   api_key: $INFERENCE_API_KEY
+  #   base_url: https://api.inference.net/v1
+  #   request_timeout: 600.0
+  #   max_retries: 2
+  #   max_tokens: 8192
+  #   context_window: 1048576
+  #   temperature: 0.7
+  #   supports_vision: true
+
   # Example: NVIDIA NIM (OpenAI-compatible)
   # NVIDIA's hosted endpoint is https://integrate.api.nvidia.com/v1. Replace
   # base_url with your own NIM endpoint when using a self-hosted deployment.
