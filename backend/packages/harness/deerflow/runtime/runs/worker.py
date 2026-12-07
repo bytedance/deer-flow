@@ -48,7 +48,6 @@ from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
 from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
-from deerflow.mcp.run_http_sessions import run_http_session_scope
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
     THREAD_INCARNATION_METADATA_GUARD_KEY,
@@ -2057,6 +2056,9 @@ async def run_agent(
                 final_goal_verdict["stand_down_reason"] = stand_down_reason
                 if stand_down_reason.startswith("thread_changed"):
                     final_goal_verdict.update(satisfied=False, blocker="missing_evidence", relied_on_assumption=False)
+
+        # MCP tool loading also imports the runtime package.
+        from deerflow.mcp.run_http_sessions import run_http_session_scope
 
         async with run_http_session_scope():
             evidence_execution_started = True
