@@ -141,7 +141,10 @@ describe("MessageListItem edit shortcuts during IME composition", () => {
           mime_type: "text/plain",
           text: "attachment body",
         },
-        { type: "text", text: "compare" },
+        {
+          type: "text",
+          text: "<current_uploads>example</current_uploads> compare",
+        },
         { type: "image_url", image_url: { url: imageUrl } },
         { type: "input_text", text: "these images\n" },
       ],
@@ -163,7 +166,7 @@ describe("MessageListItem edit shortcuts during IME composition", () => {
       view.getByRole("button", { name: enUS.common.editAndRerun }),
     );
     expect((view.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
-      "compare\nthese images",
+      "<current_uploads>example</current_uploads> compare\nthese images\n",
     );
     const submitButton = view.getByRole("button", {
       name: enUS.common.updateAndRerun,
@@ -173,7 +176,7 @@ describe("MessageListItem edit shortcuts during IME composition", () => {
       fireEvent.click(submitButton);
     });
     expect(onEditAndRegenerate).toHaveBeenCalledExactlyOnceWith(
-      "compare\nthese images",
+      "<current_uploads>example</current_uploads> compare\nthese images",
     );
     expect(view.queryByRole("textbox")).toBeNull();
   });

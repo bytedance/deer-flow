@@ -91,7 +91,7 @@ from deerflow.runtime.secret_context import redact_config_secrets, redact_metada
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_content_to_text, message_to_text, prompt_block_text, replace_content_blocks_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -636,35 +636,16 @@ def _checkpoint_response(checkpoint_tuple: Any) -> dict[str, Any]:
 
 def _replay_source(message: Any) -> tuple[Any, str]:
     """Resolve the checkpoint content and original editable text together."""
-    content = _message_content(message)
-    marker = _message_additional_kwargs(message).get(ORIGINAL_USER_CONTENT_KEY)
-    if not isinstance(marker, str):
-        return content, get_original_user_content_text(content)
-    if isinstance(content, list):
-        # UploadsMiddleware prepends a standalone block. Confirm its provenance
-        # against the saved text so a user-authored lookalike survives replay.
-        first = prompt_block_text(content[0]) if content else None
-        if first and first.startswith("<current_uploads>") and first.rstrip().endswith("</current_uploads>"):
-            remaining = content[1:]
-            prompt = get_original_user_content_text(remaining)
-            if marker == prompt or marker == message_content_to_text(remaining):
-                return remaining, prompt
-        # Older markers included text-plain document bodies. The original
-        # blocks still distinguish those attachments from editable captions.
-        prompt = get_original_user_content_text(content)
-        if marker == prompt or marker == message_content_to_text(content):
-            return content, prompt
-    return content, marker
+    return resolve_original_user_content(_message_content(message), _message_additional_kwargs(message).get(ORIGINAL_USER_CONTENT_KEY))
 
 
-def _replay_content(content: Any, text: str, *, unchanged_edit: bool = False) -> list:
+def _replay_content(content: Any, text: str) -> list:
     if not isinstance(content, list):
         return [{"type": "text", "text": text}]
-    current_text = get_original_user_content_text(content)
-    if (current_text.strip() if unchanged_edit else current_text) != text:
+    if get_original_user_content_text(content) != text:
         content = replace_content_blocks_text(content, text)
     blocks = deepcopy(content)
-    # InputSanitizationMiddleware frames bare strings and canonical text blocks.
+    # Send provider text aliases back through the graph as canonical text.
     for block in blocks:
         if isinstance(block, dict) and prompt_block_text(block) is not None:
             block["type"] = "text"
@@ -1200,12 +1181,13 @@ async def _prepare_edit_regenerate_payload(
     }
     source_content, original_text = _replay_source(source_human)
     is_unchanged_text = original_text.strip() == normalized_text
+    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
     edit_input: dict[str, Any] = {
         "messages": [
             _clean_human_message_for_edit(
                 source_human,
                 replacement_id=replacement_human_message_id,
-                content=_replay_content(source_content, normalized_text, unchanged_edit=is_unchanged_text),
+                content=_replay_content(source_content, replay_text),
                 preserve_unchanged_context=is_unchanged_text,
             )
         ]

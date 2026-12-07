@@ -54,10 +54,10 @@ Edit & Rerun carries the current title and the source message's files, quoted
 messages, skill references, extension mentions, and knowledge scope.
 Regenerate and Edit & Rerun preserve inline images and document attachments.
 An unchanged edit retains interleaved captions, including their surrounding
-whitespace. Replay uses the saved user text to identify an upload preamble
-and the original content blocks to distinguish captions from document bodies
-in older checkpoints. Replay normalizes provider prompt blocks to the text format used
-by the input sanitizer.
+whitespace. Replay and history restoration use saved user text to recognize
+current and legacy upload preambles and distinguish captions from document
+bodies. The model request frames captions and plaintext documents in place.
+History retains their original text and attachment order.
 When replay replaces the text of a mixed-content message, the replacement
 occupies the first text position.
 Conversation references are per send. Regenerate and
