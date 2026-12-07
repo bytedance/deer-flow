@@ -1008,6 +1008,11 @@ class SubagentBatchRepository:
         is worth waiting out on this item, but it is not evidence the endpoint
         is down for the batch — the caller passes the same classification it
         uses for its own pause decision, so only a real outage counts here.
+        That cuts both ways: a rate limit must not *clear* the streak either.
+        Under a mixed outage every 429 would wipe what the preceding 502s
+        built, the pause would never fire, and the batch would keep handing
+        items to a struggling endpoint. Only an attempt that ends normally —
+        one that reaches ``finalize_item`` — says the endpoint recovered.
         """
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
@@ -1018,7 +1023,7 @@ class SubagentBatchRepository:
             if token_usage:
                 values["token_usage"] = _accumulate_token_usage(item.token_usage, token_usage, at=now, model_name=model_name)
             if cancelled:
-                values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None)
+                values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None, provider_retries=0)
             else:
                 retries = (item.provider_retries or 0) + 1
                 if retries > MAX_ITEM_PROVIDER_RETRIES:
@@ -1038,8 +1043,8 @@ class SubagentBatchRepository:
                 # A SQLite parent read has no row lock: preserve a concurrent
                 # pause before deriving the batch projection under our write lock.
                 await session.refresh(batch)
-                if not cancelled:
-                    self._record_provider_unavailability(batch, provider_unavailable=pauses_batch, succeeded=False)
+                if not cancelled and pauses_batch:
+                    self._record_provider_unavailability(batch, provider_unavailable=True, succeeded=False)
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
             return True

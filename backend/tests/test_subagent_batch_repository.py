@@ -1162,6 +1162,72 @@ async def test_a_rate_limited_item_waits_without_pausing_the_batch(tmp_path) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_rate_limit_does_not_clear_the_streak_a_real_outage_built(tmp_path) -> None:
+    """A 429 is not evidence the endpoint recovered.
+
+    The two judgements are separate, but "does not count" cannot mean "clears":
+    under a mixed outage every rate limit would wipe the streak the preceding
+    502s built, ``_PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD`` would never be
+    reached, and the batch would keep handing items to an endpoint that is
+    already failing for everyone (#8972).
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=6, max_live=6, max_running=1, max_attempts=2)
+    at = datetime.now(UTC)
+
+    # 502, 429, 502, 429, 502 — only the real outages count toward the pause.
+    for outage, pauses_batch in ((1, True), (2, False), (3, True), (4, False), (5, True)):
+        claim = await _claim_one(repo, at)
+        assert len(claim) == 1, f"item {outage} should be claimable: {claim}"
+        assert await repo.requeue_item_after_provider_outage(
+            claim[0]["id"],
+            lease_owner="worker-1",
+            error="502 Bad Gateway" if pauses_batch else "Rate limit exceeded",
+            now=at,
+            pauses_batch=pauses_batch,
+        )
+        at = at + timedelta(seconds=1)
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        assert batch["status"] == ("paused" if outage == 5 else "running")
+
+    async with repo._sf() as session:
+        row = await session.get(SubagentBatchRow, "batch-1")
+        spec = dict(row.execution_spec or {})
+    assert spec[_PROVIDER_UNAVAILABLE_STREAK_KEY] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(tmp_path) -> None:
+    """One terminal shape for a cancelled item, whichever path saw the cancel.
+
+    ``finalize_item`` clears the wait and the outage count together; the requeue
+    an outage goes through has to agree, or the same cancelled item keeps a
+    leftover count depending on which writer got there first.
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1)
+    at = datetime.now(UTC)
+    item = (await _claim_one(repo, at))[0]
+    assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker-1", error="502 Bad Gateway", now=at)
+
+    # The second attempt is in flight when the user cancels: the flag lands
+    # while the worker still owns the lease, which is the only way into the
+    # requeue's cancelled branch (a batch cancel clears the lease first).
+    later = at + timedelta(seconds=31)
+    second = (await _claim_one(repo, later))[0]
+    async with repo._sf() as session:
+        row = await session.get(SubagentBatchItemRow, second["id"])
+        row.cancel_requested_at = later
+        await session.commit()
+
+    assert await repo.requeue_item_after_provider_outage(second["id"], lease_owner="worker-1", error="502 Bad Gateway", now=later)
+
+    done = await item_state(repo._sf, second["id"])
+    assert (done["status"], done["not_before"], done["provider_retries"]) == ("cancelled", None, 0)
+
+
+@pytest.mark.asyncio
 async def test_the_tokens_spent_before_the_outage_survive_the_requeue(tmp_path) -> None:
     """A tool turn that ran, then a 502 on the next one, still cost tokens.
 

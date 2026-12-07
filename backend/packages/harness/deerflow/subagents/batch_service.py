@@ -32,6 +32,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.provider_failures import PROVIDER_OUTAGE_REASONS
 from deerflow.utils.assembly_io import run_assembly
 
 logger = logging.getLogger(__name__)
@@ -123,7 +124,8 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
-_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+# The reason stage is shared with the item-level judgement; what makes this one
+# stricter is the status code and error code checked below, not the reason set.
 _NON_OUTAGE_ERROR_CODES = frozenset(
     {
         "authentication_error",
@@ -150,7 +152,7 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
         metadata = message.get("additional_kwargs")
         if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
             return False
-        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+        if metadata.get("error_reason") not in PROVIDER_OUTAGE_REASONS:
             return False
         status_code = metadata.get("error_status_code")
         if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
