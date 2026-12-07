@@ -515,13 +515,14 @@ class ComputerSessionManager:
         self,
         backend: ComputerBackend,
         *,
+        key: ComputerSessionKey | None = None,
         release_closing_target: bool = True,
         track_in_cleanup: bool = False,
     ) -> asyncio.Task[None]:
         return self._register_closing_task(
             self._close_raw_backend(backend, release_closing_target=release_closing_target),
             target_id=backend.target_id,
-            key=None,
+            key=key,
             track_in_cleanup=track_in_cleanup,
         )
 
@@ -560,8 +561,10 @@ class ComputerSessionManager:
         *,
         close_tasks: Collection[asyncio.Task[None]],
         ops: Collection[_InFlightOpen],
+        collect_more: Callable[[], Collection[asyncio.Task[None]]] | None = None,
     ) -> None:
         running_loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + self._shutdown_wait_timeout_seconds
         waitables: set[asyncio.Task[object]] = {task for task in close_tasks if not task.done() and task.get_loop() is running_loop}
         op_waiters: set[asyncio.Task[object]] = set()
         for op in ops:
@@ -570,17 +573,32 @@ class ComputerSessionManager:
                 op_waiters.add(waiter)
                 waitables.add(waiter)
 
-        if not waitables:
-            return
+        if waitables:
+            try:
+                _done, pending = await asyncio.wait(waitables, timeout=max(0.0, deadline - time.monotonic()))
+            except BaseException:
+                for waiter in op_waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                if op_waiters:
+                    await asyncio.gather(*op_waiters, return_exceptions=True)
+                raise
+            if pending:
+                pending_waiters = pending & op_waiters
+                for waiter in pending_waiters:
+                    waiter.cancel()
+                if pending_waiters:
+                    await asyncio.gather(*pending_waiters, return_exceptions=True)
+                logger.warning("Timed out waiting for %d computer session shutdown operation(s)", len(pending))
+                return
 
-        _done, pending = await asyncio.wait(waitables, timeout=self._shutdown_wait_timeout_seconds)
-        if pending:
-            pending_waiters = pending & op_waiters
-            for waiter in pending_waiters:
-                waiter.cancel()
-            if pending_waiters:
-                await asyncio.gather(*pending_waiters, return_exceptions=True)
-            logger.warning("Timed out waiting for %d computer session shutdown operation(s)", len(pending))
+        if collect_more is not None and ops:
+            with self._lock:
+                follow_up = {task for task in collect_more() if not task.done() and task.get_loop() is running_loop}
+            if follow_up:
+                _done, pending = await asyncio.wait(follow_up, timeout=max(0.0, deadline - time.monotonic()))
+                if pending:
+                    logger.warning("Timed out waiting for %d computer session shutdown operation(s)", len(pending))
 
     def _schedule_close(self, session: ComputerSession) -> None:
         session.clear_observations()
@@ -839,7 +857,7 @@ class ComputerSessionManager:
                     if self._opening.get(op.target_id) is op:
                         self._opening.pop(op.target_id, None)
                     self._mark_closing_locked(backend.target_id)
-                await self._start_close_raw_task(backend, release_closing_target=True, track_in_cleanup=False)
+                await asyncio.shield(self._start_close_raw_task(backend, key=key, release_closing_target=True, track_in_cleanup=True))
                 raise
 
             opened_at = self._clock()
@@ -868,7 +886,7 @@ class ComputerSessionManager:
                     self._schedule_expiry_timer_locked(key, session, opened_at)
 
             if failure_code is not None:
-                await self._start_close_raw_task(backend, release_closing_target=True, track_in_cleanup=False)
+                await asyncio.shield(self._start_close_raw_task(backend, key=key, release_closing_target=True, track_in_cleanup=True))
                 raise ComputerError(failure_code)
             return session, renewed
         finally:
@@ -1025,7 +1043,11 @@ class ComputerSessionManager:
         if session is not None:
             closing_tasks.append(self._start_close_session_task(session, release_closing_target=True, track_in_cleanup=False))
         if closing_tasks or in_flight_ops:
-            await self._await_shutdown(close_tasks=closing_tasks, ops=in_flight_ops)
+            await self._await_shutdown(
+                close_tasks=closing_tasks,
+                ops=in_flight_ops,
+                collect_more=lambda: self._collect_key_closing_tasks_locked(key),
+            )
         if session is not None:
             return True
         return revoked_open
@@ -1057,7 +1079,11 @@ class ComputerSessionManager:
         for session in sessions:
             closing_tasks.append(self._start_close_session_task(session, release_closing_target=True, track_in_cleanup=False))
         if closing_tasks or in_flight_ops:
-            await self._await_shutdown(close_tasks=closing_tasks, ops=in_flight_ops)
+            await self._await_shutdown(
+                close_tasks=closing_tasks,
+                ops=in_flight_ops,
+                collect_more=lambda: self._collect_thread_closing_tasks_locked(user_id=user_id, thread_id=thread_id),
+            )
         return len(sessions) + revoked_opens
 
     async def close_all(self) -> int:
@@ -1090,7 +1116,11 @@ class ComputerSessionManager:
         for backend in pending:
             closing_tasks.append(self._start_close_raw_task(backend, release_closing_target=True, track_in_cleanup=False))
         if closing_tasks or in_flight_ops:
-            await self._await_shutdown(close_tasks=closing_tasks, ops=in_flight_ops)
+            await self._await_shutdown(
+                close_tasks=closing_tasks,
+                ops=in_flight_ops,
+                collect_more=self._collect_all_closing_tasks_locked,
+            )
         return len(sessions) + revoked_opens
 
 
