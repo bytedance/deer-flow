@@ -519,6 +519,49 @@ async def test_p2_7_sse_returns_immediately_on_matching_req_id_without_waiting_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_data", ["!!!!", ""])
+async def test_capture_frame_rejects_malformed_or_empty_image(image_data: str):
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(req.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": _default_tools_list()}})
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [{"type": "image", "data": image_data, "mimeType": "image/png"}],
+                    "structuredContent": {},
+                },
+            },
+        )
+
+    backend = CuaRemoteBackend(
+        base_url="https://desktop.internal:3211",
+        token=None,
+        timeout_seconds=5.0,
+        session_label="df-invalid-frame",
+        transport=httpx.MockTransport(_handler),
+    )
+    await backend.open()
+    try:
+        with pytest.raises(ComputerError) as exc_info:
+            await backend.capture_frame()
+        assert exc_info.value.code is ComputerErrorCode.BACKEND_ERROR
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("frame_size", [MAX_FRAME_BYTES + 1, MAX_FRAME_BYTES + 64])
 async def test_p2_7_capture_frame_rejects_oversized_frame_bytes(frame_size: int):
     oversized_b64 = base64.b64encode(b"\x00" * frame_size).decode("ascii")

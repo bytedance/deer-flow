@@ -416,10 +416,10 @@ class CuaRemoteBackend(CuaDriverBackend):
                             if len(compact) > _MAX_FRAME_B64_CHARS:
                                 raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
                             try:
-                                decoded = base64.b64decode(compact)
+                                decoded = base64.b64decode(compact, validate=True)
                             except ValueError:
                                 continue
-                            if len(decoded) > MAX_FRAME_BYTES:
+                            if not decoded or len(decoded) > MAX_FRAME_BYTES:
                                 raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
                         else:
                             try:
