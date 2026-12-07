@@ -117,6 +117,8 @@ sequence. A new model response discards any call still awaiting a result.
 A call ID already declared in the retained evidence breaks the sequence
 when it is reused. Retries can contribute transitions when they use fresh IDs.
 
+Transitions follow lead-agent responses. Legacy responses without caller metadata are treated as lead-agent evidence. IDs from both valid and invalid calls are reserved. Any invalid call in a lead response or a conflicting result name breaks the sequence. JSON retains full tool names. Structured failure flags take precedence over success status, and a success status takes precedence over an Error: prefix in the result body.
+
 This report adapts the explicit tool-transition representation from
 [PhGPO](https://arxiv.org/abs/2602.13691) and the distinction between successful
 and failed actions from *Learning from Failures: Heterogeneous Graph Memory for

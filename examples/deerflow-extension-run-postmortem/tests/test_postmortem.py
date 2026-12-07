@@ -223,3 +223,61 @@ def test_tool_transitions_resume_after_invalid_call_result_pair(call_id, result_
     assert to_dict(report)["tool_transitions"] == [
         {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
     ]
+
+
+def tool_turn(seq, name, call_id, *, caller="lead_agent", invalid=None, result_name=None, body="ok"):
+    response = event(
+        seq,
+        "llm.ai.response",
+        "message",
+        {
+            "tool_calls": [{"id": call_id, "name": name}],
+            "invalid_tool_calls": invalid or [],
+        },
+    )
+    result = event(
+        seq + 1,
+        "llm.tool.result",
+        "message",
+        {
+            "tool_call_id": call_id,
+            "name": result_name or name,
+            "content": body,
+            "status": "success",
+        },
+    )
+    return [replace(response, metadata_json=json.dumps({"caller": caller})), result]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_invalid_call_breaks_mixed_turn_and_reserves_id(reuse):
+    events = [
+        *tool_turn(1, "fetch", "a"),
+        *tool_turn(3, "parse", "b", invalid=[{"id": "invalid", "name": "lookup", "args": "{"}]),
+        *tool_turn(5, "validate", "invalid" if reuse else "c"),
+        *tool_turn(7, "save", "d"),
+    ]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == ([] if reuse else [("validate", "save")])
+
+
+def test_other_callers_leave_pending_lead_call_intact():
+    fetch, result = tool_turn(1, "fetch", "a")
+    middleware = event(4, "llm.ai.response", "message", {"tool_calls": []})
+    events = [fetch, *tool_turn(2, "lookup", "child", caller="subagent:research"), replace(middleware, metadata_json='{"caller":"middleware:summarization"}'), replace(result, seq=5), *tool_turn(6, "save", "c")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == [("fetch", "save")]
+
+
+def test_conflicting_result_name_breaks_sequence():
+    events = [*tool_turn(1, "fetch", "a"), *tool_turn(3, "parse", "b", result_name="delete"), *tool_turn(5, "validate", "c"), *tool_turn(7, "save", "d")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == [("validate", "save")]
+
+
+def test_json_preserves_full_tool_names_and_structured_success():
+    prefix = "x" * 128
+    events = [*tool_turn(1, "read", "a", body="Error: quoted log line"), *tool_turn(3, prefix + "A", "b"), *tool_turn(5, "read", "c"), *tool_turn(7, prefix + "B", "d")]
+    report = to_dict(build_postmortem(snapshot(event_count=len(events)), events))
+    assert report["tool_failures"] == 0
+    assert [(e["to_tool"], e["from_outcome"], e["count"]) for e in report["tool_transitions"] if e["from_tool"] == "read"] == [(prefix + "A", "success", 1), (prefix + "B", "success", 1)]

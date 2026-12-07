@@ -159,6 +159,8 @@ def _tool_failed(content: Any) -> bool:
         return True
     if content.get("is_error") is True or content.get("error") is True:
         return True
+    if status == "success":
+        return False
     text = _content_text(content).lstrip()
     # A bare "Error " prefix is prose ("Error handling in this tool ..."),
     # not a marker; only the structured fields above and "Error:" signal it.
@@ -178,22 +180,32 @@ def _tool_transitions(events: list[CompletedRunEvent] | tuple[CompletedRunEvent,
     previous = None
     pending = None
     seen_ids: set[str] = set()
+    foreign_ids: set[str] = set()
     transitions = []
     for event in events:
-        if event.truncated or event.event_type in {"llm.human.input", "llm.error", "run.error"}:
+        metadata = _loads(event.metadata_json, {})
+        caller = metadata.get("caller") if isinstance(metadata, dict) else None
+        foreign = caller not in (None, "", "lead_agent")
+        if event.truncated:
             previous = pending = None
-        elif event.event_type == "llm.ai.response":
-            if pending is not None:
+        elif event.event_type in {"llm.human.input", "llm.error", "run.error"}:
+            if not foreign or event.event_type == "run.error":
                 previous = pending = None
+        elif event.event_type == "llm.ai.response":
             content = _loads(event.content_json, None)
-            calls = content.get("tool_calls") if isinstance(content, dict) else None
-            if not isinstance(calls, list):
-                previous = None
-                continue
-            call_ids = {call["id"] for call in calls if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]}
+            calls = content.get("tool_calls", []) if isinstance(content, dict) else []
+            invalid = content.get("invalid_tool_calls", []) if isinstance(content, dict) else []
+            call_ids = {call["id"] for group in (calls, invalid) if isinstance(group, list) for call in group if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]}
             reused_ids = seen_ids.intersection(call_ids)
             seen_ids.update(call_ids)
-            if len(calls) != 1 or not call_ids or reused_ids:
+            if foreign:
+                foreign_ids.update(call_ids)
+                if pending is not None and pending[0] in call_ids:
+                    previous = pending = None
+                continue
+            if pending is not None:
+                previous = pending = None
+            if invalid or not isinstance(calls, list) or len(calls) != 1 or not call_ids or reused_ids:
                 previous = None
                 continue
             call = calls[0]
@@ -201,10 +213,13 @@ def _tool_transitions(events: list[CompletedRunEvent] | tuple[CompletedRunEvent,
             if not isinstance(name, str) or not name:
                 previous = None
                 continue
-            pending = (call["id"], _text(name, 128))
+            pending = (call["id"], name)
         elif event.event_type == "llm.tool.result":
             content = _loads(event.content_json, None)
-            if pending is None or not isinstance(content, dict) or content.get("tool_call_id") != pending[0]:
+            result_id = content.get("tool_call_id") if isinstance(content, dict) else None
+            if isinstance(result_id, str) and result_id in foreign_ids:
+                continue
+            if pending is None or result_id != pending[0] or content.get("name") not in (None, pending[1]):
                 previous = pending = None
                 continue
             outcome = "error" if _tool_failed(content) else "success" if content.get("status") == "success" else "unknown"
@@ -456,7 +471,7 @@ def render_markdown(postmortem: Postmortem) -> str:
     if postmortem.tool_transitions:
         lines.extend(["", "## Observed tool transitions", "", "Outcomes describe tool results. A transition records sequence, without establishing recovery or task success.", ""])
         for edge, count in sorted(Counter(postmortem.tool_transitions).items()):
-            lines.append(f"- {edge.from_tool} ({edge.from_outcome}) → {edge.to_tool} ({edge.to_outcome}), {count} observed")
+            lines.append(f"- {_text(edge.from_tool, 128)} ({edge.from_outcome}) → {_text(edge.to_tool, 128)} ({edge.to_outcome}), {count} observed")
     lines.extend(["", "## Timeline", "", "| # | Event | Summary |", "| --- | --- | --- |"])
     if postmortem.timeline:
         for entry in postmortem.timeline:
