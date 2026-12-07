@@ -3,6 +3,8 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import pytest
+
 
 def test_boxlite_is_optional_harness_dependency() -> None:
     """BoxLite should not make core harness installs platform-dependent."""
@@ -38,3 +40,16 @@ def test_boxd_is_optional_harness_dependency() -> None:
 
     assert not any(dep.startswith("boxd") for dep in core_dependencies)
     assert optional_dependencies["boxd"] == ["boxd>=0.3.2"]
+
+
+# opensandbox is also baked into the published images (test_helm_contracts.py);
+# this checks the exact re-export for every remote provider extra.
+@pytest.mark.parametrize("extra", ["opensandbox", "boxd", "tenki"])
+def test_backend_reexports_remote_sandbox_extra_for_uv_extras(extra: str) -> None:
+    """Docker builds select provider SDKs by backend extra (UV_EXTRAS), which must exist."""
+    backend = Path(__file__).resolve().parents[1]
+    backend_extras = tomllib.loads((backend / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    harness_extras = tomllib.loads((backend / "packages" / "harness" / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+
+    assert backend_extras.get(extra) == [f"deerflow-harness[{extra}]"], f"backend/pyproject.toml must re-export the harness '{extra}' extra"
+    assert extra in harness_extras, f"the harness must define the '{extra}' extra that backend/pyproject.toml re-exports"

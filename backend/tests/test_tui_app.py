@@ -260,6 +260,25 @@ async def test_app_assigns_thread_id_on_first_send():
 
 
 @pytest.mark.asyncio
+async def test_memory_command_shows_saved_top_of_mind(tmp_path, monkeypatch):
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+    memory = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    session = _FakeSession()
+    monkeypatch.setattr(session.client, "get_memory", memory.get_memory, raising=False)
+    try:
+        document, _ = memory.create_fact("Use SVG for charts")
+        document["user"]["topOfMind"]["summary"] = "Preparing the quarterly report"
+        memory.import_memory(document)
+        app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+        async with app.run_test() as pilot:
+            await pilot.press(*"/memory", "enter")
+            assert app.state.rows[-1].text.endswith("top of mind: Preparing the quarterly report")
+    finally:
+        memory.close()
+
+
+@pytest.mark.asyncio
 async def test_help_command_renders_system_row_without_calling_agent():
     app = DeerFlowTUI(_FakeSession(), LaunchPlan(mode="tui"))
     async with app.run_test() as pilot:

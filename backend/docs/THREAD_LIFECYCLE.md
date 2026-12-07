@@ -48,6 +48,17 @@ An edit replay that pauses for tool approval stays the current attempt: the edit
 remains in thread state and replaces the source turn in history. Only a failed,
 timed-out or cancelled attempt restores the pre-edit checkpoint; once the pause is
 answered, the resume run is an ordinary run and its failure keeps the edit.
+Replay source lookup excludes failed edit attempts and superseded runs before
+counting messages in the history window. The prepare response for an unchanged
+Edit & Rerun carries the current title and the source message's files, quoted
+messages, skill references, extension mentions, and knowledge scope.
+Conversation references are per send. Regenerate and
+Edit & Rerun omit the source message's conversation chips, and the run can read
+referenced conversations only when its request attaches them explicitly.
+A changed prompt can receive a new title when its replay base is untitled.
+A stopped turn is editable when its owner-scoped run journal shows a terminal
+assistant text reply and no pending clarification, even if the reply has yet to
+reach a checkpoint.
 
 A branch reserves the child thread and creates its ownership record before
 writing its replay base and head. The gateway checks the child reservation

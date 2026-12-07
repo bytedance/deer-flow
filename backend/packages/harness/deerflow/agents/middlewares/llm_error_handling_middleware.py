@@ -691,6 +691,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         error_type: str,
         reason: str,
         detail: str,
+        error_status_code: int | None = None,
+        error_code: str | None = None,
         response_message: AIMessage | None = None,
     ) -> AIMessage:
         additional_kwargs = dict(response_message.additional_kwargs or {}) if response_message is not None else {}
@@ -702,6 +704,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 "error_detail": detail,
             }
         )
+        if isinstance(error_status_code, int) and not isinstance(error_status_code, bool):
+            additional_kwargs["error_status_code"] = error_status_code
+        if isinstance(error_code, str) and error_code:
+            additional_kwargs["error_code"] = error_code[:128]
         if response_message is not None:
             return response_message.model_copy(
                 update={
@@ -728,11 +734,17 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return f"LLM request failed: {detail}"
 
     def _build_user_fallback_message(self, exc: BaseException, reason: str) -> AIMessage:
+        error_status_code = _extract_status_code(exc)
+        if error_status_code is None:
+            error_status_code = _extract_in_band_status(exc, include_type=False)
+        error_code = _extract_error_code(exc)
         return self._build_error_fallback_message(
             self._build_user_message(exc, reason),
             error_type=type(exc).__name__,
             reason=reason,
             detail=_extract_error_detail(exc),
+            error_status_code=error_status_code,
+            error_code=error_code if isinstance(error_code, str) else None,
             response_message=exc.response_message if isinstance(exc, EmptyModelResponseError) else None,
         )
 

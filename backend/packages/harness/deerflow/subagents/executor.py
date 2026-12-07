@@ -1146,7 +1146,7 @@ class SubagentExecutor:
         # ``TokenBudgetMiddleware``, ``LoopDetectionMiddleware`` and
         # ``ModelLengthFinishReasonMiddleware``), captured in ``_create_agent``
         # so ``_aexecute`` can read each after the run and surface whichever
-        # cap fired (token_capped / loop_capped / model_length_capped) to the lead
+        # cap fired (token_capped / loop_capped / model_length_capped / ...) to the lead
         # (#3875 Phase 2). Collected as a list — every guard must be checked,
         # not just the first — because the v2 contract advertises more than one
         # cap reason.
@@ -1519,7 +1519,8 @@ class SubagentExecutor:
         reason — ``"token_capped"`` when the token-budget hard stop fired,
         ``"loop_capped"`` when loop detection forced a stop,
         ``"model_length_capped"`` when the provider cut the response at its
-        output limit, otherwise ``None``.
+        output limit, ``"model_stream_interrupted"`` when a streamed tool-call
+        reply ended unfinished, otherwise ``None``.
         Each guard's cap does not raise (the run still completes with a final
         answer), so this is how the executor learns a completion was actually
         capped. Typically at most one guard fires per run, but checking all of

@@ -341,6 +341,14 @@ checked automatically. This criterion standardizes verdicts, path boundaries, an
 instead of requiring ad hoc bash/Python checks, and makes insufficient evidence explicit.
 Execution completion status and automatic retry policy are unchanged.
 
+For an object whose required fields are known, use
+`file:../outputs/grading.json json-keys:["summary","expectations"]` with either
+`task` or `batch_task`. Names are case-sensitive, literal top-level keys. Extra keys
+and values such as `null` are allowed. Missing keys and non-object roots return
+`does not hold`. The list must be a nonempty JSON array of unique, nonempty
+strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
+and size limits apply. The verdict does not validate values or change execution status.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
@@ -410,6 +418,20 @@ Explicitly enabled nested `task` delegation propagates omitted opaque source IDs
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+Durable batches also pause automatically after three consecutive item attempts
+end with a framework-classified provider-unavailable error (transient, busy, or
+circuit-open). Quota and burst-rate failures do not trigger this pause, and a
+successful item or another failure type resets the consecutive-failure count.
+The batch response exposes `pause_reason`. Already-running items may finish,
+but queued items stop being claimed; the pause survives Gateway restarts and
+does not clear automatically when the provider recovers.
+
+After confirming that the model endpoint works again, use the batch panel's
+resume action or `POST /api/threads/{thread_id}/subagent-batches/{batch_id}/resume`.
+Resuming clears the pause reason and failure count and permits queued items to
+run again. It does not reset exhausted items: retry those individually through
+the item retry action before or after resuming the batch.
 
 Explicit item retries atomically check the item's failed status and the retry
 generation observed during the request's repository read. If another request

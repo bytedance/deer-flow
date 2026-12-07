@@ -123,6 +123,43 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
+_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+_NON_OUTAGE_ERROR_CODES = frozenset(
+    {
+        "authentication_error",
+        "billing_hard_limit_reached",
+        "insufficient_quota",
+        "invalid_api_key",
+        "limit_burst_rate",
+        "permission_denied",
+        "quota_exceeded",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+    }
+)
+
+
+def _has_provider_unavailable_fallback(result: object) -> bool:
+    """Read the framework-owned failure marker from a subagent's last AI message."""
+    messages = getattr(result, "ai_messages", None)
+    if not isinstance(messages, list):
+        return False
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("type") != "ai":
+            continue
+        metadata = message.get("additional_kwargs")
+        if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
+            return False
+        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+            return False
+        status_code = metadata.get("error_status_code")
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
+            return False
+        error_code = metadata.get("error_code")
+        if isinstance(error_code, str) and error_code.strip().casefold() in _NON_OUTAGE_ERROR_CODES:
+            return False
+        return True
+    return False
 
 
 def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
@@ -714,6 +751,7 @@ class SubagentBatchService:
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
+                provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
             # Do not finalize on process shutdown. The durable lease expires and
