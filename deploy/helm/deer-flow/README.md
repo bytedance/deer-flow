@@ -76,8 +76,9 @@ REGISTRY=ghcr.io/yourorg
 TAG=latest
 
 # backend - build with the `postgres` extra so multi-replica deploys can use
-# shared Postgres (matches the published image)
-docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres -f backend/Dockerfile .
+# shared Postgres, and `opensandbox` for OpenSandboxProvider (matches the
+# published image)
+docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres,opensandbox -f backend/Dockerfile .
 # frontend
 docker build -t $REGISTRY/deer-flow-frontend:$TAG -f frontend/Dockerfile .
 # provisioner
@@ -157,7 +158,7 @@ they resolve from the `secrets` map):
 
 ```yaml
 config: |
-  config_version: 68
+  config_version: 69
   models:
     - name: gpt-4
       use: langchain_openai:ChatOpenAI

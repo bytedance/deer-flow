@@ -23,7 +23,6 @@ read-before-write middleware's own policy; both rewrite through the shared
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -54,7 +53,9 @@ from deerflow.config.summarization_config import DEFAULT_SKILL_FILE_READ_TOOL_NA
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.knowledge.sources import budget_dependent_result, has_result_layout, prune_sources
-from deerflow.sandbox.lease import run_sync_lifecycle_operation
+from deerflow.sandbox.lease import run_sync_lifecycle_operation, sandbox_for_tool_result, sandbox_tool_lease_scope, sandbox_tool_lease_scope_async
+from deerflow.sandbox.overwrite import unwrap_sandbox
+from deerflow.sandbox.recovery import supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.storage import BlobRef, BlobStoreError, get_blob_store_if_enabled
 
@@ -502,33 +503,33 @@ def _resolve_thread_id(request: ToolCallRequest) -> str | None:
     return thread_id if isinstance(thread_id, str) and thread_id else None
 
 
-def _resolve_sandbox(request: ToolCallRequest) -> Sandbox | None:
-    """Resolve the active sandbox for the current tool call, or ``None``.
+class _OutputStorage(NamedTuple):
+    outputs_path: str | None = None
+    sandbox: Sandbox | None = None
+    acquire_remote: bool = False
 
-    Reads the sandbox_id that ``SandboxMiddleware`` (and the sandbox tools
-    themselves) write into ``runtime.state["sandbox"]``. We intentionally do
-    NOT call ``provider.acquire`` here: acquiring a sandbox can trigger
-    blocking remote I/O, and this resolver runs on every tool call. Tools
-    that do not use a sandbox (``web_search``, MCP, ...) will return ``None``
-    here, which is fine -- the caller falls back to inline truncation.
-    """
+
+def _resolve_output_storage(request: ToolCallRequest, result: ToolMessage | Command, config: ToolOutputConfig) -> _OutputStorage:
+    """Select host storage or the exact remote client needed for externalization."""
     runtime = getattr(request, "runtime", None)
     state = getattr(runtime, "state", None)
-    if not isinstance(state, dict):
-        return None
-    from deerflow.sandbox.overwrite import unwrap_sandbox
-
-    sandbox_state, _ = unwrap_sandbox(state.get("sandbox"))
-    if not isinstance(sandbox_state, dict):
-        return None
-    sandbox_id = sandbox_state.get("sandbox_id")
+    sandbox_state, _ = unwrap_sandbox(state.get("sandbox") if isinstance(state, dict) else None)
+    sandbox_id = sandbox_state.get("sandbox_id") if isinstance(sandbox_state, dict) else None
     if not sandbox_id:
-        return None
+        return _OutputStorage(outputs_path=_resolve_outputs_path(request))
     try:
-        return get_sandbox_provider().get(sandbox_id)
+        provider = get_sandbox_provider()
+        if getattr(provider, "uses_thread_data_mounts", False):
+            return _OutputStorage(outputs_path=_resolve_outputs_path(request))
+        sandbox = sandbox_for_tool_result(runtime, provider, sandbox_id)
+        # A previous tool can leave only a checkpoint ID after it parks its
+        # client. Enter the usual authorized, identity-scoped acquire path if
+        # this result actually needs a remote file (including a Command update).
+        acquire_remote = sandbox is None and supports_instance_recovery(provider) and _needs_budget(result, config, externalize_only=True)
+        return _OutputStorage(sandbox=sandbox, acquire_remote=acquire_remote)
     except Exception:
-        logger.exception("Failed to look up sandbox %s for tool-output externalization", sandbox_id)
-        return None
+        logger.exception("Failed to resolve storage for sandbox tool output")
+        return _OutputStorage()
 
 
 def _budget_content(
@@ -785,28 +786,29 @@ def _effective_trigger(tool_name: str, config: ToolOutputConfig) -> int:
     return min(candidates) if candidates else -1
 
 
-def _tool_message_over_budget(msg: ToolMessage, config: ToolOutputConfig) -> bool:
+def _tool_message_over_budget(msg: ToolMessage, config: ToolOutputConfig, *, externalize_only: bool = False) -> bool:
     """Cheap, per-tool-aware check: is this ToolMessage non-exempt and over its trigger?"""
     if (msg.name or "") in config.exempt_tools:
         return False
-    trigger = _effective_trigger(msg.name or "", config)
-    if trigger < 0:
+    name = msg.name or "unknown"
+    trigger = config.tool_overrides.get(name, config.externalize_min_chars) if externalize_only else _effective_trigger(name, config)
+    if trigger <= 0:
         return False
     text = _message_text(msg.content)
     return text is not None and len(text) > trigger
 
 
-def _needs_budget(result: ToolMessage | Command, config: ToolOutputConfig) -> bool:
+def _needs_budget(result: ToolMessage | Command, config: ToolOutputConfig, *, externalize_only: bool = False) -> bool:
     """Fast check whether *result* could need budgeting (avoids thread offload for small outputs)."""
     if isinstance(result, ToolMessage):
-        return _tool_message_over_budget(result, config)
+        return _tool_message_over_budget(result, config, externalize_only=externalize_only)
     update = getattr(result, "update", None)
     if isinstance(update, dict):
         messages = update.get("messages", [])
         if isinstance(messages, ToolMessage):
-            return _tool_message_over_budget(messages, config)
+            return _tool_message_over_budget(messages, config, externalize_only=externalize_only)
         if isinstance(messages, (list, tuple)):
-            return any(isinstance(msg, ToolMessage) and _tool_message_over_budget(msg, config) for msg in messages)
+            return any(isinstance(msg, ToolMessage) and _tool_message_over_budget(msg, config, externalize_only=externalize_only) for msg in messages)
     return False
 
 
@@ -1215,18 +1217,26 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        result = handler(request)
-        if self._config.enabled and _needs_budget(result, self._config):
-            outputs_path = _resolve_outputs_path(request)
-            sandbox = _resolve_sandbox(request)
-            result = _patch_result(
-                result,
-                self._config,
-                outputs_path,
-                sandbox,
-                _resolve_thread_id(request),
-            )
-        return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
+        with sandbox_tool_lease_scope(getattr(request, "runtime", None)):
+            result = handler(request)
+            if self._config.enabled and _needs_budget(result, self._config):
+                storage = _resolve_output_storage(request, result, self._config)
+                sandbox = storage.sandbox
+                if storage.acquire_remote:
+                    from deerflow.sandbox.tools import ensure_sandbox_initialized
+
+                    try:
+                        sandbox = ensure_sandbox_initialized(request.runtime)
+                    except Exception:
+                        logger.warning("Remote sandbox unavailable for tool-output externalization", exc_info=True)
+                result = _patch_result(
+                    result,
+                    self._config,
+                    storage.outputs_path,
+                    sandbox,
+                    _resolve_thread_id(request),
+                )
+            return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
 
     @override
     async def awrap_tool_call(
@@ -1234,22 +1244,27 @@ class ToolOutputBudgetMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        result = await handler(request)
-        if self._config.enabled and _needs_budget(result, self._config):
-            outputs_path = _resolve_outputs_path(request)
-            # _resolve_sandbox only touches runtime.state and the provider's
-            # in-memory sandbox registry, so it is safe to call on the event
-            # loop. The actual sandbox I/O happens in the worker thread.
-            sandbox = _resolve_sandbox(request)
-            result = await asyncio.to_thread(
-                _patch_result,
-                result,
-                self._config,
-                outputs_path,
-                sandbox,
-                _resolve_thread_id(request),
-            )
-        return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
+        async with sandbox_tool_lease_scope_async(getattr(request, "runtime", None)):
+            result = await handler(request)
+            if self._config.enabled and _needs_budget(result, self._config):
+                storage = await run_sync_lifecycle_operation(_resolve_output_storage, request, result, self._config)
+                sandbox = storage.sandbox
+                if storage.acquire_remote:
+                    from deerflow.sandbox.tools import ensure_sandbox_initialized_async
+
+                    try:
+                        sandbox = await ensure_sandbox_initialized_async(request.runtime)
+                    except Exception:
+                        logger.warning("Remote sandbox unavailable for tool-output externalization", exc_info=True)
+                result = await run_sync_lifecycle_operation(
+                    _patch_result,
+                    result,
+                    self._config,
+                    storage.outputs_path,
+                    sandbox,
+                    _resolve_thread_id(request),
+                )
+            return _record_visible_skill_usage(result, request, skill_read_tool_names=self._skill_read_tool_names, skills_root=self._skills_root)
 
     # -- model call hooks (historical context budgeting) -------------------
 

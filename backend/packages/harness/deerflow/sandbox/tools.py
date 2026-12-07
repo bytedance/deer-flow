@@ -8,7 +8,7 @@ import posixpath
 import re
 import shlex
 import string
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, partial
@@ -43,11 +43,13 @@ from deerflow.sandbox.exceptions import (
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.identity import sandbox_thread_id
 from deerflow.sandbox.lease import (
-    ensure_sandbox_lease_owner,
     get_sandbox_lease_manager,
+    graph_instance_lease_owner,
+    instance_lease_owner,
     run_sync_lifecycle_operation,
     sandbox_command_scope,
     sandbox_lease_owner,
+    sandbox_tool_owner,
 )
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, escape_powershell_path
 from deerflow.sandbox.overwrite import unwrap_sandbox
@@ -2258,15 +2260,15 @@ def _deferred_skill_view(runtime: Runtime) -> DeferredSkillView | None:
 def _publish_runtime_instance(runtime: Runtime, ref: SandboxInstanceRef, *, borrowed: bool) -> Sandbox:
     if not borrowed:
         runtime.state["sandbox"] = {"sandbox_id": ref.sandbox_id}
-    if runtime.context is not None:
+    if isinstance(runtime.context, MutableMapping):
         runtime.context["sandbox_id"] = ref.sandbox_id
     return ref.sandbox
 
 
-def _runtime_instance_request(runtime: Runtime, thread_id: str) -> tuple[str | None, str | None, bool]:
+def _runtime_instance_request(runtime: Runtime, thread_id: str, provider: SandboxProvider) -> tuple[str | None, str | None, bool]:
     state, borrowed = unwrap_sandbox(runtime.state.get("sandbox"))
     borrowed = borrowed and not isinstance(thread_id, SkillSandboxScope)
-    return ensure_sandbox_lease_owner(runtime.context), state.get("sandbox_id") if state else None, borrowed
+    return instance_lease_owner(runtime, provider), state.get("sandbox_id") if state else None, borrowed
 
 
 def _unowned_instance_lookup(provider: SandboxProvider, sandbox_id: str | None, *, thread_id: str, user_id: str, borrowed: bool) -> SandboxInstanceRef | None:
@@ -2278,7 +2280,7 @@ def _unowned_instance_lookup(provider: SandboxProvider, sandbox_id: str | None, 
 
 
 def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
-    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id, provider)
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
@@ -2286,15 +2288,18 @@ def _initialize_runtime_instance(runtime: Runtime, provider: SandboxProvider, th
             ref = provider.acquire_instance(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
         if sandbox_id is None:
-            ref = manager.acquire_ref(owner, thread_id, user_id=user_id)
+            ref = manager.acquire_ref(graph_owner or owner, thread_id, user_id=user_id)
         else:
-            ref = manager.reuse_or_acquire_ref(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = manager.reuse_or_acquire_ref(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            manager.retain(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
 
 
 async def _initialize_runtime_instance_async(runtime: Runtime, provider: SandboxProvider, thread_id: str) -> Sandbox:
-    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id)
+    owner, sandbox_id, borrowed = _runtime_instance_request(runtime, thread_id, provider)
     user_id = resolve_runtime_user_id(runtime)
     if owner is None:
         ref = _unowned_instance_lookup(provider, sandbox_id, thread_id=thread_id, user_id=user_id, borrowed=borrowed)
@@ -2302,13 +2307,16 @@ async def _initialize_runtime_instance_async(runtime: Runtime, provider: Sandbox
             ref = await provider.acquire_instance_async(thread_id, user_id=user_id)
     else:
         manager = get_sandbox_lease_manager(provider)
+        graph_owner = graph_instance_lease_owner(runtime, manager)
         if sandbox_id is None:
             # A prewarm may have finished just before its generation was marked
             # suspect. Re-enter the lease fast path to verify its captured client.
             await claim_sandbox_prewarm(runtime, provider=provider)
-            ref = await manager.acquire_ref_async(owner, thread_id, user_id=user_id)
+            ref = await manager.acquire_ref_async(graph_owner or owner, thread_id, user_id=user_id)
         else:
-            ref = await manager.reuse_or_acquire_ref_async(owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+            ref = await manager.reuse_or_acquire_ref_async(graph_owner or owner, sandbox_id, thread_id=thread_id, user_id=user_id, release_on_last=not borrowed, allow_unscoped_borrow=borrowed)
+        if graph_owner is not None:
+            await manager.retain_async(owner, ref, thread_id=thread_id, user_id=user_id, release_on_last=False)
     return _publish_runtime_instance(runtime, ref, borrowed=borrowed)
 
 
@@ -2563,7 +2571,7 @@ async def _run_sync_tool_after_async_sandbox_init(
                 text = "Error: Tool implementation not available"
                 return _error_result(text, None) if _error_result else text
 
-            owner = sandbox_lease_owner(runtime.context)
+            owner = sandbox_tool_owner(runtime)
             signal_cancel = None
             if func is bash_tool.func and owner and getattr(sandbox, "supports_command_cancellation", False):
                 signal_cancel = partial(sandbox.request_command_cancel, owner)
@@ -2597,7 +2605,7 @@ def _execute_bash_command(
     cwd: str | None = None,
 ) -> str:
     """Route subagent bash calls through their isolated shell-session scope."""
-    with command_owner(sandbox, sandbox_lease_owner(runtime.context)):
+    with command_owner(sandbox, sandbox_tool_owner(runtime, shell_client=sandbox)):
         if cwd is not None and isinstance(sandbox, LocalSandbox):
             return sandbox.execute_command(command, env=env, timeout=timeout, cwd=cwd)
         scope_id = sandbox_command_scope(runtime.context)
@@ -3449,6 +3457,15 @@ def _read_file_result(runtime: Runtime, content: str, *, status: str = "success"
     )
 
 
+def _binary_file_error(requested_path: str) -> str:
+    """Actionable hint shared by read_file and str_replace for non-UTF-8 files."""
+    return (
+        f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
+        "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
+        "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
+    )
+
+
 def _read_file_failure(runtime: Runtime, content: str, exc: BaseException | None = None) -> str | ToolMessage:
     category = "unknown"
     if isinstance(exc, (FileNotFoundError, SandboxFileNotFoundError)):
@@ -3549,12 +3566,7 @@ def read_file_tool(
     except IsADirectoryError as e:
         return _read_file_failure(runtime, f"Error: Path is a directory, not a file: {requested_path}", e)
     except UnicodeDecodeError as e:
-        text = (
-            f"Error: cannot read '{requested_path}' as text — it appears to be a binary file "
-            "(e.g. .xlsx, .pdf, or an image). read_file only supports UTF-8 text. Use bash with a "
-            "suitable library instead (pandas/openpyxl for spreadsheets), or view_image for images."
-        )
-        return _read_file_failure(runtime, text, e)
+        return _read_file_failure(runtime, _binary_file_error(requested_path), e)
     except Exception as e:
         return _read_file_failure(runtime, f"Error: Unexpected error reading file: {_sanitize_error(e, runtime)}", e)
 
@@ -3987,6 +3999,10 @@ def str_replace_tool(
         return f"Error: File not found: {requested_path}"
     except PermissionError:
         return f"Error: Permission denied accessing file: {requested_path}"
+    except UnicodeDecodeError:
+        # The read-before-write gate could not obtain text; writing anything
+        # would overwrite the original bytes with mojibake.
+        return _binary_file_error(requested_path)
     except Exception as e:
         return f"Error: Unexpected error replacing string: {_sanitize_error(e, runtime)}"
 

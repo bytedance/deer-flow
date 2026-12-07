@@ -57,3 +57,40 @@ def test_close_stops_the_background_loop():
     session.close()
     assert session._loop is None
     session.close()  # idempotent
+
+
+class _CollisionClient(_Client):
+    def has_thread(self, thread_id):
+        return thread_id == "thread-target"
+
+
+def test_resolve_ref_prefers_an_exact_id_over_a_newer_title_collision():
+    session = Session(client=_CollisionClient([{"thread_id": "thread-newer", "title": "thread-target"}]))
+
+    assert session.resolve_ref("thread-target") == "thread-target"
+
+
+def test_resolve_ref_checks_the_checkpointer_outside_the_recent_title_window():
+    from _thread_checkpoint_helpers import make_saver, put_thread
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    from deerflow.client import DeerFlowClient
+
+    def put_exact_title(saver, thread_id, ts, title):
+        checkpoint = empty_checkpoint()
+        checkpoint["ts"] = ts
+        checkpoint["channel_values"] = {"title": title}
+        checkpoint["channel_versions"] = {"title": 1}
+        saver.put({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}, checkpoint, {"source": "loop", "step": 0, "parents": {}}, {"title": 1})
+
+    with make_saver("sqlite") as saver:
+        put_thread(saver, "thread-target", ["2023-01-01T10:00:00Z"], title="Target")
+        for index in range(100):
+            put_thread(saver, f"thread-filler-{index:03d}", [f"2023-02-01T10:{index % 60:02d}:00Z"], title=f"Filler {index}")
+        put_exact_title(saver, "thread-collision", "2023-03-01T10:00:00Z", "thread-target")
+        # Target is the oldest by creation but the most recently active thread.
+        put_thread(saver, "thread-target", ["2023-04-01T10:00:00Z"], title="Target")
+        client = DeerFlowClient.__new__(DeerFlowClient)
+        client._checkpointer = saver
+
+        assert Session(client=client).resolve_ref("thread-target") == "thread-target"

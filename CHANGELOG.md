@@ -2798,6 +2798,16 @@ This section accumulates work toward the **2.3.0** milestone
   search after the upgrade.
   ([#8022])
 
+- **memory:** `memory_search` no longer reports a broken retrieval index as
+  "no matching memories". The FTS5 index is a derived store whose file
+  persists across upgrades, so a locked, unreadable, or outdated one raised
+  `OperationalError` that the search swallowed into an empty list; callers
+  could not tell an index outage from a genuine miss. An index failure is now
+  logged once and falls back to canonical Markdown substring search, while a
+  schema that drifted away from the code reports the missing column so the
+  index can be rebuilt. Malformed FTS5 query syntax still degrades to the
+  tokenized retry. ([#8027])
+
 - **gateway:** Deleting a thread no longer reports success while its
   conversation stays readable. When the checkpoint store failed during
   `DELETE /api/threads/{id}`, the route logged it at DEBUG, removed the
@@ -20413,6 +20423,7 @@ with **180 merged pull requests** since the first 2.0 milestone tag.
 [#8020]: https://github.com/bytedance/deer-flow/pull/8020
 [#8022]: https://github.com/bytedance/deer-flow/pull/8022
 [#8025]: https://github.com/bytedance/deer-flow/pull/8025
+[#8027]: https://github.com/bytedance/deer-flow/pull/8027
 [#8029]: https://github.com/bytedance/deer-flow/pull/8029
 [#8031]: https://github.com/bytedance/deer-flow/pull/8031
 [#8032]: https://github.com/bytedance/deer-flow/pull/8032

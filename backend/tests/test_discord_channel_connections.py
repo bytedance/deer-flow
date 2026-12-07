@@ -89,6 +89,7 @@ async def test_discord_connect_command_binds_gateway_identity(repo):
     assert handled is True
     assert len(connections) == 1
     assert connections[0]["provider"] == "discord"
+    assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="discord", attempt_id=repo.hash_state(state)) == connections[0]["id"]
     assert connections[0]["external_account_id"] == "987"
     assert connections[0]["external_account_name"] == "Alice"
     assert connections[0]["workspace_id"] == "123"

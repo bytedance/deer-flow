@@ -67,6 +67,27 @@ async def _fill_scrollable_transcript(app: DeerFlowTUI, pilot) -> VerticalScroll
     return scroll
 
 
+def test_tui_launch_reports_an_unverified_resume_and_closes_session(monkeypatch, capsys):
+    from deerflow.tui.app import run_tui
+
+    closed = []
+
+    class UnavailableSession(_FakeSession):
+        def resolve_thread(self, plan):
+            raise ValueError("Could not verify saved thread ID 'planning'.")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("deerflow.tui.session.open_session", UnavailableSession)
+    run = DeerFlowTUI.run
+    monkeypatch.setattr(DeerFlowTUI, "run", lambda app: run(app, headless=True))
+
+    assert run_tui(LaunchPlan(mode="tui", thread_id="planning")) == 1
+    assert closed == [True]
+    assert "Could not verify saved thread ID" in capsys.readouterr().err
+
+
 @pytest.mark.asyncio
 async def test_app_runs_a_turn_and_renders_streamed_assistant():
     session = _FakeSession()
@@ -236,6 +257,25 @@ async def test_app_assigns_thread_id_on_first_send():
         await pilot.press("enter")
         await _wait_until(lambda: app._conv_thread_id is not None, pilot)
     assert app._conv_thread_id is not None
+
+
+@pytest.mark.asyncio
+async def test_memory_command_shows_saved_top_of_mind(tmp_path, monkeypatch):
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+    memory = DeerMem(backend_config={"storage_path": str(tmp_path)})
+    session = _FakeSession()
+    monkeypatch.setattr(session.client, "get_memory", memory.get_memory, raising=False)
+    try:
+        document, _ = memory.create_fact("Use SVG for charts")
+        document["user"]["topOfMind"]["summary"] = "Preparing the quarterly report"
+        memory.import_memory(document)
+        app = DeerFlowTUI(session, LaunchPlan(mode="tui"))
+        async with app.run_test() as pilot:
+            await pilot.press(*"/memory", "enter")
+            assert app.state.rows[-1].text.endswith("top of mind: Preparing the quarterly report")
+    finally:
+        memory.close()
 
 
 @pytest.mark.asyncio
