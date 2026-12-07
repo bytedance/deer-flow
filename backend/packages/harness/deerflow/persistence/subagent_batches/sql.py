@@ -44,7 +44,7 @@ _BATCH_TIMESTAMP_FIELDS = ("created_at", "updated_at", "completed_at")
 _PROVIDER_UNAVAILABLE_STREAK_KEY = "_provider_unavailable_streak"
 _PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY = "_provider_unavailable_pause_reason"
 _PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD = 3
-_PROVIDER_UNAVAILABLE_PAUSE_REASON = "Provider unavailable after 3 consecutive subagent item failures. Resume after the model endpoint recovers."
+_PROVIDER_UNAVAILABLE_PAUSE_REASON = f"Provider unavailable after {_PROVIDER_UNAVAILABLE_PAUSE_THRESHOLD} consecutive subagent item failures. Resume after the model endpoint recovers."
 _ITEM_PUBLIC_FIELDS = (
     "id",
     "batch_id",
@@ -915,10 +915,12 @@ class SubagentBatchRepository:
     async def _refresh_batch_status(self, session: AsyncSession, batch: SubagentBatchRow, *, now: datetime) -> None:
         counts = await self._counts(session, batch.id)
         terminal = sum(counts[state] for state in ITEM_TERMINAL_STATUSES)
+        spec = batch.execution_spec if isinstance(batch.execution_spec, dict) else {}
+        outage_pause = batch.status == "paused" and isinstance(spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY), str)
         if terminal >= batch.total_items:
-            if batch.status != "cancelled":
+            if batch.status != "cancelled" and not outage_pause:
                 batch.status = "failed" if counts["failed"] > 0 and counts["succeeded"] == 0 else "completed"
-            batch.completed_at = now
+                batch.completed_at = now
         elif batch.status not in ("paused", "cancelled"):
             batch.status = "running"
         batch.updated_at = now
@@ -946,11 +948,13 @@ class SubagentBatchRepository:
                     .where(ExtensionExecutionLeaseRow.namespace == BATCH_CONTINUATION_NAMESPACE, ExtensionExecutionLeaseRow.resource_id == batch.id)
                     .values(expires_at=0, epoch=ExtensionExecutionLeaseRow.epoch + 1)
                 )
+            outage_pause = False
             if action == "pause" and batch.status in ("queued", "running"):
                 batch.status = "paused"
             elif action == "resume" and batch.status == "paused":
                 batch.status = "queued"
                 spec = dict(batch.execution_spec or {})
+                outage_pause = isinstance(spec.get(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY), str)
                 spec.pop(_PROVIDER_UNAVAILABLE_STREAK_KEY, None)
                 spec.pop(_PROVIDER_UNAVAILABLE_PAUSE_REASON_KEY, None)
                 batch.execution_spec = spec
@@ -974,6 +978,11 @@ class SubagentBatchRepository:
                     )
                     .execution_options(synchronize_session=False)
                 )
+            if action == "resume" and outage_pause:
+                counts = await self._counts(session, batch.id)
+                terminal = sum(counts[state] for state in ITEM_TERMINAL_STATUSES)
+                if terminal >= batch.total_items:
+                    await self._refresh_batch_status(session, batch, now=now)
             batch.updated_at = now
             await session.commit()
             return await self._with_counts(session, batch)

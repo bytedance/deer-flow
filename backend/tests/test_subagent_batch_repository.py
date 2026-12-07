@@ -372,6 +372,51 @@ async def test_repeated_provider_unavailability_pauses_durable_batch(tmp_path) -
 
 
 @pytest.mark.asyncio
+async def test_outage_pause_waits_for_resume_before_dispatching_continuation(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(
+        repo,
+        count=4,
+        max_live=4,
+        max_running=4,
+        max_attempts=1,
+        continuation={"prompt": "Summarize completed work"},
+    )
+    now = datetime.now(UTC)
+    claimed = await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=4)
+    assert len(claimed) == 4
+
+    for index, item in enumerate(claimed):
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="The configured LLM provider is temporarily unavailable.",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=now + timedelta(seconds=index + 1),
+            provider_unavailable=True,
+        )
+        batch = await repo.get_batch("batch-1", user_id="user-1")
+        assert batch is not None
+        if index < 2:
+            assert batch["status"] == "running"
+        else:
+            assert batch["status"] == "paused"
+
+    assert await repo.claim_continuations(now=now + timedelta(seconds=5), lease_owner="worker-2", lease_seconds=60) == []
+
+    resumed = await repo.resume_batch("batch-1", user_id="user-1")
+    assert resumed is not None and resumed["status"] == "failed"
+    continuations = await repo.claim_continuations(now=now + timedelta(seconds=6), lease_owner="worker-2", lease_seconds=60)
+    assert [batch["id"] for batch in continuations] == ["batch-1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
 async def test_concurrent_provider_failures_pause_batch(batch_repository, monkeypatch) -> None:
     repo = batch_repository

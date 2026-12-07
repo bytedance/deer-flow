@@ -124,6 +124,19 @@ _pending_releases: set[Future[None]] = set()
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
 _PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+_NON_OUTAGE_ERROR_CODES = frozenset(
+    {
+        "authentication_error",
+        "billing_hard_limit_reached",
+        "insufficient_quota",
+        "invalid_api_key",
+        "limit_burst_rate",
+        "permission_denied",
+        "quota_exceeded",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+    }
+)
 
 
 def _has_provider_unavailable_fallback(result: object) -> bool:
@@ -135,7 +148,17 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
         if not isinstance(message, dict) or message.get("type") != "ai":
             continue
         metadata = message.get("additional_kwargs")
-        return isinstance(metadata, dict) and metadata.get("deerflow_error_fallback") is True and metadata.get("error_reason") in _PROVIDER_UNAVAILABLE_REASONS
+        if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
+            return False
+        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+            return False
+        status_code = metadata.get("error_status_code")
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
+            return False
+        error_code = metadata.get("error_code")
+        if isinstance(error_code, str) and error_code.strip().casefold() in _NON_OUTAGE_ERROR_CODES:
+            return False
+        return True
     return False
 
 
