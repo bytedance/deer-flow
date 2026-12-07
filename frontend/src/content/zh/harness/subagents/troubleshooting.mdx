@@ -39,6 +39,12 @@ import { Callout } from "nextra/components";
 
 **处理**：调大子 Agent 所用模型的输出上限（`max_tokens`），或者要求更短的输出，例如拆分任务、把长内容分几步写入文件。
 
+### 结果标记 `model_stream_interrupted`
+
+**原因**：模型带工具调用的流式回答在没有任何结束信号的情况下中断，回答不完整，工具调用已被丢弃。
+
+**处理**：检查到 provider 的连接，包括中间代理或网关的超时设置，然后重新运行任务。调高 `max_tokens` 通常无济于事。
+
 ### 状态是 `failed`，错误为 `Reached max_turns=N`
 
 轮次用尽且最后一条助手消息没有可用文本，结果正文为 `Task failed (capped: turn budget). Error: Reached max_turns=N`。处理办法同上。

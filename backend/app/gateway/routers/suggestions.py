@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 
 from fastapi import APIRouter, Depends, Request
@@ -43,15 +42,8 @@ _strip_think_blocks_outside_json_strings = llm_text.strip_think_blocks_outside_j
 
 
 def _parse_json_string_list(text: str) -> list[str] | None:
-    candidate = _strip_think_blocks_outside_json_strings(text)
-    candidate = _strip_markdown_code_fence(candidate)
-    start = candidate.find("[")
-    end = candidate.rfind("]")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = candidate[start : end + 1]
     try:
-        data = json.loads(candidate)
+        data = llm_text.decode_json_payload(text)
     except Exception:
         return None
     if not isinstance(data, list):

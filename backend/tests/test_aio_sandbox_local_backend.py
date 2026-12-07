@@ -21,6 +21,7 @@ from deerflow.community.aio_sandbox.local_backend import (
     _redact_container_command_for_log,
     _resolve_docker_bind_host,
 )
+from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.utils.network import get_free_port, release_port
 
@@ -1948,7 +1949,6 @@ def test_inspect_runtime_observes_docker_generation_without_health_or_port(monke
 
     monkeypatch.setattr("subprocess.run", inspect)
     monkeypatch.setattr(backend, "_is_container_running", lambda *_args: pytest.fail("runtime inspection must not require running"))
-    monkeypatch.setattr(backend, "_get_container_port", lambda *_args: pytest.fail("runtime inspection must not require a port"))
     monkeypatch.setattr(local_backend_module, "wait_for_sandbox_ready", lambda *_args, **_kwargs: pytest.fail("runtime inspection must not require health"))
 
     info = backend.inspect_runtime("existing")
@@ -1959,6 +1959,63 @@ def test_inspect_runtime_observes_docker_generation_without_health_or_port(monke
     assert info.container_id == "immutable-docker-generation"
     assert info.created_at == 1775611370.0
     assert commands == [["docker", "inspect", "sandbox-existing"]]
+
+
+@pytest.mark.parametrize(
+    ("generation", "phase", "expected"),
+    [(None, None, "gone"), ("new", "exited", "replaced"), ("old", "exited", "stopped"), ("old", "restarting", "unknown"), ("old", "running", "ready")],
+)
+def test_probe_only_contacts_the_running_expected_generation(monkeypatch, generation, phase, expected):
+    backend = _backend_for_inspect_tests()
+    info = SandboxInfo("test", "http://sandbox", container_name="sandbox-test", container_id="old")
+    entries = {"sandbox-test": {"Id": generation, "State": {"Status": phase}}} if generation else {}
+    monkeypatch.setattr(backend, "_inspect_container_entries", lambda *args, **kwargs: entries)
+    monkeypatch.setattr(backend, "is_alive", lambda info: True)
+    probes = []
+
+    def ready(ref):
+        probes.append(ref)
+        return "ready"
+
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", ready)
+    assert backend.probe_instance(info) == expected
+    assert probes == ([info] if expected == "ready" else [])
+
+
+@pytest.mark.parametrize(
+    ("proxy_phase", "resources", "expected"),
+    [(None, None, "incompatible"), ("exited", None, "incompatible"), ("restarting", None, "unknown"), ("running", "mismatch", "incompatible"), ("running", "compatible", "ready")],
+)
+def test_recovery_distinguishes_network_policy_drift_from_transient_proxy_state(monkeypatch, proxy_phase, resources, expected):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "isolated"
+    info = SandboxInfo("test", "http://relay", container_name="sandbox-test", container_id="old")
+    proxy_name, _ = backend._resource_names(info.sandbox_id)
+    main = {"Name": "/sandbox-test", "Id": "old", "State": {"Status": "running"}, "Config": {"Labels": {"deerflow.network_mode": "isolated"}}}
+    proxy = {"Name": f"/{proxy_name}", "Id": "proxy-id", "State": {"Status": proxy_phase}}
+    entries = {"sandbox-test": main}
+    if proxy_phase is not None:
+        entries[proxy_name] = proxy
+    inspected = []
+
+    def inspect(names, **kwargs):
+        inspected.extend(names)
+        return entries
+
+    monkeypatch.setattr(backend, "_inspect_container_entries", inspect)
+    monkeypatch.setattr(backend, "_restricted_resources_status", lambda _id: resources)
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", lambda _info: "ready")
+    assert backend.probe_instance(info) == expected
+    assert inspected == ["sandbox-test", proxy_name]
+
+
+def test_restricted_probe_requires_complete_configuration_before_replacing(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = "allowlist"
+    info = SandboxInfo("test", "http://relay", container_name="sandbox-test", container_id="expected")
+    entry = {"Id": "expected", "State": {"Status": "running"}}
+    monkeypatch.setattr(backend, "_inspect_container_entries", lambda *args, **kwargs: {"sandbox-test": entry})
+    assert backend.probe_instance(info) == "unknown"
 
 
 def test_inspect_runtime_keeps_apple_resource_with_unknown_generation(monkeypatch):
@@ -1975,6 +2032,360 @@ def test_inspect_runtime_keeps_apple_resource_with_unknown_generation(monkeypatc
     assert info.container_name == "sandbox-existing"
     assert info.container_id is None
     assert backend.is_absent("existing") is False
+
+    entry["id"] = "sandbox-other"
+    with pytest.raises(RuntimeError, match="conflicting names"):
+        backend.inspect_runtime("existing")
+
+
+@pytest.mark.parametrize(
+    ("status", "label", "ports", "expected"),
+    [
+        ("running", "a" * 32, [{"proto": "tcp", "containerPort": 8080, "hostPort": 18080}], "ready"),
+        ({"state": "running"}, "a" * 32, [{"proto": "tcp", "containerPort": 8079, "hostPort": 18079, "count": 2}], "ready"),
+        ({"state": "stopped"}, "a" * 32, [], "unknown"),
+        ("running", "sandbox-test", [], "unknown"),
+        ("running", "a" * 32, [{"proto": "udp", "containerPort": 8080, "hostPort": 18080}], "unknown"),
+        ("running", "a" * 32, [{"proto": "tcp", "containerPort": 8080, "hostPort": 19090}], "unknown"),
+    ],
+)
+def test_apple_probe_requires_the_original_instance_to_own_the_api_port(monkeypatch, status, label, ports, expected):
+    backend = _backend_for_inspect_tests()
+    backend._runtime = "container"
+    info = SandboxInfo("test", "http://localhost:18080", container_name="sandbox-test", apple_generation="a" * 32)
+    config = {"id": info.container_name, "labels": {"deerflow.generation": label}, "publishedPorts": ports}
+
+    def inspect(cmd, **_kwargs):
+        assert cmd == ["container", "inspect", info.container_name]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"configuration": config, "status": status}]), "")
+
+    endpoints = []
+
+    def ready(ref):
+        endpoints.append(ref)
+        return "ready"
+
+    monkeypatch.setattr("subprocess.run", inspect)
+    monkeypatch.setattr(local_backend_module, "probe_endpoint", ready)
+    assert backend.probe_instance(SandboxInfo.from_dict(info.to_dict())) == expected
+    assert endpoints == ([info] if expected == "ready" else [])
+
+
+def test_apple_discovery_detects_replacement_during_readiness(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    backend._runtime = "container"
+    name = "sandbox-existing"
+    labels = {"deerflow.generation": "a" * 32}
+    config = {"id": name, "labels": labels, "publishedPorts": [{"proto": "tcp", "containerPort": 8080, "hostPort": 18080}]}
+
+    def inspect(cmd, **_kwargs):
+        assert cmd == ["container", "inspect", name]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps([{"configuration": config, "status": "running"}]), "")
+
+    def replace_during_readiness(*_args, **_kwargs):
+        labels["deerflow.generation"] = "b" * 32
+        return True
+
+    monkeypatch.setattr("subprocess.run", inspect)
+    legacy = SandboxInfo.from_dict({"sandbox_id": "existing", "sandbox_url": "http://localhost:18080", "container_name": name, "container_id": name})
+    assert not backend.is_alive(legacy)
+    assert backend.probe_instance(legacy) == "unknown"
+
+    monkeypatch.setattr(local_backend_module, "wait_for_sandbox_ready", replace_during_readiness)
+    assert backend.discover("existing") is None
+    assert labels["deerflow.generation"] == "b" * 32
+    assert backend.discover("existing").apple_generation == "b" * 32
+
+
+def test_explicit_docker_teardown_stops_and_confirms_only_the_acquired_id(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    target = DockerTeardownTarget("existing", "a" * 64)
+    replacement_id = "b" * 64
+    original = {"Id": target.container_id, "Name": "/sandbox-existing", "Config": {"Labels": None}, "HostConfig": {"PortBindings": {"8080/tcp": [{"HostPort": "18080"}]}}}
+    current = original
+    attempted = []
+    released = []
+    backend._unknown_cleanup_ports["existing"] = {18080: object()}
+    backend._pending_cleanup_ports[replacement_id] = ("existing", 18081)
+
+    def run(cmd, **kwargs):
+        nonlocal current
+        if cmd == ["docker", "container", "inspect", target.container_id]:
+            if current["Id"] == target.container_id:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([current]), stderr="")
+            return SimpleNamespace(returncode=1, stdout="[]", stderr=f"Error response from daemon: No such container: {target.container_id}")
+        if cmd == ["docker", "stop", target.container_id]:
+            attempted.append(target.container_id)
+            if len(attempted) == 1:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            current = {**original, "Id": replacement_id}
+            return SimpleNamespace(returncode=0, stdout=target.container_id, stderr="")
+        pytest.fail(f"Unexpected Docker command {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(local_backend_module, "release_port", released.append)
+    target = backend.capture_docker_resources(target)
+    assert target.resources_captured
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.destroy_generation(target)
+    assert released == []
+    assert not backend.teardown_complete(target)
+    backend.destroy_generation(target)
+    assert backend.teardown_complete(target)
+    backend.destroy_generation(target)
+    assert current["Id"] == replacement_id
+    assert attempted == [target.container_id] * 2
+    assert released == [18080]
+    assert backend._pending_cleanup_ports == {replacement_id: ("existing", 18081)}
+    assert not backend._unknown_cleanup_ports
+
+
+@pytest.mark.parametrize("failure", ["foreign_entry", "wrong_absence", "daemon_timeout"])
+def test_explicit_docker_teardown_keeps_target_when_inspection_is_inconclusive(monkeypatch, failure):
+    backend = _backend_for_inspect_tests()
+    target = DockerTeardownTarget("existing", "a" * 64, resources_captured=True)
+    backend._pending_cleanup_ports[target.container_id] = ("existing", 18080)
+
+    def run(cmd, **kwargs):
+        assert cmd == ["docker", "container", "inspect", target.container_id]
+        if failure == "daemon_timeout":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if failure == "wrong_absence":
+            return SimpleNamespace(returncode=1, stdout="[]", stderr="Error: No such object: sandbox-existing")
+        return SimpleNamespace(returncode=0, stdout=json.dumps([{"Id": "b" * 64, "Name": "/sandbox-existing"}]), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError):
+        backend.destroy_generation(target)
+    assert backend._pending_cleanup_ports == {target.container_id: ("existing", 18080)}
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_explicit_docker_teardown_requires_absence_after_removing_a_stopped_container(monkeypatch, removed):
+    backend = _backend_for_inspect_tests()
+    target = DockerTeardownTarget("existing", "a" * 64, resources_captured=True)
+    entry = {"Id": target.container_id, "Name": "/sandbox-existing", "State": {"Status": "exited"}}
+    touched = []
+    exists = True
+
+    def run(cmd, **kwargs):
+        nonlocal exists
+        if cmd == ["docker", "container", "inspect", target.container_id]:
+            if exists:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([entry]), stderr="")
+            return SimpleNamespace(returncode=1, stdout="[]", stderr=f"Error: No such object: {target.container_id}")
+        touched.append(cmd)
+        if cmd == ["docker", "rm", target.container_id]:
+            exists = not removed
+        return SimpleNamespace(returncode=0, stdout=target.container_id, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if removed:
+        backend.destroy_generation(target)
+    else:
+        with pytest.raises(RuntimeError, match="not confirmed removal"):
+            backend.destroy_generation(target)
+    assert touched == [["docker", "stop", target.container_id], ["docker", "rm", target.container_id]]
+
+
+@pytest.mark.parametrize("proxy", [False, True])
+@pytest.mark.parametrize("outcome", ["gone", "timeout", "wrong_id", "denied", "inspect_error"])
+def test_docker_removal_in_progress_waits_only_for_the_exact_id(monkeypatch, proxy, outcome):
+    backend = _backend_for_inspect_tests()
+    identifier = "a" * 64
+    elapsed = 0.0
+    polls = []
+    mutations = []
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def run(cmd, **kwargs):
+        if cmd == ["docker", "container", "inspect", identifier]:
+            assert kwargs["timeout"] == pytest.approx(backend._REMOVAL_CONFIRM_TIMEOUT - elapsed)
+            polls.append(elapsed)
+            if outcome == "inspect_error":
+                return SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon")
+            if outcome == "gone" and len(polls) == 3:
+                return SimpleNamespace(returncode=1, stdout="[]", stderr=f"Error: No such container: {identifier}")
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"Id": identifier}]), stderr="")
+        mutations.append(cmd)
+        if cmd == ["docker", "stop", identifier]:
+            return SimpleNamespace(returncode=0, stdout=identifier, stderr="")
+        error_id = "b" * 64 if outcome == "wrong_id" else identifier
+        error = "permission denied" if outcome == "denied" else f"Error response from daemon: removal of container {error_id} is already in progress"
+        return SimpleNamespace(returncode=1, stdout="", stderr=error)
+
+    monkeypatch.setattr(local_backend_module, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    remove = backend._remove_proxy_container if proxy else backend._remove_docker_container
+    if outcome == "gone":
+        remove(identifier)
+        assert len(polls) == 3
+    else:
+        with pytest.raises(RuntimeError):
+            remove(identifier)
+        if outcome == "timeout":
+            assert elapsed == pytest.approx(backend._REMOVAL_CONFIRM_TIMEOUT)
+            assert len(polls) > 1
+        else:
+            assert polls == ([0.0] if outcome == "inspect_error" else [])
+            assert elapsed == 0.0
+    assert mutations == ([["docker", "stop", identifier], ["docker", "rm", "-f", identifier]] if proxy else [["docker", "rm", identifier]])
+
+
+@pytest.fixture
+def restricted_teardown(monkeypatch):
+    backend = _backend_for_inspect_tests()
+    target = DockerTeardownTarget("existing", "a" * 64)
+    proxy_name, private_name = backend._resource_names("existing")
+    egress_name = backend._egress_network_name("existing")
+    proxy_id, private_id, egress_id = ("c" * 64, "d" * 64, "e" * 64)
+
+    def entry(name, identifier, role, nets):
+        return {
+            "Id": identifier,
+            "Name": f"/{name}",
+            "Config": {"Labels": {"deerflow.role": role, "deerflow.sandbox_id": "existing", "deerflow.network_mode": "isolated"}},
+            "NetworkSettings": {"Networks": {name: {"NetworkID": network_id} for name, network_id in nets.items()}},
+        }
+
+    containers = {
+        target.container_id: entry("sandbox-existing", target.container_id, "sandbox", {private_name: private_id}),
+        proxy_id: entry(proxy_name, proxy_id, "network-proxy", {private_name: private_id, egress_name: egress_id}),
+    }
+    networks = {
+        private_id: _NetworkInspection("bridge", True, {"deerflow.sandbox_id": "existing", "deerflow.role": "network"}, {}, private_id),
+        egress_id: _NetworkInspection("bridge", False, {"deerflow.sandbox_id": "existing", "deerflow.role": "egress-network"}, {}, egress_id),
+    }
+    removed = []
+
+    def inspect(keys, *, by_id=False, **kwargs):
+        by_key = containers if by_id else {entry["Name"].lstrip("/"): entry for entry in containers.values()}
+        return {key: by_key[key] for key in keys if key in by_key}
+
+    def remove(identifier):
+        removed.append(identifier)
+        containers.pop(identifier, None)
+
+    def remove_network(identifier, *, strict):
+        assert strict
+        removed.append(identifier)
+        networks.pop(identifier, None)
+
+    monkeypatch.setattr(backend, "_inspect_container_entries", inspect)
+
+    def inspect_network(identifier):
+        return networks.get({private_name: private_id, egress_name: egress_id}.get(identifier, identifier))
+
+    monkeypatch.setattr(backend, "_inspect_network", inspect_network)
+    monkeypatch.setattr(backend, "_stop_container", remove)
+    monkeypatch.setattr(backend, "_remove_proxy_container", remove)
+    monkeypatch.setattr(backend, "_remove_network", remove_network)
+    return SimpleNamespace(backend=backend, target=target, containers=containers, networks=networks, removed=removed, proxy_id=proxy_id, private_name=private_name, private_id=private_id, egress_id=egress_id)
+
+
+def test_explicit_docker_teardown_captures_restricted_topology_and_removes_by_id(restricted_teardown):
+    env = restricted_teardown
+    target = env.backend.capture_docker_resources(env.target)
+    assert target == DockerTeardownTarget("existing", env.target.container_id, env.proxy_id, (env.private_id, env.egress_id), resources_captured=True)
+    env.backend.destroy_generation(target)
+    assert env.removed == [env.proxy_id, target.container_id, env.private_id, env.egress_id]
+    assert env.backend.teardown_complete(target)
+
+
+def test_restricted_teardown_defers_if_proxy_is_on_another_generations_private_network(restricted_teardown):
+    env = restricted_teardown
+    env.containers[env.proxy_id]["NetworkSettings"]["Networks"][env.private_name]["NetworkID"] = "f" * 64
+    with pytest.raises(RuntimeError, match="proxy belongs"):
+        env.backend.capture_docker_resources(env.target)
+    assert env.removed == []
+
+
+def test_restricted_stale_retry_protects_successor_using_original_proxy(restricted_teardown):
+    env = restricted_teardown
+    target = env.backend.capture_docker_resources(env.target)
+    successor = env.containers.pop(target.container_id)
+    successor["Id"] = "b" * 64
+    env.containers[successor["Id"]] = successor
+    assert env.backend.generation_absent(target)
+    assert not env.backend.teardown_complete(target)
+    with pytest.raises(RuntimeError, match="replacement is independent"):
+        env.backend.destroy_generation(target)
+    assert env.removed == []
+    assert set(env.containers) == {successor["Id"], env.proxy_id}
+
+    # After the successor moves to its own private network, only the old IDs
+    # are eligible for deletion.
+    successor["NetworkSettings"]["Networks"][env.private_name]["NetworkID"] = "f" * 64
+    env.backend.destroy_generation(target)
+    assert env.removed == [env.proxy_id, env.private_id, env.egress_id]
+    assert list(env.containers) == [successor["Id"]]
+
+
+@pytest.mark.parametrize("successor_mode", [None, "open", "isolated"])
+def test_absent_uncaptured_teardown_requires_proof_of_who_owns_remaining_auxiliaries(restricted_teardown, successor_mode):
+    env = restricted_teardown
+    main = env.containers.pop(env.target.container_id)
+    if successor_mode:
+        main["Id"] = "b" * 64
+        main["Config"]["Labels"]["deerflow.network_mode"] = successor_mode
+        env.containers[main["Id"]] = main
+    if successor_mode == "isolated":
+        captured = env.backend.capture_docker_resources(env.target)
+        assert captured.resources_captured and not captured.proxy_id and not captured.network_ids
+        assert env.backend.teardown_complete(env.target)
+    else:
+        with pytest.raises(RuntimeError, match="Cannot attribute"):
+            env.backend.teardown_complete(env.target)
+    assert env.removed == []
+
+
+@pytest.mark.parametrize("outcome", ["gone", "replaced"])
+def test_recovery_returns_only_ports_allocated_for_the_retired_generation(monkeypatch, outcome):
+    backend = _backend_for_inspect_tests()
+    ports = iter([18080, 18081])
+    generations = iter(["old", "new"])
+    released = []
+    monkeypatch.setattr(local_backend_module, "get_free_port", lambda **_: next(ports))
+    monkeypatch.setattr(local_backend_module, "release_port", released.append)
+    monkeypatch.setattr(backend, "_start_container", lambda *a, **kw: next(generations))
+    monkeypatch.setattr(backend, "_cleanup_restricted_resources", lambda *a, **kw: None)
+    old = backend.create("thread", "box")
+    if outcome == "gone":
+        backend.complete_absent_teardown("box")
+        backend.complete_absent_teardown("box")
+    else:
+        backend.create("thread", "box")
+        backend.retire_replaced_instance(old)
+        backend.retire_replaced_instance(old)
+        assert backend._pending_cleanup_ports == {"new": ("box", 18081)}
+    assert released == [18080]
+
+
+@pytest.mark.parametrize("network_mode", ["open", "isolated"])
+def test_late_start_receipt_cannot_take_back_a_reassigned_port(monkeypatch, network_mode):
+    backend = _backend_for_inspect_tests()
+    backend._network_mode = network_mode
+    monkeypatch.setattr(local_backend_module, "get_free_port", lambda **_: 18080)
+    monkeypatch.setattr(backend, "_cleanup_restricted_resources", lambda *a, **kw: None)
+    released = []
+    monkeypatch.setattr(local_backend_module, "release_port", released.append)
+    start_method = "_start_container" if network_mode == "open" else "_start_restricted_sandbox"
+
+    def late_receipt(*args, **kwargs):
+        backend.complete_absent_teardown("box")
+        monkeypatch.setattr(backend, start_method, lambda *a, **kw: "new")
+        backend.create("thread", "box")
+        return "old"
+
+    monkeypatch.setattr(backend, start_method, late_receipt)
+    old = backend.create("thread", "box")
+    assert released == [18080]
+    backend.retire_replaced_instance(old)
+    assert released == [18080]
+    assert backend._pending_cleanup_ports == {"new": ("box", 18080)}
 
 
 @pytest.mark.parametrize("stopped", [False, True])

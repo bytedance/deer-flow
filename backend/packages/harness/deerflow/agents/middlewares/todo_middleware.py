@@ -44,7 +44,7 @@ from deerflow.agents.middlewares.input_sanitization_middleware import (
     _USER_INPUT_END,
     neutralize_untrusted_tags,
 )
-from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_STOP_REASON, MODEL_LENGTH_TERMINATION_MARKER
+from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_CAPPED_STOP_REASON, MODEL_LENGTH_TERMINATION_MARKER, MODEL_STREAM_INTERRUPTED_STOP_REASON
 from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_CAPPED_STOP_REASON, SAFETY_TERMINATION_MARKER
 from deerflow.agents.thread_state import ThreadState
@@ -79,7 +79,7 @@ _COMPLETION_REMINDER_RUN_STOP_REASONS = ("loop_capped", "token_capped")
 # runtime.context keeps the first cap across hidden Goal turns, and a Goal
 # continues after these, so the context alone does not mean the current
 # response was capped.
-_COMPLETION_REMINDER_RESPONSE_STOP_MARKERS = {SAFETY_CAPPED_STOP_REASON: SAFETY_TERMINATION_MARKER, MODEL_LENGTH_CAPPED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER}
+_COMPLETION_REMINDER_RESPONSE_STOP_MARKERS = {SAFETY_CAPPED_STOP_REASON: SAFETY_TERMINATION_MARKER, MODEL_LENGTH_CAPPED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER, MODEL_STREAM_INTERRUPTED_STOP_REASON: MODEL_LENGTH_TERMINATION_MARKER}
 
 _TODO_TERMINAL_STATUSES = frozenset({"completed", "blocked", "waiting"})
 _TODO_STATUSES = _TODO_TERMINAL_STATUSES | {"pending", "in_progress"}

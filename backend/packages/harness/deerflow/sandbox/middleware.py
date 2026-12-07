@@ -3,7 +3,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace as dc_replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, NotRequired, override
+from typing import TYPE_CHECKING, Any, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -15,7 +15,7 @@ from langgraph.types import Command, Overwrite
 
 from deerflow.agents.human_input import read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
-from deerflow.agents.thread_state import SandboxStateField, ThreadDataState
+from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField
 from deerflow.authz.sandbox_authz import (
     authorize_sandbox_execution,
     authorize_sandbox_execution_async,
@@ -33,9 +33,12 @@ from deerflow.sandbox.lease import (
     run_sync_lifecycle_operation,
     sandbox_lease_owner,
     sandbox_prewarm_cleanup_registered,
+    sandbox_tool_lease_scope,
+    sandbox_tool_lease_scope_async,
 )
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
+from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
 from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
 from deerflow.utils.file_io import await_drained
@@ -57,7 +60,7 @@ class SandboxMiddlewareState(AgentState):
     """Compatible with the `ThreadState` schema."""
 
     sandbox: SandboxStateField
-    thread_data: NotRequired[ThreadDataState | None]
+    thread_data: ThreadDataStateField
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
@@ -242,8 +245,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         *,
         user_id: str,
         owner_id: str | None,
-    ) -> str:
+    ) -> str | SandboxInstanceRef:
         provider = get_sandbox_provider()
+        if supports_instance_recovery(provider):
+            if owner_id is None:
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
+            return get_sandbox_lease_manager(provider).acquire_ref(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = provider.acquire(thread_id, user_id=user_id)
         else:
@@ -261,8 +268,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         *,
         user_id: str,
         owner_id: str | None,
-    ) -> str:
+    ) -> str | SandboxInstanceRef:
         provider = get_sandbox_provider()
+        if supports_instance_recovery(provider):
+            if owner_id is None:
+                raise SandboxRuntimeError("Eager sandbox acquisition requires a mutable run context")
+            return await get_sandbox_lease_manager(provider).acquire_ref_async(owner_id, thread_id, user_id=user_id)
         if owner_id is None:
             sandbox_id = await provider.acquire_async(thread_id, user_id=user_id)
         else:
@@ -334,7 +345,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if owner_id is not None:
             await get_sandbox_lease_manager(provider).release_async(owner_id)
             return
-        await await_drained(asyncio.to_thread(provider.release, sandbox_id))
+        if not supports_instance_recovery(provider):
+            await await_drained(asyncio.to_thread(provider.release, sandbox_id))
 
     @override
     def before_agent(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
@@ -382,11 +394,13 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 return None
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
-            sandbox_id = self._acquire_sandbox(
+            acquired = self._acquire_sandbox(
                 thread_id,
                 user_id=user_id,
                 owner_id=owner_id,
             )
+            ref = acquired if isinstance(acquired, SandboxInstanceRef) else None
+            sandbox_id = ref.sandbox_id if ref is not None else acquired
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = sandbox_id
             try:
@@ -398,7 +412,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                         projection=projection,
                     )
             except BaseException:
-                if owner_id is not None:
+                if ref is not None:
+                    if owner_id is None:
+                        provider.release_instance(ref)
+                    else:
+                        get_sandbox_lease_manager(provider).release(owner_id, expected_ref=ref)
+                elif owner_id is not None:
                     get_sandbox_lease_manager(provider).release(owner_id)
                 else:
                     provider.release(sandbox_id)
@@ -495,11 +514,13 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 return None
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
-            sandbox_id = await self._acquire_sandbox_async(
+            acquired = await self._acquire_sandbox_async(
                 thread_id,
                 user_id=user_id,
                 owner_id=owner_id,
             )
+            ref = acquired if isinstance(acquired, SandboxInstanceRef) else None
+            sandbox_id = ref.sandbox_id if ref is not None else acquired
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = sandbox_id
             try:
@@ -511,10 +532,12 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                         projection=projection,
                     )
             except BaseException:
-                await self._release_sandbox_async(
-                    sandbox_id,
-                    owner_id=owner_id,
-                )
+                if ref is not None and owner_id is None:
+                    await run_sync_lifecycle_operation(provider.release_instance, ref)
+                elif ref is not None:
+                    await get_sandbox_lease_manager(provider).release_async(owner_id, expected_ref=ref)
+                else:
+                    await self._release_sandbox_async(sandbox_id, owner_id=owner_id)
                 if runtime.context is not None:
                     runtime.context.pop("sandbox_id", None)
                 raise
@@ -570,7 +593,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             owner_id = sandbox_lease_owner(runtime.context)
             if owner_id is not None:
                 get_sandbox_lease_manager(provider).release(owner_id)
-            else:
+            elif not supports_instance_recovery(provider):
                 provider.release(sandbox_id)
             return None
 
@@ -581,7 +604,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             owner_id = sandbox_lease_owner(runtime.context)
             if owner_id is not None:
                 get_sandbox_lease_manager(provider).release(owner_id)
-            else:
+            elif not supports_instance_recovery(provider):
                 provider.release(sandbox_id)
             return None
 
@@ -690,16 +713,17 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
+        with sandbox_tool_lease_scope(request.runtime):
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            result = handler(request)
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            return self._maybe_request_network_approval(request, result, curr_sandbox_id or prev_sandbox_id)
 
     @override
     async def awrap_tool_call(
@@ -707,30 +731,35 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        prev_sandbox_id = self._read_sandbox_id_from_request(request)
-        result = await handler(request)
-        curr_sandbox_id = self._read_sandbox_id_from_request(request)
-        if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
-            result = self._attach_sandbox_update(
-                result,
-                curr_sandbox_id,
-                overwrite=prev_sandbox_id is not None,
-            )
-        sandbox_id = curr_sandbox_id or prev_sandbox_id
-        if sandbox_id is None:
-            return result
-        context = getattr(request.runtime, "context", None) or {}
-        provider = get_initialized_sandbox_provider()
-        if provider is None:
-            return result
-        if provider.sandbox_network_mode() != "allowlist":
-            return result
-        if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
-            if not await provider.deny_pending_network_policy_events_async(sandbox_id):
-                logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
-            return result
-        events = await provider.consume_network_policy_events_async(sandbox_id)
-        return self._network_approval_result(request, result, sandbox_id, events)
+        async with sandbox_tool_lease_scope_async(request.runtime) as lease:
+            prev_sandbox_id = self._read_sandbox_id_from_request(request)
+            operation = handler(request)
+            if lease is not None:
+                result = await lease.run_tool(operation)
+            else:
+                result = await operation
+            curr_sandbox_id = self._read_sandbox_id_from_request(request)
+            if curr_sandbox_id is not None and curr_sandbox_id != prev_sandbox_id:
+                result = self._attach_sandbox_update(
+                    result,
+                    curr_sandbox_id,
+                    overwrite=prev_sandbox_id is not None,
+                )
+            sandbox_id = curr_sandbox_id or prev_sandbox_id
+            if sandbox_id is None:
+                return result
+            context = getattr(request.runtime, "context", None) or {}
+            provider = get_initialized_sandbox_provider()
+            if provider is None:
+                return result
+            if provider.sandbox_network_mode() != "allowlist":
+                return result
+            if _network_approval_is_non_interactive(context) or context.get("is_subagent"):
+                if not await provider.deny_pending_network_policy_events_async(sandbox_id):
+                    logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
+                return result
+            events = await provider.consume_network_policy_events_async(sandbox_id)
+            return self._network_approval_result(request, result, sandbox_id, events)
 
     def _maybe_request_network_approval(
         self,

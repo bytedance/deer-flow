@@ -72,9 +72,11 @@ _REGISTRY_LOAD_FAILED = object()
 # on every model call. The reminder is added via request.override(messages=...) for
 # a single model call and never persisted to graph state, so the 2nd..Nth model call
 # of a turn rebuilds request.messages from state without it — the run context is
-# the only signal that survives the tool loop. A retry of the activation call
-# (nothing has answered the slash message yet) replays the recorded reminder rather
-# than dropping it. All three live in secret_context so they are covered by
+# the only signal that survives the tool loop. Every later model call of the run
+# replays the recorded reminder, at the same position, so the skill stays
+# current-turn context for the whole tool loop: a retry of the activation call
+# (nothing has answered the slash message yet) and the tool loop's follow-up calls
+# alike. All three live in secret_context so they are covered by
 # REDACTED_CONTEXT_KEYS in one place.
 
 
@@ -95,15 +97,22 @@ class _Activation:
 class _ActivationResolution:
     activation: _Activation | None = None
     failure_message: str | None = None
-    # A retry of the call that already activated: re-inject the reminder, but the
+    # A later call of the run that already activated: re-inject the reminder, but the
     # once-per-activation side effects (audit, usage record) already happened.
     replayed: bool = False
+    # The replayed activation call was already answered, so this is a tool-loop
+    # follow-up. Its response must not carry the usage stamp a second time.
+    answered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _RecordedActivation:
     run_key: str
     activation: _Activation
+    # A response to the activation call reached graph state. Kept here because
+    # compaction can remove that response from state later in the run, and the
+    # next call must still count as a follow-up, not a retry.
+    answered: bool = False
 
 
 def is_slash_skill_activation_reminder(message: object) -> bool:
@@ -370,6 +379,11 @@ class SkillActivationMiddleware(AgentMiddleware):
         )
 
     @staticmethod
+    def _activation_content(activation: _Activation) -> str:
+        items = (activation, *activation.additional_activations)
+        return "\n\n".join(SkillActivationMiddleware._build_activation_reminder(item, include_user_request=index == 0) for index, item in enumerate(items))
+
+    @staticmethod
     def _build_activation_reminder(activation: _Activation, *, include_user_request: bool = True) -> str:
         user_request = activation.remaining_text or ("No additional task text was provided after the slash skill command. Ask the user what they want to do with this skill if the next step is unclear.")
         escaped_user_request = html.escape(user_request, quote=False)
@@ -457,7 +471,8 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         call. LLMErrorHandlingMiddleware sits outside this middleware and retries a
         failed or empty call by running this wrap again on the same request, so the
         retry sees no AI message after the target; a follow-up call sees the
-        response the activation call produced.
+        response the activation call produced. Both carry the reminder; only the
+        retry restamps usage, because its response replaces the discarded one.
         """
         return any(isinstance(message, AIMessage) for message in messages[target_index + 1 :])
 
@@ -478,18 +493,19 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         # The message scan above cannot catch it because the reminder lives only in
         # a per-call request override, never in state — the run context is the
         # durable signal (see _recorded_activation / _SLASH_SKILL_ACTIVATION_RUN_KEY).
-        # Once the activation call has been answered, skipping here avoids the
-        # redundant skill disk read, reminder re-injection, and duplicate "activate"
-        # audit. Before that, this call is a retry of the activation call and must
-        # carry the same reminder, replayed from the record rather than re-read so
-        # it matches what was audited. run_key is computed once here and threaded
-        # through to the write site in _prepare_model_request.
+        # The skill is current-turn context, so every later call of the run (a
+        # retry of the activation call or a tool-loop follow-up) carries the same
+        # reminder, replayed from the record rather than re-read so it matches
+        # what was audited and skips the redundant disk read and "activate" audit.
+        # run_key is computed once here and threaded through to the write site in
+        # _prepare_model_request.
         run_key = self._activation_run_key(target)
         recorded = self._recorded_activation(run_context, run_key)
         if recorded is not None:
-            if self._target_answered(messages, target_index):
-                return None
-            return target_index, target, _ActivationResolution(activation=recorded, replayed=True), run_key
+            entry = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY) if isinstance(run_context, dict) else None
+            answered = (isinstance(entry, _RecordedActivation) and entry.answered) or self._target_answered(messages, target_index)
+            resolution = _ActivationResolution(activation=recorded, replayed=True, answered=answered)
+            return target_index, target, resolution, run_key
 
         content = get_original_user_content_text(target.content, target.additional_kwargs)
         names = target.additional_kwargs.get("skill_references")
@@ -578,10 +594,12 @@ Follow this skill before choosing a general workflow. Load supporting resources 
             # (computed once there, threaded through here) rather than recomputed.
             if run_context is not None:
                 run_context[_SLASH_SKILL_ACTIVATION_RUN_KEY] = _RecordedActivation(run_key=run_key, activation=activation)
-        activation_msg = self._make_activation_message(target, "\n\n".join(self._build_activation_reminder(item, include_user_request=index == 0) for index, item in enumerate((activation, *activation.additional_activations))))
+        activation_msg = self._make_activation_message(target, self._activation_content(activation))
         messages = list(request.messages)
         messages.insert(target_index, activation_msg)
-        return request.override(messages=messages), activation
+        # A follow-up call's response is not the activation response: the
+        # activation call already stamped usage and bound the slash secret source.
+        return request.override(messages=messages), None if resolution.answered else activation
 
     def _handle_model_request(
         self,
@@ -927,17 +945,13 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse | AIMessage:
-        # Sync-chain twin of the async publication: when authorization is
-        # enabled and persisted entries exist, resolve one registry snapshot
-        # plus the synchronous authorize() decisions and publish the path-keyed
-        # map for the durable renderer. Passive steps (no entries) publish
-        # nothing and pay no I/O, mirroring the async empty-paths guard.
+        # Publish even when no entries remain so the durable renderer hides
+        # skills restored from older checkpoints. Empty paths skip registry I/O.
         if self._skill_authorization is not None:
             _, entry_paths = self._candidate_activation_targets(request)
-            if entry_paths:
-                names, registry = self._canonical_names_for_paths(entry_paths)
-                decisions = self._collect_sync_activation_decisions(names)
-                self._publish_entry_decisions(request, entry_paths, registry, decisions)
+            names, registry = self._canonical_names_for_paths(entry_paths)
+            decisions = self._collect_sync_activation_decisions(names)
+            self._publish_entry_decisions(request, entry_paths, registry, decisions)
         prepared, activation = self._handle_model_request(request, hook="wrap_model_call")
         if isinstance(prepared, AIMessage):
             return prepared
@@ -1020,3 +1034,48 @@ Follow this skill before choosing a general workflow. Load supporting resources 
         if isinstance(prepared, AIMessage):
             return prepared
         return self._stamp_usage(await handler(prepared), activation)
+
+
+def note_slash_activation_answered(messages: list, run_context: object) -> None:
+    """Record that this run's slash activation was answered, before compaction removes the answer.
+
+    The usage stamp goes on the first response to the activation call only. The
+    middleware tells a tool-loop follow-up from a retry by looking for a response
+    after the slash message in state. Compaction can summarize that response away
+    while keeping the slash message, so call this before compacting ``messages``.
+    A retry of a failed activation call has no response in state, so it stays
+    eligible for the first stamp.
+    """
+    if not isinstance(run_context, dict):
+        return
+    recorded = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY)
+    if not isinstance(recorded, _RecordedActivation) or recorded.answered:
+        return
+    target_index = next((idx for idx in range(len(messages) - 1, -1, -1) if _is_user_activation_target(messages[idx])), None)
+    if target_index is None:
+        return
+    if SkillActivationMiddleware._activation_run_key(messages[target_index]) != recorded.run_key:
+        return
+    if SkillActivationMiddleware._target_answered(messages, target_index):
+        run_context[_SLASH_SKILL_ACTIVATION_RUN_KEY] = replace(recorded, answered=True)
+
+
+def replayed_slash_activation_messages(messages: list, run_context: object) -> list[HumanMessage]:
+    """The reminder a later model call of this run will replay, for budget counting.
+
+    The reminder lives only in the model request, so state-based token counts
+    (summarization's trigger) miss it. Return the same message this middleware
+    will insert, or nothing when no recorded activation applies to ``messages``.
+    """
+    recorded = run_context.get(_SLASH_SKILL_ACTIVATION_RUN_KEY) if isinstance(run_context, dict) else None
+    if not isinstance(recorded, _RecordedActivation):
+        return []
+    target_index = next((idx for idx in range(len(messages) - 1, -1, -1) if _is_user_activation_target(messages[idx])), None)
+    if target_index is None:
+        return []
+    target = messages[target_index]
+    if SkillActivationMiddleware._has_existing_activation_for_target(messages, target_index, target):
+        return []
+    if SkillActivationMiddleware._activation_run_key(target) != recorded.run_key:
+        return []
+    return [SkillActivationMiddleware._make_activation_message(target, SkillActivationMiddleware._activation_content(recorded.activation))]

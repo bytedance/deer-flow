@@ -67,13 +67,8 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 
 ## Start, stop, clean
 
-- **Startup probes are opt-in and observational.** Keep doctor and bundle
-  diagnostics usable when services cannot start. Busy ports can belong to an
-  existing instance, and denied binds can be exclusive listeners. Reports omit
-  Docker endpoints, stderr, process arguments and environment values. Compute
-  startup triage status and active signals before rendering the summary. Match
-  Docker's Compose fallback and ignore host frontend tooling for Docker readiness.
-  Probe both local nginx loopbacks unless a bind address is supplied.
+- **Keep startup probes opt-in and read-only.** Follow the [startup diagnostics
+  contract](../docs/STARTUP_DIAGNOSTICS.md).
 - **Validate before you stop anything.** `serve.sh` resolves the bind host and
   config first, so a bad value cannot tear down a running stack.
 - **`down` resolves the Compose paths before runtime setup.** Keep directory
@@ -103,3 +98,17 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   findings to a diff.
 - **`detect-thread-boundaries --runtime-config` imports configured tools and
   models.** It does not call models or external services.
+
+## Website deployment
+
+- **`deploy_website.py` uses the standard library only.** The release job holds
+  the BytePlus key and installs nothing, so no dependency can read it. Project
+  code and `pnpm` run in the build job, which has no secrets.
+
+## Issue triage
+
+- **`score_issues.py` is an opt-in maintainer triage CLI.** Keep issue text in
+  the untrusted input message, retain evidence and failed entries in reports,
+  and exclude invalid assessments from label writes. See the
+  [triage guide](../docs/guide/issue-triage.md) for usage and validation
+  boundaries.

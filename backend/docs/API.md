@@ -406,10 +406,10 @@ admitted once the cancellation completes. The run can read `interrupted` while
 it is still finalizing, so a retry may briefly get 409; back off and retry.
 `continue` keeps the run going; read
 its result from the run record and thread state. A run that ends first is never
-cancelled. Observer joins never cancel. Neither does a `/runs/wait` retry with
-the same `Idempotency-Key`, whether the run is on this worker or another, nor a
-wait on a managed coordination worker's thread, whose run the task driver
-started.
+cancelled. Observer joins never cancel. Neither does a `/runs/stream` or
+`/runs/wait` retry with the same `Idempotency-Key`, whether the run is on this
+worker or another, nor a stream or wait on a managed coordination worker's
+thread, whose run the task driver started.
 
 **Request Body:**
 ```json
@@ -1884,6 +1884,10 @@ GET /api/threads/{thread_id}/artifacts/{path}
 Owner-scoped task management for `/workspace/scheduled-tasks`. Reads need
 `threads:read`; mutations need `threads:write`, and create, update, resume and
 trigger also need `runs:create`.
+
+Schedule edits, changes to either limit (`end_at` or `max_runs`), and resumes
+can return `409 task_changed` if another writer changes the schedule, status,
+next occurrence or either limit after validation. Reload the task and retry.
 
 ```http
 GET    /api/scheduled-tasks

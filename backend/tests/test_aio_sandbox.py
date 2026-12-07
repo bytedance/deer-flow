@@ -390,77 +390,34 @@ class TestExecuteCommandSerialization:
             assert x_idx == e_idx + 1, f"Interleaved execution detected: {call_log}"
 
 
-class TestErrorObservationRetry:
-    """Verify ErrorObservation detection and fresh-session retry."""
+class TestShellFailureRecovery:
+    """Recover shell sessions without repeating an ambiguous execution."""
 
-    def test_retry_on_error_observation(self, sandbox):
-        """When output contains ErrorObservation, retry with a fresh session."""
-        call_count = 0
+    def test_next_command_uses_fresh_session_after_error_observation(self, sandbox):
+        marker = "'ErrorObservation' object has no attribute 'exit_code'"
+        shell = sandbox._client.shell
+        shell.exec_command.side_effect = [
+            SimpleNamespace(data=SimpleNamespace(output=marker)),
+            SimpleNamespace(data=SimpleNamespace(output="success", exit_code=0)),
+        ]
 
-        def mock_exec(command, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="success"))
+        assert "outcome is unknown" in sandbox.execute_command("first")
+        assert shell.exec_command.call_count == 1
+        shell.create_session.assert_not_called()
+        assert sandbox.execute_command("next") == "success"
+        assert shell.exec_command.call_args.kwargs["id"] == shell.create_session.call_args.kwargs["id"]
+        assert [c.kwargs["command"] for c in shell.exec_command.call_args_list] == [
+            "first",
+            "next",
+        ]
 
-        sandbox._client.shell.exec_command = mock_exec
-
-        result = sandbox.execute_command("echo hello")
-        assert result == "success"
-        assert call_count == 2
-
-    def test_retry_creates_fresh_session_before_targeting_it(self, sandbox):
-        """Recovery must explicitly create a session, then exec against that id.
-
-        The sandbox image only auto-creates a session when exec_command is
-        called with *no* id; an exec carrying an unknown id returns HTTP 404
-        "Session not found". So the retry must obtain a real, distinct session
-        via create_session() first and target that id, rather than fabricating
-        an id and handing it straight to exec_command (the regression that
-        404'd every recovery and looped runs to the recursion limit).
-        """
-        exec_calls = []
-        created_ids = []
-        cleaned_ids = []
-
-        def mock_exec(command, **kwargs):
-            exec_calls.append(kwargs)
-            if len(exec_calls) == 1:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="ok"))
-
-        def mock_create_session(id, **kwargs):
-            created_ids.append(id)
-            return SimpleNamespace(data=SimpleNamespace(session_id=id))
-
-        def mock_cleanup_session(session_id, **kwargs):
-            cleaned_ids.append(session_id)
-
-        sandbox._client.shell.exec_command = mock_exec
-        sandbox._client.shell.create_session = mock_create_session
-        sandbox._client.shell.cleanup_session = mock_cleanup_session
-
-        result = sandbox.execute_command("test")
-
-        assert result == "ok"
-        assert len(exec_calls) == 2
-        # First attempt runs on the default session (no id).
-        assert "id" not in exec_calls[0]
-        # A fresh session was explicitly created...
-        assert len(created_ids) == 1
-        assert len(created_ids[0]) == 36  # UUID format
-        # ...and the retry targets exactly that created session, never an
-        # uncreated/fabricated id (which would 404).
-        assert exec_calls[1].get("id") == created_ids[0]
-        # The recovered session is promoted: future commands must not return
-        # to the corrupted implicit default session.
-        assert cleaned_ids == []
-        assert sandbox.execute_command("again") == "ok"
-        assert exec_calls[-1].get("id") == created_ids[0]
-
-        sandbox.close()
-        assert cleaned_ids == [created_ids[0]]
+    def test_known_exit_code_keeps_marker_as_ordinary_output(self, sandbox):
+        marker = "'ErrorObservation' object has no attribute 'exit_code'"
+        shell = sandbox._client.shell
+        shell.exec_command.return_value = SimpleNamespace(data=SimpleNamespace(output=marker, exit_code=0))
+        assert sandbox.execute_command("print marker") == marker
+        shell.exec_command.assert_called_once()
+        shell.create_session.assert_not_called()
 
     @pytest.mark.parametrize("status", ["running", "pending"])
     def test_unknown_legacy_status_is_ambiguous_and_invalidates_default_session(self, sandbox, status):
@@ -550,7 +507,7 @@ class TestErrorObservationRetry:
             )
         ]
 
-    def test_error_observation_retry_unknown_status_is_authoritative(self, sandbox):
+    def test_next_command_unknown_status_is_authoritative(self, sandbox):
         executions = 0
         created_ids = []
         cleaned = []
@@ -582,7 +539,9 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned.append((session_id, kwargs))
 
-        out = sandbox.execute_command("unsafe-to-repeat")
+        assert "outcome is unknown" in sandbox.execute_command("unsafe-to-repeat")
+        assert executions == 1
+        out = sandbox.execute_command("next-command")
 
         assert executions == 2
         assert len(created_ids) == 1
@@ -593,7 +552,7 @@ class TestErrorObservationRetry:
         assert sandbox._default_shell_corrupted is True
         assert [session_id for session_id, _ in cleaned] == [created_ids[0]]
 
-    def test_error_observation_replacement_no_change_timeout_is_not_retained(self, sandbox):
+    def test_next_command_no_change_timeout_is_not_retained(self, sandbox):
         executions = 0
         created_ids = []
         cleaned = []
@@ -625,7 +584,9 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned.append((session_id, kwargs))
 
-        out = sandbox.execute_command("unsafe-to-repeat")
+        assert "outcome is unknown" in sandbox.execute_command("unsafe-to-repeat")
+        assert executions == 1
+        out = sandbox.execute_command("next-command")
 
         assert executions == 2
         assert "may still be running" in out
@@ -643,24 +604,17 @@ class TestErrorObservationRetry:
             )
         ]
 
-    def test_cleanup_failure_does_not_mask_successful_retry(self, sandbox):
-        """A failure releasing the recovery session must not lose the retry output."""
+    def test_cleanup_failure_preserves_ambiguous_command_result(self, sandbox):
+        shell = sandbox._client.shell
+        sandbox._default_shell_corrupted = True
+        sandbox._recovery_session_id = "old"
+        shell.exec_command.return_value = SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
+        shell.cleanup_session.side_effect = RuntimeError("cleanup boom")
 
-        def mock_exec(command, **kwargs):
-            if "id" not in kwargs:
-                return SimpleNamespace(data=SimpleNamespace(output="'ErrorObservation' object has no attribute 'exit_code'"))
-            return SimpleNamespace(data=SimpleNamespace(output="recovered"))
-
-        def mock_cleanup_session(session_id, **kwargs):
-            raise RuntimeError("cleanup boom")
-
-        sandbox._client.shell.exec_command = mock_exec
-        sandbox._client.shell.create_session = lambda id, **kwargs: SimpleNamespace(data=SimpleNamespace(session_id=id))
-        sandbox._client.shell.cleanup_session = mock_cleanup_session
-
-        # The retry succeeded; the swallowed cleanup error must not turn this
-        # into an "Error: ..." result.
-        assert sandbox.execute_command("test") == "recovered"
+        assert "outcome is unknown" in sandbox.execute_command("first")
+        shell.exec_command.assert_called_once()
+        shell.cleanup_session.assert_called_once()
+        assert sandbox._recovery_session_id is None
 
     def test_failed_replacement_never_falls_back_to_corrupt_default(self, sandbox):
         created_ids: list[str] = []
@@ -681,7 +635,8 @@ class TestErrorObservationRetry:
         sandbox._client.shell.exec_command = mock_exec
 
         assert "ErrorObservation" in sandbox.execute_command("first")
-        assert sandbox.execute_command("second") == "healthy"
+        assert "outcome is unknown" in sandbox.execute_command("second")
+        assert sandbox.execute_command("third") == "healthy"
         assert exec_ids[0] is None
         assert exec_ids[1] == created_ids[0]
         # The next call creates another explicit session instead of touching
@@ -894,8 +849,9 @@ class TestErrorObservationRetry:
         first = sandbox.execute_command("unsafe-to-repeat", timeout=3)
         second = sandbox.execute_command("next-command", timeout=3)
 
-        assert "terminated" in first.lower()
-        assert second == "next-ok"
+        assert "outcome is unknown" in first
+        assert "terminated" in second.lower()
+        assert sandbox.execute_command("third") == "next-ok"
         assert exec_ids == [None, created_ids[0], created_ids[1]]
         assert len(created_ids) == 2
 
@@ -1695,13 +1651,14 @@ class TestScopedShellSessions:
         sandbox._client.shell.exec_command = exec_command
         sandbox._client.shell.cleanup_session = lambda session_id, **kwargs: cleaned_ids.append(session_id)
 
-        assert sandbox.execute_command_in_scope("first", scope_id="subagent-a") == "ok"
-        assert len(created_ids) == 2
+        assert "outcome is unknown" in sandbox.execute_command_in_scope("first", scope_id="subagent-a")
+        assert len(created_ids) == 1
         assert cleaned_ids == [created_ids[0]]
-        assert exec_ids == [created_ids[0], created_ids[1]]
+        assert exec_ids == [created_ids[0]]
 
         assert sandbox.execute_command_in_scope("second", scope_id="subagent-a") == "ok"
-        assert exec_ids[-1] == created_ids[1]
+        assert exec_ids == created_ids
+        assert len(created_ids) == 2
 
         sandbox.release_command_scope("subagent-a")
         assert cleaned_ids == created_ids
@@ -1966,7 +1923,7 @@ class TestScopedShellSessions:
             if executions == 1:
                 raise ApiError(
                     status_code=404,
-                    body={"message": "session not found while executing command"},
+                    body={"message": "Session not found"},
                 )
             return SimpleNamespace(
                 data=SimpleNamespace(
@@ -2710,8 +2667,8 @@ class TestNoChangeTimeout:
         assert len(calls) == 1
         assert calls[0].get("no_change_timeout") == 605
 
-    def test_retry_passes_no_change_timeout(self, sandbox):
-        """The ErrorObservation retry path should also pass no_change_timeout."""
+    def test_fresh_session_passes_no_change_timeout(self, sandbox):
+        """The fresh session after an ambiguous result should also pass no_change_timeout."""
         calls = []
 
         def mock_exec(command, **kwargs):
@@ -2724,6 +2681,8 @@ class TestNoChangeTimeout:
 
         sandbox.execute_command("echo hello")
 
+        assert len(calls) == 1
+        sandbox.execute_command("next")
         assert len(calls) == 2
         assert calls[0].get("no_change_timeout") == 605
         assert calls[1].get("no_change_timeout") == 605
@@ -2844,7 +2803,14 @@ class TestReadFile:
         sandbox, routes = aio_files
         routes.files["/mnt/user-data/workspace/f.txt"] = stored
 
-        assert sandbox.read_file("/mnt/user-data/workspace/f.txt", start_line=start_line, end_line=end_line) == expected
+        assert (
+            sandbox.read_file(
+                "/mnt/user-data/workspace/f.txt",
+                start_line=start_line,
+                end_line=end_line,
+            )
+            == expected
+        )
         assert routes.routes == ["/v1/file/download"]
 
     def test_a_ranged_read_scans_a_run_of_carriage_returns_once(self, aio_files):
@@ -3013,7 +2979,10 @@ class TestOversizedFileGate:
         from langchain_core.messages import ToolMessage
         from langgraph.prebuilt.tool_node import ToolCallRequest
 
-        from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+        from deerflow.agents.middlewares.read_before_write_middleware import (
+            WRITE_BLOCK_KEY,
+            ReadBeforeWriteMiddleware,
+        )
         from deerflow.sandbox.tools import str_replace_tool, write_file_tool
 
         tool = {"write_file": write_file_tool, "str_replace": str_replace_tool}[name]

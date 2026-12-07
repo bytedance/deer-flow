@@ -584,6 +584,7 @@ class SubagentBatchService:
                 include_upload_tool=False,
                 app_config=app_config,
                 extensions=self._extensions,
+                mcp_user_id=batch["user_id"],
             )
             # Revalidate durable state before launching: cancel_batch may have
             # terminalized this item (or its lease may have been lost) while

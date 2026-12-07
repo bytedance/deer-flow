@@ -6446,6 +6446,48 @@ def test_append_binary_preimage_through_real_filesystem(monkeypatch):
     assert b"\xef\xbf\xbd" not in body
 
 
+def test_read_file_raises_on_non_utf8_bytes():
+    # read_file used to fetch the text format (httpx r.text, errors="replace")
+    # and hand U+FFFD to the model as a successful read; str_replace then wrote
+    # it back. Both the full and the ranged read must request bytes and raise.
+    files = FakeFilesAPI(store={"/home/user/outputs/report.bin": b"binary\xff\xfepayload"})
+    sb = _make_sandbox(FakeClient(files=files))
+
+    for kwargs in ({}, {"start_line": 1, "end_line": 1}):
+        with pytest.raises(UnicodeDecodeError):
+            sb.read_file("/mnt/user-data/outputs/report.bin", **kwargs)
+
+    assert all(call == ("/home/user/outputs/report.bin", "bytes") for call in files.read_calls)
+
+
+def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
+    # Put the double below the SDK, as the append pre-image test above does:
+    # the real Filesystem must return raw bytes for format="bytes", and the
+    # adapter must reject them instead of decoding with U+FFFD.
+    import inspect
+
+    import httpx
+    from e2b.connection_config import ConnectionConfig
+    from e2b.sandbox_sync.filesystem.filesystem import Filesystem
+    from packaging.version import Version
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["path"] == "/home/user/workspace/report.bin"
+        return httpx.Response(200, content=b"binary\xff\xfepayload")
+
+    config = ConnectionConfig(api_key="test", domain="e2b.app", validate_api_key=False)
+    takes_envd_api = "envd_api" in inspect.signature(Filesystem.__init__).parameters
+    with httpx.Client(base_url="https://sandbox.invalid", transport=httpx.MockTransport(handle)) as http:
+        if takes_envd_api:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config, http)
+            files._envd_api_download = http
+        else:
+            files = Filesystem("https://sandbox.invalid", Version("0.6.2"), config)
+            monkeypatch.setattr(files, "_create_envd_api", lambda: http)
+        with pytest.raises(UnicodeDecodeError):
+            _make_sandbox(FakeClient(files=files)).read_file("/mnt/user-data/workspace/report.bin")  # type: ignore[arg-type]
+
+
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
 _RS_POSIX = pytest.mark.skipif(

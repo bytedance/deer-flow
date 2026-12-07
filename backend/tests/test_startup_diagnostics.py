@@ -408,21 +408,26 @@ def test_bundle_forwards_startup_mode_to_included_doctor(probes, monkeypatch, tm
     calls = []
 
     def command(args, **kwargs):
-        calls.append(args)
+        calls.append((args, kwargs["env"]))
         return {"ok": True, "returncode": 0, "stdout": "fixture"}
 
     monkeypatch.setattr(support_bundle, "_run_command", command)
-    (tmp_path / "config.yaml").write_text("models: [{name: example}]", encoding="utf-8")
+    config_path = tmp_path / "selected config.yaml"
+    config_path.write_text("models: [{name: example}]", encoding="utf-8")
     (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
     output = support_bundle.create_support_bundle(
         project_root=tmp_path,
         out_path=tmp_path / "bundle.zip",
+        config_path=config_path,
         startup_mode="docker",
         startup_host="0.0.0.0",
         startup_port=3026,
         include_doctor=True,
     )
-    assert calls[0][-6:] == [
+    [(args, env)] = calls
+    assert env["DEER_FLOW_CONFIG_PATH"] == str(config_path.resolve())
+    assert env["DEER_FLOW_LAUNCHER_VIEW_RESOLVED"] == "1"
+    assert args[-6:] == [
         "--startup-mode",
         "docker",
         "--startup-host",
