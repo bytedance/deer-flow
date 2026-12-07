@@ -4,6 +4,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_time_range import SearchTimeRange
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -62,6 +63,8 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
         # Config resolution stats and hashes the config files; keep it off the
         # event loop, and build the client from the same read.
         cfg = await asyncio.to_thread(_get_tool_config, "web_search")
+        include_domains = domain_list(cfg or {}, "include_domains")
+        exclude_domains = domain_list(cfg or {}, "exclude_domains")
         max_results = 5
         if cfg is not None:
             raw = cfg.get("max_results", max_results)
@@ -91,6 +94,8 @@ async def web_search_tool(query: str, time_range: SearchTimeRange | None = None)
             }
             for r in results
         ]
+        if include_domains or exclude_domains:
+            normalized = [row for row in normalized if matches_domain_scope(row["url"], include_domains, exclude_domains)]
         return json.dumps(normalized, indent=2, ensure_ascii=False)
     except SearxngResponseError:
         return _unexpected_format_error(query)

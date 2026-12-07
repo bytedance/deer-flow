@@ -1374,6 +1374,28 @@ enabled; omitted/empty-filter request and output behavior remains unchanged.
 These settings do not affect `image_search` or the model-facing tool schema.
 Source selection is not a factuality guarantee or a fetch allowlist.
 
+#### SearXNG source filters
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.searxng.tools:web_search_tool
+    max_results: 5
+    include_domains: [docs.python.org, developer.mozilla.org]
+    exclude_domains: [ads.example.com]
+```
+
+SearXNG supports the same [domain list validation and matching](#duckduckgo-source-filters)
+as DuckDuckGo. Each list accepts up to 10 DNS names, matches exact hosts and their
+subdomains, and may be omitted or empty. Exclusion takes precedence. Invalid
+lists report a configuration error before SearXNG receives a request.
+
+DeerFlow filters SearXNG's collected results in their original order after
+applying the existing pagination and `max_results` rules. A search can return
+fewer than `max_results` entries, including an empty JSON list. These settings
+control search sources. URL fetches still apply their own network policy.
+
 #### Serper source filters
 
 ```yaml

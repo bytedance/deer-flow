@@ -998,6 +998,8 @@ tools:
   #   use: deerflow.community.searxng.tools:web_search_tool
   #   base_url: http://localhost:8088   # SearXNG instance URL (default: :8088; Docker: http://searxng:8080)
   #   max_results: 5                     # Maximum number of search results
+  #   include_domains: [docs.python.org] # Optional: keep these domains and their subdomains
+  #   exclude_domains: [ads.example.com] # Optional: remove these domains and their subdomains
 
   # Web search tool (uses Serper - Google Search API, requires SERPER_API_KEY)
   # Serper provides real-time Google Search results. Sign up at https://serper.dev
