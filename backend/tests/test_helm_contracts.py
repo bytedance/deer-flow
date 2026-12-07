@@ -315,31 +315,45 @@ def test_gateway_rolls_when_chart_managed_external_postgres_url_changes(helm_cla
     key = "deerflow.tech/postgres-revision"
     dsn = "postgresql://user:example@db-a:5432/app"
 
-    def render(url: str) -> tuple[dict, dict]:
-        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl={url}", helm_args=(*connection, "--is-upgrade"))
+    def render(url: str, *settings: str) -> tuple[dict, dict, str]:
+        docs = _render_chart("postgresql.enabled=false", f"postgresql.external.databaseUrl={url}", *settings, helm_args=(*connection, "--is-upgrade"))
         secret = _by_kind(docs, "Secret", "-postgres")
         template = _gateway_deployment(docs)["spec"]["template"]
+        ref = _secret_ref(_gateway(docs), "DATABASE_URL")
+        assert ref["name"] == secret["metadata"]["name"]
+        assert not ref.get("optional", False)
         assert secret["stringData"]["database-url"] == url
         assert secret["metadata"]["annotations"][key] == template["metadata"]["annotations"][key]
-        return secret, template
+        # The API stores stringData as base64-encoded entries in data.
+        data = secret.setdefault("data", {})
+        for name, value in secret.pop("stringData").items():
+            data[name] = base64.b64encode(value.encode()).decode()
+        assert base64.b64decode(data[ref["key"]]).decode() == url
+        return secret, template, ref["key"]
 
-    secret, _ = render(dsn)
-    meta = secret["metadata"]
-    meta["annotations"][key] = "helm-8"
-    objects[f"/api/v1/namespaces/{meta['namespace']}/secrets/{meta['name']}"] = {
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": meta,
-        "data": {"database-url": base64.b64encode(dsn.encode()).decode()},
-    }
-    _, same = render(dsn)
-    assert same["metadata"]["annotations"][key] == "helm-8"
-    _, moved = render(dsn.replace("db-a", "db-b"))
-    _, rotated = render(dsn.replace("example", "rotated"))
-    # Helm template simulates release revision 1. Neither credential influences the public value.
-    assert moved["metadata"]["annotations"][key] == "helm-1"
-    assert moved == rotated
-    assert "checksum/postgres-url" not in moved["metadata"]["annotations"]
+    # helm template simulates release revision 1. Seed a distinct installed revision.
+    old_secret, old_template, _ = render(dsn, "postgresql.external.rolloutRevision=previous")
+    meta = old_secret["metadata"]
+    path = f"/api/v1/namespaces/{meta['namespace']}/secrets/{meta['name']}"
+    objects[path] = old_secret
+    _, unchanged, _ = render(dsn)
+    assert unchanged == old_template
+
+    replacements = []
+    for url in (dsn.replace("db-a", "db-b"), dsn.replace("example", "rotated")):
+        objects[path] = old_secret
+        secret, template, required_key = render(url)
+        assert required_key not in old_secret["data"], "a stale cached Secret must not satisfy a replacement Pod"
+        assert template["metadata"]["annotations"][key] == "helm-1"
+        assert "checksum/postgres-url" not in template["metadata"]["annotations"]
+        replacements.append(template)
+
+        objects[path] = secret
+        _, unchanged, _ = render(url)
+        assert unchanged == template
+
+    # Neither the host nor the password influences the public Pod template.
+    assert replacements[0] == replacements[1]
 
 
 def test_offline_external_postgres_rollout_revision() -> None:
