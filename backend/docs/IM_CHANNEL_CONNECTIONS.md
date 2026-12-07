@@ -821,6 +821,10 @@ reconciliation while the Gateway reports the conflict. If the selected
 snapshot cannot be read after a failed operation, the store keeps its last
 cached settings. After a completed transport and binding change, the store
 retains the applied provider settings when the file cannot be read back.
+In a single Gateway, a readiness check waits for pending changes to its own
+provider. Slow transport readiness does not block settings changes for another
+provider. JSON writers still serialize publication and recovery so each writer
+can verify ownership of its file revision.
 Check the Gateway logs, repair the storage or
 transport, and retry the intended operation. A Gateway crash between the file
 write and the live operations can leave the file ahead of the transport or

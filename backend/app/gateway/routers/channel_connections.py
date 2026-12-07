@@ -205,21 +205,33 @@ async def _get_runtime_config_store(request: Request) -> RuntimeConfigStore:
     # keep it off the event loop. The database store holds no state of its own.
     app_config = await asyncio.to_thread(_get_app_config)
     store = await asyncio.to_thread(resolve_runtime_config_store, app_config, cipher=getattr(request.app.state, "credentials_cipher", None))
+    # Concurrent first requests must share one published JSON store and cache.
+    if (current := getattr(request.app.state, "channel_runtime_config_store", None)) is not None:
+        return current
     request.app.state.channel_runtime_config_store = store
     return store
 
 
 @asynccontextmanager
-async def _runtime_config_mutation(request: Request) -> AsyncIterator[None]:
-    store = getattr(request.app.state, "channel_runtime_config_store", None)
-    if store is not None and not isinstance(store, ChannelRuntimeConfigStore):
+async def _runtime_config_mutation(request: Request, provider: str | None = None) -> AsyncIterator[None]:
+    state = request.app.state
+    store = getattr(state, "channel_runtime_config_store", None)
+    if (store is not None and not isinstance(store, ChannelRuntimeConfigStore)) or (provider is not None and provider not in _PROVIDER_META):
         yield
         return
-    # JSON belongs to one Gateway process. Keep readiness and restarts from
-    # applying a publication while its transport change can still fail.
-    lock = getattr(request.app.state, "channel_runtime_config_mutation_lock", None)
-    if lock is None:
-        lock = request.app.state.channel_runtime_config_mutation_lock = asyncio.Lock()
+    if provider is None:
+        # Only writers share this lock. Store recovery checks ownership of the
+        # whole published JSON revision before restoring a provider.
+        lock = getattr(state, "channel_runtime_config_mutation_lock", None)
+        if lock is None:
+            lock = state.channel_runtime_config_mutation_lock = asyncio.Lock()
+    else:
+        # A reader may start a transport, so it must wait for any provisional
+        # update to the same provider to finish before reading its settings.
+        locks = getattr(state, "channel_runtime_provider_locks", None)
+        if locks is None:
+            locks = state.channel_runtime_provider_locks = {name: asyncio.Lock() for name in _PROVIDER_META}
+        lock = locks[provider]
     async with lock:
         yield
 
@@ -563,13 +575,8 @@ async def _reconcile_runtime_channel(request: Request, provider: str) -> None:
 
 @router.get("/providers", response_model=ChannelProvidersResponse)
 async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
-    async with _runtime_config_mutation(request):
-        return await _get_channel_providers(request)
-
-
-async def _get_channel_providers(request: Request) -> ChannelProvidersResponse:
+    owner_user_id = _get_user_id(request)
     config = await _get_channel_connections_config(request)
-    channels_config = await _get_channels_config(request)
     repo = None
     if config.enabled:
         try:
@@ -577,7 +584,6 @@ async def _get_channel_providers(request: Request) -> ChannelProvidersResponse:
         except HTTPException as exc:
             if exc.status_code != 503:
                 raise
-    owner_user_id = _get_user_id(request)
     connections = await repo.list_connections(owner_user_id) if repo is not None else []
     # list_connections returns newest first, including the most recent inactive status.
     binding_statuses: dict[str, list[str]] = {}
@@ -585,16 +591,16 @@ async def _get_channel_providers(request: Request) -> ChannelProvidersResponse:
         binding_statuses.setdefault(connection["provider"], []).append(connection["status"])
 
     enabled_providers = [provider for provider in _PROVIDER_META if config.provider_status(provider)["enabled"]]
-    # Readiness reconciliation is independent per provider; run it
-    # concurrently so one slow channel restart does not serialize the
-    # whole /providers response.
-    await asyncio.gather(
-        *(_ensure_runtime_channel_ready_if_available(provider, channels_config) for provider in enabled_providers if _runtime_channel_configured(provider, channels_config)),
-    )
 
-    providers: list[ChannelProviderResponse] = []
-    for provider in enabled_providers:
-        providers.append(_provider_response(config, channels_config, provider, _PROVIDER_META[provider], binding_statuses.get(provider, ())))
+    async def describe_provider(provider: str) -> ChannelProviderResponse:
+        async with _runtime_config_mutation(request, provider):
+            current = await _get_channel_connections_config(request) if provider == "telegram" else config
+            channels_config = await _load_channels_config(request, current)
+            if _runtime_channel_configured(provider, channels_config):
+                await _ensure_runtime_channel_ready_if_available(provider, channels_config)
+            return _provider_response(current, channels_config, provider, _PROVIDER_META[provider], binding_statuses.get(provider, ()))
+
+    providers = await asyncio.gather(*(describe_provider(provider) for provider in enabled_providers))
     return ChannelProvidersResponse(enabled=config.enabled, providers=providers)
 
 
@@ -635,9 +641,9 @@ async def disconnect_channel_connection(connection_id: str, request: Request) ->
 async def disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
     if provider == "wechat":
-        async with _get_wechat_qr_login(request).mutation(), _runtime_config_mutation(request):
+        async with _get_wechat_qr_login(request).mutation(), _runtime_config_mutation(request, provider):
             return await _disconnect_channel_provider_runtime(provider, request)
-    async with _runtime_config_mutation(request):
+    async with _runtime_config_mutation(request, provider):
         return await _disconnect_channel_provider_runtime(provider, request)
 
 
@@ -671,7 +677,7 @@ async def _disconnect_channel_provider_runtime(provider: str, request: Request) 
 
 @router.post("/{provider}/connect", response_model=ChannelConnectResponse)
 async def connect_channel_provider(provider: str, request: Request, response: Response, body: ChannelConnectRequest | None = None) -> ChannelConnectResponse:
-    async with _runtime_config_mutation(request):
+    async with _runtime_config_mutation(request, provider):
         return await _connect_channel_provider(provider, request, response, body)
 
 
@@ -735,9 +741,9 @@ async def configure_channel_provider_runtime(
 ) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
     if provider == "wechat":
-        async with _get_wechat_qr_login(request).mutation(), _runtime_config_mutation(request):
+        async with _get_wechat_qr_login(request).mutation(), _runtime_config_mutation(request, provider):
             return await _configure_channel_provider_runtime(provider, body, request)
-    async with _runtime_config_mutation(request):
+    async with _runtime_config_mutation(request, provider):
         return await _configure_channel_provider_runtime(provider, body, request)
 
 
@@ -864,7 +870,8 @@ async def _change_runtime_channel_config(
             raise HTTPException(status_code=503, detail="Channel runtime configuration changed while applying it. Check the Gateway logs and retry.")
         return await _get_channels_config(request)
 
-    return await await_drained(change())
+    async with _runtime_config_mutation(request):
+        return await await_drained(change())
 
 
 async def _apply_runtime_channel_config(request: Request, config: ChannelConnectionsConfig, provider: str, edit: RuntimeConfigEdit) -> ChannelProviderResponse:
@@ -929,7 +936,7 @@ async def poll_wechat_qr_login(session_id: str, request: Request, response: Resp
     response.headers["Cache-Control"] = "no-store"
 
     async def apply(credentials: dict[str, str]) -> dict[str, Any]:
-        async with _runtime_config_mutation(request):
+        async with _runtime_config_mutation(request, "wechat"):
 
             def edit(existing: dict[str, Any] | None) -> dict[str, Any]:
                 base = existing if isinstance(existing, dict) else {}

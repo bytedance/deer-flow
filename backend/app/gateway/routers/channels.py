@@ -50,7 +50,7 @@ async def restart_channel(name: str, request: Request) -> ChannelRestartResponse
     if service is None:
         raise HTTPException(status_code=503, detail="Channel service is not running")
 
-    async with _runtime_config_mutation(request):
+    async with _runtime_config_mutation(request, name):
         success = await service.restart_channel(name)
     if success:
         logger.info("Channel %s restarted successfully", name)

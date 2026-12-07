@@ -1323,6 +1323,54 @@ def test_runtime_config_disconnect_keeps_committed_tombstone_when_selected_file_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "url"), [("GET", "/api/channels/providers"), ("POST", "/api/channels/slack/connect")])
+async def test_pending_readiness_allows_an_unrelated_runtime_update(tmp_path, monkeypatch, method, url):
+    slack = {"enabled": True, "bot_token": "xoxb-paused", "app_token": "xapp-fixture"}
+    telegram = {"enabled": True, "bot_token": "telegram-fixture", "bot_username": "fixture_bot"}
+    store = ChannelRuntimeConfigStore(tmp_path / "runtime-config.json")
+    repo = await _make_repo(tmp_path)
+    app = _make_app(_enabled_connections_config(), repo, {"slack": slack}, runtime_config_store=store)
+    service = ChannelService(channels_config={}, runtime_config_store=store)
+    monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
+    for provider in ("slack", "telegram"):
+        monkeypatch.setitem(_CHANNEL_REGISTRY, provider, f"{__name__}:_RuntimeConfigTransport")
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    start = _RuntimeConfigTransport.start
+
+    async def pause_slack(transport):
+        if transport.token == slack["bot_token"]:
+            entered.set()
+            await release.wait()
+        await start(transport)
+
+    monkeypatch.setattr(_RuntimeConfigTransport, "start", pause_slack)
+    try:
+        await service.start()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            readiness = asyncio.create_task(client.request(method, url))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                values = {key: telegram[key] for key in ("bot_token", "bot_username")}
+                update = await asyncio.wait_for(client.post("/api/channels/telegram/runtime-config", json={"values": values}), timeout=5)
+                assert update.status_code == 200
+                assert update.json()["credential_values"]["bot_username"] == telegram["bot_username"]
+                assert not readiness.done()
+                assert await asyncio.to_thread(store.load_all) == {"telegram": telegram}
+                live_telegram = service.get_channel("telegram")
+                assert live_telegram is not None and live_telegram.is_running and live_telegram.token == telegram["bot_token"]
+            finally:
+                release.set()
+                await asyncio.gather(readiness, return_exceptions=True)
+            assert readiness.result().status_code == 200
+    finally:
+        release.set()
+        await service.stop()
+        await close_engine()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "url"), [("GET", "/api/channels/providers"), ("POST", "/api/channels/slack/restart")])
 async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path, monkeypatch, method, url):
     config = _enabled_connections_config()
@@ -1348,10 +1396,10 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
         return restore
 
     @asynccontextmanager
-    async def observe_guard(request):
-        if request.url.path == url:
+    async def observe_guard(request, provider=None):
+        if request.url.path == url and provider == "slack":
             waiting.set()
-        async with guard(request):
+        async with guard(request, provider):
             yield
 
     monkeypatch.setattr(store, "publish_for_live_update", pause_after_publication)
