@@ -97,7 +97,7 @@ Database ({{ if .Values.postgresql.enabled }}bundled postgres{{ else }}external 
   • To run real HA, disable this (`postgresql.enabled: false`) and point at a
     managed DB via `postgresql.external`.
 {{- else }}
-  • The gateway reads DATABASE_URL from Secret
+  • The PostgreSQL connection URL is available in Secret
     `{{ include "deer-flow.databaseUrlSecret" . }}` (key `database-url`).
     Ensure that Secret exists and contains your managed-postgres DSN.
 {{- end }}

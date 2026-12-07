@@ -240,6 +240,7 @@ imagePullSecrets:
 {{/* Reuse the installed rollout marker while the Secret holds the desired DSN.
      Offline renderers can supply their own non-secret revision. */}}
 {{- define "deer-flow.externalPostgresRevision" -}}
+{{- if and (not .Values.postgresql.enabled) .Values.postgresql.external.databaseUrl (not (include "deer-flow.databaseUserSecret" .)) -}}
 {{- with .Values.postgresql.external.rolloutRevision -}}
 {{- printf "manual-%s" . -}}
 {{- else -}}
@@ -250,6 +251,13 @@ imagePullSecrets:
 {{- end -}}
 {{- $revision -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* A manual revision can contain characters that are invalid in a Secret key.
+     Hash only the public revision so the key reveals nothing about the DSN. */}}
+{{- define "deer-flow.databaseUrlKey" -}}
+{{- if . -}}database-url-{{ sha256sum . }}{{- else -}}database-url{{- end -}}
 {{- end -}}
 
 {{/* Name of the redis StatefulSet/Service. */}}

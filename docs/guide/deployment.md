@@ -595,10 +595,6 @@ the controller revision hash. The rendered Service name is the host in the
 chart-generated connection URL. When a bundled Service is renamed, Helm also
 updates the Gateway Pod template so replacement Pods read the new URL from the Secret.
 
-With bundled PostgreSQL disabled, `helm upgrade` compares `postgresql.external.databaseUrl` with the installed chart-managed Secret. A change rolls the Gateway using the Helm release revision.
-For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision` to a non-secret string. Whenever this setting is in use, bump it with every URL or password change.
-If you manage the Secret yourself, restart the Gateway after updating its `database-url` key.
-
 Before upgrading a persistent installation, compare the StatefulSet names in
 `helm get manifest` with those in `helm template` for the same release, namespace
 and values. If the release was uninstalled, its data PVCs are retained by default.
@@ -618,6 +614,32 @@ Connected installs and upgrades stop if the old claim exists and the new claim i
 missing. This includes `helm upgrade --install` after the release record is gone.
 For client-side or GitOps rendering, check the two claim names in the cluster
 before applying the manifests.
+
+## Switching the Gateway to another PostgreSQL database
+
+With bundled PostgreSQL disabled, a cluster-connected `helm upgrade` compares
+`postgresql.external.databaseUrl` with the URL in the installed chart-managed
+Secret. A change gives the Gateway a new required Secret key derived from the
+Helm release revision. A replacement Pod waits until its node has that key.
+An upgrade with the same URL reuses the installed revision.
+
+For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision`
+to a new, non-secret string with each URL or password change. If you supply an
+existing Secret, restart the Gateway after rotating its `database-url` key.
+
+When moving to a different database, schedule a maintenance window. During a
+normal rolling update the Service can send writes to both old and new Gateway
+Pods. To keep writes on one database at a time:
+
+1. Pause incoming writes and scheduled work, and let in-flight writes finish.
+2. With the old URL still configured, set `gateway.replicas: 0` and apply the
+   release. Keep any autoscaler from restoring replicas. Wait until all Gateway
+   Pods for the release have terminated.
+3. Finish synchronizing the target database. Apply the new URL or Secret
+   reference while the Gateway is still scaled to zero. For a Secret you manage,
+   use a new Secret name so replacement Pods must read the new credentials.
+4. Restore the desired replica count. Wait for the Gateway to become ready and
+   verify it connects to the target database before resuming writes and scheduled work.
 
 ## Docker Production Deployment
 
