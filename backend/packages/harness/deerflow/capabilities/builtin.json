@@ -728,5 +728,44 @@
       "properties": {},
       "additionalProperties": false
     }
+  },
+  {
+    "id": "computer-use",
+    "category": "development",
+    "name": {
+      "en-US": "Computer use",
+      "zh-CN": "桌面操作"
+    },
+    "description": {
+      "en-US": "Operate desktop applications through an isolated desktop runtime or a local driver.",
+      "zh-CN": "通过隔离桌面运行时或本机驱动操作桌面应用。"
+    },
+    "kind": "native",
+    "setup": {
+      "en-US": "Optional and off by default. An administrator enables computer_use in config.yaml and either points it at an isolated desktop runtime or, in single-user local mode, installs the pinned MIT cua-driver. Every desktop session needs your approval.",
+      "zh-CN": "可选能力，默认关闭。由管理员在 config.yaml 中启用 computer_use，并接入隔离桌面运行时；单用户本地模式下也可安装固定版本的 MIT cua-driver。每次桌面会话都需要你批准。"
+    },
+    "source": "https://github.com/trycua/cua",
+    "aliases": [
+      "computer use",
+      "cua",
+      "desktop"
+    ],
+    "schema_version": 1,
+    "version": "1",
+    "adapter": "computer_use",
+    "auth_methods": [
+      "none",
+      "api_key"
+    ],
+    "icon": null,
+    "contributions": [
+      "tools"
+    ],
+    "config_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
   }
 ]

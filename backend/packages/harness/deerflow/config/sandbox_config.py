@@ -280,6 +280,10 @@ class SandboxConfig(BaseModel):
         resource, resource_requests: Sandbox limits and requests as maps of
             resource names to quantities, e.g. {cpu: "2", memory: 4Gi}. Without
             resource, the SDK default of 1 CPU / 2Gi applies.
+        thread_workspace: Keep a thread's /mnt/user-data on a PVC named
+            <claim_prefix><sandbox id>: {size: 2Gi, storage_class, claim_prefix}.
+            Unset = off. Thread deletion empties the claim; OpenSandbox never
+            deletes claims. Kubernetes, non-pooled sandboxes only.
         ready_timeout: Create/readiness deadline in seconds (default: 30).
         sandbox_timeout: Remote lifetime in seconds (default: 14400); 0 requires
             explicit provider cleanup.
@@ -296,7 +300,7 @@ class SandboxConfig(BaseModel):
             ``access_key`` / ``secret_key`` / ``session_token`` (or ``*_env``),
             ``sandbox_access_token``, ``cpu_milli``, ``memory_mb``,
             ``timeout_minutes``, ``ready_timeout``, ``request_timeout``,
-            ``allow_insecure_http``, ``tos_mount``, ``metadata``,
+            ``allow_insecure_http``, ``command``, ``tos_mount``, ``metadata``,
             ``snapshot_id``, ``pause_on_idle``, ``auto_pause``,
             ``snapshot_on_idle``, ``snapshot_type``, ``snapshot_retention_days``,
             ``snapshot_timeout``, ``max_snapshots_per_sandbox``,

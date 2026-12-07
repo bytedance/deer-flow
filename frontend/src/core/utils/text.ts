@@ -7,9 +7,9 @@
  * the same seam `briefReason` in `core/scheduled-tasks/format.ts` counts by
  * code points for. A value that fits is returned unchanged.
  *
- * When truncating with an `ellipsis`, the marker takes the last
- * `ellipsis.length` code points of the budget; without one — or when the
- * budget cannot hold the marker — the result is a plain code-point cut.
+ * When truncating with an `ellipsis`, the marker's own code points are spent
+ * inside the budget — not its UTF-16 units; without one — or when the budget
+ * cannot hold the marker — the result is a plain code-point cut.
  */
 export function truncateToCodePoints(
   value: string,
@@ -20,8 +20,9 @@ export function truncateToCodePoints(
   if (characters.length <= maxLength) {
     return value;
   }
-  if (ellipsis && maxLength > ellipsis.length) {
-    return characters.slice(0, maxLength - ellipsis.length).join("") + ellipsis;
+  const markerLength = Array.from(ellipsis).length;
+  if (ellipsis && maxLength > markerLength) {
+    return characters.slice(0, maxLength - markerLength).join("") + ellipsis;
   }
   return characters.slice(0, maxLength).join("");
 }

@@ -25,7 +25,10 @@ Launch modes:
 | `deerflow --cli` | Force headless/classic mode for one invocation |
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
-| `deerflow --resume THREAD` | Resume a thread by id |
+| `deerflow --resume=THREAD` | Resume a thread by id or exact title (the `=` form accepts ids beginning with `-`) |
+| `deerflow threads list` | List saved threads (id, updated time, title), newest activity first |
+| `deerflow threads list --json` | Print the same listing as one `thread_list` JSON document |
+| `deerflow threads list --limit 5` | List at most five threads |
 | `deerflow --print "question"` | Headless one-shot answer to stdout; on failure a concise stderr line and exit 1 |
 | `deerflow --json "question"` | Headless newline-delimited `StreamEvent`s; on failure one terminal `{"type": "error"}` record and exit 1 |
 | `deerflow --recursion-limit 250 --print "question"` | Set the headless agent-loop super-step limit |
@@ -38,6 +41,17 @@ a bare flag (`deerflow summarize this repo --print`) are the message, as with
 `--cli`. A message given on the command line wins over piped stdin. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
+
+`deerflow threads list` reuses the configured checkpointer and prints each
+thread's full id, latest checkpoint time, and title. Pass a returned id with
+`--resume=THREAD`; the `=` form also keeps ids that begin with `-` from being
+parsed as options. An exact existing id is resolved against the checkpointer
+before the bounded title search, so it still wins when another thread's title
+equals that id. If the exact lookup fails, DeerFlow checks recent threads for
+that id and reports an error if it still cannot verify it. The leading `threads`
+word is reserved for this command; use
+`deerflow chat "threads list"` or `deerflow --print "threads list"` to send
+those words to the model.
 
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
@@ -115,6 +129,8 @@ return to the bottom with `PageDown`.
 semantics as elsewhere in DeerFlow). `/model` and `/threads` open modal pickers, which
 show thread titles and model names exactly as written, square brackets included.
 
+`/memory` shows the stored fact count and the current top-of-mind summary. An empty or unavailable summary appears as `—`.
+
 `/clear` removes the current transcript rows from the terminal display only; it keeps the active thread and persisted conversation intact. During an active run, `/new` and `/clear` ask you to wait for the run to finish instead of resetting in-flight display state.
 
 `/resume <id-or-title>` switches conversations, while `/resume` without an argument
@@ -166,17 +182,20 @@ have no Textual dependency and are unit-tested directly with synthetic `StreamEv
 
 ## Web UI visibility (shared persistence)
 
-The Web UI lists conversations from the `threads_meta` SQL table (filtered by
-`user_id`), **not** from the checkpointer. An embedded run only writes the
-checkpointer, so a TUI thread would otherwise be invisible in the sidebar.
+With SQLite or PostgreSQL, the Web UI lists conversations from `threads_meta`,
+filtered by user. The TUI writes a row for the local `default` user on the first
+turn and syncs the generated title afterward. The write is best effort and can
+happen while the Gateway is stopped. The sidebar shows the thread when the
+Gateway reads the same database for the `default` user. With the `memory`
+backend, the TUI still works and skips this metadata write.
 
-`persistence.py` closes that gap: on the first turn of a thread it writes a
-`threads_meta` row — owned by the local default user (`"default"`) — into the
-**same** database the Gateway reads, and syncs the generated title afterward.
-This requires only the shared `threads_meta` store (built via
-`deerflow.persistence.engine.init_engine_from_config`), **not** the Gateway
-process. When the database backend is `memory` (no SQL store) the writer
-degrades to a silent no-op and the TUI still works.
+With PostgreSQL, the TUI and Gateway must also use the same schema
+(`database.postgres_schema`).
+
+SQLite resolves a relative `database.sqlite_dir` from each process's working
+directory. `make dev` starts the Gateway from `backend/`, so launch the TUI from
+`backend/` as well to use the same relative path. You can also configure an
+absolute `database.sqlite_dir` that both processes can access.
 
 All DB work runs on one long-lived background event loop, because a SQLAlchemy
 async engine is bound to the loop that created it.
