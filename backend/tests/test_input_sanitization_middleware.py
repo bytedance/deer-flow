@@ -229,6 +229,7 @@ _FRAMEWORK_STRUCTURED_TAGS = [
     "project",
     "documents",
     "response_language_preference",
+    "computer_observation",
 ]
 
 

@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deerflow",
         description="DeerFlow terminal workbench — a TUI over the embedded DeerFlow harness.",
-        epilog="Extension management: deerflow extensions --help",
+        epilog="List saved threads with 'deerflow threads list'. Manage extensions with 'deerflow extensions --help'.",
         add_help=True,
     )
     parser.add_argument("message", nargs="*", help="initial prompt for the TUI, or the message for --print, --json or --cli")
@@ -82,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cli", action="store_true", help="force headless/classic mode for one invocation")
     parser.add_argument("--continue", dest="continue_recent", action="store_true", help="resume the most recent thread")
-    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title")
+    parser.add_argument("--resume", dest="resume", metavar="THREAD", default=None, help="resume a thread by id or title (use --resume=THREAD for ids beginning with '-')")
     parser.add_argument(
         "--recursion-limit",
         type=_positive_int,
@@ -215,7 +215,9 @@ deerflow — DeerFlow terminal workbench
   deerflow --tui                force the terminal UI
   deerflow --tui-transparent    use the terminal's default background
   deerflow --continue           resume the most recent thread in the UI
-  deerflow --resume THREAD      resume a thread by id or title
+  deerflow --resume=THREAD     resume a thread by id or title
+  deerflow threads list         list saved threads for --resume
+  deerflow threads list --json  print the same list as one JSON document
   deerflow --print "question"   one-shot answer to stdout
   deerflow --json "question"    stream newline-delimited JSON events
   deerflow --recursion-limit N --print "question"
@@ -245,6 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from deerflow.extensions.cli import main as extensions_main
 
         return extensions_main(argv[1:])
+    if argv and argv[0] == "threads":
+        return _threads_main(argv[1:])
     plan = plan_launch(
         argv,
         stdin_isatty=sys.stdin.isatty(),
@@ -387,6 +391,59 @@ def _run_json(plan: LaunchPlan) -> int:
         return _report_json_error(_error_text(exc))
     if (error_text := outcome.error_text()) is not None:
         return _report_json_error(error_text)
+    return 0
+
+
+def _format_thread_list(threads: list[dict]) -> str:
+    """Render a client thread listing as an id-first table."""
+    rows: list[tuple[str, str, str]] = []
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        thread_id = str(thread.get("thread_id") or "")
+        updated = str(thread.get("updated_at") or "")
+        title = str(thread.get("title") or "(untitled)").replace("\n", " ").replace("\r", " ")
+        rows.append((thread_id, updated, title))
+    if not rows:
+        return "No threads found."
+    id_width = max(len("THREAD ID"), *(len(row[0]) for row in rows))
+    updated_width = max(len("UPDATED"), *(len(row[1]) for row in rows))
+    lines = [f"{'THREAD ID':<{id_width}}  {'UPDATED':<{updated_width}}  TITLE"]
+    lines.extend(f"{thread_id:<{id_width}}  {updated:<{updated_width}}  {title}" for thread_id, updated, title in rows)
+    return "\n".join(lines)
+
+
+def _threads_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="deerflow threads", description="List saved threads for --resume.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    list_parser = subparsers.add_parser("list", help="List saved threads, newest activity first")
+    list_parser.add_argument("--json", action="store_true", help="emit one JSON document with a thread_list array")
+    list_parser.add_argument("--limit", type=_positive_int, default=20, metavar="N", help="maximum number of threads to list (default: 20)")
+    args = parser.parse_args(argv)
+
+    try:
+        session = _make_session()
+        document = session.list_threads(limit=args.limit, sort_by="updated_at")
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        print(f"Error: {_error_text(exc)}", file=sys.stderr)
+        return 1
+    threads = document.get("thread_list") if isinstance(document, dict) else None
+    if not isinstance(threads, list):
+        threads = []
+
+    if args.json:
+        payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
+        try:
+            print(payload, flush=True)
+        except BrokenPipeError:
+            _silence_closed_stdout()
+            return 1
+        return 0
+    try:
+        print(_format_thread_list(threads), flush=True)
+    except BrokenPipeError:
+        _silence_closed_stdout()
+        return 1
     return 0
 
 

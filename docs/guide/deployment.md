@@ -506,6 +506,35 @@ locally. Writes are unavailable. To display the homepage GitHub star count, set
 Missing credentials or GitHub failures hide the count. Restart Node after
 changing the token to load the new value.
 
+### Official website deployment
+
+The official website, [deerflow.tech](https://deerflow.tech), is this read-only
+demo. `.github/workflows/website-deploy.yml` builds it whenever a change to a file
+the frontend build reads reaches `main`, and releases the build to the BytePlus
+veFaaS staging function, then to production.
+
+- The release job runs in the `website-production` GitHub environment and waits
+  for its required reviewer. Approve the run from its page in GitHub Actions.
+  A newer run replaces an older one that is still waiting, so approving the
+  latest run deploys the latest `main`.
+- Each release is smoke-checked against its public URL, including the new build's
+  own manifest. A failed check publishes the previous revision again, and a failed
+  rollout leaves the previous revision serving. Production is released only after
+  staging passes.
+- To preview a build on staging alone, run the workflow manually with
+  `staging-only`.
+- The environment holds the `BYTEPLUS_ACCESS_KEY` and `BYTEPLUS_SECRET_KEY`
+  secrets and the `VEFAAS_REGION`, `VEFAAS_STAGING_FUNCTION_ID`,
+  `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
+  `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
+  administrators cannot bypass the review.
+- The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
+  stay on the veFaaS function.
+
+To release a build by hand, package it with
+`python scripts/deploy_website.py package` after `make build-static`, then run
+`release` with the same credentials in the environment. `--help` lists the flags.
+
 ## LangGraph Studio (Optional)
 
 The default `make dev` topology uses DeerFlow's Gateway-embedded runtime and
@@ -601,3 +630,55 @@ before applying the manifests.
 # Stop
 ./scripts/deploy.sh down
 ```
+
+### Bundled PostgreSQL on one host
+
+For a new single-host installation, create the bootstrap administrator's
+password file once as the user who runs Compose. Compose mounts this secret
+only in PostgreSQL. To use another file outside the checkout and runtime home, set
+`DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE` to its absolute path.
+
+```bash
+(umask 077 && mkdir -p "$HOME/.config/deerflow" && set -C &&
+  openssl rand -hex 32 > "$HOME/.config/deerflow/postgres-bootstrap-password")
+```
+
+Generate a separate application password with `openssl rand -hex 32` and put
+it in `DEER_FLOW_POSTGRES_PASSWORD` in the deployment `.env` or the file
+selected by `DEER_FLOW_COMPOSE_ENV_FILE`.
+
+```dotenv
+DEER_FLOW_COMPOSE_POSTGRES=1
+DEER_FLOW_POSTGRES_PASSWORD=
+DATABASE_URL=postgresql://deerflow:${DEER_FLOW_POSTGRES_PASSWORD}@postgres:5432/deerflow
+```
+
+Use PostgreSQL for application data and run events in `config.yaml`.
+
+```yaml
+database:
+  backend: postgres
+  postgres_url: $DATABASE_URL
+
+run_events:
+  backend: db
+```
+
+Run `make up`. On an empty volume, PostgreSQL creates the `deerflow` login
+as the owner of the `deerflow` database. Compose verifies this login over TCP
+before starting the Gateway. Use the same env file for `make prod-logs`
+and `make down`.
+The `postgres-data` named volume survives container removal. Back up PostgreSQL
+along with `DEER_FLOW_HOME`. An existing SQLite installation needs a separate
+data migration if you want its history in PostgreSQL.
+
+If you tested an earlier revision that created `deerflow` as a cluster
+superuser, its volume will fail the new role check. Back up the database
+with `pg_dump -Fc`, restore to a freshly initialized volume as the
+`deerflow` application owner with `pg_restore --no-owner --no-acl`, and
+verify your data before retiring the old volume. Initialization scripts run
+only on an empty data directory.
+
+For an external database, leave `DEER_FLOW_COMPOSE_POSTGRES` unset and set
+`DATABASE_URL` to the server's address as seen by the Gateway container. If you
+set `UV_EXTRAS` explicitly for an external database, include `postgres`.

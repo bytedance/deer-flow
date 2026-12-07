@@ -10,7 +10,8 @@ name: Triage
 #   * Each job only reconciles labels in namespaces IT owns
 #     (area:* / size/* / risk:* / needs-validation). It never touches labels
 #     applied by maintainers or other tools (bug, priority, etc.). first-time-
-#     contributor and reviewing are add-only.
+#     contributor and reviewing are add-only. The stale reset job removes only
+#     the scheduled stale workflow's label on new PR commits.
 #   * State is read LIVE (listFiles + listLabelsOnIssue) at run time, not from
 #     the (stale) event payload, so rapid synchronize events converge instead
 #     of thrashing.
@@ -29,6 +30,26 @@ permissions:
   issues: write
 
 jobs:
+  clear-stale:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Clear stale after new PR commits
+        uses: actions/github-script@v8
+        with:
+          script: |
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: context.payload.pull_request.number,
+                name: 'stale',
+              });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
   # ── PR: area / size / risk / needs-validation / first-time ─────────────────
   pr-labels:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.draft == false

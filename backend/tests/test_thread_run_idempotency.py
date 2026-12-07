@@ -225,7 +225,6 @@ def test_wait_reused_store_only_run_does_not_return_stale_checkpoint(monkeypatch
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -274,7 +273,6 @@ def test_wait_reused_completed_run_does_not_return_later_checkpoint(monkeypatch)
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -301,6 +299,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     bridge = MemoryStreamBridge()
     record = RunRecord(
         run_id="run-a",
+        final_checkpoint_id="cp-a",
         thread_id="thread-1",
         assistant_id=None,
         status=RunStatus.running,
@@ -311,6 +310,7 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
     record.task = asyncio.create_task(asyncio.Event().wait())
     snapshot = SimpleNamespace(
         config={"configurable": {"checkpoint_id": "cp-a"}},
+        metadata={"step": 1},
         values={"messages": [{"type": "ai", "content": "FIRST_RUN_RESULT"}]},
     )
     request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
@@ -333,7 +333,6 @@ async def test_wait_original_request_keeps_checkpoint_when_retry_overlaps():
             "build_checkpoint_state_accessor",
             lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
         ),
-        patch.object(thread_runs, "serialize_channel_values_for_api", lambda values: values),
     ):
         wait_task = asyncio.create_task(
             call_unwrapped(
@@ -459,7 +458,7 @@ def test_stream_reused_store_only_running_run_returns_409(monkeypatch):
             idempotency_reused=True,
         )
 
-    monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+    monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)
@@ -2139,7 +2138,6 @@ async def test_wait_retry_after_later_run_does_not_return_later_checkpoint(monke
         "build_checkpoint_state_accessor",
         lambda *args, **kwargs: (SimpleNamespace(aget=fake_aget), {}),
     )
-    monkeypatch.setattr(thread_runs, "serialize_channel_values_for_api", lambda values: values)
 
     app = make_authed_test_app(user_factory=lambda: _user("alice@example.com"))
     app.include_router(thread_runs.router)

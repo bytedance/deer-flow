@@ -341,7 +341,7 @@ Visible-content detection (`has_visible_content`, shared by the empty-response, 
 
 Backend response cleanup preserves unrelated tag names such as `<think-tank>` and `<think:note>` in follow-up suggestions and polished drafts; only the exact `<think>` name (optionally followed by attributes) starts a reasoning block. Self-closing `<think/>` and `<think />` tags are empty reasoning blocks and leave the following answer intact. Delimiters inside quoted attributes, such as `<think note=">"/>`, also leave the following answer intact.
 
-The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message.
+The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message. When model authorization is enabled, the caller must have `model:use` permission for `input_polish.model_name`—or for the deployment's default model (the first configured entry in `models`) when `input_polish.model_name` is unset—otherwise `/api/input-polish` returns HTTP `403`, so operators should configure a polishing model that the intended roles are allowed to use.
 
 Removing a code-fence wrapper from a polished draft preserves Unicode separators inside the draft, including JSON string values.
 

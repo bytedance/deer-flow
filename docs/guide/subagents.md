@@ -236,11 +236,39 @@ lead Agent's `skills` to `["data-analysis"]` too. The default unrestricted lead
 leaves its skill view unverified for reuse, even when the installed files happen
 to match.
 
+Durable `batch_task` items follow the same matching-view rule on OpenSandbox,
+although they run after the lead's run has ended. `batch_task` records the
+lead's view and the thread skill projection revision it was published as.
+Before an item starts, its worker checks that the thread still shows that
+revision with exactly the lead's recorded skills, all of which the item may
+use, that none of them was disabled or removed since, and that the sandbox holds a copy of that revision. If so, the
+worker pins the revision for the item's run and the item shares the lead's
+sandbox.
+
+While a pin is held, the thread's skill view does not change. A run of an
+Agent with the same `skills` list keeps using the pinned view: a skill
+installed, edited, or enabled meanwhile reaches the sandbox after the batch's
+items finish, although that run's prompt may already list the change. A run
+with a different `skills` list, or with none, fails with an error that names
+the batch; retry after its items finish, or cancel the batch. So does any run
+once one of the pinned skills was disabled or removed. A running item is
+cancelled when one of its skills is disabled or removed,
+or when its worker cannot renew the pin before it expires. An item keeps its pin
+until its run and the sandbox cleanup after it have ended, also when it was
+cancelled or timed out. A worker that dies leaves its pin to expire after two batch lease periods
+(`subagent_batches.lease_seconds`).
+
+When the recorded view is missing or no longer current, the item gets a
+separate skill view, which needs a provider with shared thread storage. On
+OpenSandbox, and on every other provider without shared thread storage, such
+as Boxd, E2B, or veFaaS, that item fails at its first sandbox tool call; only
+OpenSandbox pins views so far. Providers with shared thread storage give batch
+items their own view, as before.
+
 Embedded hosts that inject request-scoped `skill_storage` into
 `assemble_lead_agent()` need a provider with shared thread storage for restricted
 sub-agents, even with matching explicit lists. A provider with shared thread
-storage is also required for agents with different skill views and for durable
-`batch_task` workers with restricted views.
+storage is also required for agents with different skill views.
 
 Their internal AI and tool messages stay scoped to the delegated graph instead of entering the parent chat stream. Reloaded thread history enforces the same boundary: callback-captured sub-agent AI responses remain available in run-event diagnostics but are excluded from the parent transcript, while the parent `task` result remains attached to its subtask card. Long-running sub-agents compact older history when summarization is enabled and re-inject the summary as guarded, hidden durable context before continuing, so recent assistant/tool activity remains grounded in the task. Their system instructions, including the role and report contract, survive compaction; if only those instructions and the current request would be summarized, compaction is skipped. Provider/model request failures are reported as failed sub-agent tasks rather than successful results, so the lead agent and Web UI can react to them correctly. Concurrent parent runs also receive independent server-side sub-agent execution IDs, so a provider that reuses a tool-call ID cannot make one run poll, cancel, or clean up another run's background task. Collapsed sub-agent cards show the effective model and, when the provider returns usage metadata, a cumulative token total that updates after each completed sub-agent LLM call and persists after a reload. When token usage tracking is enabled, completed sub-agent usage is attributed back to the dispatching step from that run's terminal tool-message metadata rather than a process-global provider-ID cache.
 
@@ -341,6 +369,31 @@ checked automatically. This criterion standardizes verdicts, path boundaries, an
 instead of requiring ad hoc bash/Python checks, and makes insufficient evidence explicit.
 Execution completion status and automatic retry policy are unchanged.
 
+For an object whose required fields are known, use
+`file:../outputs/grading.json json-keys:["summary","expectations"]` with either
+`task` or `batch_task`. Names are case-sensitive, literal top-level keys. Extra keys
+and values such as `null` are allowed. Missing keys and non-object roots return
+`does not hold`. The list must be a nonempty JSON array of unique, nonempty
+strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
+and size limits apply. The verdict does not validate values or change execution status.
+
+Use `file:../outputs/report.md markdown-headings:["Executive Summary","Risks"]`
+with `task` or `batch_task` to require headings in a Markdown deliverable. Supply a
+nonempty JSON array of unique, nonempty strings. The check matches ATX headings
+with one to six `#` markers, up to three leading spaces, and a space or tab
+after the markers. It trims surrounding spaces, tabs, and optional closing
+markers. Matching is case-sensitive and includes literal inline
+Markdown. Headings can appear in any order and use levels one through six.
+The scan skips opening YAML frontmatter, fenced code blocks (including fences
+inside lists), and HTML blocks such as comments. Setext headings and section
+body text are outside the check's scope.
+
+The file must be valid UTF-8, may include a BOM, and must be read completely
+within 50,000 bytes. Missing files, invalid UTF-8, or missing headings return
+`does not hold`. Invalid lists, unauthorized paths, oversize files, and
+incomplete reads return `UNVERIFIED`. Reaching the Markdown parser's nesting
+limit also leaves headings `UNVERIFIED`. The verdict leaves the execution status intact.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
@@ -363,8 +416,14 @@ slot. For a user-requested summary or delivery after background work, the option
 keeps ownership when active. See [batch dependencies and follow-up](../../backend/docs/BATCH_CONTINUATION.md)
 for authorization, cancellation, recovery and result semantics.
 
-When a source run fails or hits a hard stop, the Gateway attempts each batch
-cancellation independently. A failed cancellation logs the batch and run IDs.
+After an ordinary source run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching automatic
+follow-ups and stops any run those follow-ups already launched.
+
+On source run interruption, user rollback, or a token or loop hard stop, the
+Gateway cancels batches with a pending or dispatching automatic follow-up. Each
+cancellation is attempted independently. Use the batch panel to stop batches
+submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
 
@@ -404,6 +463,30 @@ Explicitly enabled nested `task` delegation propagates omitted opaque source IDs
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+Durable batches also pause automatically after three consecutive item attempts
+end with a framework-classified provider-unavailable error (transient, busy, or
+circuit-open). Quota and burst-rate failures do not trigger this pause, and a
+successful item or another failure type resets the consecutive-failure count.
+The batch response exposes `pause_reason`. Already-running items may finish,
+but queued items stop being claimed; the pause survives Gateway restarts and
+does not clear automatically when the provider recovers.
+
+After confirming that the model endpoint works again, use the batch panel's
+resume action or `POST /api/threads/{thread_id}/subagent-batches/{batch_id}/resume`.
+Resuming clears the pause reason and failure count and permits queued items to
+run again. It does not reset exhausted items: retry those individually through
+the item retry action before or after resuming the batch.
+
+Explicit item retries atomically check the item's failed status and the retry
+generation observed during the request's repository read. If another request
+retries that observed generation first, the stale request returns HTTP 409,
+preserving the newer attempt and its result even if it has already failed again.
+
+The retry POST carries no client-supplied generation or idempotency key. A delayed
+or replayed POST whose first item read sees a subsequent failure can admit another
+retry and return HTTP 200. Retrying an item in a paused batch still waits for
+explicit resume. Cancelled batches retain their cancelled state.
 
 Direct `create_deerflow_agent(...)` integrations can own the same boundary explicitly instead of relying on Gateway startup. Construct one `SubagentRuntime` and share it across every graph in that application; its `max_running`, ordinary per-run total, bound `task` tool, and optional durable-batch tools then use the same caller-owned snapshot and execution controller. A runtime with a batch repository owns a worker and must be started before graph construction and stopped during application shutdown:
 

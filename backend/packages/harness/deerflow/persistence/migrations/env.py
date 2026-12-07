@@ -122,7 +122,14 @@ async def run_migrations_online() -> None:
 
     try:
         async with connectable.connect() as connection:
-            await connection.run_sync(do_run_migrations)
+            if config.attributes.get("sqlite_reserve_migration_writer"):
+                # Read the revision, apply DDL and stamp on the same reserved writer.
+                # A competing Gateway will then see the committed revision when it acquires the lock.
+                async with connection.begin():
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    await connection.run_sync(do_run_migrations)
+            else:
+                await connection.run_sync(do_run_migrations)
     finally:
         # A refused strict-policy downgrade must not retain an idle client
         # after the migration worker's event loop exits.

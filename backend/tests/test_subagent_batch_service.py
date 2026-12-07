@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from types import SimpleNamespace
@@ -39,6 +40,43 @@ class FakeStatus(Enum):
     @property
     def is_terminal(self) -> bool:
         return self in {FakeStatus.COMPLETED, FakeStatus.FAILED, FakeStatus.CANCELLED, FakeStatus.TIMED_OUT}
+
+
+@pytest.mark.parametrize(
+    ("reason", "status_code", "error_code", "expected"),
+    [
+        ("transient", None, None, True),
+        ("busy", None, None, True),
+        ("circuit_open", None, None, True),
+        ("transient", 503, None, True),
+        ("quota", None, None, False),
+        ("burst_rate", None, None, False),
+        ("transient", 401, None, False),
+        ("transient", 403, None, False),
+        ("transient", 429, None, False),
+        ("transient", None, "rate_limit_exceeded", False),
+        ("transient", None, "rate_limit_error", False),
+        ("transient", None, "limit_burst_rate", False),
+        (None, None, None, False),
+    ],
+)
+def test_provider_outage_detection_uses_the_llm_fallback_marker(reason, status_code, error_code, expected):
+    metadata = {"deerflow_error_fallback": True}
+    if reason is not None:
+        metadata["error_reason"] = reason
+    if status_code is not None:
+        metadata["error_status_code"] = status_code
+    if error_code is not None:
+        metadata["error_code"] = error_code
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "additional_kwargs": metadata}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is expected
+
+
+def test_provider_outage_detection_ignores_unmarked_error_text():
+    result = SimpleNamespace(ai_messages=[{"type": "ai", "content": "provider unavailable"}])
+
+    assert service_module._has_provider_unavailable_fallback(result) is False
 
 
 def _request(**overrides) -> BatchSubmitRequest:
@@ -304,10 +342,23 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
         (_MISSING, False),
     ],
 )
+@pytest.mark.parametrize(
+    ("terminal_status", "fallback_metadata", "expected_provider_unavailable"),
+    [
+        (FakeStatus.COMPLETED, None, False),
+        (FakeStatus.FAILED, {"error_reason": "transient"}, True),
+        (FakeStatus.FAILED, {"error_reason": "transient", "error_status_code": 429}, False),
+        (FakeStatus.FAILED, {"error_reason": "transient", "error_code": "rate_limit_error"}, False),
+        (FakeStatus.FAILED, {"error_reason": "quota"}, False),
+    ],
+)
 async def test_execute_item_marks_real_running_then_persists_terminal_result(
     monkeypatch,
     thread_incarnation,
     expected_present,
+    terminal_status,
+    fallback_metadata,
+    expected_provider_unavailable,
 ) -> None:
     result = SimpleNamespace(
         status=FakeStatus.RUNNING,
@@ -315,6 +366,7 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
         error=None,
         stop_reason=None,
         token_usage_records=None,
+        ai_messages=[],
     )
 
     execution_spec = dict(_request().execution_spec)
@@ -344,8 +396,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
 
         async def mark_item_running(self, *_args, **_kwargs):
             self.marked_running = True
-            result.status = FakeStatus.COMPLETED
-            result.result = "done"
+            result.status = terminal_status
+            result.result = "done" if terminal_status is FakeStatus.COMPLETED else None
+            result.error = None if terminal_status is FakeStatus.COMPLETED else "provider failure"
+            if fallback_metadata is not None:
+                result.ai_messages = [
+                    {
+                        "type": "ai",
+                        "additional_kwargs": {
+                            "deerflow_error_fallback": True,
+                            **fallback_metadata,
+                        },
+                    }
+                ]
             return True
 
         async def renew_item_lease(self, *_args, **_kwargs):
@@ -367,13 +430,19 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
             return "execution-1"
 
     repository = Repository()
+    assembled_tool_kwargs = {}
+
+    def assemble_tools(**kwargs):
+        assembled_tool_kwargs.update(kwargs)
+        return []
+
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
     monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
     monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
     monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
-    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    monkeypatch.setattr("deerflow.tools.get_available_tools", assemble_tools)
     service = SubagentBatchService(
         repository=repository,
         config=SubagentBatchesConfig(),
@@ -386,9 +455,11 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
 
     assert repository.marked_running is True
     assert repository.finalized is not None
-    assert repository.finalized["succeeded"] is True
-    assert repository.finalized["result"] == "done"
+    assert repository.finalized["succeeded"] is (terminal_status is FakeStatus.COMPLETED)
+    assert repository.finalized["result"] == ("done" if terminal_status is FakeStatus.COMPLETED else None)
+    assert repository.finalized["provider_unavailable"] is expected_provider_unavailable
     assert executor_kwargs["execution_capacity"] is execution_capacity
+    assert assembled_tool_kwargs["mcp_user_id"] == "user-1"
     assert executor_kwargs["knowledge_scope"] == {
         "version": 1,
         "mode": "selected",
@@ -1325,3 +1396,406 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
         },
     }
     assert service_module._usage([], "model-a") is None
+
+
+_RECORDED_VIEW = {"skills": ["my-skill"], "revision": {"policy": ["my-skill"], "source_signature": "src", "view_signature": "view"}}
+
+
+class _FakeViewPin:
+    def __init__(self, *, refresh_ok: bool = True, on_release=None, refreshed_after: int | None = None) -> None:
+        self.skills = ("my-skill",)
+        self.holder = "batch batch-1"
+        self.refresh_ok = refresh_ok
+        # Expiry is separate from refresh: a revoked skill fails the refresh
+        # of a pin that has not expired.
+        self.live = True
+        self.on_release = on_release
+        self.refreshes = 0
+        self.released = 0
+        # Set (from the file pool's thread) once this many refreshes ran.
+        self.refreshed = threading.Event()
+        self.refreshed_after = refreshed_after
+
+    def refresh(self) -> bool:
+        self.refreshes += 1
+        if self.refreshed_after is not None and self.refreshes >= self.refreshed_after:
+            self.refreshed.set()
+        return self.refresh_ok
+
+    def is_live(self) -> bool:
+        return self.live
+
+    def release(self) -> None:
+        self.released += 1
+        if self.on_release is not None:
+            self.on_release()
+
+
+def _view_pin_service(monkeypatch, *, pin, finish_on_running=True, shares_view=None, on_pin=None, running_after: threading.Event | None = None):
+    """One leased item whose spec records the lead's view; returns (service, state)."""
+    result = SimpleNamespace(status=FakeStatus.RUNNING, result=None, error=None, stop_reason=None, token_usage_records=None)
+    state = SimpleNamespace(result=result, pins=[], launched=[], executor_kwargs={}, cancelled=[], cancel_requested=False)
+    subagent_config = {**_request().execution_spec["subagent_config"], "skills": ["my-skill"]}
+    execution_spec = {**_request().execution_spec, "subagent_config": subagent_config, "parent_sandbox_skill_view": _RECORDED_VIEW}
+
+    class Repository:
+        finalized = None
+
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {"id": "batch-1", "thread_id": "thread-1", "user_id": "user-1", "run_id": "run-1", "execution_spec": execution_spec},
+                }
+            ]
+
+        async def mark_item_running(self, *_args, **_kwargs):
+            if running_after is not None:
+                # A slow status update stalls the poll loop until then.
+                assert await asyncio.to_thread(running_after.wait, 10)
+            if finish_on_running:
+                result.status = FakeStatus.COMPLETED
+                result.result = "done"
+            return True
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            # cancel_batch terminalizes the item: its lease is gone.
+            return {"valid": not state.cancel_requested, "cancel_requested": state.cancel_requested}
+
+        async def finalize_item(self, *_args, **kwargs):
+            self.finalized = kwargs
+            return True
+
+    def pin_view(recorded, **kwargs):
+        state.pins.append((recorded, kwargs))
+        if on_pin is not None:
+            on_pin(state)
+        return pin
+
+    class Executor:
+        def __init__(self, **kwargs) -> None:
+            state.executor_kwargs.update(kwargs)
+            self.shares_parent_sandbox_view = shares_view
+
+        def execute_async(self, _prompt, task_id=None):
+            state.launched.append(task_id)
+            return "execution-1"
+
+    def cancel(execution_id):
+        state.cancelled.append(execution_id)
+        result.status = FakeStatus.CANCELLED
+
+    app_config = SimpleNamespace()
+    state.app_config = app_config
+    repository = Repository()
+    state.repository = repository
+    monkeypatch.setattr(service_module, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr(service_module, "pin_parent_sandbox_skill_view", pin_view)
+    monkeypatch.setattr(service_module, "_pin_refresh_seconds", lambda _lease_seconds: 0.0)
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr(service_module, "request_cancel_background_task", cancel)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(poll_interval_seconds=0.1),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        execution_capacity=SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1)),
+    )
+    return service, state
+
+
+async def _run_items(service) -> None:
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.gather(*list(service._executions.values()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False])
+async def test_execute_item_passes_the_pinned_lead_skill_view(monkeypatch, pinned) -> None:
+    pin = _FakeViewPin() if pinned else None
+    service, state = _view_pin_service(monkeypatch, pin=pin, shares_view=True if pinned else None)
+    finalized_at_release = []
+    if pin is not None:
+        # The run has stopped: the pin goes before acceptance and finalizing.
+        pin.on_release = lambda: finalized_at_release.append(state.repository.finalized)
+
+    await _run_items(service)
+
+    assert state.repository.finalized["succeeded"] is True
+    recorded, kwargs = state.pins[0]
+    assert recorded == _RECORDED_VIEW
+    assert kwargs["item_skills"] == ["my-skill"]
+    assert (kwargs["thread_id"], kwargs["user_id"], kwargs["app_config"]) == ("thread-1", "user-1", state.app_config)
+    assert kwargs["owner"].startswith("item-1:")
+    assert kwargs["holder"] == "batch batch-1"
+    assert kwargs["ttl_seconds"] == 2 * SubagentBatchesConfig().lease_seconds
+    if pinned:
+        assert state.executor_kwargs["parent_sandbox_skills"] == ("my-skill",)
+        assert pin.released == 1
+        assert finalized_at_release == [None]
+    else:
+        assert "parent_sandbox_skills" not in state.executor_kwargs
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_pinning_the_view_skips_the_launch(monkeypatch) -> None:
+    # The batch is cancelled while the worker verifies and pins the lead's
+    # view; the lease check after that last awaited step must see it.
+    pin = _FakeViewPin()
+
+    def cancel_batch(state):
+        state.cancel_requested = True
+
+    service, state = _view_pin_service(monkeypatch, pin=pin, on_pin=cancel_batch)
+
+    await _run_items(service)
+
+    assert state.pins
+    assert state.launched == []
+    assert state.executor_kwargs == {}
+    assert pin.released == 1
+
+
+@pytest.mark.asyncio
+async def test_lost_view_pin_cancels_the_running_item(monkeypatch) -> None:
+    pin = _FakeViewPin(refresh_ok=False)
+    service, state = _view_pin_service(monkeypatch, pin=pin, finish_on_running=False, shares_view=True)
+
+    await _run_items(service)
+
+    assert state.launched == ["item-1"]
+    assert pin.refreshes == 1  # no further refresh once it failed
+    assert state.cancelled == ["execution-1"]
+    assert state.repository.finalized["succeeded"] is False
+    assert pin.released == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_during_the_last_renewal_launches_isolated(monkeypatch) -> None:
+    # The renewal confirms the item's lease, not the pin: another run may
+    # rebuild the view once the pin has expired.
+    pin = _FakeViewPin()
+    service, state = _view_pin_service(monkeypatch, pin=pin)
+    renew = state.repository.renew_item_lease
+
+    async def renew_while_the_pin_expires(*args, **kwargs):
+        pin.live = False
+        return await renew(*args, **kwargs)
+
+    state.repository.renew_item_lease = renew_while_the_pin_expires
+
+    await _run_items(service)
+
+    assert state.launched == ["item-1"]
+    assert "parent_sandbox_skills" not in state.executor_kwargs
+    assert pin.refreshes == 0  # no heartbeat for a pin the item does not use
+    await _wait_until(lambda: pin.released == 1)
+    assert state.repository.finalized["succeeded"] is True
+
+
+@pytest.mark.asyncio
+async def test_view_pin_is_refreshed_while_the_poll_loop_stalls(monkeypatch) -> None:
+    # The pin's lifetime must not depend on the item's status polling.
+    pin = _FakeViewPin(refreshed_after=3)
+    service, state = _view_pin_service(monkeypatch, pin=pin, shares_view=True, running_after=pin.refreshed)
+
+    await asyncio.wait_for(_run_items(service), timeout=15)
+
+    assert pin.refreshes >= 3
+    assert state.repository.finalized["succeeded"] is True
+    assert pin.released == 1
+
+
+@pytest.mark.asyncio
+async def test_item_with_its_own_view_releases_the_pin_early(monkeypatch) -> None:
+    statuses_at_release = []
+
+    def finish(state):
+        statuses_at_release.append(state.result.status)
+        state.result.status = FakeStatus.COMPLETED
+        state.result.result = "done"
+
+    pin = _FakeViewPin()
+    service, state = _view_pin_service(monkeypatch, pin=pin, finish_on_running=False, shares_view=False)
+    pin.on_release = lambda: finish(state)
+
+    await _run_items(service)
+
+    assert statuses_at_release == [FakeStatus.RUNNING]
+    assert pin.refreshes == 0
+    assert pin.released == 1
+    assert state.repository.finalized["succeeded"] is True
+
+
+@pytest.mark.parametrize(
+    ("item_skills", "authorization", "recorded", "expected_call"),
+    [
+        (["my-skill"], False, _RECORDED_VIEW, True),
+        (["my-skill", "extra"], False, _RECORDED_VIEW, True),
+        (["other"], False, _RECORDED_VIEW, False),
+        (None, False, _RECORDED_VIEW, False),
+        (None, True, _RECORDED_VIEW, True),
+        (["my-skill"], False, {"skills": ["my-skill"]}, False),
+        (["my-skill"], False, None, False),
+    ],
+)
+def test_pin_parent_view_only_where_the_item_can_share_it(monkeypatch, item_skills, authorization, recorded, expected_call) -> None:
+    calls = []
+    asked = []
+
+    class Provider:
+        supports_skill_view_pinning = True
+
+        def can_preserve_skill_view(self, thread_id, *, user_id, view_signature):
+            asked.append((thread_id, user_id, view_signature))
+            return True
+
+    def pin_thread_skill_view(storage, thread_id, revision, *, preserves, **kwargs):
+        calls.append((thread_id, revision, kwargs))
+        assert preserves(revision.view_signature) is True
+        return "pin"
+
+    monkeypatch.setattr(service_module, "pin_thread_skill_view", pin_thread_skill_view)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: Provider())
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: "storage")
+    app_config = SimpleNamespace(authorization=SimpleNamespace(enabled=authorization))
+
+    pinned = service_module.pin_parent_sandbox_skill_view(recorded, item_skills=item_skills, thread_id="thread-1", user_id="user-1", app_config=app_config, owner="item-1:w", holder="batch b", ttl_seconds=240)
+
+    assert (pinned == "pin") is expected_call
+    assert bool(calls) is expected_call
+    if expected_call:
+        assert calls[0][2]["skills"] == ("my-skill",)
+        assert asked == [("thread-1", "user-1", "view")]
+
+
+def test_pin_parent_view_only_on_a_provider_that_pins_views(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(service_module, "pin_thread_skill_view", lambda *args, **kwargs: calls.append(args) or "pin")
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(supports_skill_view_pinning=False))
+    app_config = SimpleNamespace(authorization=SimpleNamespace(enabled=False))
+
+    pinned = service_module.pin_parent_sandbox_skill_view(_RECORDED_VIEW, item_skills=["my-skill"], thread_id="thread-1", user_id="user-1", app_config=app_config, owner="item-1:w", holder="batch b", ttl_seconds=240)
+
+    assert pinned is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_running_execution_keeps_its_view_pin_until_it_stops(monkeypatch) -> None:
+    # The worker leaves (cancelled, lease lost) while the subagent still runs
+    # on the lead's view: the pin must outlive the worker, not the run.
+    registry = _Registry()
+    registry.results["execution-1"] = SimpleNamespace(status=FakeStatus.RUNNING)
+    _install_registry(monkeypatch, registry)
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(poll_interval_seconds=0.1), runtime_config=SubagentRuntimeConfig())
+    pin = _FakeViewPin()
+    released_while = []
+    pin.on_release = lambda: released_while.append(registry.results.get("execution-1"))
+
+    assert service._release_execution("execution-1", view_pin=pin) is False
+    assert pin.released == 0
+    await _wait_until(lambda: pin.released == 1)
+
+    assert registry.cancelled == ["execution-1"]
+    assert released_while == [None]  # released after the run stopped and was removed
+
+    # A run that ignores cancellation keeps the pin; it expires on its own.
+    registry.results["execution-2"] = SimpleNamespace(status=FakeStatus.RUNNING)
+    stubborn = _FakeViewPin()
+    await service_module._release_when_terminal("execution-2", poll_seconds=0.01, max_wait_seconds=0.05, view_pin=stubborn)
+    assert registry.forced == ["execution-2"]
+    assert stubborn.released == 0
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_execution_keeps_its_view_pin_until_teardown_ends(monkeypatch) -> None:
+    # A hard timeout publishes the outcome before teardown ends; the worker
+    # finalizes after the cleanup grace, but the sandbox still runs on the view.
+    pin = _FakeViewPin()
+    service, state = _view_pin_service(monkeypatch, pin=pin, shares_view=True)
+    execution_done = threading.Event()
+    state.result.execution_done_event = execution_done
+    monkeypatch.setattr(service_module, "_TERMINAL_CLEANUP_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(service_module, "run_on_isolated_subagent_loop", asyncio.ensure_future)
+
+    await asyncio.wait_for(_run_items(service), timeout=5)
+
+    assert state.repository.finalized["succeeded"] is True
+    await asyncio.sleep(0.2)
+    assert pin.released == 0
+    execution_done.set()
+    await _wait_until(lambda: pin.released == 1)
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_execution_keeps_its_view_pin_until_teardown_ends(monkeypatch) -> None:
+    registry = _Registry()
+    execution_done = threading.Event()
+    registry.results["execution-1"] = SimpleNamespace(status=FakeStatus.RUNNING, execution_done_event=execution_done)
+    _install_registry(monkeypatch, registry)
+    service = SubagentBatchService(repository=SimpleNamespace(), config=SubagentBatchesConfig(poll_interval_seconds=0.1), runtime_config=SubagentRuntimeConfig())
+    pin = _FakeViewPin()
+
+    assert service._release_execution("execution-1", view_pin=pin) is False
+    await _wait_until(lambda: "execution-1" not in registry.results)  # cancelled and terminal
+    await asyncio.sleep(0.2)
+    assert pin.released == 0
+    execution_done.set()
+    await _wait_until(lambda: pin.released == 1)
+
+    # Teardown that outlasts the wait keeps the pin; it expires on its own.
+    stuck = SimpleNamespace(status=FakeStatus.TIMED_OUT, execution_done_event=threading.Event())
+    stubborn = _FakeViewPin()
+    await service_module._release_pin_after_teardown(stuck, stubborn, poll_seconds=0.01, max_wait_seconds=0.05)
+    assert stubborn.released == 0
+
+
+@pytest.mark.asyncio
+async def test_release_waits_poll_within_their_deadline(monkeypatch) -> None:
+    # The poll interval (up to 60 s) may exceed the whole wait (one lease).
+    execution_done = threading.Event()
+    torn_down = SimpleNamespace(status=FakeStatus.TIMED_OUT, execution_done_event=execution_done)
+    pin = _FakeViewPin()
+    threading.Timer(0.05, execution_done.set).start()
+    await asyncio.wait_for(service_module._release_pin_after_teardown(torn_down, pin, poll_seconds=60, max_wait_seconds=0.3), timeout=2)
+    assert pin.released == 1
+
+    registry = _Registry()
+    registry.results["execution-1"] = SimpleNamespace(status=FakeStatus.RUNNING)
+    _install_registry(monkeypatch, registry)
+    await asyncio.wait_for(service_module._release_when_terminal("execution-1", poll_seconds=60, max_wait_seconds=0.3), timeout=2)
+    assert registry.forced == ["execution-1"]
+
+
+def test_lifecycle_waits_poll_at_least_three_times_per_lease() -> None:
+    assert service_module._lifecycle_poll_seconds(SubagentBatchesConfig(poll_interval_seconds=60, lease_seconds=10)) == pytest.approx(10 / 3)
+    assert service_module._lifecycle_poll_seconds(SubagentBatchesConfig(poll_interval_seconds=0.5, lease_seconds=10)) == 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_worker_cancelled_while_pinning_releases_the_pin_it_got(monkeypatch) -> None:
+    started, finish = threading.Event(), threading.Event()
+    pin = _FakeViewPin()
+
+    def slow_pin(recorded, **_kwargs):
+        started.set()
+        finish.wait(5)
+        return pin
+
+    monkeypatch.setattr(service_module, "pin_parent_sandbox_skill_view", slow_pin)
+    pinning = asyncio.create_task(service_module._pin_for_item(recorded=_RECORDED_VIEW))
+    await asyncio.to_thread(started.wait, 5)
+    pinning.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pinning
+    assert pin.released == 0
+
+    finish.set()
+    await _wait_until(lambda: pin.released == 1)

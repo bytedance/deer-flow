@@ -265,7 +265,7 @@ async def test_failure_before_admission_still_releases_the_pollers_own_claim(rep
 
 
 @pytest.mark.asyncio
-async def test_recovered_trial_launch_keeps_the_once_task_enabled(repos):
+async def test_recovered_trial_launch_keeps_the_once_task_enabled(repos, set_launch_db_time):
     """Launch-claim recovery that finds the trial's live run must not mark the task running."""
     tasks, runs = repos
     now = datetime.now(UTC).replace(microsecond=0)
@@ -297,6 +297,7 @@ async def test_recovered_trial_launch_keeps_the_once_task_enabled(repos):
         )
         await session.commit()
 
+    set_launch_db_time(now + timedelta(minutes=5))
     assert await runs.recover_expired_launch_claims(error="recovered", now=now + timedelta(minutes=5)) == 1
 
     after = await tasks.get(TASK_ID, user_id=OWNER)
@@ -400,7 +401,7 @@ async def test_trial_after_missed_recurring_slot_allows_one_catch_up(repos, sche
     ("schedule_type", "schedule_spec"),
     [("interval", {"every_seconds": 3600}), ("cron", {"cron": "0 10 * * *"})],
 )
-async def test_recovered_recurring_trial_keeps_next_run(repos, schedule_type, schedule_spec):
+async def test_recovered_recurring_trial_keeps_next_run(repos, schedule_type, schedule_spec, set_launch_db_time):
     """Crash recovery must preserve cadence for a manual recurring trial too."""
     tasks, runs = repos
     scheduled_at = datetime(2030, 1, 1, 10, tzinfo=UTC)
@@ -447,6 +448,7 @@ async def test_recovered_recurring_trial_keeps_next_run(repos, schedule_type, sc
         )
         await session.commit()
 
+    set_launch_db_time(trial_at + timedelta(minutes=5))
     assert await runs.recover_expired_launch_claims(error="recovered", now=trial_at + timedelta(minutes=5)) == 1
     after = await tasks.get(task_id, user_id=OWNER)
     assert (after["status"], after["last_run_id"], after["next_run_at"]) == ("enabled", f"run-{schedule_type}-trial", coerce_iso(scheduled_at))

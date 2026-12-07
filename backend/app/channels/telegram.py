@@ -1144,6 +1144,7 @@ class TelegramChannel(Channel):
         chat_id = str(update.effective_chat.id)
         connection = await self._connection_repo.upsert_connection(
             owner_user_id=owner_user_id,
+            binding_attempt_id=state.get("attempt_id"),
             provider="telegram",
             external_account_id=user_id,
             external_account_name=self._telegram_display_name(update.effective_user),
