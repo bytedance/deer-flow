@@ -355,6 +355,10 @@ The Gateway closes the sessions when graph execution completes or is cancelled.
 If the server expires a session, the failed call returns its error and the next
 call starts a new session.
 
+Effective headers that change on every call, such as a unique request ID added
+by an interceptor, prevent reuse. Each call opens a new session, and idle
+sessions can stay open until the pool evicts them or the run ends.
+
 The option applies to ordinary deployment tools in asynchronous Gateway runs.
 Browser-authorized servers, personal connections, legacy SSE, the synchronous
 embedded client, and durable background-task calls use their existing session
