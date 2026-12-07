@@ -17,7 +17,7 @@ from langchain.tools import tool
 
 from deerflow.community.fetch_signals import coerce_max_chars, truncate_markdown
 from deerflow.community.provider_credentials import redact_secret, resolve_api_key
-from deerflow.community.url_safety import validate_public_http_url
+from deerflow.community.url_safety import validate_hosted_fetch_url
 from deerflow.config import get_app_config
 from deerflow.utils.readability import ReadabilityExtractor
 
@@ -91,7 +91,7 @@ def _error_detail(response: httpx.Response) -> str:
         return ""
     if isinstance(error, dict):
         error = error.get("message")
-    return error[:300] if isinstance(error, str) else ""
+    return error if isinstance(error, str) else ""
 
 
 def _piloterr_get(engine: str, api_key: str, params: dict[str, object], timeout: int) -> tuple[str | None, str | None]:
@@ -106,7 +106,8 @@ def _piloterr_get(engine: str, api_key: str, params: dict[str, object], timeout:
         with httpx.Client(timeout=timeout) as client:
             response = client.get(f"{_PILOTERR_BASE_URL}/{engine}", headers=headers, params=params)
         if response.status_code >= 400:
-            detail = redact_secret(_error_detail(response), api_key)
+            # Redact before truncating so a cut cannot leave part of the key.
+            detail = redact_secret(_error_detail(response), api_key)[:300]
             logger.error("Piloterr API returned HTTP %s: %s", response.status_code, detail)
             hint = _STATUS_HINTS.get(response.status_code)
             parts = [part for part in (detail, hint) if part]
@@ -121,7 +122,7 @@ def _piloterr_get(engine: str, api_key: str, params: dict[str, object], timeout:
             return None, "Error: Piloterr returned an unexpected response format"
         return body, None
     except Exception as e:
-        message = redact_secret(str(e)[:500], api_key)
+        message = redact_secret(str(e), api_key)[:500]
         logger.error("Piloterr request failed: %s: %s", type(e).__name__, message)
         return None, f"Error: {message}"
 
@@ -138,7 +139,7 @@ def web_fetch_tool(url: str) -> str:
         url: The URL to fetch the contents of.
     """
     extra = _tool_extra("web_fetch")
-    url_error = validate_public_http_url(url)
+    url_error = validate_hosted_fetch_url(url)
     if url_error:
         return url_error
 

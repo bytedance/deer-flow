@@ -32,13 +32,6 @@ def _patch_config(extra: dict | None):
     return patcher
 
 
-@pytest.fixture(autouse=True)
-def public_url():
-    """Keep the tests offline: the URL screen would otherwise resolve the host."""
-    with patch("deerflow.community.piloterr.tools.validate_public_http_url", return_value=None) as mock:
-        yield mock
-
-
 @pytest.fixture
 def config_with_key():
     patcher = _patch_config({"api_key": "test-piloterr-key"})
@@ -214,10 +207,24 @@ class TestWebFetchTool:
         assert result.strip()
         assert "No content could be extracted from this page" in result
 
-    def test_rejected_url_never_reaches_the_api(self, config_with_key, piloterr_api, public_url):
-        public_url.return_value = "Error: URL resolves to a blocked address"
-        assert _fetch("http://169.254.169.254/latest") == "Error: URL resolves to a blocked address"
+    @pytest.mark.parametrize(
+        ("url", "error"),
+        [
+            ("http://169.254.169.254/latest", "Error: Hosted readers require a public URL"),
+            ("http://localhost:8080/admin", "Error: Hosted readers require a public URL"),
+            ("https://user:pass@example.com/", "Error: Hosted readers require a URL without embedded credentials"),
+            ("example.com", "Error: Expected an absolute HTTP(S) URL"),
+        ],
+    )
+    def test_rejected_url_never_reaches_the_api(self, config_with_key, piloterr_api, url, error):
+        assert _fetch(url) == error
         assert piloterr_api.requests == []
+
+    def test_public_host_is_not_resolved_locally(self, config_with_key, piloterr_api):
+        """Piloterr resolves the host on its side, so the Gateway's DNS is never asked."""
+        with patch("socket.getaddrinfo", side_effect=AssertionError("resolved locally")):
+            _fetch("https://docs.example.org/page")
+        assert len(piloterr_api.requests) == 1
 
     def test_missing_key(self, piloterr_api, caplog):
         patcher = _patch_config({})
@@ -272,3 +279,18 @@ class TestWebFetchTool:
     def test_network_error_is_redacted(self, config_with_key, piloterr_api):
         piloterr_api.reply(error=httpx.ConnectError("boom test-piloterr-key"))
         assert _fetch() == "Error: boom [REDACTED]"
+
+    def test_api_message_cut_inside_the_key_leaks_no_fragment(self, config_with_key, piloterr_api):
+        # Without redacting first, the 300-character cut would keep "test-pilot".
+        piloterr_api.reply(401, json={"error": "x" * 290 + "test-piloterr-key"})
+        result = _fetch()
+        assert "test-pilot" not in result
+        assert result == "Error: Piloterr API error: HTTP 401: " + "x" * 290 + "[REDACTED]"
+
+    def test_network_error_cut_inside_the_key_leaks_no_fragment(self, config_with_key, piloterr_api, caplog):
+        piloterr_api.reply(error=httpx.ConnectError("y" * 495 + "test-piloterr-key"))
+        with caplog.at_level(logging.ERROR):
+            result = _fetch()
+        assert result == "Error: " + "y" * 495 + "[REDA"
+        assert "test-p" not in result
+        assert "test-p" not in caplog.text
