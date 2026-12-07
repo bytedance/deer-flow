@@ -245,7 +245,7 @@ test.describe("Artifact preview stability", () => {
       const threadId = "00000000-0000-0000-0000-000000003140";
       const filepath = "/mnt/user-data/outputs/authenticated-report.html";
       const stylesheet =
-        '@import "nested.css"; h1{background-image:url(chart.png)}';
+        '@import/* bundled theme */"nested.css"; h1{background-image:url(chart.png)}';
       const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
       const wrongIntegrity = `sha256-${Buffer.alloc(32).toString("base64")}`;
       const browserResources =

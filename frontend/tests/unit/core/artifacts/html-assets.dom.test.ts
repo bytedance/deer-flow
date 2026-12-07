@@ -70,7 +70,13 @@ test("rewrites URLs inside SVG style elements and inline style attributes", asyn
   expect(result.content).toContain("#blur");
 });
 
-test("authenticates images, scripts and nested CSS assets in the parent", async () => {
+test.each([
+  '@import "nested.css"',
+  '@import"nested.css"',
+  '@import/**/"nested.css"',
+  '@import /* url(ignored.css) */ /**/ "nested.css"',
+  '@IMPORT/**/url("nested.css")',
+])("authenticates nested assets with %s", async (importRule) => {
   request.mockImplementation(async (input) => {
     const pathname = new URL(
       typeof input === "string"
@@ -81,7 +87,7 @@ test("authenticates images, scripts and nested CSS assets in the parent", async 
     ).pathname;
     if (pathname.endsWith("main.css"))
       return new Response(
-        '@import "nested.css" screen; .hero{background:url("chart%2520.png")}',
+        `${importRule} screen; .hero{background:url("chart%2520.png")}`,
       );
     if (pathname.endsWith("nested.css"))
       return new Response(".icon{background:url(../uploads/icon.png)}");

@@ -23,7 +23,7 @@ async function rewriteCss(
       .replace(/\\/g, "\\\\")
       .replace(/"/g, '\\"')
       .replace(/[\r\n\f]/g, "\\A ")}"`;
-  const tokens = /\/\*|["']|\burl\s*\(|@import\s+/gi;
+  const tokens = /\/\*|["']|\burl\s*\(|@import(?=\s|["']|\/\*)/gi;
   let result = "";
   let copied = 0;
   let match: RegExpExecArray | null;
@@ -49,6 +49,16 @@ async function rewriteCss(
     const imported = token.toLowerCase().startsWith("@import");
     let start = tokens.lastIndex;
     while (/\s/.test(css[start] ?? "")) start++;
+    // Comments can separate the at-keyword from its string or URL token.
+    // Keep them in the output while locating the stylesheet reference.
+    if (imported) {
+      while (css.startsWith("/*", start)) {
+        const end = css.indexOf("*/", start + 2);
+        if (end < 0) break;
+        start = end + 2;
+        while (/\s/.test(css[start] ?? "")) start++;
+      }
+    }
     if (imported && css.slice(start, start + 3).toLowerCase() === "url") {
       const opening = /^url\s*\(/i.exec(css.slice(start));
       if (!opening) continue;
