@@ -35,9 +35,21 @@ def test_export_caps_checkpoint_reads_and_reports_incomplete_history():
 
     with pytest.raises(ExportLimit):
         asyncio.run(collect_export(Accessor(), cfg("2"), max_checkpoints=2))
+
+    async def unavailable_timing(rows, execution, checkpoints):
+        return rows, ["timing evidence unavailable"]
+
+    degraded = asyncio.run(
+        collect_export(Accessor(), cfg("2"), timing_enricher=unavailable_timing)
+    )
+    assert degraded["history_complete"]
+    assert degraded["history_warnings"] == []
+    assert degraded["timing_warnings"] == ["timing evidence unavailable"]
+    assert degraded["warnings"] == degraded["timing_warnings"]
+
     del states["1"]
     incomplete = asyncio.run(collect_export(Accessor(), cfg("2")))
-    assert not incomplete["history_complete"] and incomplete["warnings"]
+    assert not incomplete["history_complete"] and incomplete["history_warnings"]
 
 
 def test_zip_embeds_images_once_and_preserves_missing_image_warnings():
@@ -98,6 +110,49 @@ def test_zip_embeds_images_once_and_preserves_missing_image_warnings():
         data, "json", lambda p: pytest.fail("JSON must not read image files")
     )
     assert json.loads(content)["rows"][0]["images"][0]["path"] == image["path"]
+
+
+def test_markdown_compaction_keeps_retained_text_calls_and_images():
+    path = "/mnt/user-data/uploads/kept.png"
+    data = {
+        "thread_id": "t",
+        "head_checkpoint_id": "c",
+        "warnings": [],
+        "rows": [
+            {
+                "kind": "compaction",
+                "comparison": {
+                    "before_summary": "previous summary",
+                    "after_summary": "new summary",
+                    "removed_messages": [{"kind": "user", "text": "removed message"}],
+                    "retained_messages": [
+                        {
+                            "kind": "assistant",
+                            "text": "retained answer",
+                            "tool_calls": [
+                                {"name": "read_file", "args": "retained arguments"}
+                            ],
+                            "images": [
+                                {"name": "kept.png", "path": path, "size": "1 KB"}
+                            ],
+                        }
+                    ],
+                    "omitted_before_count": 0,
+                    "omitted_after_count": 0,
+                },
+            }
+        ],
+    }
+    content, warnings = build_download(data, "markdown", lambda _: b"image")
+    assert not warnings
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        markdown = archive.read("trajectory.md").decode()
+        before, after = markdown.split("#### 压缩后")
+        assert "removed message" in before
+        assert "retained answer" in after
+        assert "read_file" in after and "retained arguments" in after
+        image = next(p for p in archive.namelist() if p.startswith("images/"))
+        assert image in after and archive.read(image) == b"image"
 
 
 def test_child_markdown_nesting_preserves_tool_text_that_looks_like_headings():

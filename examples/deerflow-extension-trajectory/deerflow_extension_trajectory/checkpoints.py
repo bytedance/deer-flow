@@ -18,18 +18,57 @@ HIDDEN_CONTROL_NAMES = {
 }
 
 
+UPLOAD_TAG = re.compile(r"<(/?)(current_uploads|uploaded_files)>")
+UPLOAD_SIZE = re.compile(r"(?:>= )?[0-9]+(?:\.[0-9]+)?[ \t]*[KMGT]?B")
+MAX_UPLOAD_BLOCK_CHARS = 256 * 1024
+MAX_UPLOAD_ENTRIES = 512
+
+
 def uploaded_images(text, max_images=16):
     """Project upload references only; bytes remain behind the host's artifact ACL."""
     images = []
+    display = []
+    opening = None
+    copied = scanned = entries = 0
 
-    def replace_block(match):
-        entries = re.findall(
-            r"- (.+)\s*\(([\d.]+\s*(?:B|KB|MB|GB|TB))\)\s*\n\s*Path:\s*([^\n]+)",
-            match[2],
-        )
+    for tag in UPLOAD_TAG.finditer(text):
+        if not tag[1]:
+            opening = tag
+            continue
+        if opening is None or opening[2] != tag[2]:
+            continue
+        start, end = opening.end(), tag.start()
+        block_start = opening.start()
+        opening = None
+        scanned += end - start
+        if scanned > MAX_UPLOAD_BLOCK_CHARS:
+            break
+
+        lines = text[start:end].split("\n")
         accepted = 0
-        for name, size, raw_path in entries:
-            path = raw_path.strip()
+        complete = True
+        for index, line in enumerate(lines):
+            line = line.rstrip(" \t\r")
+            if line == "To work with these files:":
+                break
+            if not line.startswith("- "):
+                continue
+            entries += 1
+            if entries > MAX_UPLOAD_ENTRIES:
+                complete = False
+                break
+            name, delimiter, size = line[2:].rpartition(" (")
+            path_line = lines[index + 1].lstrip(" \t") if index + 1 < len(lines) else ""
+            if (
+                not delimiter
+                or not name.strip()
+                or not size.endswith(")")
+                or not UPLOAD_SIZE.fullmatch(size[:-1])
+                or not path_line.startswith("Path:")
+            ):
+                complete = False
+                continue
+            path = path_line[len("Path:") :].strip(" \t\r")
             if (
                 (max_images is not None and len(images) >= max_images)
                 or not path.startswith("/mnt/user-data/uploads/")
@@ -37,21 +76,68 @@ def uploaded_images(text, max_images=16):
                 or any(ord(char) < 32 or char == "\\" for char in path)
                 or not path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
             ):
+                complete = False
                 continue
-            images.append({"name": name.strip(), "path": path, "size": size})
+            images.append({"name": name.strip(), "path": path, "size": size[:-1]})
             accepted += 1
-        return "" if entries and accepted == len(entries) else match[0]
+        if complete and accepted:
+            display.append(text[copied:block_start])
+            copied = tag.end()
+        if entries > MAX_UPLOAD_ENTRIES or (
+            max_images is not None and len(images) >= max_images
+        ):
+            break
 
-    display = re.sub(
-        r"<(current_uploads|uploaded_files)>([\s\S]*?)</\1>", replace_block, text
-    )
-    return images, display.strip()
+    display.append(text[copied:])
+    return images, "".join(display).strip()
 
 
 def fingerprint(value):
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+def _visible_content(content):
+    """Project text and image blocks without carrying provider metadata."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, (list, tuple)):
+        return ""
+    blocks = []
+    for block in content:
+        match block:
+            case (str() as text) | {"type": "text", "text": str() as text}:
+                blocks.append({"type": "text", "text": text})
+            case {"type": "image_url", "image_url": {"url": str() as url}}:
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
+            case {"type": "image_url", "image_url": str() as url}:
+                blocks.append({"type": "image_url", "image_url": url})
+            case {"type": "image", "url": str() as url}:
+                blocks.append({"type": "image", "url": url})
+            case {
+                "type": "image",
+                "base64": str() as data,
+                "mime_type": str() as mime,
+            } if mime.startswith("image/"):
+                blocks.append({"type": "image", "base64": data, "mime_type": mime})
+            case {"type": "image", "source": {"type": "url", "url": str() as url}}:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+            case {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": str() as mime,
+                    "data": str() as data,
+                },
+            } if mime.startswith("image/"):
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": mime, "data": data},
+                    }
+                )
+    return blocks
 
 
 def project(snapshot, text_limit=TEXT_LIMIT, *, include_content=False):
@@ -74,17 +160,18 @@ def project(snapshot, text_limit=TEXT_LIMIT, *, include_content=False):
         model_error_fallback = (
             kind == "assistant" and extra.get("deerflow_error_fallback") is True
         )
-        content = message.get("content", "")
+        content = _visible_content(message.get("content", ""))
         text = (
             content
             if isinstance(content, str)
             else "\n".join(
-                block.get("text", "")
-                for block in content or ()
-                if isinstance(block, dict)
-                and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
+                block["text"] for block in content if block["type"] == "text"
             )
+        )
+        image_blocks = (
+            [block for block in content if block["type"] != "text"]
+            if isinstance(content, list)
+            else []
         )
         images, display_text = (
             uploaded_images(text, max_images=None if text_limit is None else 16)
@@ -94,36 +181,46 @@ def project(snapshot, text_limit=TEXT_LIMIT, *, include_content=False):
         calls = []
         truncated = text_limit is not None and len(text) > text_limit
         for call in message.get("tool_calls") or ():
-            args = json.dumps(call.get("args"), ensure_ascii=False, default=str)
+            raw_args = call.get("args")
+            name = call.get("name")
+            args = json.dumps(raw_args, ensure_ascii=False, default=str)
             truncated |= text_limit is not None and len(args) > text_limit
-            calls.append(
-                {
-                    "id": call.get("id"),
-                    "name": call.get("name"),
-                    "args": args[:text_limit],
-                    "args_fingerprint": fingerprint(call.get("args")),
-                    "operation_targets": operation_targets(
-                        call.get("name"), call.get("args")
-                    ),
-                }
-            )
+            projected_call = {
+                "id": call.get("id"),
+                "name": name,
+                "args": args[:text_limit],
+                "args_fingerprint": fingerprint(raw_args),
+                "operation_targets": operation_targets(name, raw_args),
+            }
+            if name == "task" and isinstance(raw_args, dict):
+                description = raw_args.get("description")
+                if isinstance(description, str) and (
+                    title := " ".join(description.split())
+                ):
+                    projected_call["task_description"] = (
+                        title if len(title) <= 180 else title[:179] + "…"
+                    )
+            calls.append(projected_call)
+        visible_fingerprint = fingerprint(
+            [
+                kind,
+                text,
+                image_blocks,
+                message.get("name"),
+                message.get("tool_calls"),
+                message.get("tool_call_id"),
+                message.get("status"),
+                extra.get("deerflow_tool_meta"),
+                extra.get(PROCESS_KEY),
+                model_error_fallback,
+            ]
+        )
         messages.append(
             {
                 "id": message.get("id")
-                or f"unidentified:{index}:{fingerprint(message)}",
+                or f"unidentified:{index}:{visible_fingerprint}",
                 "unidentified": not bool(message.get("id")),
-                "fingerprint": fingerprint(
-                    [
-                        kind,
-                        text,
-                        message.get("tool_calls"),
-                        message.get("tool_call_id"),
-                        message.get("status"),
-                        extra.get("deerflow_tool_meta"),
-                        extra.get(PROCESS_KEY),
-                        model_error_fallback,
-                    ]
-                ),
+                "fingerprint": visible_fingerprint,
                 "kind": kind,
                 "text": text[:text_limit],
                 "display_text": display_text[:text_limit],
@@ -156,8 +253,7 @@ def project(snapshot, text_limit=TEXT_LIMIT, *, include_content=False):
         "next": tuple(snapshot.next or ()),
         "versions": getattr(snapshot, "channel_versions", {}) or {},
         "update_source": (getattr(snapshot, "metadata", {}) or {}).get("source"),
-        "manual_compaction_seen": "manual_compaction"
-        in (getattr(snapshot, "versions_seen", {}) or {}),
+        "versions_seen": getattr(snapshot, "versions_seen", {}) or {},
         "created_at": snapshot.created_at,
         "thread_id": (snapshot.config or {}).get("configurable", {}).get("thread_id"),
         "checkpoint_id": (snapshot.config or {})
@@ -190,34 +286,59 @@ def transition(before, after, *, include_comparison=False):
     summary_changed = before["summary"] != after["summary"]
     rows = []
     if removed or summary_changed:
-        ran_summarizer = any(
-            "Summarization" in node
-            and not node.startswith("branch:")
-            and version != before.get("versions", {}).get(node)
-            for node, version in after.get("versions", {}).items()
+
+        def changed_summarizer(mapping):
+            previous_versions = before.get(mapping, {})
+            return any(
+                "Summarization" in node
+                and not node.startswith("branch:")
+                and version != previous_versions.get(node)
+                for node, version in after.get(mapping, {}).items()
+            )
+
+        ran_summarizer = changed_summarizer("versions_seen") or changed_summarizer(
+            "versions"
         )
-        # Repeated manual compactions inherit the same empty versions_seen entry.
-        # Require the host's update shape as well; the inherited marker alone is
-        # not proof of a new compaction. This is a snapshot-based classification,
-        # not an exact execution-event attribution.
+        manual_node = "manual_compaction"
+        before_seen = before.get("versions_seen", {})
+        after_seen = after.get("versions_seen", {})
+        # The host writes summary_text on every manual compaction, even
+        # when the text is identical. An inherited node marker alone is
+        # insufficient evidence that a generic state edit is a compaction.
+        summary_version = after.get("versions", {}).get("summary_text")
+        summary_written = summary_version is not None and summary_version != before.get(
+            "versions", {}
+        ).get("summary_text")
         manual_compaction = (
             after.get("update_source") == "update"
-            and after.get("manual_compaction_seen", False)
+            and manual_node in after_seen
             and bool(removed)
             and len(current) < len(previous)
             and bool(after["summary_text"].strip())
+            and (
+                summary_changed
+                or summary_written
+                or after_seen[manual_node] != before_seen.get(manual_node)
+            )
         )
-        compaction = summary_changed and (
+        compaction = (
             manual_compaction
             or ran_summarizer
-            or any("Summarization" in node for node in before["next"])
+            or (
+                summary_changed
+                and any("Summarization" in node for node in before["next"])
+            )
         )
         rows.append(
             {
                 "kind": "compaction" if compaction else "state_change",
-                "text": after["summary_text"]
-                if summary_changed
-                else "保存的消息集合发生变化；不能据此认定为压缩。",
+                "text": (
+                    "已移除部分消息，摘要未改变。"
+                    if compaction and not summary_changed
+                    else after["summary_text"]
+                    if summary_changed
+                    else "保存的消息集合发生变化；不能据此认定为压缩。"
+                ),
                 "before_count": len(previous),
                 "after_count": len(current),
                 "truncated": after["summary_truncated"] if summary_changed else False,
@@ -252,14 +373,17 @@ def transition(before, after, *, include_comparison=False):
             continue
         old = previous.get(message["id"])
         if old is None or old["fingerprint"] != message["fingerprint"]:
-            rows.append(
-                {
-                    key: value
-                    for key, value in message.items()
-                    if key not in {"fingerprint", "content"}
-                }
-                | {"updated": old is not None}
-            )
+            row = {
+                key: value
+                for key, value in message.items()
+                if key not in {"fingerprint", "content"}
+            }
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                block["type"] != "text" for block in content
+            ):
+                row["content"] = content
+            rows.append({**row, "updated": old is not None})
     for index, row in enumerate(rows):
         row.update(
             checkpoint_id=after["checkpoint_id"],
@@ -313,7 +437,7 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
     current = await saved_state(config)
     if current is None:
         warnings.append("此位置没有可读取的 checkpoint；可能未持久化或已被清理。")
-    processed = 0
+    row_count = 0
     while current and (current.config or {}).get("configurable", {}).get(
         "checkpoint_id"
     ):
@@ -321,14 +445,8 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
         checkpoint_id = current_config["checkpoint_id"]
         if checkpoint_id in seen:
             warnings.append("父链出现循环，已停止读取。")
-            return {
-                **scope,
-                "rows": sum(reversed(blocks), []),
-                "next_checkpoint": None,
-                "scanned": processed,
-                "warnings": warnings,
-                "checkpoint_ids": list(seen),
-            }
+            current = None
+            break
         seen.add(checkpoint_id)
         child = project(
             current, text_limit=text_limit, include_content=text_limit is None
@@ -352,26 +470,25 @@ async def read_page(accessor, config, limit=24, text_limit=TEXT_LIMIT):
                 parent = None
         else:
             parent = None
-        blocks.append(
-            transition(
-                project(
-                    parent, text_limit=text_limit, include_content=text_limit is None
-                )
-                if parent
-                else EMPTY,
-                child,
-                include_comparison=text_limit is None,
-            )
+        rows = transition(
+            project(parent, text_limit=text_limit, include_content=text_limit is None)
+            if parent
+            else EMPTY,
+            child,
+            include_comparison=text_limit is None,
         )
-        processed += 1
+        blocks.append((checkpoint_id, rows))
+        row_count += len(rows)
         current = parent
-        if processed >= limit or sum(len(block) for block in blocks) >= 120:
+        if len(blocks) >= limit or row_count >= 120:
             break
     return {
         **scope,
-        "rows": sum(reversed(blocks), []),
-        "checkpoint_ids": list(seen),
-        "scanned": processed,
+        "rows": [row for _, rows in reversed(blocks) for row in rows],
+        # Keep even checkpoints that emit no rows. Timing-only records can
+        # belong there, including when their message anchor is on another page.
+        "checkpoint_ids": [cid for cid, _ in reversed(blocks)],
+        "scanned": len(blocks),
         "warnings": warnings,
         "next_checkpoint": current.config["configurable"]["checkpoint_id"]
         if current

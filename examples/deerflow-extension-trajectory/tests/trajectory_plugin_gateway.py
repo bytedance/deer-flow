@@ -8,7 +8,7 @@ command-line preview imports the example source rather than an installed wheel.
 import asyncio
 import base64
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -45,10 +45,21 @@ PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII="
 )
 LONG_RESULT = "TOOL-RESULT-BEGIN " + "durable evidence " * 400 + " TOOL-RESULT-END"
+VISIBLE_PLAIN_TEXT = "FIRST-DISPATCH:"
+VISIBLE_TEXT_BLOCK = "inspect the source"
+VISIBLE_ANSWER = f"{VISIBLE_PLAIN_TEXT}\n{VISIBLE_TEXT_BLOCK}"
+VISIBLE_IMAGE_URL = "https://example.com/trajectory.png"
+PRIVATE_THINKING = "synthetic private reasoning"
+PRIVATE_SIGNATURE = "synthetic provider signature"
 
 
 async def seed_subagent_history(
-    app, mode="full", *, persist_parent_run_id=False, repeat_in_run=False
+    app,
+    mode="full",
+    *,
+    persist_parent_run_id=False,
+    repeat_in_run=False,
+    failure_evidence=False,
 ):
     """Real nested graphs write child namespaces and parent checkpoint lineage."""
     from langgraph.graph import END, START, StateGraph
@@ -80,6 +91,43 @@ async def seed_subagent_history(
             ]
         },
     )
+    if failure_evidence:
+
+        def fail(_state):
+            return {
+                "messages": [
+                    ToolMessage(
+                        content="Fixture child tool failed",
+                        tool_call_id="internal-call",
+                        name="echo_child",
+                        status="error",
+                    )
+                ]
+            }
+
+        def retry(state):
+            return {
+                "messages": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "retry",
+                                "name": "echo_child",
+                                "args": {"value": state["messages"][0].content},
+                            }
+                        ],
+                    )
+                ]
+            }
+
+        builder.add_node("initial_failure", fail)
+        builder.add_node("retry", retry)
+        builder.add_edge("plan", "initial_failure")
+        builder.add_edge("initial_failure", "retry")
+        builder.add_edge("retry", "tools")
+    else:
+        builder.add_edge("plan", "tools")
     builder.add_node("tools", ToolNode([echo_child]))
     # More than one history page, with no repeated visible messages.
     for index in range(26):
@@ -94,7 +142,6 @@ async def seed_subagent_history(
         },
     )
     builder.add_edge(START, "plan")
-    builder.add_edge("plan", "tools")
     builder.add_edge("idle25", "finish")
     builder.add_edge("finish", END)
     child_builder = builder
@@ -145,12 +192,20 @@ async def seed_subagent_history(
                         {
                             "id": "outer-shared",
                             "name": "task",
-                            "args": {"subagent_type": "bash", "prompt": "first"},
+                            "args": {
+                                "subagent_type": "bash",
+                                "prompt": "first",
+                                "description": "检查第一个子任务",
+                            },
                         },
                         {
                             "id": "outer-second",
                             "name": "task",
-                            "args": {"subagent_type": "bash", "prompt": "second"},
+                            "args": {
+                                "subagent_type": "bash",
+                                "prompt": "second",
+                                "description": "检查第二个子任务",
+                            },
                         },
                     ],
                 )
@@ -202,7 +257,16 @@ async def seed_history(app):
     messages.append(
         AIMessage(
             id="a1",
-            content="",
+            content=[
+                VISIBLE_PLAIN_TEXT,
+                {"type": "text", "text": VISIBLE_TEXT_BLOCK},
+                {
+                    "type": "thinking",
+                    "thinking": PRIVATE_THINKING,
+                    "signature": PRIVATE_SIGNATURE,
+                },
+                {"type": "image_url", "image_url": {"url": VISIBLE_IMAGE_URL}},
+            ],
             tool_calls=[
                 {"id": "call1", "name": "read_file", "args": {"path": "/example.txt"}}
             ],
@@ -311,7 +375,8 @@ async def seed_timing_history(app, paths):
     repository = TimingRepository(
         paths.base_dir / "extensions/trajectory/timings.sqlite"
     )
-    await repository.aappend(
+    await asyncio.to_thread(
+        repository.append,
         {
             **recorded("model", "fixture-model", 15, outcome="timeout")[KEY],
             "user_id": "alice",
@@ -320,7 +385,7 @@ async def seed_timing_history(app, paths):
             "parent_checkpoint_id": saved["configurable"]["checkpoint_id"],
             "ended_at": "2026-01-01T00:00:00Z",
             "error_type": "APITimeoutError",
-        }
+        },
     )
 
 
@@ -411,6 +476,7 @@ def create_app(
     persist_parent_run_id=False,
     repeat_in_run=False,
     timing_evidence=False,
+    child_failure_evidence=False,
 ):
     directory = Path(directory)
     paths = Paths(base_dir=directory / "home")
@@ -439,6 +505,7 @@ def create_app(
                     mode,
                     persist_parent_run_id=persist_parent_run_id,
                     repeat_in_run=repeat_in_run,
+                    failure_evidence=child_failure_evidence,
                 )
                 if timing_evidence:
                     await seed_timing_history(app, paths)
@@ -479,7 +546,13 @@ def create_app(
                 app.state.extensions = extensions
                 for _, router in extensions.routers:
                     app.include_router(router)
-                yield
+                from deerflow_extension_api import ExtensionRuntimeDeps
+
+                async with AsyncExitStack() as resources:
+                    for _, service in extensions.services:
+                        resources.push_async_callback(service.stop)
+                        await service.start(ExtensionRuntimeDeps())
+                    yield
 
     app = FastAPI(lifespan=lifespan)
 
@@ -516,7 +589,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     with TemporaryDirectory(prefix="deerflow-trajectory-test-") as directory:
         uvicorn.run(
-            create_app(directory, timing_evidence=True),
+            create_app(directory, timing_evidence=True, child_failure_evidence=True),
             host="127.0.0.1",
             port=int(sys.argv[1]),
             log_level="warning",

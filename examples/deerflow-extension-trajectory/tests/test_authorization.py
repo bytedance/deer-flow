@@ -1,9 +1,14 @@
+import os
 from types import SimpleNamespace
 
 import pytest
 from deerflow_extension_trajectory.exporting import ExportLimit
 
 
+@pytest.mark.skipif(
+    os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
+    reason="requires no-follow directory-relative file access",
+)
 def test_images_are_scoped_to_owner_uploads_without_symlink_escape(
     tmp_path, monkeypatch
 ):

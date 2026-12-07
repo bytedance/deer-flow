@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import hmac
 import json
 import os
@@ -15,12 +14,19 @@ from deerflow_extension_api.auth import resolve_principal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from .checkpoints import read_page
-from .exporting import MAX_IMAGE_BYTES, ExportLimit, build_download, collect_export
+from .exporting import (
+    MAX_IMAGE_BYTES,
+    ExportLimit,
+    ImageReadUnsupported,
+    build_download,
+    collect_export,
+)
 from .subagents import child_selection, discover_children, validate_child
 
-_KEY = secrets.token_bytes(32)
+CURSOR_SECRET_ENV = "DEERFLOW_TRAJECTORY_CURSOR_SECRET"
+_EPHEMERAL_CURSOR_KEY = secrets.token_bytes(32)
 _READERS = asyncio.Semaphore(2)
-_EXPORTS = asyncio.Semaphore(1)
+EXPORT_TIMEOUT_SECONDS = 120
 MAX_COMPARISON_BYTES = 8 * 1024 * 1024
 
 
@@ -39,6 +45,10 @@ def read_export_image(thread_id, user_id, virtual_path):
         raise ValueError("Invalid path")
     if not virtual_path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
         raise ValueError("Unsupported image")
+    if os.open not in os.supports_dir_fd or not all(
+        hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
+    ):
+        raise ImageReadUnsupported()
     root = get_paths().sandbox_uploads_dir(thread_id, user_id=user_id)
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -72,39 +82,44 @@ def read_export_image(thread_id, user_id, virtual_path):
         os.close(descriptor)
 
 
-def encode_cursor(user, thread, checkpoint):
-    data = base64.urlsafe_b64encode(
-        json.dumps([user, thread, checkpoint]).encode()
-    ).decode()
-    return data + "." + hmac.new(_KEY, data.encode(), hashlib.sha256).hexdigest()
+class CursorSigner:
+    """Sign each trajectory cursor for its owner, thread and purpose."""
 
+    def __init__(self):
+        configured = os.environ.get(CURSOR_SECRET_ENV)
+        if configured is None:
+            self._key = _EPHEMERAL_CURSOR_KEY
+        else:
+            self._key = configured.encode()
+            if len(self._key) < 32 or not configured.strip():
+                raise ValueError(f"{CURSOR_SECRET_ENV} must contain at least 32 bytes")
 
-def decode_cursor(cursor, user, thread):
-    try:
-        data, signature = cursor.split(".")
-        expected = hmac.new(_KEY, data.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected):
-            raise ValueError
-        owner, thread_id, checkpoint = json.loads(base64.urlsafe_b64decode(data))
-        if (owner, thread_id) != (user, thread) or not isinstance(checkpoint, str):
-            raise ValueError
-        return checkpoint
-    except (ValueError, TypeError, UnicodeError) as exc:
-        raise HTTPException(409, "分页标记失效，请刷新轨迹页后重试。") from exc
+    def _signature(self, encoded):
+        return hmac.digest(
+            self._key,
+            b"deerflow:trajectory:cursor:v1\0" + encoded.encode("ascii"),
+            "sha256",
+        ).hex()
 
+    def encode(self, user, thread, purpose, **fields):
+        data = base64.urlsafe_b64encode(
+            json.dumps([user, thread, purpose, fields], separators=(",", ":")).encode()
+        ).decode("ascii")
+        return data + "." + self._signature(data)
 
-def scoped_cursor(user, thread, kind, **fields):
-    return encode_cursor(user, thread, json.dumps({"kind": kind, **fields}))
-
-
-def decode_scoped_cursor(cursor, user, thread, kind):
-    try:
-        data = json.loads(decode_cursor(cursor, user, thread))
-        if not isinstance(data, dict) or data.get("kind") != kind:
-            raise ValueError
-        return data
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(409, "子轨迹标记失效，请刷新轨迹后重试。") from exc
+    def decode(self, cursor, user, thread, purpose):
+        try:
+            data, signature = cursor.split(".", 1)
+            if not hmac.compare_digest(signature, self._signature(data)):
+                raise ValueError
+            owner, thread_id, kind, fields = json.loads(base64.urlsafe_b64decode(data))
+            if (owner, thread_id, kind) != (user, thread, purpose) or not isinstance(
+                fields, dict
+            ):
+                raise ValueError
+            return fields
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(409, "分页标记失效，请刷新轨迹页后重试。") from exc
 
 
 def child_accessor(parent):
@@ -186,6 +201,18 @@ def build_router(repository=None):
     from .timing import TimingOptions, TimingRepository
 
     repository = repository or TimingRepository()
+    signer = CursorSigner()
+    export_slots = asyncio.Semaphore(1)
+    packaging_stop = None
+
+    def release_packaging_slot():
+        nonlocal packaging_stop
+        packaging_stop = None
+        export_slots.release()
+
+    def observe_abandoned_export(job):
+        if not job.cancelled():
+            job.exception()
 
     async def enrich(page, user, thread, execution=None):
         page["rows"], notes = await repository.enrich(
@@ -212,7 +239,11 @@ def build_router(repository=None):
         if principal is None:
             raise HTTPException(401, "Authentication required")
         checkpoint = (
-            decode_cursor(cursor, principal.user_id, thread_id) if cursor else None
+            signer.decode(cursor, principal.user_id, thread_id, "history")[
+                "checkpoint_id"
+            ]
+            if cursor
+            else None
         )
         try:
             # Limit concurrent reads and total request time, including queueing.
@@ -234,7 +265,9 @@ def build_router(repository=None):
             ) from exc
         next_checkpoint = page.pop("next_checkpoint")
         page["next_cursor"] = (
-            encode_cursor(principal.user_id, thread_id, next_checkpoint)
+            signer.encode(
+                principal.user_id, thread_id, "history", checkpoint_id=next_checkpoint
+            )
             if next_checkpoint
             else None
         )
@@ -246,7 +279,7 @@ def build_router(repository=None):
         for row in page["rows"]:
             for call in row.get("tool_calls", []):
                 if call.get("name") == "task" and call.get("id"):
-                    call["subagent_cursor"] = scoped_cursor(
+                    call["subagent_cursor"] = signer.encode(
                         principal.user_id,
                         thread_id,
                         "invocation",
@@ -254,8 +287,11 @@ def build_router(repository=None):
                         tool_call_id=call["id"],
                     )
             if row["kind"] == "compaction":
-                row["comparison_cursor"] = encode_cursor(
-                    principal.user_id, thread_id, row["checkpoint_id"]
+                row["comparison_cursor"] = signer.encode(
+                    principal.user_id,
+                    thread_id,
+                    "comparison",
+                    checkpoint_id=row["checkpoint_id"],
                 )
         return page
 
@@ -271,9 +307,7 @@ def build_router(repository=None):
         principal = resolve_principal(request)
         if principal is None:
             raise HTTPException(401, "Authentication required")
-        invocation = decode_scoped_cursor(
-            cursor, principal.user_id, thread_id, "invocation"
-        )
+        invocation = signer.decode(cursor, principal.user_id, thread_id, "invocation")
         try:
             async with asyncio.timeout(20), _READERS:
                 accessor, config = await build_thread_checkpoint_state_accessor(
@@ -293,7 +327,7 @@ def build_router(repository=None):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         for child in children:
-            child["cursor"] = scoped_cursor(
+            child["cursor"] = signer.encode(
                 principal.user_id,
                 thread_id,
                 "child",
@@ -314,7 +348,7 @@ def build_router(repository=None):
         principal = resolve_principal(request)
         if principal is None:
             raise HTTPException(401, "Authentication required")
-        selection = decode_scoped_cursor(cursor, principal.user_id, thread_id, "child")
+        selection = signer.decode(cursor, principal.user_id, thread_id, "child")
         child = selection["child"]
         try:
             async with asyncio.timeout(20), _READERS:
@@ -332,7 +366,7 @@ def build_router(repository=None):
             raise HTTPException(409, str(exc)) from exc
         checkpoint = page.pop("next_checkpoint")
         page["next_cursor"] = (
-            scoped_cursor(
+            signer.encode(
                 principal.user_id,
                 thread_id,
                 "child",
@@ -344,10 +378,10 @@ def build_router(repository=None):
         )
         for row in page["rows"]:
             if row["kind"] == "compaction":
-                row["comparison_cursor"] = scoped_cursor(
+                row["comparison_cursor"] = signer.encode(
                     principal.user_id,
                     thread_id,
-                    "child",
+                    "comparison",
                     child=child,
                     checkpoint_id=row["checkpoint_id"],
                 )
@@ -365,28 +399,22 @@ def build_router(repository=None):
         principal = resolve_principal(request)
         if principal is None:
             raise HTTPException(401, "Authentication required")
-        checkpoint = decode_cursor(cursor, principal.user_id, thread_id)
-        selection = None
-        if checkpoint.startswith("{"):
-            selection = decode_scoped_cursor(
-                cursor, principal.user_id, thread_id, "child"
-            )
-            checkpoint = selection["checkpoint_id"]
+        selection = signer.decode(cursor, principal.user_id, thread_id, "comparison")
+        checkpoint = selection["checkpoint_id"]
+        child = selection.get("child")
         try:
             async with asyncio.timeout(20):
                 async with _READERS:
                     accessor, config = await build_thread_checkpoint_state_accessor(
                         request,
                         thread_id=thread_id,
-                        checkpoint_id=None if selection else checkpoint,
+                        checkpoint_id=None if child else checkpoint,
                         fail_closed=True,
                     )
-                    if selection:
+                    if child:
                         accessor = child_accessor(accessor)
-                        config = child_selection(
-                            thread_id, selection["child"], checkpoint
-                        )
-                        await validate_child(accessor, config, selection["child"])
+                        config = child_selection(thread_id, child, checkpoint)
+                        await validate_child(accessor, config, child)
                     page = await read_page(accessor, config, limit=1, text_limit=None)
                     comparison = next(
                         (
@@ -440,9 +468,13 @@ def build_router(repository=None):
                 )
             except (ValueError, RecursionError) as exc:
                 raise HTTPException(422, "慢阈值设置无效。") from exc
+        nonlocal packaging_stop
+        if packaging_stop is not None and packaging_stop.is_set():
+            raise HTTPException(503, "上一次导出正在结束，请稍后重试。")
         try:
-            async with asyncio.timeout(120):
-                async with _EXPORTS:
+            async with asyncio.timeout(EXPORT_TIMEOUT_SECONDS):
+                await export_slots.acquire()
+                try:
                     accessor, config = await build_thread_checkpoint_state_accessor(
                         request,
                         thread_id=thread_id,
@@ -465,26 +497,34 @@ def build_router(repository=None):
                         ),
                     )
                     stop = threading.Event()
-                    job = asyncio.create_task(
-                        asyncio.to_thread(
-                            build_download,
-                            data,
-                            format,
-                            lambda path: read_export_image(
-                                thread_id, principal.user_id, path
-                            ),
-                            stop,
-                        )
-                    )
-                    try:
-                        content, warnings = await asyncio.shield(job)
-                    except asyncio.CancelledError:
-                        stop.set()
+                    loop = asyncio.get_running_loop()
+
+                    def package():
                         try:
-                            await asyncio.shield(job)
-                        except Exception:
-                            pass
-                        raise
+                            return build_download(
+                                data,
+                                format,
+                                lambda path: read_export_image(
+                                    thread_id, principal.user_id, path
+                                ),
+                                stop,
+                            )
+                        finally:
+                            # Only the packaging thread can say it has stopped.
+                            # A cancelled request can return before it finishes.
+                            loop.call_soon_threadsafe(release_packaging_slot)
+
+                    job = loop.run_in_executor(None, package)
+                    packaging_stop = stop
+                except BaseException:
+                    export_slots.release()
+                    raise
+                try:
+                    content, warnings = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    stop.set()
+                    job.add_done_callback(observe_abandoned_export)
+                    raise
         except ExportLimit as exc:
             raise HTTPException(413, str(exc)) from exc
         except LookupError as exc:

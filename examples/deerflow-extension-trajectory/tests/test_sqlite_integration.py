@@ -4,6 +4,7 @@ import io
 import zipfile
 from functools import partial
 
+import pytest
 from fastapi.testclient import TestClient
 
 from trajectory_plugin_gateway import (
@@ -11,8 +12,14 @@ from trajectory_plugin_gateway import (
     LONG_RESULT,
     OTHER_THREAD,
     PNG,
+    PRIVATE_SIGNATURE,
+    PRIVATE_THINKING,
     THREAD,
     TIMING_THREAD,
+    VISIBLE_ANSWER,
+    VISIBLE_IMAGE_URL,
+    VISIBLE_PLAIN_TEXT,
+    VISIBLE_TEXT_BLOCK,
     create_app,
     state_accessor,
 )
@@ -68,6 +75,21 @@ def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
         comparison = export["rows"][4]["comparison"]
         assert comparison["removed_messages"][2]["text"] == LONG_RESULT
         assert comparison["after_summary"] == "COMPACTED: first turn researched"
+        assert comparison["removed_messages"][1]["content"] == [
+            {"type": "text", "text": VISIBLE_PLAIN_TEXT},
+            {"type": "text", "text": VISIBLE_TEXT_BLOCK},
+            {"type": "image_url", "image_url": {"url": VISIBLE_IMAGE_URL}},
+        ]
+        assert PRIVATE_THINKING not in response.text
+        assert PRIVATE_SIGNATURE not in response.text
+        detail = client.get(
+            BASE + "/compaction",
+            headers=ALICE,
+            params={"cursor": before[4]["comparison_cursor"]},
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == comparison
+        assert before[1]["text"] == VISIBLE_ANSWER
         assert before[2]["truncated"]
         assert export["rows"][1]["tool_calls"][0]["name"] == "read_file"
     # New app, saver and connection. No writes/seeding on reopen, so this must
@@ -87,11 +109,101 @@ def test_sqlite_reopen_restores_pre_compaction_history_and_export(tmp_path):
             markdown = bundle.read("trajectory.md").decode()
             assert "FIRST-TURN" in markdown and "LATEST-TURN" in markdown
             assert LONG_RESULT in markdown
+            assert VISIBLE_ANSWER in markdown and VISIBLE_IMAGE_URL in markdown
+            assert PRIVATE_THINKING not in markdown
+            assert PRIVATE_SIGNATURE not in markdown
             assert "#### 压缩前" in markdown and "#### 压缩后" in markdown
             images = [name for name in bundle.namelist() if name.startswith("images/")]
             assert len(images) == 1
             assert images[0] in markdown
             assert bundle.read(images[0]) == PNG
+
+
+def test_unsupported_image_reader_preserves_the_markdown_download(
+    tmp_path, monkeypatch
+):
+    from deerflow_extension_trajectory import gateway
+
+    with TestClient(create_app(tmp_path)) as client:
+        monkeypatch.delattr(gateway.os, "O_NOFOLLOW", raising=False)
+        response = client.get(BASE + "/export?format=markdown", headers=ALICE)
+        assert response.status_code == 200
+        assert response.headers["x-trajectory-warnings"] == "1"
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            assert not any(p.startswith("images/") for p in archive.namelist())
+            markdown = archive.read("trajectory.md").decode()
+            notes = archive.read("EXPORT_NOTES.txt").decode()
+        assert LONG_RESULT in markdown
+        assert "当前平台不支持安全读取上传图片" in markdown
+        assert "当前平台不支持安全读取上传图片" in notes
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.asyncio
+async def test_cancelled_export_keeps_slot_until_packaging_finishes(
+    tmp_path, monkeypatch, timeout
+):
+    import asyncio
+    import threading
+
+    import httpx
+    from deerflow_extension_trajectory import gateway
+
+    entered, release = threading.Event(), threading.Event()
+    stops = []
+
+    async def collect(*args, **kwargs):
+        return {}
+
+    def package(data, format, image_reader, stop):
+        stops.append(stop)
+        entered.set()
+        assert release.wait(4)
+        return b"{}", []
+
+    monkeypatch.setattr(gateway, "collect_export", collect)
+    monkeypatch.setattr(gateway, "build_download", package)
+    if timeout:
+        monkeypatch.setattr(gateway, "EXPORT_TIMEOUT_SECONDS", 0.2)
+
+    app = create_app(tmp_path, seed=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+    ):
+        request = asyncio.create_task(client.get(BASE + "/export", headers=ALICE))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1)
+            if timeout:
+                timed_out = await asyncio.wait_for(request, 1)
+                assert timed_out.status_code == 503
+                assert "导出超过" in timed_out.json()["detail"]
+                assert stops[0].is_set()
+            else:
+                request.cancel()
+                assert await asyncio.to_thread(stops[0].wait, 1)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            response = await asyncio.wait_for(
+                client.get(BASE + "/export", headers=ALICE), 1
+            )
+            assert response.status_code == 503, response.text
+            assert "上一次导出正在结束" in response.json()["detail"]
+            assert len(stops) == 1
+        finally:
+            release.set()
+
+        async with asyncio.timeout(2):
+            while True:
+                response = await client.get(BASE + "/export", headers=ALICE)
+                if response.status_code != 503:
+                    break
+                await asyncio.sleep(0.01)
+        assert response.status_code == 200
+        assert len(stops) == 2
 
 
 def test_compaction_comparison_is_full_lazy_owner_scoped_and_survives_reopen(
@@ -160,11 +272,13 @@ def test_compaction_comparison_is_full_lazy_owner_scoped_and_survives_reopen(
 
 
 def test_comparison_rejects_missing_history_and_non_compaction_checkpoint(tmp_path):
-    from deerflow_extension_trajectory.gateway import encode_cursor
+    from deerflow_extension_trajectory.gateway import CursorSigner
 
     with TestClient(create_app(tmp_path)) as client:
         first = client.app.state.first_checkpoint["configurable"]["checkpoint_id"]
-        cursor = encode_cursor("alice", THREAD, first)
+        cursor = CursorSigner().encode(
+            "alice", THREAD, "comparison", checkpoint_id=first
+        )
         assert (
             client.get(
                 BASE + "/compaction", headers=ALICE, params={"cursor": cursor}
@@ -185,8 +299,10 @@ def test_comparison_rejects_missing_history_and_non_compaction_checkpoint(tmp_pa
 def test_real_owner_acl_cursor_scope_account_switch_and_deleted_thread(
     tmp_path, monkeypatch
 ):
-    from deerflow_extension_trajectory import gateway
+    import secrets
+    from deerflow_extension_trajectory.gateway import CURSOR_SECRET_ENV
 
+    monkeypatch.setenv(CURSOR_SECRET_ENV, secrets.token_hex(32))
     with TestClient(create_app(tmp_path)) as client:
         routes = [
             BASE + "/checkpoints",
@@ -222,8 +338,12 @@ def test_real_owner_acl_cursor_scope_account_switch_and_deleted_thread(
             ).status_code
             == 409
         )
-        # A new Gateway process uses a new signing key: old cursors fail closed.
-        monkeypatch.setattr(gateway, "_KEY", b"new-gateway-process-key")
+    with TestClient(create_app(tmp_path, seed=False)) as replica:
+        response = replica.get(routes[0], headers=ALICE, params={"cursor": cursor})
+        assert response.status_code == 200 and response.json()["rows"]
+
+    monkeypatch.setenv(CURSOR_SECRET_ENV, secrets.token_hex(32))
+    with TestClient(create_app(tmp_path, seed=False)) as client:
         assert (
             client.get(routes[0], headers=ALICE, params={"cursor": cursor}).status_code
             == 409

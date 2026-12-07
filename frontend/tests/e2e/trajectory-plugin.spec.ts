@@ -305,7 +305,7 @@ test("compaction expands into full before/after columns with lazy loading", asyn
   ).toBeTruthy();
 });
 
-test("native child steps appear as outer rows beside their delegation and export full evidence", async ({
+test("child cards open independently under their delegations and locate tool failures", async ({
   page,
 }, testInfo) => {
   test.setTimeout(90_000);
@@ -315,70 +315,77 @@ test("native child steps appear as outer rows beside their delegation and export
     `/workspace/extensions/community.trajectory/viewer?thread_id=${threadId}`,
   );
   const parent = page
-    .locator(
-      ".trajectory-turn-rows > .trajectory-assistant:not(.trajectory-subagent-row)",
-    )
+    .locator(".trajectory-turn-rows > .trajectory-assistant")
     .filter({ hasText: "Delegate two children" });
   await expect(parent).toHaveCount(1);
-  const childRows = page.locator(
-    ".trajectory-turn-rows > .trajectory-subagent-row",
+  const first = parent.locator(
+    '[data-tool-call-id="outer-shared"] > .trajectory-subagent-card',
   );
-  await expect(childRows).toHaveCount(8);
-  expect(
-    await parent
-      .locator(":scope > details")
-      .evaluate((box) => (box as HTMLDetailsElement).open),
-  ).toBe(false);
-  await expect(parent.locator(".trajectory-subagent-row")).toHaveCount(0);
-  await expect(page.locator(".trajectory-subagents")).toHaveCount(0);
-  const first = childRows.and(
-    page.locator('[data-execution-id^="parent-two-outer-shared-"]'),
+  const second = parent.locator(
+    '[data-tool-call-id="outer-second"] > .trajectory-subagent-card',
   );
-  const second = childRows.and(
-    page.locator('[data-execution-id^="parent-two-outer-second-"]'),
+  const firstSummary = first.locator(":scope > summary");
+  await expect(firstSummary).toContainText("检查第一个子任务");
+  await expect(first.locator(".trajectory-subagent-meta")).toContainText(
+    "bash",
   );
-  await expect(first).toHaveCount(4);
-  await expect(second).toHaveCount(4);
-  const tool = first.and(page.locator(".trajectory-tool"));
-  await expect(tool.locator(".trajectory-line")).toContainText(
-    "子 agent · bash · 工具结果",
+  await expect(firstSummary).toContainText("6 个步骤");
+  await expect(second.locator(":scope > summary")).toContainText(
+    "检查第二个子任务",
   );
-  await expect(tool.locator(".trajectory-preview")).toContainText("echo_child");
-  await tool.locator(":scope > details > summary").click();
+  await expect(first).toHaveAttribute(
+    "data-execution-id",
+    /^parent-two-outer-shared-/,
+  );
+  await expect(second).toHaveAttribute(
+    "data-execution-id",
+    /^parent-two-outer-second-/,
+  );
+  await expect(parent.locator(":scope > details")).not.toHaveAttribute(
+    "open",
+    "",
+  );
+  await expect(first).not.toHaveAttribute("open", "");
+  await expect(second).not.toHaveAttribute("open", "");
+
+  await firstSummary.click();
+  await expect(first.locator(".trajectory-subagent-row")).toHaveCount(6);
+  await expect(second.locator(".trajectory-subagent-row")).toHaveCount(0);
+  const callRow = first
+    .locator(".trajectory-assistant")
+    .filter({ hasText: "调用 echo_child" })
+    .first();
+  await callRow.locator(":scope > details > summary").click();
+  const toolCall = callRow.locator(".trajectory-call");
+  await toolCall.locator(":scope > summary").click();
+  await expect(toolCall.getByText("参数", { exact: true })).toBeVisible();
+  await expect(toolCall.locator(".trajectory-call-result")).toContainText(
+    "Fixture child tool failed",
+  );
+  const failure = first
+    .locator(".trajectory-tool")
+    .filter({ hasText: "Fixture child tool failed" });
+  await toolCall.getByRole("button", { name: "定位结果", exact: true }).click();
+  await expect(failure).toHaveClass(/trajectory-located/);
+  await expect(failure.locator(":scope > details > summary")).toBeFocused();
+
+  await firstSummary.click();
+  const toolsPanel = page.locator(".trajectory-tools-panel");
+  await toolsPanel.locator(":scope > summary").click();
+  await toolsPanel
+    .getByRole("button", {
+      name: /定位：子 agent 检查第二个子任务 · echo_child · 失败 ·/,
+    })
+    .click();
+  await expect(first).not.toHaveAttribute("open", "");
+  await expect(second).toHaveAttribute("open", "");
+  await expect(second.locator(".trajectory-located")).toContainText(
+    "Fixture child tool failed",
+  );
   await expect(
-    tool.locator("pre").filter({ hasText: "CHILD-TOOL-BEGIN" }),
-  ).toContainText("CHILD-TOOL-BEGIN");
-  await expect(
-    page.getByText(
-      /子执行：|所属委派|执行内保存顺序|证据定位|调用 ID：|调用与结果|完全相同调用/,
-    ),
-  ).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: /^定位调用$|^定位结果$/ }),
-  ).toHaveCount(0);
-  const order = await page.locator(".trajectory-turn-rows").evaluate((list) => {
-    const rows = Array.from(list.children);
-    const start = rows.findIndex(
-      (row) =>
-        !row.classList.contains("trajectory-subagent-row") &&
-        row.textContent?.includes("Delegate two children"),
-    );
-    const end = rows.findIndex(
-      (row, index) =>
-        index > start &&
-        row.classList.contains("trajectory-tool") &&
-        !row.classList.contains("trajectory-subagent-row"),
-    );
-    return (
-      start >= 0 &&
-      end > start &&
-      rows
-        .slice(start + 1, end)
-        .filter((row) => row.classList.contains("trajectory-subagent-row"))
-        .length === 8
-    );
-  });
-  expect(order).toBe(true);
+    second.locator(".trajectory-located > details > summary"),
+  ).toBeFocused();
+
   await page.locator(".trajectory-export > summary").click();
   const pending = page.waitForEvent("download");
   await page.getByRole("button", { name: "JSON", exact: true }).click();

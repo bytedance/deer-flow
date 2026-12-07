@@ -1,7 +1,6 @@
 """Observe full model responses and independent tool invocations."""
 
 import asyncio
-import logging
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from time import perf_counter_ns
@@ -13,7 +12,6 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from .timing import KEY
 
-logger = logging.getLogger(__name__)
 _tool_failure = ContextVar("trajectory_tool_failure", default=None)
 
 
@@ -159,11 +157,8 @@ class TimingMiddleware(AgentMiddleware):
             self._finish(record, start, result, error, failure)
             if token is not None:
                 _tool_failure.reset(token)
-            try:
-                if record.get("thread_id"):
-                    self.repository.append(record)
-            except Exception:
-                logger.warning("Could not persist trajectory timing", exc_info=True)
+            if record.get("thread_id"):
+                self.repository.enqueue(record)
 
     async def _async(self, request, handler):
         record, start = self._begin(request)
@@ -180,11 +175,8 @@ class TimingMiddleware(AgentMiddleware):
             self._finish(record, start, result, error, failure)
             if token is not None:
                 _tool_failure.reset(token)
-            try:
-                if record.get("thread_id"):
-                    await self.repository.aappend(record)
-            except Exception:
-                logger.warning("Could not persist trajectory timing", exc_info=True)
+            if record.get("thread_id"):
+                self.repository.enqueue(record)
 
     def wrap_model_call(self, request, handler):
         return self._sync(request, handler)

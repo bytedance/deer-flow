@@ -24,6 +24,10 @@ class ExportLimit(ValueError):
     pass
 
 
+class ImageReadUnsupported(OSError):
+    """The platform cannot safely open an upload for export."""
+
+
 async def collect_export(
     accessor,
     config,
@@ -41,12 +45,13 @@ async def collect_export(
     thread_id = config["configurable"]["thread_id"]
     namespace = config["configurable"].get("checkpoint_ns", "")
     head_id = config["configurable"]["checkpoint_id"]
-    batches, warnings, seen = [], [], set()
+    batches, seen = [], set()
+    history_warnings, timing_warnings, subagent_warnings = [], [], []
     scanned = size = row_count = 0
     while True:
         cid = config["configurable"]["checkpoint_id"]
         if cid in seen:
-            warnings.append("checkpoint 父链出现循环，历史不完整。")
+            history_warnings.append("checkpoint 父链出现循环，历史不完整。")
             break
         seen.add(cid)
         if scanned >= max_checkpoints:
@@ -58,7 +63,7 @@ async def collect_export(
             page["rows"], notes = await timing_enricher(
                 page["rows"], execution_id, page.get("checkpoint_ids", [])
             )
-            page["warnings"].extend(notes)
+            timing_warnings.extend(notes)
         scanned += page["scanned"]
         for row in page["rows"]:
             row.setdefault("checkpoint_ns", namespace)
@@ -70,7 +75,7 @@ async def collect_export(
                 "轨迹超过 32 MB 或 50000 条记录，未生成不完整的导出文件。"
             )
         batches.append(page["rows"])
-        warnings.extend(page["warnings"])
+        history_warnings.extend(page["warnings"])
         if not page["next_checkpoint"]:
             break
         config = {
@@ -87,9 +92,8 @@ async def collect_export(
         "thread_id": thread_id,
         "head_checkpoint_id": head_id,
         "exported_at": datetime.now(UTC).isoformat(),
-        "history_complete": not warnings,
+        "history_complete": not history_warnings,
         "scanned": scanned,
-        "warnings": list(dict.fromkeys(warnings)),
         "scope": "当前分支保存的用户、助手、工具与状态变化；不包含完整模型请求。时间为快照保存时间。图片引用不保证历史文件版本仍在。",
         "rows": analyze_rows(
             [row for batch in reversed(batches) for row in batch],
@@ -107,9 +111,9 @@ async def collect_export(
                 children, notes = await discover_children(
                     accessor, config, row["checkpoint_id"], call["id"]
                 )
-                warnings.extend(notes)
+                subagent_warnings.extend(notes)
                 if not children:
-                    warnings.append(
+                    subagent_warnings.append(
                         "部分 task 委派没有可关联的子 checkpoint；子历史可能未启用或已被清理。"
                     )
                 call["subagents"] = []
@@ -135,22 +139,29 @@ async def collect_export(
                         raise ExportLimit(
                             "主子轨迹超过导出容量上限，未生成不完整的导出文件。"
                         )
-                    warnings.extend(child_data["warnings"])
+                    subagent_warnings.extend(child_data["warnings"])
                     call["subagents"].append({**child_data, **child})
         data["scanned"] = scanned
-        data["warnings"] = list(dict.fromkeys(warnings))
-        data["history_complete"] = not warnings
         data["scope"] += " 子执行按 task 委派分组，不代表并发主子执行的全局时间顺序。"
     if timing_enricher is not None:
         data["scope"] += (
             " 耗时来自实际调用计时；独立计时记录的时间为调用结束时间，缺少证据不估算。"
         )
+    data["history_warnings"] = list(dict.fromkeys(history_warnings))
+    data["timing_warnings"] = list(dict.fromkeys(timing_warnings))
+    data["subagent_warnings"] = list(dict.fromkeys(subagent_warnings))
+    data["warnings"] = list(
+        dict.fromkeys(history_warnings + timing_warnings + subagent_warnings)
+    )
     return data
 
 
 def all_rows(data):
     for row in data["rows"]:
         yield row
+        if comparison := row.get("comparison"):
+            yield from comparison["removed_messages"]
+            yield from comparison["retained_messages"]
         for call in row.get("tool_calls", []):
             for child in call.get("subagents", []):
                 yield from all_rows(child)
@@ -164,8 +175,48 @@ def fenced(text):
     return f"{fence}\n{text}\n{fence}\n"
 
 
-def comparison_markdown(comparison, labels, heading_level=4):
+def image_markdown(message, images):
+    lines = []
+    for image in message.get("images", []):
+        lines.append(fenced(f"{image['name']} · {image['size']}"))
+        local = images.get(image["path"])
+        lines += [
+            f"![上传图片]({local})" if local else "图片未打包；见导出提示。",
+            "",
+        ]
+    return lines
+
+
+def structured_images_markdown(content):
+    if not isinstance(content, list):
+        return []
+    images = [block for block in content if block["type"] != "text"]
+    return (
+        ["结构化图片：", fenced(json.dumps(images, ensure_ascii=False, indent=2))]
+        if images
+        else []
+    )
+
+
+def comparison_markdown(comparison, labels, images, heading_level=4):
     heading = "#" * min(6, heading_level)
+
+    def render_messages(messages):
+        lines = []
+        for message in messages:
+            lines += [f"**{labels.get(message['kind'], message['kind'])}**", ""]
+            if message.get("text"):
+                lines.append(fenced(message["text"]))
+            lines += structured_images_markdown(message.get("content"))
+            for call in message.get("tool_calls", []):
+                lines += [
+                    "工具调用：",
+                    fenced(call.get("name")),
+                    fenced(call.get("args")),
+                ]
+            lines += image_markdown(message, images)
+        return lines
+
     lines = [
         f"{heading} 压缩前",
         "",
@@ -173,26 +224,14 @@ def comparison_markdown(comparison, labels, heading_level=4):
         fenced(comparison["before_summary"] or "（此前没有摘要）"),
         "本次从快照移除的可展示消息：",
         "",
-    ]
-    for message in comparison["removed_messages"]:
-        lines += [f"**{labels.get(message['kind'], message['kind'])}**", ""]
-        content = message.get("content", message.get("text", ""))
-        lines += [
-            fenced(
-                content
-                if isinstance(content, str)
-                else json.dumps(content, ensure_ascii=False, indent=2)
-            )
-        ]
-        for call in message.get("tool_calls", []):
-            lines += [f"工具调用：{call.get('name', '')}", fenced(call.get("args"))]
-    lines += [
+        *render_messages(comparison["removed_messages"]),
         f"{heading} 压缩后",
         "",
-        "新摘要：",
+        "压缩后摘要：",
         fenced(comparison["after_summary"]),
         f"保留的可展示消息：{len(comparison['retained_messages'])} 条。",
         "",
+        *render_messages(comparison["retained_messages"]),
         "本对照来自相邻快照差异，不是完整模型请求或精确压缩输入映射。",
         "",
     ]
@@ -242,6 +281,7 @@ def render_markdown(data, images, warnings, *, heading_offset=0):
         text = row.get("display_text", row.get("text", ""))
         if not (
             text.strip()
+            or row.get("content")
             or row.get("images")
             or row.get("tool_calls")
             or row.get("tool_status")
@@ -307,9 +347,13 @@ def render_markdown(data, images, warnings, *, heading_offset=0):
                 "",
             ]
         if row.get("comparison"):
-            lines += comparison_markdown(row["comparison"], labels, heading_offset + 4)
-        elif text:
-            lines += [fenced(text)]
+            lines += comparison_markdown(
+                row["comparison"], labels, images, heading_offset + 4
+            )
+        else:
+            if text:
+                lines.append(fenced(text))
+            lines += structured_images_markdown(row.get("content"))
         for call in row.get("tool_calls", []):
             lines += ["工具调用：", fenced(call.get("name")), fenced(call.get("args"))]
             if call.get("analysis"):
@@ -341,13 +385,7 @@ def render_markdown(data, images, warnings, *, heading_offset=0):
                         heading_offset=heading_offset + 3,
                     )
                 ]
-        for image in row.get("images", []):
-            lines += [fenced(f"{image['name']} · {image['size']}")]
-            local = images.get(image["path"])
-            lines += [
-                f"![上传图片]({local})" if local else "图片未打包；见导出提示。",
-                "",
-            ]
+        lines += image_markdown(row, images)
         if row.get("images") and row.get("text") != text:
             lines += ["上传文件说明：", fenced(row.get("text"))]
     return "\n".join(lines)
@@ -355,6 +393,8 @@ def render_markdown(data, images, warnings, *, heading_offset=0):
 
 def build_download(data, format, image_reader, stop=None):
     stop = stop or threading.Event()
+    if stop.is_set():
+        raise ExportLimit("导出已取消。")
     warnings = list(data["warnings"])
     if format == "json":
         return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"), warnings
@@ -378,6 +418,11 @@ def build_download(data, format, image_reader, stop=None):
                         raise ExportLimit("单张图片超过 20 MB。")
                 except ExportLimit:
                     raise
+                except ImageReadUnsupported:
+                    warnings.append(
+                        f"图片未打包：{path}（当前平台不支持安全读取上传图片）。"
+                    )
+                    continue
                 except (OSError, ValueError) as exc:
                     warnings.append(
                         f"图片未打包：{path}（{type(exc).__name__}，文件缺失或无法访问）。"
@@ -394,6 +439,8 @@ def build_download(data, format, image_reader, stop=None):
                         filename, content, compress_type=zipfile.ZIP_STORED
                     )
                 paths[path] = files[digest]
+        if stop.is_set():
+            raise ExportLimit("导出已取消。")
         archive.writestr("trajectory.md", render_markdown(data, paths, warnings))
         archive.writestr(
             "EXPORT_NOTES.txt",

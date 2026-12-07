@@ -26,3 +26,7 @@ tool arguments/results, previous summary and hidden-message omission counts.
 These are snapshot differences, not authoritative model-input mappings. JSON
 and Markdown exports include the comparison; browser tests must check content
 beyond 4000 characters and desktop/mobile layout.
+
+The timing middleware attaches message metadata and submits records to the
+bounded writer queue. Keep SQLite writes in the registered service so a lock
+does not delay model or tool results.

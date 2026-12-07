@@ -2,6 +2,12 @@ const labels = {user: "用户", assistant: "助手", tool: "工具结果", compa
 const outcomes = {completed:"完成", failed:"失败", timeout:"超时", cancelled:"取消", interrupted:"中断"};
 const thresholdStorageKey = "deerflow.trajectory.slowThresholdsMs";
 const maxThresholdMs = 365 * 86400000;
+const pageSize = 100;
+const missingToolResults = {
+  ambiguous: "工具调用 ID 重复，无法确定对应的结果。",
+  missing_identity: "缺少可核对的调用标识，无法关联结果。",
+  missing_result: "已加载的记录中没有找到这次调用的结果。",
+};
 
 function validThreshold(value) {
   return typeof value === "number" && value > 0 && value <= maxThresholdMs;
@@ -342,7 +348,7 @@ function renderComparison(container, data) {
   element("summary", `查看压缩后保留的消息（${data.retained_messages.length} 条）`, kept);
   comparisonMessages(kept, data.retained_messages);
 }
-function rowView(row, locale, toolNames, expandedRows, addImages, addComparison) {
+function rowView(row, locale, expandedRows, addImages, addComparison, addToolCall) {
   const item = element("li");
   item.className = `trajectory-row trajectory-${row.kind}${row.subagent_source ? " trajectory-subagent-row" : ""}`;
   item.setAttribute("data-row-id", row.row_id);
@@ -356,8 +362,8 @@ function rowView(row, locale, toolNames, expandedRows, addImages, addComparison)
   summary.className = "trajectory-line";
   const roleIcon = icon(row.kind === "assistant" ? "bot" : row.kind === "tool" ? "wrench" : row.kind === "user" ? "user" : row.kind === "timing" ? "timer" : "archive", summary);
   roleIcon.className += ` trajectory-role-icon${row.kind === "assistant" ? " trajectory-assistant-icon" : ""}`;
-  element("strong", `${row.subagent_source ? `子 agent · ${row.subagent_source.name} · ` : ""}${labels[row.kind] || row.kind}`, summary).className = "trajectory-kind";
-  const toolName = row.tool_name || row.analysis?.tool_name || (row.analysis ? null : toolNames.get(row.tool_call_id)) || "未知工具";
+  element("strong", labels[row.kind] || row.kind, summary).className = "trajectory-kind";
+  const toolName = row.tool_name || row.analysis.tool_name || "未知工具";
   const text = row.display_text ?? row.text;
   let preview = text || "";
   if (row.images?.length) preview = [`图片 ×${row.images.length}`, preview].filter(Boolean).join(" · ");
@@ -399,10 +405,7 @@ function rowView(row, locale, toolNames, expandedRows, addImages, addComparison)
     element("summary", "上传文件说明", raw);
     element("pre", row.text, raw);
   }
-  for (const call of row.tool_calls || []) {
-    element("strong", `调用工具 · ${call.name || "未知工具"}`, body);
-    element("pre", call.args || "（无参数）", body);
-  }
+  row.tool_calls.forEach((call, index) => addToolCall(body, row, call, index));
   if (!text && !row.tool_calls?.length && !row.images?.length) element("p", "（无文本内容）", body);
   if (row.truncated && row.kind !== "compaction") element("small", "内容过长，单项仅展示前 4000 个字符。", body);
   box.addEventListener("toggle", () => {
@@ -515,11 +518,23 @@ export default {
 .trajectory .trajectory-slow,.trajectory .trajectory-anomaly,.trajectory .trajectory-status{flex:none;border-radius:5px;padding:2px 7px;font-size:11px;font-weight:400;line-height:1.6}
 .trajectory .trajectory-status,.trajectory .trajectory-slow{background:var(--tr-warning-bg);color:var(--tr-warning)}
 .trajectory .trajectory-anomaly{color:var(--destructive,CanvasText);background:color-mix(in srgb,var(--destructive,CanvasText) 10%,var(--tr-surface))}
-.trajectory .trajectory-child-heading{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;padding:14px 16px 10px;overflow-wrap:anywhere;background:var(--tr-soft);border-top:1px solid var(--tr-line);border-bottom:1px solid var(--tr-line);font-size:12px}
-.trajectory .trajectory-child-heading strong{font-weight:500}
-.trajectory .trajectory-child-status{padding:10px 16px;font-size:12px;color:var(--tr-muted);overflow-wrap:anywhere}
-.trajectory .trajectory-child-status button{margin:4px 0}
-.trajectory .trajectory-subagent-row .trajectory-kind{flex:0 1 auto;max-width:35%;white-space:normal;overflow-wrap:anywhere}
+.trajectory .trajectory-call,.trajectory .trajectory-subagent-card{min-width:0;border:1px solid var(--tr-line);border-radius:8px;background:var(--tr-surface)}
+.trajectory .trajectory-call{margin:8px 0}
+.trajectory .trajectory-call>summary,.trajectory .trajectory-subagent-card>summary{display:flex;align-items:baseline;gap:8px;padding:10px 12px;list-style:none;cursor:pointer;font-size:13px}
+.trajectory .trajectory-call>summary::before,.trajectory .trajectory-subagent-card>summary::before{content:"▸";flex:none;font-size:11px;color:var(--tr-muted)}
+.trajectory .trajectory-call[open]>summary::before,.trajectory .trajectory-subagent-card[open]>summary::before{content:"▾"}
+.trajectory .trajectory-call-title,.trajectory .trajectory-subagent-title{font-weight:500;overflow-wrap:anywhere}
+.trajectory .trajectory-call-preview{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trajectory .trajectory-call-body{padding:8px 12px 12px;border-top:1px solid var(--tr-line)}
+.trajectory .trajectory-call-body strong{display:block;font-size:12px;font-weight:500}
+.trajectory .trajectory-call-result button{margin-top:6px}
+.trajectory .trajectory-child-group{display:grid;gap:8px;margin:0 14px 12px 48px}
+.trajectory .trajectory-subagent-card>summary{flex-wrap:wrap;background:var(--tr-soft);border-radius:7px}
+.trajectory .trajectory-subagent-meta{margin-left:auto;text-align:right}
+.trajectory .trajectory-subagent-body{padding:0 10px 10px}
+.trajectory .trajectory-child-status{padding:8px 4px 0;font-size:12px;color:var(--tr-muted);overflow-wrap:anywhere}
+.trajectory .trajectory-child-status p{margin:0 0 8px}
+.trajectory .trajectory-subagent-body .trajectory-pagination{flex-wrap:wrap;margin:8px 0 0}
 .trajectory .trajectory-comparison{margin-top:8px}
 .trajectory .trajectory-comparison-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:10px}
 .trajectory .trajectory-comparison-pane{min-width:0;border:1px solid var(--tr-line);border-radius:8px;overflow:hidden}
@@ -547,6 +562,7 @@ export default {
 .trajectory dialog::backdrop{background:color-mix(in srgb,CanvasText 55%,transparent)}
 .trajectory dialog img{display:block;max-width:85vw;max-height:75vh;object-fit:contain;margin-top:12px}
 @media(max-width:640px){.trajectory .trajectory-heading{font-size:22px}.trajectory .trajectory-header{gap:10px;margin-bottom:18px}.trajectory .trajectory-diagnostics{grid-template-columns:minmax(0,1fr);gap:8px}.trajectory .trajectory-line{gap:6px;padding:12px 10px;flex-wrap:wrap}.trajectory .trajectory-kind{flex-basis:40px;font-size:11px}.trajectory .trajectory-preview{min-width:60px;font-size:13px}.trajectory .trajectory-subagent-row .trajectory-kind{max-width:43%;font-size:11px}.trajectory .trajectory-role-icon{width:22px;height:22px}.trajectory .trajectory-duration{min-width:52px;font-size:11px}.trajectory .trajectory-body{padding:10px 14px 18px}.trajectory .trajectory-comparison-columns{grid-template-columns:minmax(0,1fr)}.trajectory button,.trajectory .trajectory-export>summary,.trajectory select{min-height:44px}}
+@media(max-width:640px){.trajectory .trajectory-child-group{margin:0 8px 10px 16px}.trajectory .trajectory-subagent-body{padding:0 4px 6px}.trajectory .trajectory-call>summary{flex-wrap:wrap}.trajectory .trajectory-call-preview{width:100%}}
 `, shell);
       const header = element("div", undefined, shell);
       header.className = "trajectory-header";
@@ -659,6 +675,7 @@ export default {
       let rows = [], buffer = new TurnBuffer(), busy = false, continuous = false, pageIndex = 0, disposed = false, locatedRow = null;
       const collapsedTurns = new Set();
       const expandedRows = new Set();
+      const expandedCalls = new Set();
       const warningSet = new Set();
       const localAbort = new AbortController();
       const signal = localAbort.signal;
@@ -710,8 +727,13 @@ export default {
         return invocations.get(call.subagent_cursor);
       }
       function childState(child) {
-        if (!childViews.has(child.cursor)) childViews.set(child.cursor, {rows:[], cursor:child.cursor, warnings:new Set(), busy:false, loaded:false, error:null});
-        return childViews.get(child.cursor);
+        if (!childViews.has(child.execution_id)) {
+          childViews.set(child.execution_id, {
+            rows:[], cursor:child.cursor, warnings:new Set(), busy:false, loaded:false,
+            error:null, open:false, pageIndex:0,
+          });
+        }
+        return childViews.get(child.execution_id);
       }
       async function loadChildren(call) {
         const state = invocationState(call), generation = childGeneration;
@@ -732,6 +754,7 @@ export default {
         const state = childState(child), generation = childGeneration;
         if (state.busy || !state.cursor || signal.aborted) return;
         state.busy = true; state.error = null;
+        const previousCount = state.rows.length;
         let scanned = 0, count = 0;
         try {
           do {
@@ -742,7 +765,7 @@ export default {
             state.cursor = page.next_cursor;
             for (const warning of page.warnings || []) state.warnings.add(warning);
             scanned += page.scanned || 0; count++;
-          } while (state.cursor && scanned < 1000 && state.rows.length < 200 && count < 50);
+          } while (state.cursor && scanned < 1000 && state.rows.length - previousCount < 200 && count < 50);
         } catch (error) {
           if (!signal.aborted && generation === childGeneration) state.error = error.message;
         } finally {
@@ -750,54 +773,84 @@ export default {
           if (!signal.aborted && generation === childGeneration) render();
         }
       }
-      function timelineEntries(visibleRows) {
-        const entries = [];
-        for (const parent of visibleRows) {
-          entries.push({type:"row", row:parent, parent});
-          for (const call of parent.tool_calls || []) {
-            if (call.name !== "task" || !call.subagent_cursor) continue;
-            const invocation = invocationState(call);
-            if (invocation.children === null || !invocation.children.length || invocation.warnings.length) entries.push({type:"invocation", parent, call, state:invocation});
-            for (const child of invocation.children || []) {
-              const state = childState(child);
-              const source = {name:child.name, execution_id:child.execution_id, tool_call_id:call.id, parent_row_id:parent.row_id};
-              const names = new Map();
-              for (const row of state.rows) for (const tool of row.tool_calls || []) if (tool.id) names.set(tool.id, tool.name);
-              entries.push({type:"child-heading", parent, child});
-              for (const row of state.rows) entries.push({type:"row", parent, names, row:{...row, subagent_source:source}});
-              if (!state.rows.length || state.cursor || state.error || state.warnings.size) entries.push({type:"child-status", parent, child, state});
+      function invocationStatus(group, {call, state}, jobs) {
+        if (state.children?.length && !state.warnings.length) return;
+        const item = element("div", undefined, group);
+        item.className = "trajectory-child-status";
+        for (const warning of state.warnings) element("p", warning, item);
+        if (state.error) {
+          element("p", `子执行查找失败：${state.error}`, item);
+          element("button", "重试查找子轨迹", item).addEventListener("click", () => {void loadChildren(call); render();}, {signal});
+        } else if (state.children === null) {
+          element("p", "正在查找子 agent 轨迹…", item);
+          if (!state.busy) jobs.push(() => loadChildren(call));
+        } else if (!state.children.length) element("p", "没有找到已保存的子轨迹。可能运行时未启用子任务持久化，或历史已被清理。", item);
+      }
+      function renderChildCard(group, {child, state, title, entries}, jobs, renderRow) {
+        const card = element("details", undefined, group);
+        card.className = "trajectory-subagent-card";
+        card.setAttribute("data-execution-id", child.execution_id);
+        card.open = state.open;
+        const summary = element("summary", undefined, card);
+        element("strong", title, summary).className = "trajectory-subagent-title";
+        const stepStatus = state.error ? "读取失败" : (state.busy || !state.loaded ? "读取中…" : `${entries.length} 个步骤`);
+        element("small", [title !== child.name && child.name, stepStatus].filter(Boolean).join(" · "), summary).className = "trajectory-subagent-meta";
+        const body = element("div", undefined, card);
+        body.className = "trajectory-subagent-body";
+        const pageCount = Math.max(1, Math.ceil(entries.length / pageSize));
+        state.pageIndex = Math.min(state.pageIndex, pageCount - 1);
+        function renderBody() {
+          body.replaceChildren();
+          if (!state.open) return;
+          if (entries.length) {
+            const steps = element("ol", undefined, body);
+            steps.className = "trajectory-turn-rows";
+            for (const entry of entries.slice(state.pageIndex * pageSize, (state.pageIndex + 1) * pageSize)) {
+              steps.append(renderRow(entry));
+            }
+          }
+          if (pageCount > 1) {
+            const pager = element("div", undefined, body);
+            pager.className = "trajectory-pagination trajectory-child-pagination";
+            const back = element("button", "上一页", pager);
+            element("span", `第 ${state.pageIndex + 1} / ${pageCount} 页`, pager);
+            const forward = element("button", "下一页", pager);
+            back.disabled = state.pageIndex === 0;
+            forward.disabled = state.pageIndex >= pageCount - 1;
+            function changeChildPage(offset) {
+              state.pageIndex += offset;
+              renderBody();
+              summary.focus?.({preventScroll:true});
+              summary.scrollIntoView?.({block:"nearest"});
+            }
+            back.addEventListener("click", () => changeChildPage(-1), {signal});
+            forward.addEventListener("click", () => changeChildPage(1), {signal});
+          }
+          if (state.cursor || state.error || state.warnings.size || !entries.length) {
+            const info = element("div", undefined, body);
+            info.className = "trajectory-child-status";
+            for (const warning of state.warnings) element("p", warning, info);
+            if (state.error) element("p", `子轨迹读取失败：${state.error}`, info);
+            else if (state.busy || !state.loaded) element("p", "正在读取子 agent 步骤…", info);
+            else if (!entries.length) element("p", state.cursor ? "暂未读到可展示的子步骤，可以加载更早记录。" : "没有可展示的子任务消息。", info);
+            if (state.cursor) {
+              const more = element("button", state.error ? "重试读取子轨迹" : "加载更早子步骤", info);
+              more.disabled = state.busy || !state.loaded;
+              more.addEventListener("click", () => {
+                state.pageIndex = 0;
+                void loadChild(child);
+                render();
+              }, {signal});
             }
           }
         }
-        return entries;
-      }
-      function childStatus(entry, parent, jobs) {
-        const item = element("li", undefined, parent);
-        item.className = "trajectory-child-status";
-        const state = entry.state;
-        if (entry.type === "invocation") {
-          for (const warning of state.warnings) element("p", warning, item);
-          if (state.error) {
-            element("p", `子执行查找失败：${state.error}`, item);
-            element("button", "重试查找子轨迹", item).addEventListener("click", () => {void loadChildren(entry.call); render();}, {signal});
-          } else if (state.children === null) {
-            item.textContent = "正在查找子 agent 轨迹…";
-            if (!state.busy) jobs.push(() => loadChildren(entry.call));
-          } else if (!state.children.length) element("p", "没有找到已保存的子轨迹。可能运行时未启用子任务持久化，或历史已被清理。", item);
-        } else {
-          item.setAttribute("data-execution-id", entry.child.execution_id);
-          for (const warning of state.warnings) element("p", warning, item);
-          if (state.error) element("p", `子轨迹读取失败：${state.error}`, item);
-          else if (state.busy || !state.loaded) element("p", "正在读取子 agent 步骤…", item);
-          else if (!state.rows.length && state.cursor) element("p", "暂未读到可展示的子步骤，可以加载更早记录。", item);
-          else if (!state.rows.length) element("p", "没有可展示的子任务消息。", item);
-          if (state.cursor) {
-            const more = element("button", state.error ? "重试读取子轨迹" : "加载更早子步骤", item);
-            more.disabled = state.busy;
-            more.addEventListener("click", () => {void loadChild(entry.child); render();}, {signal});
-            if (!state.loaded && !state.busy && !state.error) jobs.push(() => loadChild(entry.child));
-          }
-        }
+        card.addEventListener("toggle", () => {
+          if (!card.isConnected || state.open === card.open) return;
+          state.open = card.open;
+          renderBody();
+        }, {signal});
+        renderBody();
+        if (!state.loaded && !state.busy) jobs.push(() => loadChild(child));
       }
       signal.addEventListener("abort", () => comparisonCache.clear(), {once:true});
       function addComparison(body, box, row) {
@@ -946,57 +999,120 @@ export default {
         }
       }
       function render() {
-        const names = new Map();
         const turns = new Map();
         let turn = 0;
         const turnCount = rows.filter(row => row.kind === "user" && !row.updated).length;
-        let currentTurn = {id:"leading-history", label:"较早轮次（续）", firstRow:null};
+        let currentTurn = {id:"leading-history", label:"较早轮次（续）"};
         for (const row of rows) {
           if (row.kind === "user" && !row.updated) {
             turn++;
             currentTurn = {
               id:row.row_id,
               label:!buffer.hasMore ? `第${turn}轮` : (turn === turnCount ? "最新一轮" : `倒数第${turnCount - turn + 1}轮`),
-              firstRow:row.row_id,
             };
           }
           turns.set(row.row_id, currentTurn);
-          for (const call of row.tool_calls || []) if (call.id) names.set(call.id, call.name);
         }
-        // Keep empty user messages above as turn boundaries, but omit empty cards.
-        const visibleRows = rows.filter(row => (row.display_text ?? row.text ?? "").trim() || row.images?.length || row.tool_calls?.length || row.tool_status || row.kind === "compaction" || row.kind === "state_change");
-        const visibleIds = new Set(visibleRows.map(row=>row.row_id));
-        const rawEntries = timelineEntries(rows);
-        const analyzed = new Map(analyzeRows(rawEntries.filter(entry=>entry.type==="row").map(entry=>entry.row),threadId).map(row=>[row.row_id,row]));
-        const entries = rawEntries.filter(entry=>entry.type!=="row" || visibleIds.has(entry.row.row_id) || entry.row.subagent_source).map(entry => {
-          if (entry.type !== "row") return entry;
-          const row = analyzed.get(entry.row.row_id);
-          row.timing = applyThreshold(row.timing, thresholdOverrides);
-          return {...entry, row};
-        });
+        const mainEntries = [], evidenceById = new Map(), entryById = new Map();
+        for (const row of analyzeRows(rows, threadId)) {
+          evidenceById.set(row.row_id, row);
+          // Empty messages still mark turn boundaries and take part in matching.
+          if (!(row.display_text ?? row.text ?? "").trim() && !row.images?.length && !row.tool_calls.length && !row.tool_status && !["compaction","state_change"].includes(row.kind)) continue;
+          const entry = {row, turn:turns.get(row.row_id), mainIndex:mainEntries.length, invocations:[]};
+          entryById.set(row.row_id, entry);
+          mainEntries.push(entry);
+          for (const call of row.tool_calls) {
+            if (call.name !== "task" || !call.subagent_cursor || call.analysis.call_row_id !== row.row_id) continue;
+            const state = invocationState(call);
+            const cards = (state.children || []).map(child => {
+              const childView = childState(child);
+              const title = call.task_description || child.name || "子 agent";
+              const source = {title, execution_id:child.execution_id, parent_row_id:row.row_id};
+              const childRows = analyzeRows(childView.rows.map(row => ({...row, subagent_source:source})), threadId);
+              const entries = childRows.map((row, childIndex) => {
+                const childEntry = {row, turn:entry.turn, mainIndex:entry.mainIndex, childView, childIndex};
+                evidenceById.set(row.row_id, row);
+                entryById.set(row.row_id, childEntry);
+                return childEntry;
+              });
+              return {child, state:childView, title, entries};
+            });
+            entry.invocations.push({call, state, cards});
+          }
+        }
+        const entries = [...entryById.values()];
+        for (const {row} of entries) row.timing = applyThreshold(row.timing, thresholdOverrides);
         function locateEntry(entry) {
-          pageIndex=Math.floor(entries.indexOf(entry)/100);
+          pageIndex = Math.floor(entry.mainIndex / pageSize);
+          if (entry.childView) {
+            entry.childView.open = true;
+            entry.childView.pageIndex = Math.floor(entry.childIndex / pageSize);
+          }
           locatedRow=entry.row.row_id; expandedRows.add(locatedRow);
-          collapsedTurns.delete(turns.get(entry.parent.row_id).id);
+          collapsedTurns.delete(entry.turn.id);
           render();
           const target=Array.from(list.querySelectorAll?.("[data-row-id]") || []).find(node=>node.getAttribute("data-row-id")===locatedRow);
           target?.scrollIntoView?.({block:"center",behavior:window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "auto" : "smooth"}); target?.querySelector?.("summary")?.focus();
         }
-        const entryById=new Map(entries.filter(entry=>entry.type==="row").map(entry=>[entry.row.row_id,entry]));
-        const findings=toolFindings([...analyzed.values()]);
+        function addToolCall(parent, row, call, index) {
+          const key = JSON.stringify([row.row_id, index]);
+          const panel = element("details", undefined, parent);
+          panel.className = "trajectory-call";
+          panel.open = expandedCalls.has(key);
+          const summary = element("summary", undefined, panel);
+          element("span", `调用工具 · ${call.name || "未知工具"}`, summary).className = "trajectory-call-title";
+          if (call.args) element("small", call.args.slice(0, 160), summary).className = "trajectory-call-preview";
+          const detail = element("div", undefined, panel);
+          detail.className = "trajectory-call-body";
+          const {association, result_row_ids:resultIds} = call.analysis;
+          function renderDetails() {
+            detail.replaceChildren();
+            if (!panel.open) return;
+            element("strong", "参数", detail);
+            element("pre", call.args || "（无参数）", detail);
+            const resultBody = element("div", undefined, detail);
+            resultBody.className = "trajectory-call-result";
+            element("strong", "结果", resultBody);
+            const result = association === "matched" && resultIds.length === 1 ? evidenceById.get(resultIds[0]) : null;
+            if (!result) {
+              element("p", missingToolResults[association] || missingToolResults.missing_result, resultBody);
+              return;
+            }
+            if (result.analysis.tool_failure?.confidence === "observed") {
+              element("small", result.analysis.tool_failure.reason, resultBody).className = "trajectory-anomaly";
+            }
+            element("pre", (result.display_text ?? result.text) || "（无文本内容）", resultBody);
+            if (result.truncated) element("small", "内容过长，单项仅展示前 4000 个字符。", resultBody);
+            const target = entryById.get(result.row_id);
+            if (target) element("button", "定位结果", resultBody).addEventListener("click", () => locateEntry(target));
+          }
+          panel.addEventListener("toggle", () => {
+            if (!panel.isConnected || panel.open === expandedCalls.has(key)) return;
+            if (panel.open) expandedCalls.add(key);
+            else expandedCalls.delete(key);
+            renderDetails();
+          });
+          renderDetails();
+        }
+        function renderRow(entry) {
+          const item = rowView(entry.row, context.locale, expandedRows, addImages, addComparison, addToolCall);
+          if (entry.row.row_id === locatedRow) item.className += " trajectory-located";
+          return item;
+        }
+        const findings=toolFindings([...evidenceById.values()]);
         const failures=findings.filter(item=>item.kind==="failure" && item.confidence==="observed").length;
         const suspected=findings.filter(item=>item.kind==="failure" && item.confidence!=="observed").length;
         toolsStats.textContent=`${failures} 项失败${suspected ? ` · ${suspected} 项待核对` : ""} · ${findings.filter(item=>item.kind==="retry").length} 项重试线索`;
         const selected=findings.filter(item=>toolsFilter.value==="failure" ? item.kind==="failure" : toolsFilter.value==="repeat" ? item.kind==="retry" && item.retry_kind==="same_call_after_failure" : toolsFilter.value==="possible" ? item.kind==="retry" && item.confidence!=="observed" : true);
         showToolResults(selected.filter(finding => entryById.has(finding.row_id)), finding => {
           const entry=entryById.get(finding.row_id);
-          const source=entry.row.subagent_source ? `子 agent ${entry.row.subagent_source.name} · ` : "";
+          const source=entry.row.subagent_source ? `子 agent ${entry.row.subagent_source.title} · ` : "";
           const category=finding.kind==="failure" ? (finding.confidence==="observed" ? "失败" : "待核对") : (finding.confidence==="observed" ? `失败后相同调用（第 ${finding.repeat_index} 次）` : "可能重试");
           const item=element("li",undefined,toolsList);
           const button=element("button",`定位：${source}${finding.name} · ${category} · ${finding.reason}`,item);
           button.addEventListener("click",()=>locateEntry(entry));
         }, "当前已加载记录中没有符合条件的工具失败或重试线索。");
-        const candidates = entries.filter(entry => entry.type === "row" && ["assistant","tool","timing"].includes(entry.row.kind));
+        const candidates = entries.filter(entry => ["assistant","tool","timing"].includes(entry.row.kind));
         const measured = new Map();
         for (const entry of candidates) if (measuredDuration(entry.row.timing) !== null) measured.set(entry.row.timing.span_id || entry.row.row_id, entry);
         timingStats.textContent = `${measured.size} 项已记录 / ${candidates.filter(entry => measuredDuration(entry.row.timing) === null).length} 项未记录`;
@@ -1004,29 +1120,29 @@ export default {
         const noTimingResults = timingFilter.value === "slow" ? "当前没有超过已配置阈值的步骤；未配置阈值的操作不会标慢。" : timingFilter.value === "failed" ? "已记录计时的步骤中，没有失败或超时。" : "当前范围没有已记录的计时。";
         showTimingResults(ranked, entry => {
           const timing = entry.row.timing;
-          const source = entry.row.subagent_source ? `子 agent ${entry.row.subagent_source.name} · ` : "";
+          const source = entry.row.subagent_source ? `子 agent ${entry.row.subagent_source.title} · ` : "";
           const label = `${source}${timing.operation === "model" ? "模型完整响应" : "工具"} · ${timing.name} · ${durationLabel(timing)}${timing.is_slow ? " · 慢" : ""} · ${outcomes[timing.outcome] || timing.outcome}`;
           const item = element("li", undefined, timingList);
           const locate = element("button", `定位：${label}`, item);
           locate.addEventListener("click", () => locateEntry(entry));
         }, noTimingResults);
-        const pageCount = Math.max(1, Math.ceil(entries.length / 100));
-        pageIndex = Math.min(pageIndex, pageCount - 1);
+        const pageCount = Math.max(1, Math.ceil(mainEntries.length / pageSize));
+        pageIndex = Math.max(0, Math.min(pageIndex, pageCount - 1));
+        const pageStart = pageIndex * pageSize;
         const groups = [], jobs = [], groupCounts = new Map();
-        for (const entry of entries) if (entry.type === "row") {
-          const id = turns.get(entry.parent.row_id).id;
+        for (const {turn:{id}} of mainEntries) {
           groupCounts.set(id, (groupCounts.get(id) || 0) + 1);
         }
         let groupId = null, groupRows;
-        for (const entry of entries.slice(pageIndex * 100, (pageIndex + 1) * 100)) {
-          const group = turns.get(entry.parent.row_id);
+        for (const entry of mainEntries.slice(pageStart, pageStart + pageSize)) {
+          const group = entry.turn;
           if (group.id !== groupId) {
             groupId = group.id;
             const section = element("li");
             section.className = "trajectory-turn";
             const fold = element("details", undefined, section);
             fold.open = !collapsedTurns.has(group.id);
-            const continuation = entries.slice(0, pageIndex * 100).some(previous => turns.get(previous.parent.row_id).id === group.id) ? "（续）" : "";
+            const continuation = mainEntries[pageStart - 1]?.turn.id === group.id ? "（续）" : "";
             const turnTitle = element("summary", group.label + continuation, fold);
             turnTitle.className = "trajectory-turn-title";
             element("span", `${groupCounts.get(group.id) || 0} 个步骤`, turnTitle).className = "trajectory-turn-count";
@@ -1039,17 +1155,15 @@ export default {
             });
             groups.push(section);
           }
-          if (entry.type === "row") {
-            const item = rowView(entry.row, context.locale, entry.names || names, expandedRows, addImages, addComparison);
-            if (entry.row.row_id === locatedRow) item.className += " trajectory-located";
-            groupRows.append(item);
+          const item = renderRow(entry);
+          groupRows.append(item);
+          for (const invocation of entry.invocations) {
+            const group = element("div", undefined, item);
+            group.className = "trajectory-child-group";
+            group.setAttribute("data-tool-call-id", invocation.call.id);
+            invocationStatus(group, invocation, jobs);
+            for (const card of invocation.cards) renderChildCard(group, card, jobs, renderRow);
           }
-          else if (entry.type === "child-heading") {
-            const heading = element("li", undefined, groupRows);
-            heading.className = "trajectory-child-heading";
-            heading.setAttribute("data-execution-id", entry.child.execution_id);
-            element("strong", `子 agent · ${entry.child.name}`, heading);
-          } else childStatus(entry, groupRows, jobs);
         }
         list.replaceChildren(...groups);
         pageLabel.textContent = `第 ${pageIndex + 1} / ${pageCount} 页`;
@@ -1116,7 +1230,7 @@ export default {
       refresh.addEventListener("click", () => {
         if (busy) return;
         timingList.scrollTop = toolsList.scrollTop = 0;
-        rows = []; buffer = new TurnBuffer(); pageIndex = 0; warningSet.clear(); collapsedTurns.clear(); expandedRows.clear(); comparisonCache.clear();
+        rows = []; buffer = new TurnBuffer(); pageIndex = 0; warningSet.clear(); collapsedTurns.clear(); expandedRows.clear(); expandedCalls.clear(); comparisonCache.clear();
         locatedRow = null;
         childGeneration++; childAbort.abort(); childAbort = new AbortController();
         childRequests.clear(); childViews.clear(); invocations.clear();

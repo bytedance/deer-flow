@@ -2,14 +2,22 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+import sqlite3
+import threading
+from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from deerflow_extension_api import AgentBuildContext, AgentScope, ExtensionData
+import pytest_asyncio
+from deerflow_extension_api import (
+    AgentBuildContext,
+    AgentScope,
+    ExtensionData,
+    ExtensionRuntimeDeps,
+)
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -125,14 +133,24 @@ def test_policy_uses_measured_values_and_separates_slow_from_failure():
             TimingOptions({"slow_thresholds_ms": {"tool": invalid}})
 
 
+@pytest_asyncio.fixture
+async def timing_writer(tmp_path):
+    repository = TimingRepository(tmp_path / "timings.sqlite")
+    await repository.start(ExtensionRuntimeDeps())
+    try:
+        yield repository
+    finally:
+        await repository.stop()
+
+
 @pytest.mark.parametrize("mode,execution", [("full", None), ("delta", "child-E1")])
 @pytest.mark.asyncio
 async def test_complete_stream_is_measured_through_last_chunk_and_reopens(
-    tmp_path, mode, execution
+    tmp_path, mode, execution, timing_writer
 ):
     clock = {"ns": 0}
     first, release = asyncio.Event(), asyncio.Event()
-    repository = TimingRepository(tmp_path / "timings.sqlite")
+    repository = timing_writer
 
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -194,6 +212,7 @@ async def test_complete_stream_is_measured_through_last_chunk_and_reopens(
                     "timing": None,
                 }
             ]
+            await repository.stop()
             reopened = TimingRepository(tmp_path / "timings.sqlite")
             enriched, warnings = await reopened.enrich(
                 rows, "alice", "thread", execution
@@ -208,8 +227,8 @@ async def test_complete_stream_is_measured_through_last_chunk_and_reopens(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_model_keeps_a_durable_duration(tmp_path):
-    repository = TimingRepository(tmp_path / "timings.sqlite")
+async def test_cancelled_model_keeps_a_durable_duration(tmp_path, timing_writer):
+    repository = timing_writer
     now = {"ns": 0}
     started = asyncio.Event()
     park = asyncio.Event()
@@ -229,6 +248,7 @@ async def test_cancelled_model_keeps_a_durable_duration(tmp_path):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+    await repository.stop()
     rows, _ = await TimingRepository(tmp_path / "timings.sqlite").enrich(
         [{"id": "anchor", "kind": "user", "checkpoint_id": "c"}], "alice", "thread"
     )
@@ -237,12 +257,12 @@ async def test_cancelled_model_keeps_a_durable_duration(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_parallel_tools_and_timeout_have_individual_durations(tmp_path):
+async def test_parallel_tools_and_timeout_have_individual_durations(timing_writer):
     now = {"ns": 0}
     started = {name: asyncio.Event() for name in ["a", "b", "timeout", "failed"]}
     release = {name: asyncio.Event() for name in started}
     written = {name: asyncio.Event() for name in started}
-    repository = TimingRepository(tmp_path / "timings.sqlite")
+    repository = timing_writer
     append = repository.append
     loop = asyncio.get_running_loop()
 
@@ -327,9 +347,9 @@ async def test_parallel_tools_and_timeout_have_individual_durations(tmp_path):
 @pytest.mark.parametrize("scope", [AgentScope.LEAD, AgentScope.SUBAGENT])
 @pytest.mark.asyncio
 async def test_model_timeout_without_output_is_saved_and_attributed_to_anchor(
-    tmp_path, scope
+    tmp_path, scope, timing_writer
 ):
-    repo = TimingRepository(tmp_path / "timings.sqlite")
+    repo = timing_writer
     clock = {"ns": 0}
 
     def timeout(request):
@@ -342,6 +362,7 @@ async def test_model_timeout_without_output_is_saved_and_attributed_to_anchor(
         )
         with pytest.raises(Exception):
             await run_turn(graph, anchor="anchor")
+    await repo.stop()
     rows, warnings = await TimingRepository(tmp_path / "timings.sqlite").enrich(
         [{"id": "anchor", "kind": "user", "checkpoint_id": "c"}], "alice", "thread"
     )
@@ -399,67 +420,159 @@ def test_routes_and_exports_include_measured_and_unrecorded_steps_after_reopen(
         )
 
 
-@pytest.mark.parametrize("write_fails", [False, True])
-@pytest.mark.asyncio
-async def test_accepted_timing_write_drains_and_preserves_cancellation(
-    tmp_path, write_fails
-):
-    import threading
-
-    repository = TimingRepository(tmp_path / "timings.sqlite")
-    entered, release = threading.Event(), threading.Event()
-    append = repository.append
-    record = {
-        "span_id": "cancel-write",
+def timing_record(span_id):
+    return {
+        "span_id": span_id,
         "user_id": "alice",
         "thread_id": "thread",
         "operation": "model",
         "name": "test",
-        "outcome": "cancelled",
+        "outcome": "completed",
         "duration_ms": 12,
         "anchor_id": "anchor",
         "ended_at": "2026-01-01T00:00:00Z",
     }
 
-    def blocked_write(value):
-        entered.set()
-        release.wait()
-        if write_fails:
-            raise OSError("fixture write failure")
-        append(value)
 
-    repository.append = blocked_write
-    task = asyncio.create_task(repository.aappend(record))
+@pytest.mark.asyncio
+async def test_timing_writer_does_not_delay_sync_or_async_results_on_sqlite_lock(
+    timing_writer, monkeypatch, caplog
+):
+    from deerflow_extension_trajectory import gateway, timing
+
+    repository = timing_writer
+    repository.append(timing_record("seed"))
+    monkeypatch.setattr(timing, "MAX_PENDING_TIMINGS", 1)
+    monkeypatch.setattr(
+        gateway,
+        "timing_identity",
+        lambda _: {
+            "user_id": "alice",
+            "thread_id": "thread",
+            "anchor_id": "anchor",
+        },
+    )
+    writing = threading.Event()
+    append = repository.append
+
+    def observed_append(record):
+        writing.set()
+        append(record)
+
+    repository.append = observed_append
+    tool = TimingMiddleware(repository, "tool")
+    model = TimingMiddleware(repository, "model")
+    request = SimpleNamespace(tool_call={"name": "probe"})
+
+    async def model_reply(_request):
+        return AIMessage(id="model-result", content="answer")
+
+    with closing(sqlite3.connect(repository.path)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            async with asyncio.timeout(1):
+                result = await asyncio.to_thread(
+                    tool.wrap_tool_call,
+                    request,
+                    lambda _: ToolMessage(
+                        id="tool-result", tool_call_id="tool", content="done"
+                    ),
+                )
+                assert await asyncio.to_thread(writing.wait, 0.5)
+                assert result.additional_kwargs[KEY]["outcome"] == "completed"
+                result = await model.awrap_model_call(request, model_reply)
+                assert result.content == "answer"
+                # One pending slot is occupied. The next response still returns
+                # with its checkpoint metadata while the timing DB remains locked.
+                dropped = await model.awrap_model_call(request, model_reply)
+                assert dropped.additional_kwargs[KEY]["outcome"] == "completed"
+                assert len(repository._find("alice", "thread", None, ["anchor"])) == 1
+        finally:
+            blocker.rollback()
+    await repository.stop()
+    rows = repository._find("alice", "thread", None, ["anchor"])
+    assert {row.get("message_id") for row in rows} == {
+        None,
+        "tool-result",
+        "model-result",
+    }
+    assert len(rows) == 3
+    assert "queue full; dropped 1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_timing_shutdown_bounds_its_drain(timing_writer, monkeypatch, caplog):
+    from deerflow_extension_trajectory import timing
+
+    repository = timing_writer
+    started, release = threading.Event(), threading.Event()
+    append = repository.append
+    monkeypatch.setattr(timing, "TIMING_DRAIN_SECONDS", 0.01)
+
+    def blocked_append(record):
+        started.set()
+        assert release.wait(2)
+        append(record)
+
+    repository.append = blocked_append
     try:
-        await asyncio.to_thread(entered.wait)
-        task.cancel()
-        tick = asyncio.Event()
-        asyncio.get_running_loop().call_soon(tick.set)
-        await tick.wait()
-        assert not task.done()
+        assert repository.enqueue(timing_record("active"))
+        assert await asyncio.to_thread(started.wait, 1)
+        assert repository.enqueue(timing_record("pending"))
+        await asyncio.wait_for(repository.stop(), timeout=1)
+        assert not repository.enqueue(timing_record("after-stop"))
+        assert "Dropped 1 pending trajectory timings" in caplog.text
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    if not write_fails:
-        reopened = TimingRepository(tmp_path / "timings.sqlite")
-        rows, _ = await reopened.enrich(
-            [{"id": "anchor", "kind": "user", "checkpoint_id": "c"}],
-            "alice",
-            "thread",
-        )
-        assert rows[1]["timing"]["duration_ms"] == 12
+        monkeypatch.setattr(timing, "TIMING_DRAIN_SECONDS", 5)
+        await repository.stop()
+    assert [
+        row["span_id"] for row in repository._find("alice", "thread", None, ["anchor"])
+    ] == ["active"]
+
+
+def test_schema_initializes_once_across_writers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from deerflow_extension_trajectory import timing
+
+    statements = []
+    connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(timing.sqlite3, "connect", traced_connect)
+    path = tmp_path / "timings.sqlite"
+    first, second = TimingRepository(path), TimingRepository(path)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        concurrent = [
+            workers.submit(repo.append, timing_record(span_id))
+            for repo, span_id in [(first, "one"), (second, "two")]
+        ]
+        for future in concurrent:
+            future.result()
+    first.append(timing_record("three"))
+    assert sum(sql.startswith("CREATE TABLE") for sql in statements) == 1
+    assert sum(sql.startswith("CREATE INDEX") for sql in statements) == 4
+    with closing(connect(path)) as database:
+        assert database.execute("PRAGMA user_version").fetchone() == (1,)
+        assert database.execute("SELECT COUNT(*) FROM timings").fetchone() == (3,)
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
 @pytest.mark.asyncio
-async def test_full_model_response_duration_includes_host_retry(tmp_path, exhausted):
+async def test_full_model_response_duration_includes_host_retry(
+    tmp_path, exhausted, timing_writer
+):
     from deerflow.config.app_config import AppConfig
     from deerflow.agents.middlewares.llm_error_handling_middleware import (
         LLMErrorHandlingMiddleware,
     )
 
-    repository = TimingRepository(tmp_path / "timings.sqlite")
+    repository = timing_writer
     now = {"ns": 0}
     calls = 0
 
@@ -497,6 +610,7 @@ async def test_full_model_response_duration_includes_host_retry(tmp_path, exhaus
     async with mock_chat(provider, model="test") as model:
         graph = create_agent(model, middleware=chain)
         result = await run_turn(graph)
+    await repository.stop()
     assert calls == 2
     message = result["messages"][-1]
     snapshot = SimpleNamespace(

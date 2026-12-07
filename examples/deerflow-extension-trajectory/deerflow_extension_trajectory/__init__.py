@@ -27,4 +27,5 @@ def install(registry, config):
     if repository.options.enabled:
         from .middleware import TimingContributor
 
+        registry.service(repository)
         registry.middlewares(TimingContributor(repository))

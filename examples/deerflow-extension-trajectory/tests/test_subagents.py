@@ -206,14 +206,14 @@ def test_child_routes_require_owner_and_scoped_signed_cursors(tmp_path):
 
 
 def test_child_discovery_rejects_unrelated_parent_checkpoint(tmp_path):
-    from deerflow_extension_trajectory.gateway import scoped_cursor
+    from deerflow_extension_trajectory.gateway import CursorSigner
 
     with TestClient(create_app(tmp_path)) as client:
         # A later parent checkpoint still contains the call, but the child's
         # recorded parent chain cannot descend from a future checkpoint.
         page = parent_page(client)
         checkpoint = page["rows"][-1]["checkpoint_id"]
-        token = scoped_cursor(
+        token = CursorSigner().encode(
             "alice",
             CHILD_THREAD,
             "invocation",
@@ -279,3 +279,41 @@ def test_missing_child_checkpoint_reports_missing_evidence(tmp_path):
         response = client.get(BASE + "/subagents", headers=OWNER, params=params)
         assert response.status_code == 200
         assert not response.json()["children"]
+
+        export = client.get(BASE + "/export", headers=OWNER)
+        assert export.status_code == 200, export.text
+        assert export.json()["history_complete"]
+        assert export.json()["subagent_warnings"]
+
+
+def test_child_exports_keep_scoped_failure_and_retry_evidence(tmp_path):
+    with TestClient(create_app(tmp_path, child_failure_evidence=True)) as client:
+        response = client.get(BASE + "/export", headers=OWNER)
+        assert response.status_code == 200, response.text
+        children = [
+            child
+            for row in response.json()["rows"]
+            for call in row.get("tool_calls", [])
+            for child in call.get("subagents", [])
+        ]
+        assert len(children) == 4
+        for child in children:
+            failure = next(
+                row for row in child["rows"] if row.get("tool_status") == "error"
+            )
+            evidence = failure["analysis"]["evidence"]
+            assert evidence["execution_id"] == child["execution_id"]
+            assert failure["analysis"]["tool_failure"]["confidence"] == "observed"
+            retry = next(
+                call["analysis"]["retry"]
+                for row in child["rows"]
+                for call in row.get("tool_calls", [])
+                if call["analysis"]["retry"]
+            )
+            assert retry["previous_result_row_id"] == failure["row_id"]
+        response = client.get(BASE + "/export?format=markdown", headers=OWNER)
+        assert response.status_code == 200, response.text
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            markdown = archive.read("trajectory.md").decode()
+        assert markdown.count("工具失败线索：") == 4
+        assert markdown.count("重试线索：") == 4

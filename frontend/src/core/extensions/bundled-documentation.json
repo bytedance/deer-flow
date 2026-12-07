@@ -728,6 +728,8 @@
   "deerflow-extension-trajectory": {
     "schema_version": 1,
     "id": "community.trajectory",
+    "category": "governance",
+    "icon": "file-text",
     "locales": {
       "zh-CN": {
         "title": "运行轨迹",

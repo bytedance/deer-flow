@@ -55,7 +55,19 @@ def test_installed_entry_point_registers_routes_and_packaged_browser_assets():
     assert set(documentation["locales"]) == {"en-US", "zh-CN"}
     assert all(copy["usage"] for copy in documentation["locales"].values())
     assert len(loaded.middleware_contributors) == 1
-    assert not loaded.services
+    assert len(loaded.services) == 1
+    disabled, diagnostics = load_extensions(
+        [
+            ExtensionSpec(
+                use=entries[0].value,
+                required=True,
+                config={"timing": {"enabled": False}},
+            )
+        ]
+    )
+    assert not diagnostics
+    assert not disabled.services and not disabled.middleware_contributors
+    assert len(disabled.routers) == 1
     root = plugin.frontend.root
     manifest = json.loads((root / "ui_manifest.json").read_text(encoding="utf-8"))
     assert manifest["entry"] == "static/dist/index.mjs"

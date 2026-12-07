@@ -1,6 +1,12 @@
 from types import SimpleNamespace
 
-from deerflow_extension_trajectory.checkpoints import project, transition
+import pytest
+
+from deerflow_extension_trajectory.checkpoints import (
+    project,
+    transition,
+    uploaded_images,
+)
 
 
 def test_uploaded_images_are_extracted_before_text_truncation():
@@ -40,6 +46,29 @@ def test_upload_preview_rejects_paths_outside_uploads_and_active_images():
     assert row["display_text"] == row["text"]
 
 
+def test_upload_parser_keeps_malformed_metadata_and_handles_crlf(monkeypatch):
+    invalid = "- unfinished.png\nNo path here"
+    valid = "- 照片 (1).png (176.4 KB)\n  Path: /mnt/user-data/uploads/照片 (1).png"
+    text = (
+        f"<current_uploads>\n{invalid}\n{valid}\n</current_uploads>\n"
+        "<uploaded_files>\n- incomplete entry"
+    ).replace("\n", "\r\n")
+    images, display = uploaded_images(text)
+    assert images == [
+        {
+            "name": "照片 (1).png",
+            "path": "/mnt/user-data/uploads/照片 (1).png",
+            "size": "176.4 KB",
+        }
+    ]
+    assert display == text
+
+    from deerflow_extension_trajectory import checkpoints
+
+    monkeypatch.setattr(checkpoints, "MAX_UPLOAD_BLOCK_CHARS", len(valid) - 1)
+    assert uploaded_images(text) == ([], text)
+
+
 def snapshot(messages, summary="", next_nodes=()):
     return SimpleNamespace(
         values={"messages": messages, "summary_text": summary},
@@ -49,6 +78,28 @@ def snapshot(messages, summary="", next_nodes=()):
         metadata={},
         created_at="2026-10-08T03:46:33Z",
     )
+
+
+def test_task_titles_are_projected_before_call_arguments_are_truncated():
+    calls = [
+        {
+            "id": "a",
+            "name": "task",
+            "args": {"prompt": "x" * 4200, "description": "  Check\n\ttests  "},
+        },
+        {"id": "b", "name": "task", "args": {"description": "长" * 200}},
+        {"id": "c", "name": "task", "args": {"description": "  "}},
+        {"id": "d", "name": "task", "args": {"description": {"value": "invalid"}}},
+        {"id": "e", "name": "read_file", "args": {"description": "Not a parent task"}},
+    ]
+    projected = project(snapshot([{"type": "ai", "id": "a", "tool_calls": calls}]))[
+        "messages"
+    ][0]["tool_calls"]
+    assert len(projected[0]["args"]) == 4000
+    assert "Check" not in projected[0]["args"]
+    assert projected[0]["task_description"] == "Check tests"
+    assert projected[1]["task_description"] == "长" * 179 + "…"
+    assert all("task_description" not in call for call in projected[2:])
 
 
 def test_compaction_retains_earlier_evidence_without_repeating_rescued_user():
@@ -114,6 +165,19 @@ def test_message_updates_are_marked_and_truncation_keeps_full_content_fingerprin
     rows = transition(old, new)
     assert len(rows) == 1 and rows[0]["updated"]
     assert rows[0]["truncated"]
+
+
+def test_private_blocks_do_not_change_the_identity_of_a_visible_message():
+    def message(thinking):
+        return {
+            "type": "ai",
+            "content": ["visible", {"type": "thinking", "thinking": thinking}],
+        }
+
+    before = project(snapshot([message("earlier internal content")]))
+    after = project(snapshot([message("later internal content")]))
+    assert before["messages"][0]["text"] == "visible"
+    assert transition(before, after) == []
 
 
 def test_usage_metadata_changes_are_not_new_assistant_messages():
@@ -182,3 +246,23 @@ def test_inherited_manual_marker_alone_does_not_classify_state_edits_as_compacti
         after.metadata = {"source": source}
         after.versions_seen = {"manual_compaction": {}}
         assert transition(project(before), project(after))[0]["kind"] == "state_change"
+
+
+@pytest.mark.parametrize("previous_compaction", [False, True])
+def test_manual_compaction_can_keep_an_identical_summary(previous_compaction):
+    messages = [
+        {"type": "human", "id": "u", "content": "hello"},
+        {"type": "ai", "id": "a", "content": "answer"},
+    ]
+    before = snapshot(messages, "existing summary")
+    after = snapshot(messages[1:], "existing summary")
+    after.metadata = {"source": "update"}
+    after.versions_seen = {"manual_compaction": {}}
+    if previous_compaction:
+        before.versions_seen = {"manual_compaction": {}}
+        before.channel_versions = {"summary_text": "1"}
+        after.channel_versions = {"summary_text": "2"}
+    rows = transition(project(before), project(after), include_comparison=True)
+    assert [row["kind"] for row in rows] == ["compaction"]
+    assert rows[0]["comparison"]["before_summary"] == "existing summary"
+    assert rows[0]["comparison"]["after_summary"] == "existing summary"
