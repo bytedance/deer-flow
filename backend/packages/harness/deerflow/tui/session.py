@@ -35,18 +35,50 @@ class Session:
         return None
 
     def resolve_ref(self, ref: str) -> str:
-        """Resolve a thread reference (id or title) to a thread id.
-
-        Matches an existing thread by id first, then by exact title. Falls back to
-        the literal ref (treated as an id) when nothing matches, so an unknown id
-        still continues/creates that namespace — provided it satisfies the
-        canonical thread ID contract.
-        """
+        """Prefer an existing ID, then the newest-created exact title, then a valid literal ID."""
         try:
-            thread_id = self.client.find_thread_id(ref)
-        except Exception:  # noqa: BLE001 - resolution is best-effort
-            thread_id = None
+            if self._thread_exists(ref):
+                return ref
+        except Exception as exc:  # noqa: BLE001 - only a listed ID can confirm a failed direct read
+            return self._resolve_recent_ref(ref, lookup_error=exc)
+
+        find_by_title = getattr(self.client, "find_thread_id_by_title", None)
+        if find_by_title is None:
+            return self._resolve_recent_ref(ref)
+        try:
+            thread_id = find_by_title(ref)
+        except Exception:  # noqa: BLE001 - fall back to the recent list if the full search fails
+            return self._resolve_recent_ref(ref)
         return thread_id or self._validated_literal_ref(ref)
+
+    def _resolve_recent_ref(self, ref: str, *, lookup_error: Exception | None = None) -> str:
+        try:
+            threads = self.client.list_threads(limit=100).get("thread_list", [])
+        except Exception:  # noqa: BLE001 - resolution is best-effort
+            threads = []
+        if any(thread.get("thread_id") == ref for thread in threads):
+            return self._validated_literal_ref(ref)
+        if lookup_error is not None:
+            # The bounded list cannot establish that an unlisted id is absent.
+            raise ValueError(f"Could not verify saved thread ID {ref!r}. Please retry.") from lookup_error
+        for thread in threads:
+            if (thread.get("title") or "") == ref:
+                return thread.get("thread_id") or self._validated_literal_ref(ref)
+        return self._validated_literal_ref(ref)
+
+    def _thread_exists(self, ref: str) -> bool:
+        """Whether *ref* is an existing root-namespace thread id.
+
+        Clients with only a listing API use the recent-thread fallback.
+        """
+        from deerflow.utils.thread_id import validate_thread_id
+
+        try:
+            validate_thread_id(ref)
+        except ValueError:
+            return False
+        checker = getattr(self.client, "has_thread", None)
+        return bool(checker(ref)) if checker is not None else False
 
     @staticmethod
     def _validated_literal_ref(ref: str) -> str:
@@ -60,6 +92,10 @@ class Session:
 
     def recent_threads(self, limit: int = 20) -> list[dict]:
         return self.client.list_threads(limit=limit).get("thread_list", [])
+
+    def list_threads(self, limit: int = 20, *, sort_by: str = "updated_at") -> dict:
+        """Return the client's thread listing, newest activity first by default."""
+        return self.client.list_threads(limit=limit, sort_by=sort_by)
 
     def close(self) -> None:
         """Stop the background DB loop and dispose the engine (best-effort)."""

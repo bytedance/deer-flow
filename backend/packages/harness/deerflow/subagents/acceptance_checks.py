@@ -14,6 +14,7 @@ Leaf families:
 - ``file:<path> json-valid`` — explicit UTF-8 JSON syntax check, capped at 50,000 bytes.
   Read up to the cap plus one byte and verify completeness; oversize, truncated reads
   and parser resource limits remain UNVERIFIED. Reject NaN/Infinity; no schema or semantic validation.
+- ``file:<path> json-keys:[...]`` — require exact top-level keys in a bounded JSON object.
 - ``file:<path> exists`` / ``file:<path> non-empty`` — read through
   ``read_current_file_content`` (the ``ReadBeforeWriteMiddleware``
   precedent), **scoped to the shared thread workspace**: the path must
@@ -100,7 +101,10 @@ _PROVIDER_ERROR_PREFIX = "Error:"
 
 _FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+(?P<mode>exists|non-empty)$", re.IGNORECASE)
 _JSON_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+json-valid$", re.IGNORECASE)
-_CSV_FILE_LEAF_RE = re.compile(r"^file:(?P<path>.+?)\s+csv-columns:(?P<columns>.+)$", re.IGNORECASE)
+_FILE_NAME_LIST_LEAF_RE = re.compile(
+    r"^file:(?P<path>[^\r\n]+?)\s+(?P<op>json-keys|csv-columns):(?P<payload>[\s\S]*)$",
+    re.IGNORECASE,
+)
 _FILE_WRITTEN_RE = re.compile(r"^file_written:(?P<path>.+)$", re.IGNORECASE)
 _TESTS_PASSED_RE = re.compile(r"^tests_passed:(?P<command>.+)$", re.IGNORECASE)
 
@@ -284,7 +288,7 @@ _TEST_FAIL_SHAPE_RE = re.compile(
 
 class AcceptanceLeaf(TypedDict):
     criterion: str  # original criterion text (bounded)
-    family: str  # file_exists | file_non_empty | file_json_valid | file_csv_columns | file_written | tests_passed | undecidable
+    family: str  # file_exists | file_non_empty | file_json_valid | file_json_keys | file_csv_columns | file_written | tests_passed | undecidable
     checked: bool  # a deterministic check ran
     holds: bool  # checked AND the condition holds; always False when unchecked
     detail: str  # short evidence note (bounded)
@@ -311,9 +315,13 @@ def parse_file_criterion(criterion: str) -> tuple[str, str] | None:
     json_match = _JSON_FILE_LEAF_RE.match(criterion)
     if json_match is not None:
         return "file_json_valid", json_match.group("path")
-    csv_match = _CSV_FILE_LEAF_RE.match(criterion)
-    if csv_match is not None:
-        return "file_csv_columns", csv_match.group("path")
+    name_list_match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if name_list_match is not None:
+        op = name_list_match.group("op").lower()
+        if op == "json-keys":
+            return "file_json_keys", name_list_match.group("path")
+        if name_list_match.group("payload"):
+            return "file_csv_columns", name_list_match.group("path")
     written_match = _FILE_WRITTEN_RE.match(criterion)
     if written_match is not None:
         return "file_written", written_match.group("path")
@@ -646,8 +654,8 @@ def _reject_json_constant(value: str) -> None:
     raise _NonStandardJSONConstant(value)
 
 
-def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, admission_denied: bool | None = None) -> AcceptanceLeaf:
-    """Check JSON syntax only for complete UTF-8 documents within the read cap."""
+def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, *, required_keys: list[str] | None = None, admission_denied: bool | None = None) -> AcceptanceLeaf:
+    """Check complete bounded UTF-8 JSON and optionally require object keys."""
     from deerflow.sandbox.exceptions import SandboxError, SandboxFileNotFoundError
 
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
@@ -667,7 +675,7 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
         return base
     try:
         # Validate numeric syntax without converting large integers or overflowing floating-point values.
-        json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant, parse_int=str, parse_float=str)
+        document = json.loads(content.decode("utf-8"), parse_constant=_reject_json_constant, parse_int=str, parse_float=str)
     except (UnicodeDecodeError, json.JSONDecodeError, _NonStandardJSONConstant):
         base["checked"] = True
         base["detail"] = "invalid UTF-8 JSON syntax"
@@ -676,28 +684,39 @@ def _check_json_file(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_d
         base["detail"] = "JSON parser resource limit; syntax unverified"
         return base
     base["checked"] = True
+    if required_keys is not None:
+        if not isinstance(document, dict):
+            base["detail"] = "JSON root is not an object"
+        elif not set(required_keys).issubset(document.keys()):
+            missing = sorted(set(required_keys) - document.keys())
+            base["detail"] = f"JSON object is missing required top-level keys: {json.dumps(missing, ensure_ascii=False)}"
+        else:
+            base["holds"] = True
+            base["detail"] = "JSON object contains all required top-level keys"
+        return base
+
     base["holds"] = True
     base["detail"] = f"valid JSON syntax, {len(content)} bytes; no schema validation"
     return base
 
 
-def _parse_csv_columns(criterion: str) -> list[str] | None:
-    """Require an explicit JSON array of unique, nonempty, exact column names."""
-    match = _CSV_FILE_LEAF_RE.match(criterion)
-    if match is None:
+def _parse_required_names(criterion: str, expected_op: str) -> list[str] | None:
+    """Require an explicit JSON array of unique, nonempty, exact names."""
+    match = _FILE_NAME_LIST_LEAF_RE.match(criterion)
+    if match is None or match.group("op").lower() != expected_op:
         return None
     try:
-        columns = json.loads(match.group("columns"))
+        names = json.loads(match.group("payload"))
     except (ValueError, RecursionError):
         return None
-    if not isinstance(columns, list) or not columns or any(not isinstance(column, str) or not column for column in columns):
+    if not isinstance(names, list) or not names or any(not isinstance(name, str) or not name for name in names):
         return None
     try:
-        for column in columns:
-            column.encode("utf-8")
+        for name in names:
+            name.encode("utf-8")
     except UnicodeEncodeError:
         return None
-    return columns if len(set(columns)) == len(columns) else None
+    return names if len(set(names)) == len(names) else None
 
 
 def _check_csv_header(base: AcceptanceLeaf, runtime: Any, resolved: str, thread_data: Mapping[str, Any] | None, probed_size: int, columns: list[str], *, admission_denied: bool | None = None) -> AcceptanceLeaf:
@@ -788,6 +807,7 @@ def _check_file_leaf(
     size_prober: Callable[[Any, str, Mapping[str, Any] | None], int | None],
     readable_prober: Callable[[Any, str, Mapping[str, Any] | None], bool | None],
     csv_columns: list[str] | None = None,
+    json_keys: list[str] | None = None,
     admission_denied: bool | None = None,
 ) -> AcceptanceLeaf:
     """Check one file criterion.
@@ -808,6 +828,9 @@ def _check_file_leaf(
     base: AcceptanceLeaf = {"criterion": "", "family": family, "checked": False, "holds": False, "detail": ""}
     if family == "file_csv_columns" and csv_columns is None:
         base["detail"] = "csv-columns requires a nonempty JSON array of unique nonempty strings"
+        return base
+    if family == "file_json_keys" and json_keys is None:
+        base["detail"] = "json-keys requires a nonempty JSON array of unique nonempty strings"
         return base
     if admission_denied is True:
         base["detail"] = "sandbox access denied; file unverified"
@@ -845,8 +868,8 @@ def _check_file_leaf(
         return base
     if family == "file_csv_columns" and csv_columns is not None:
         return _check_csv_header(base, runtime, resolved, thread_data, probed_size, csv_columns, admission_denied=admission_denied)
-    if family == "file_json_valid":
-        return _check_json_file(base, runtime, resolved, thread_data, probed_size, admission_denied=admission_denied)
+    if family in ("file_json_valid", "file_json_keys"):
+        return _check_json_file(base, runtime, resolved, thread_data, probed_size, required_keys=json_keys, admission_denied=admission_denied)
     if probed_size > _FILE_CONTENT_READ_CAP_BYTES:
         # Large deliverable: the size probe proved the file exists, is
         # regular, and is non-empty (size > cap > 0) — answering the
@@ -2238,7 +2261,8 @@ def check_acceptance_criteria(
                 content_reader=content_reader,
                 size_prober=size_prober,
                 readable_prober=readable_prober,
-                csv_columns=_parse_csv_columns(criterion) if family == "file_csv_columns" else None,
+                csv_columns=_parse_required_names(criterion, "csv-columns") if family == "file_csv_columns" else None,
+                json_keys=_parse_required_names(criterion, "json-keys") if family == "file_json_keys" else None,
                 admission_denied=admission_denied,
             )
         elif tests_match is not None:

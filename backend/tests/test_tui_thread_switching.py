@@ -26,8 +26,8 @@ class _ControlledClient:
     def list_threads(self, **kwargs):
         return {"thread_list": [{"thread_id": "thread-b", "title": "Other thread"}, {"thread_id": "thread-a", "title": "Original thread"}]}
 
-    def find_thread_id(self, ref):
-        return next((row["thread_id"] for row in self.list_threads()["thread_list"] if ref in (row["thread_id"], row["title"])), None)
+    def find_thread_id_by_title(self, ref):
+        return next((row["thread_id"] for row in self.list_threads()["thread_list"] if ref == row["title"]), None)
 
     def stream(self, message, *, thread_id=None, **kwargs):
         self.calls.append((message, thread_id))
@@ -197,7 +197,7 @@ async def test_slow_resume_yields_to_later_input(monkeypatch, ref, next_input, e
     # /new can supersede a lookup even when both selections have no ID yet.
     initial = None if next_input == "/new" else "thread-a"
     app = DeerFlowTUI(Session(client=client), LaunchPlan(mode="tui", thread_id=initial))
-    find = client.find_thread_id
+    find = client.find_thread_id_by_title
     release = threading.Event()
     ui_thread = threading.current_thread()
     lookup_thread = None
@@ -210,7 +210,7 @@ async def test_slow_resume_yields_to_later_input(monkeypatch, ref, next_input, e
                 release.wait()
         return find(value)
 
-    monkeypatch.setattr(client, "find_thread_id", delayed_find)
+    monkeypatch.setattr(client, "find_thread_id_by_title", delayed_find)
     async with app.run_test() as pilot:
         try:
             composer = app.query_one("#composer")

@@ -1153,6 +1153,7 @@ class DiscordChannel(Channel):
         guild_id = str(getattr(guild, "id", "") or "") or None
         await self._connection_repo.upsert_connection(
             owner_user_id=state["owner_user_id"],
+            binding_attempt_id=state.get("attempt_id"),
             provider="discord",
             external_account_id=user_id,
             external_account_name=getattr(author, "display_name", None) or getattr(author, "name", None),

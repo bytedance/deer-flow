@@ -601,6 +601,7 @@ def test_logs_prod_targets_production_stack(args, env_file_kind, tmp_path):
     scripts_dir.mkdir()
     script = scripts_dir / SCRIPT_PATH.name
     shutil.copyfile(SCRIPT_PATH, script)
+    shutil.copyfile(SCRIPT_PATH.with_name("compose-dotenv.sh"), scripts_dir / "compose-dotenv.sh")
     docker_dir = tmp_path / "docker"
     docker_dir.mkdir()
     (docker_dir / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8", newline="\n")

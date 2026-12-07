@@ -124,11 +124,15 @@ SQLite 适合本地开发和单用户部署，但不适合作为多用户生产�
 
 在 SQLite 模式下，DeerFlow 会把 LangGraph 检查点数据和应用数据写入同一个 `deerflow.db` 文件。WAL 模式可以支持并发读取，但 SQLite 同一时间仍然只有一个写入者。多个用户同时运行 Agent 时，检查点写入和应用写入会竞争同一个文件锁，可能触发 `sqlite3.OperationalError: database is locked`。
 
-生产环境或任何多用户部署请使用 Postgres：
+生产环境或多用户部署请使用 PostgreSQL。单机部署可用
+[可选的生产 Compose 覆盖配置](https://github.com/bytedance/deer-flow/blob/main/docs/guide/deployment.md#bundled-postgresql-on-one-host)
+通过 `make up` 在 Docker 网络内启动数据库。
+
+若已有 PostgreSQL 服务，请填写 Gateway 容器可访问的地址。
 
 ```bash
 # .env
-DATABASE_URL=postgresql://user:password@postgres:5432/deerflow
+DATABASE_URL=postgresql://user:password@db.example.com:5432/deerflow
 UV_EXTRAS=postgres
 ```
 

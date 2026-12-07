@@ -31,7 +31,8 @@ from langgraph.types import Command
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
-from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge
+from app.gateway.checkpoint_lineage import checkpoint_exists
+from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
     INTERNAL_OWNER_USER_ID_HEADER_NAME,
@@ -56,6 +57,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPU
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import resolve_checkpoint_graph_cache_max
@@ -72,6 +74,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    MemoryStreamBridge,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -85,6 +88,7 @@ from deerflow.runtime import (
     UnsupportedStrategyError,
     build_state_mutation_graph,
     run_agent,
+    serialize_channel_values_for_api,
 )
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -187,9 +191,14 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             # Only the scheduler's internal launch may mark a message as a
             # scheduled run prompt.
             SCHEDULED_ORIGIN_KEY,
+            # Framework-written durable projections are not caller-owned metadata.
+            "durable_context_data",
+            "durable_context_sections",
             _DYNAMIC_CONTEXT_REMINDER_KEY,
             _REMINDER_DATE_KEY,
             _IMAGE_CONTEXT_MESSAGE_MARKER_KEY,
+            COMPUTER_OBSERVATION_MARKER_KEY,
+            COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
@@ -651,9 +660,11 @@ def _normalize_input_messages(
 
 #: State channels only the server writes. ``goal_outcome`` is the "goal met"
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
+#: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
+#: would forge the prefix the cache key is derived from.
 #: Older checkpoints can contain loop detection's record of frequency-capped
 #: tools. Reserve its channel for server-owned state.
-SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL})
+SERVER_OWNED_STATE_CHANNELS = frozenset({"sandbox", "thread_data", "viewed_images", "goal_outcome", "applied_run_inputs", LOOP_CAP_STATE_KEY, IMPORTED_HISTORY_CHANNEL, "durable_context_snapshot"})
 
 #: The ``write_todos`` status contract the todo middleware renders.
 _TODO_STATUSES = frozenset({"pending", "in_progress", "completed", "blocked", "waiting"})
@@ -1426,6 +1437,40 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
         client_context = _sanitize_request_client_context(context["client"])
         if client_context is not None and isinstance(runtime_context, dict):
             runtime_context.setdefault("client", client_context)
+
+
+DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL = "Only an admin can set up the default agent. Put agent_name in the run context to set up your own custom agent."
+
+
+def is_default_agent_bootstrap(config: Mapping[str, Any]) -> bool:
+    """Whether this run's ``setup_agent`` would write the default agent's SOUL.md.
+
+    The lead agent binds ``setup_agent`` when ``is_bootstrap`` is set in either
+    run-config section. The tool reads ``agent_name`` from the runtime context
+    alone and writes the shared ``{base_dir}/SOUL.md`` when it is absent, so
+    that is the value checked here. A name only in ``configurable`` still
+    reaches agent assembly but not the tool, so it does not count.
+    """
+    configurable = config.get("configurable")
+    runtime_context = config.get("context")
+    sections = [section for section in (configurable, runtime_context) if isinstance(section, Mapping)]
+    if not any(section.get("is_bootstrap") for section in sections):
+        return False
+    return not (isinstance(runtime_context, Mapping) and runtime_context.get("agent_name"))
+
+
+async def may_set_up_default_agent(request: Request, internal_owner_user: Any | None) -> bool:
+    """Whether the caller may replace the default agent's SOUL.md.
+
+    That file is not owned by any user: every user's default agent reads it into
+    its system prompt. Replacing it is therefore a deployment-wide write and
+    needs an admin, like the other admin-only routes. An internal caller (an IM
+    channel or the scheduler) acts for the owner it names, so the owner's role
+    decides, and a request without a resolved owner is refused.
+    """
+    if getattr(getattr(request.state, "user", None), "system_role", None) == INTERNAL_SYSTEM_ROLE:
+        return getattr(internal_owner_user, "system_role", None) == "admin"
+    return await is_admin_user(request)
 
 
 async def resolve_trusted_internal_owner_for_attribution(request: Request, owner_user_id: str | None) -> Any | None:
@@ -2914,6 +2959,8 @@ async def start_run_reporting_reuse(
                 status_code=401,
                 detail=AuthErrorResponse(code=AuthErrorCode.ACCOUNT_DISABLED, message="Account disabled").model_dump(),
             )
+        if is_default_agent_bootstrap(config) and not await may_set_up_default_agent(request, internal_owner_user):
+            raise HTTPException(status_code=403, detail=DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL)
         inject_authenticated_user_context(
             config,
             request,
@@ -3695,7 +3742,7 @@ async def sse_consumer(
     """Async generator that yields SSE frames from the bridge.
 
     The ``finally`` block implements ``on_disconnect`` semantics, but only for
-    the stream returned by the *creating* endpoint (``apply_on_disconnect=True``):
+    the stream returned to the *creating* request (``apply_on_disconnect=True``):
 
     - ``cancel``: abort the background task on client disconnect.
     - ``continue``: let the task run; events are discarded.
@@ -3704,20 +3751,22 @@ async def sse_consumer(
     cancel-on-disconnect policy expresses the creator's intent for their own
     connection, and a read-only observer closing a join must not cancel the
     run (a runs:read-only credential would otherwise cancel without
-    runs:cancel just by disconnecting).
+    runs:cancel just by disconnecting). The ``/runs/stream`` routes pass
+    ``RunStart.created``, so a same-key retry, which streams the creator's own
+    cached record, only observes the run too.
 
     ``emit_gap_on_missing_stream`` is a separate creating-retry signal, default
     ``False``. ``create_or_reject`` sets ``record.idempotency_reused`` on the
     shared cached record and never clears it, so this function must not read
     that flag. Thread-scoped ``/runs/stream`` passes True only for this
-    request's reuse; default callers (joins, stateless ``/api/runs/stream``,
-    tests) keep ``end`` when a terminal record's stream is gone.
+    request's reuse. A valid memory reconnect cursor also requests replay
+    explicitly, so it receives a gap if the terminal stream is gone.
     """
     last_event_id = request.headers.get("Last-Event-ID")
     if await _terminal_record_stream_missing(bridge, record):
-        if emit_gap_on_missing_stream:
-            # Creating-endpoint retry: a bare `end` looks like the run
-            # produced nothing. Point the client at durable state instead.
+        if emit_gap_on_missing_stream or (isinstance(bridge, MemoryStreamBridge) and bridge.is_replay_cursor(last_event_id)):
+            # A bare `end` can hide events the client has not seen.
+            # Point the client at durable state instead.
             yield format_sse(
                 "gap",
                 {
@@ -3804,6 +3853,18 @@ async def sse_consumer(
         if disconnect_observed and apply_on_disconnect and not gap_emitted and not terminal_emitted and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
             if record.on_disconnect == DisconnectMode.cancel:
                 await await_drained(run_mgr.cancel(record.run_id))
+
+
+async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
+    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+        try:
+            accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
+            snapshot = await accessor.aget(config)
+            if checkpoint_exists(snapshot):
+                return serialize_channel_values_for_api(snapshot.values)
+        except Exception:
+            logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
+    return serialize_wait_run_status(record)
 
 
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:

@@ -10,6 +10,7 @@ from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
 from deerflow.sandbox.sandbox import Sandbox
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ class SandboxProvider(ABC):
     """Abstract base class for sandbox providers"""
 
     uses_thread_data_mounts: bool = False
+    supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
@@ -28,6 +30,9 @@ class SandboxProvider(ABC):
     # Opt in only when acquire/reuse itself exposes the prepared thread view,
     # without a separate sync_agent_skills upload before tools can access it.
     supports_lazy_agent_skill_isolation: bool = False
+    # Opt in only with can_preserve_skill_view: durable batch items may then
+    # pin a thread view to share the sandbox of the lead that submitted them.
+    supports_skill_view_pinning: bool = False
 
     _signal_handlers_deferred = False
 
@@ -42,6 +47,22 @@ class SandboxProvider(ABC):
                 "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
                 "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
             )
+
+    def can_preserve_skill_view(self, thread_id: str, *, user_id: str, view_signature: str) -> bool:
+        """Whether this scope's sandbox shows that thread view revision.
+
+        Asked under the thread's projection lock, only when
+        ``supports_skill_view_pinning`` is set, before a durable batch item
+        pins the host view (``view_signature`` from its manifest) to share the
+        lead's sandbox. True vouches that the view the provider installed in
+        the sandbox is that revision, and that it installs nothing else while
+        the host view stays pinned. Code running in the sandbox with write
+        access to the view can still change it, as it can for the lead. The
+        default keeps such items on their own skill view; providers with live
+        thread mounts can give them one. This lookup reads only in-memory
+        state.
+        """
+        return False
 
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
         """Whether this scope needs eager synchronization on a lazy provider.
@@ -100,6 +121,22 @@ class SandboxProvider(ABC):
         of stalling the event loop.
         """
         return await asyncio.to_thread(self.acquire, thread_id, user_id=user_id)
+
+    def acquire_instance(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation, keeping the returned client and its ID together."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    async def acquire_instance_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> SandboxInstanceRef:
+        """Acquire a concrete generation without blocking the event loop."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def report_failure(self, ref: SandboxInstanceRef, evidence: SandboxFailureEvidence) -> None:
+        """Record evidence against this exact client via an in-memory update."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
+
+    def release_instance(self, ref: SandboxInstanceRef) -> None:
+        """Return this generation only. A late release cannot park a replacement."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement instance recovery")
 
     def sync_agent_skills(
         self,

@@ -909,7 +909,7 @@ def test_is_alive_delegates_to_provisioner_is_alive(monkeypatch):
     assert alive is True
 
 
-def test_provisioner_is_alive_true_only_when_status_running(monkeypatch):
+def test_provisioner_is_alive_distinguishes_running_from_transitional_phase(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get_running(url: str, timeout: int, headers=None):
@@ -922,17 +922,48 @@ def test_provisioner_is_alive_true_only_when_status_running(monkeypatch):
         return _StubResponse(payload={"status": "Pending"})
 
     monkeypatch.setattr(requests, "get", mock_get_pending)
-    assert backend._provisioner_is_alive("abc123") is False
+    with pytest.raises(RuntimeError, match="cannot confirm"):
+        backend._provisioner_is_alive("abc123")
 
 
-def test_provisioner_is_alive_returns_false_on_404(monkeypatch):
+def test_provisioner_is_alive_confirms_absence_after_service_404(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "abc123", "exists": False})
         return _StubResponse(status_code=404)
 
     monkeypatch.setattr(requests, "get", mock_get)
     assert backend._provisioner_is_alive("abc123") is False
+
+
+@pytest.mark.parametrize(
+    ("phase", "generation", "expected"),
+    [("Running", "uid", "ready"), ("Failed", "uid", "stopped"), ("Succeeded", "uid", "stopped"), ("Unknown", "uid", "unknown"), ("Terminating", "uid", "unknown"), ("Running", None, "unknown"), ("Failed", "successor", "replaced")],
+)
+def test_probe_compares_pod_generation_and_phase_before_contacting_endpoint(monkeypatch, phase, generation, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload={"status": phase, "container_id": generation, "sandbox_url": info.sandbox_url, "sandbox_id": "box"}))
+    endpoint = Mock(return_value="ready")
+    monkeypatch.setattr(remote_backend_mod, "probe_endpoint", endpoint)
+    assert backend.probe_instance(info) == expected
+    assert endpoint.call_count == (1 if expected == "ready" else 0)
+
+
+@pytest.mark.parametrize(("pod", "expected"), [(None, "gone"), ("uid", "unknown"), ("successor", "replaced")])
+def test_service_404_recovery_inspects_pod_presence(monkeypatch, pod, expected):
+    backend = RemoteSandboxBackend("http://provisioner")
+    info = SandboxInfo("box", "http://sandbox", container_id="uid")
+
+    def get(url, **kwargs):
+        if url.endswith("/presence"):
+            return _StubResponse(payload={"sandbox_id": "box", "exists": pod is not None, "container_id": pod})
+        return _StubResponse(status_code=404)
+
+    monkeypatch.setattr(requests, "get", get)
+    assert backend.probe_instance(info) == expected
 
 
 def test_provisioner_is_alive_raises_on_request_exception(monkeypatch):

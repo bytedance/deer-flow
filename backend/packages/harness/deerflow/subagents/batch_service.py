@@ -6,7 +6,7 @@ import json
 import logging
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
@@ -18,6 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
 from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
@@ -33,6 +34,7 @@ from deerflow.subagents.executor import (
     run_on_isolated_subagent_loop,
 )
 from deerflow.utils.assembly_io import run_assembly
+from deerflow.utils.file_io import run_file_io
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,43 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
+_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+_NON_OUTAGE_ERROR_CODES = frozenset(
+    {
+        "authentication_error",
+        "billing_hard_limit_reached",
+        "insufficient_quota",
+        "invalid_api_key",
+        "limit_burst_rate",
+        "permission_denied",
+        "quota_exceeded",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+    }
+)
+
+
+def _has_provider_unavailable_fallback(result: object) -> bool:
+    """Read the framework-owned failure marker from a subagent's last AI message."""
+    messages = getattr(result, "ai_messages", None)
+    if not isinstance(messages, list):
+        return False
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("type") != "ai":
+            continue
+        metadata = message.get("additional_kwargs")
+        if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
+            return False
+        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+            return False
+        status_code = metadata.get("error_status_code")
+        if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
+            return False
+        error_code = metadata.get("error_code")
+        if isinstance(error_code, str) and error_code.strip().casefold() in _NON_OUTAGE_ERROR_CODES:
+            return False
+        return True
+    return False
 
 
 def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
@@ -147,13 +186,25 @@ def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) 
     return usage
 
 
-async def _release_when_terminal(execution_id: str, *, poll_seconds: float, max_wait_seconds: float) -> None:
-    """Remove an abandoned execution's registry entry once it stops."""
+async def _release_when_terminal(
+    execution_id: str,
+    *,
+    poll_seconds: float,
+    max_wait_seconds: float,
+    view_pin: ThreadSkillViewPin | None = None,
+) -> None:
+    """Remove an abandoned execution's registry entry once it stops.
+
+    Its skill view pin, if any, is released once its teardown ends too. A run
+    that ignores cancellation keeps the pin until it expires.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max_wait_seconds
     while (result := get_background_task_result(execution_id)) is not None:
         if result.status.is_terminal:
             cleanup_background_task(execution_id)
+            if view_pin is not None:
+                await _release_pin_after_teardown(result, view_pin, poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds)
             return
         if loop.time() >= deadline:
             # Cancellation is cooperative, so a run can ignore it. The worker
@@ -161,7 +212,38 @@ async def _release_when_terminal(execution_id: str, *, poll_seconds: float, max_
             logger.warning("Abandoned batch execution %s still %s after %.0fs; removing it from the registry", execution_id, result.status.value, max_wait_seconds)
             force_cleanup_background_task(execution_id)
             return
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(min(poll_seconds, deadline - loop.time()))
+
+
+async def _release_pin_after_teardown(result: Any, view_pin: ThreadSkillViewPin, *, poll_seconds: float, max_wait_seconds: float) -> None:
+    """Release ``view_pin`` once the execution's cleanup fence opens.
+
+    A hard timeout publishes a terminal outcome while stream and sandbox
+    teardown still run on the pinned view. Waits on the result itself: the
+    deferred registry cleanup removes the entry as the fence opens. Teardown
+    that outlasts the wait keeps the pin until it expires.
+    """
+    execution_done = getattr(result, "execution_done_event", None)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max_wait_seconds
+    while execution_done is not None and not execution_done.is_set():
+        if loop.time() >= deadline:
+            logger.warning("Batch execution teardown still running after %.0fs; its skill view pin of %s expires on its own", max_wait_seconds, view_pin.holder)
+            return
+        await asyncio.sleep(min(poll_seconds, deadline - loop.time()))
+    await run_file_io(view_pin.release)
+
+
+def _schedule_release(release: Coroutine[Any, Any, None], *, execution_id: str) -> None:
+    try:
+        pending = run_on_isolated_subagent_loop(release)
+    except Exception:
+        release.close()
+        logger.warning("Could not schedule registry release for batch execution %s", execution_id, exc_info=True)
+        return
+    _pending_releases.add(pending)
+    pending.add_done_callback(_pending_releases.discard)
+    pending.add_done_callback(lambda done: _log_release_failure(done, execution_id=execution_id))
 
 
 def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
@@ -175,6 +257,133 @@ def _log_release_failure(pending: Future[None], *, execution_id: str) -> None:
 
 
 _TRUSTED = object()
+
+
+def pin_parent_sandbox_skill_view(
+    recorded: object,
+    *,
+    item_skills: list[str] | None,
+    thread_id: str,
+    user_id: str,
+    app_config: AppConfig,
+    owner: str,
+    holder: str,
+    ttl_seconds: float,
+) -> ThreadSkillViewPin | None:
+    """Pin the submitting lead's skill view if the item can share it.
+
+    The lead records its view and the projection revision it was published
+    as. Items run later, after other lead runs may have rebuilt the thread
+    projection, so an item shares the lead's sandbox only while it holds a pin
+    on exactly that revision, and only on a provider that keeps showing the
+    pinned revision (see ``SandboxProvider.can_preserve_skill_view``).
+    ``None`` keeps the item's own isolated view.
+    """
+    if not isinstance(recorded, dict):
+        return None
+    skills = recorded.get("skills")
+    revision = ThreadSkillViewRevision.from_json(recorded.get("revision"))
+    if revision is None or not isinstance(skills, list) or not all(isinstance(name, str) for name in skills):
+        return None
+    if item_skills is None:
+        # Without its own list a subagent is restricted only by skill
+        # authorization; otherwise it shares the sandbox without a view check.
+        if not getattr(getattr(app_config, "authorization", None), "enabled", False):
+            return None
+    elif not set(skills) <= set(item_skills):
+        return None  # the item's view cannot match the lead's
+    from deerflow.sandbox.sandbox_provider import get_sandbox_provider
+    from deerflow.skills.storage import get_or_new_user_skill_storage
+
+    try:
+        provider = get_sandbox_provider()
+        if not provider.supports_skill_view_pinning:
+            return None
+        storage = get_or_new_user_skill_storage(user_id, app_config=app_config)
+        return pin_thread_skill_view(
+            storage,
+            thread_id,
+            revision,
+            skills=tuple(skills),
+            owner=owner,
+            holder=holder,
+            ttl_seconds=ttl_seconds,
+            preserves=lambda view_signature: provider.can_preserve_skill_view(thread_id, user_id=user_id, view_signature=view_signature),
+            app_config=app_config,
+        )
+    except Exception:
+        logger.warning("Could not pin the lead's skill view of thread %s; the batch item keeps its own view", thread_id, exc_info=True)
+        return None
+
+
+def _lifecycle_poll_seconds(config: SubagentBatchesConfig) -> float:
+    # The poll interval may exceed the lease (60 s vs 10 s), so lifecycle
+    # waits poll at least three times per lease period.
+    return min(config.poll_interval_seconds, max(1.0, config.lease_seconds / 3))
+
+
+def _pin_refresh_seconds(lease_seconds: float) -> float:
+    # Like the lease heartbeat; the pin's TTL is two lease periods.
+    return max(1.0, lease_seconds / 3)
+
+
+async def _keep_view_pin(pin: ThreadSkillViewPin, *, every: float, on_lost: Callable[[], None]) -> None:
+    """Refresh the pin every ``every`` seconds; call ``on_lost`` once it is lost.
+
+    A task of its own, so a slow status poll never lets the pin lapse. It
+    refreshes on the file pool, not on the assembly pool that MCP discovery
+    can starve.
+    """
+    while True:
+        await asyncio.sleep(every)
+        try:
+            kept = await run_file_io(pin.refresh)
+        except Exception:
+            logger.warning("Could not refresh a skill view pin of %s", pin.holder, exc_info=True)
+            kept = pin.is_live()
+        if not kept:
+            on_lost()
+            return
+
+
+def _stop_pin_heartbeat(heartbeat: asyncio.Future[None] | None) -> None:
+    # No need to wait: a refresh still running on the file pool never
+    # rewrites a pin once it is released (ThreadSkillViewPin.release).
+    if heartbeat is not None:
+        heartbeat.cancel()
+
+
+async def _release_view_pin(pin: ThreadSkillViewPin) -> None:
+    # Shielded: an item cancelled at shutdown still drops its pin promptly;
+    # a pin that is never released expires on its own.
+    await asyncio.shield(run_file_io(pin.release))
+
+
+_abandoned_pin_releases: set[asyncio.Future[None]] = set()
+
+
+def _release_pin_in_background(pin: ThreadSkillViewPin) -> None:
+    release = asyncio.ensure_future(run_file_io(pin.release))
+    _abandoned_pin_releases.add(release)
+    release.add_done_callback(_abandoned_pin_releases.discard)
+
+
+def _release_abandoned_pin(pinning: asyncio.Future[ThreadSkillViewPin | None]) -> None:
+    # The worker was cancelled while the pin was being taken; drop the pin
+    # nobody will use once it exists.
+    if pinning.cancelled() or pinning.exception() is not None or (pin := pinning.result()) is None:
+        return
+    _release_pin_in_background(pin)
+
+
+async def _pin_for_item(**kwargs: Any) -> ThreadSkillViewPin | None:
+    """Pin the lead's view on the assembly pool; a cancelled caller never leaks the pin."""
+    pinning = asyncio.ensure_future(run_assembly(pin_parent_sandbox_skill_view, **kwargs))
+    try:
+        return await asyncio.shield(pinning)
+    except asyncio.CancelledError:
+        pinning.add_done_callback(_release_abandoned_pin)
+        raise
 
 
 class SubagentBatchService:
@@ -551,6 +760,8 @@ class SubagentBatchService:
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        view_pin: ThreadSkillViewPin | None = None
+        pin_heartbeat: asyncio.Future[None] | None = None
         result = None
         effective_model: str | None = None
         try:
@@ -584,18 +795,42 @@ class SubagentBatchService:
                 include_upload_tool=False,
                 app_config=app_config,
                 extensions=self._extensions,
+                mcp_user_id=batch["user_id"],
+            )
+            # The last awaited assembly step, so the lease check below covers
+            # it: pin the lead's sandbox skill view for this item, if the
+            # thread still shows the revision the lead submitted with.
+            view_pin = await _pin_for_item(
+                recorded=spec.get("parent_sandbox_skill_view"),
+                item_skills=config.skills,
+                thread_id=batch["thread_id"],
+                user_id=batch["user_id"],
+                app_config=app_config,
+                owner=f"{item_id}:{lease.owner}",
+                holder=f"batch {batch['id']}",
+                # Two lease periods, refreshed every third of one: a slow
+                # refresh or clock skew between workers must not let it lapse.
+                ttl_seconds=2 * self._config.lease_seconds,
             )
             # Revalidate durable state before launching: cancel_batch may have
             # terminalized this item (or its lease may have been lost) while
             # assembly blocked in the worker thread — the poll loop's checks
             # only start after execute_async(), so launching without this
-            # check would run work the user already cancelled.
+            # check would run work the user already cancelled. Nothing is
+            # awaited between this check and execute_async().
             if not await lease.renew():
                 logger.info(
                     "Durable batch item %s cancelled or lease lost during tool assembly; skipping launch",
                     item_id,
                 )
                 return
+            if view_pin is not None and not view_pin.is_live():
+                # The pin lapsed while the renewal was pending, so another run
+                # may already rebuild the view: launch on the item's own view.
+                # Released in the background to keep the launch await-free.
+                logger.info("Skill view pin of durable batch item %s lapsed before launch; the item keeps its own view", item_id)
+                _release_pin_in_background(view_pin)
+                view_pin = None
             executor_kwargs = {}
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
@@ -605,6 +840,8 @@ class SubagentBatchService:
                 executor_kwargs["agent_mcp_authority"] = restore_agent_authority(batch["user_id"], spec["mcp_agent_auth"])
             if THREAD_INCARNATION_CONTEXT_KEY in spec:
                 executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] = spec[THREAD_INCARNATION_CONTEXT_KEY]
+            if view_pin is not None:
+                executor_kwargs["parent_sandbox_skills"] = view_pin.skills
             executor = SubagentExecutor(
                 config=config,
                 tools=tools,
@@ -629,13 +866,29 @@ class SubagentBatchService:
             execution_id = executor.execute_async(prompt, task_id=item_id)
             self._execution_ids[item_id] = execution_id
             marked_running = False
-            status_poll_every = min(self._config.poll_interval_seconds, max(1.0, self._config.lease_seconds / 3))
+            status_poll_every = _lifecycle_poll_seconds(self._config)
             cleanup_deadline: float | None = None
             loop = asyncio.get_running_loop()
+            if view_pin is not None:
+                running_id = execution_id
+
+                def pin_lost() -> None:
+                    # The pin lapsed or a pinned skill was revoked: stop the
+                    # item instead of letting it run on that view. The pin is
+                    # kept, unrefreshed, until the item stops.
+                    logger.warning("Durable batch item %s lost its skill view pin; cancelling it", item_id)
+                    request_cancel_background_task(running_id)
+
+                pin_heartbeat = asyncio.ensure_future(_keep_view_pin(view_pin, every=_pin_refresh_seconds(self._config.lease_seconds), on_lost=pin_lost))
             while True:
                 result = get_background_task_result(execution_id)
                 if result is None:
                     raise RuntimeError("Native subagent execution disappeared")
+                if view_pin is not None and not result.status.is_terminal and getattr(executor, "shares_parent_sandbox_view", None) is False:
+                    # The subagent does not depend on the lead's view.
+                    pinned, view_pin = view_pin, None
+                    _stop_pin_heartbeat(pin_heartbeat)
+                    await _release_view_pin(pinned)
                 if result.status is SubagentStatus.RUNNING and not marked_running:
                     marked_running = await self._repository.mark_item_running(
                         item_id,
@@ -670,6 +923,11 @@ class SubagentBatchService:
                 except TimeoutError:
                     pass
 
+            if view_pin is not None and (execution_done is None or execution_done.is_set()):
+                # The run has stopped; acceptance and finalizing need no view.
+                pinned, view_pin = view_pin, None
+                _stop_pin_heartbeat(pin_heartbeat)
+                await _release_view_pin(pinned)
             if not lease.valid:
                 return
             raw_result = result.result or ""
@@ -713,6 +971,7 @@ class SubagentBatchService:
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
+                provider_unavailable=(result.status is not SubagentStatus.COMPLETED and _has_provider_unavailable_fallback(result)),
             )
         except asyncio.CancelledError:
             # Do not finalize on process shutdown. The durable lease expires and
@@ -743,38 +1002,51 @@ class SubagentBatchService:
         finally:
             self._execution_ids.pop(item_id, None)
             self._item_batches.pop(item_id, None)
+            _stop_pin_heartbeat(pin_heartbeat)
+            stopped = True
             if execution_id is not None:
-                self._release_execution(execution_id)
+                stopped = self._release_execution(execution_id, view_pin=view_pin)
+            if view_pin is not None and stopped:
+                await _release_view_pin(view_pin)
 
-    def _release_execution(self, execution_id: str) -> None:
+    def _release_execution(self, execution_id: str, *, view_pin: ThreadSkillViewPin | None = None) -> bool:
         """Remove a finished execution, or cancel one nothing supervises now.
 
         Cancellation and polling errors leave this worker while the subagent is
         still running, and the registry only removes terminal entries, so the
         removal waits on the subagent loop for the run to stop. Waiting past
         the lease is pointless: another worker has reclaimed the item by then.
+
+        Returns whether the execution has stopped, its teardown included. A
+        running one keeps ``view_pin`` until it stops, or until the pin
+        expires; a terminal one whose teardown still runs (a hard timeout
+        publishes its outcome first) keeps it until the teardown ends.
         """
         result = get_background_task_result(execution_id)
         if result is None:
-            return
+            return True
         if result.status.is_terminal:
+            # The registry defers the removal itself until teardown ends.
             cleanup_background_task(execution_id)
-            return
+            execution_done = getattr(result, "execution_done_event", None)
+            if view_pin is None or execution_done is None or execution_done.is_set():
+                return True
+            _schedule_release(
+                _release_pin_after_teardown(result, view_pin, poll_seconds=_lifecycle_poll_seconds(self._config), max_wait_seconds=self._config.lease_seconds),
+                execution_id=execution_id,
+            )
+            return False
         request_cancel_background_task(execution_id)
-        release = _release_when_terminal(
-            execution_id,
-            poll_seconds=self._config.poll_interval_seconds,
-            max_wait_seconds=self._config.lease_seconds,
+        _schedule_release(
+            _release_when_terminal(
+                execution_id,
+                poll_seconds=_lifecycle_poll_seconds(self._config),
+                max_wait_seconds=self._config.lease_seconds,
+                view_pin=view_pin,
+            ),
+            execution_id=execution_id,
         )
-        try:
-            pending = run_on_isolated_subagent_loop(release)
-        except Exception:
-            release.close()
-            logger.warning("Could not schedule registry release for batch execution %s", execution_id, exc_info=True)
-            return
-        _pending_releases.add(pending)
-        pending.add_done_callback(_pending_releases.discard)
-        pending.add_done_callback(lambda done: _log_release_failure(done, execution_id=execution_id))
+        return False
 
     async def _check_acceptance_with_lease(self, item, result, app_config, lease: BatchItemLease):
         """Keep a completed execution leased until its advisory check drains."""

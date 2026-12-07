@@ -143,6 +143,22 @@ def _request() -> _StubRequest:
     return _StubRequest()
 
 
+class _RouteRunManager(_CancelRecorder):
+    def __init__(self, rec: RunRecord):
+        super().__init__()
+        self._rec = rec
+
+    async def get(self, run_id: str):
+        return self._rec if run_id == self._rec.run_id else None
+
+
+def _route_req():
+    req = _StubRequest()
+    req._deerflow_test_bypass_auth = True
+    req.state = SimpleNamespace()
+    return req
+
+
 async def _drive_disconnect(consumer) -> None:
     """Start the generator (it yields one frame), then close it — a real
     disconnect of the response stream, running the ``finally`` block."""
@@ -297,31 +313,19 @@ def test_join_and_create_routes_apply_observer_vs_creator_disconnect_policies(mo
     - join_run, stream_existing_run (POST without action), and join_existing_run_stream (GET)
       behave as observers and never cancel the running run on disconnect;
     - stream_run and stateless_stream keep the creator cancel-on-disconnect policy;
-    - stream_run emits a missing-stream gap frame only when record.idempotency_reused is True.
+    - stream_run emits a missing-stream gap frame only when this request reused the run.
     """
+    from support.run_start import reporting_reuse
+
     from app.gateway.routers import runs as runs_router
     from app.gateway.routers import thread_runs
     from app.gateway.run_models import RunCreateRequest
-
-    class _RouteRunManager(_CancelRecorder):
-        def __init__(self, rec: RunRecord):
-            super().__init__()
-            self._rec = rec
-
-        async def get(self, run_id: str):
-            return self._rec if run_id == self._rec.run_id else None
 
     class _MissingStreamBridge:
         supports_cross_process = False
 
         def subscribe(self, run_id, last_event_id=None):
             return None
-
-    def _route_req():
-        req = _StubRequest()
-        req._deerflow_test_bypass_auth = True
-        req.state = SimpleNamespace()
-        return req
 
     async def _noop_scope(*args, **kwargs):
         return None
@@ -357,7 +361,7 @@ def test_join_and_create_routes_apply_observer_vs_creator_disconnect_policies(mo
 
             monkeypatch.setattr(router_mod, "get_run_manager", lambda _r, m=mgr: m)
             monkeypatch.setattr(router_mod, "get_stream_bridge", lambda _r: _StubBridge())
-            monkeypatch.setattr(router_mod, "start_run", fake_start_run)
+            monkeypatch.setattr(router_mod, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
             resp = await call(_route_req())
             await _drive_disconnect(resp.body_iterator)
             assert mgr.cancelled == ["run-1"]
@@ -385,9 +389,74 @@ def test_join_and_create_routes_apply_observer_vs_creator_disconnect_policies(mo
 
             monkeypatch.setattr(thread_runs, "get_run_manager", lambda _r, m=mgr: m)
             monkeypatch.setattr(thread_runs, "get_stream_bridge", lambda _r: _MissingStreamBridge())
-            monkeypatch.setattr(thread_runs, "start_run", fake_start_run)
+            monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
             resp = await thread_runs.stream_run("t1", RunCreateRequest(), _route_req(), idempotency_key="k1")
             frames = [frame async for frame in resp.body_iterator]
             assert frames[0].startswith(expected_prefix), (reused, frames)
 
     asyncio.run(exercise_missing_stream_gap_policy())
+
+
+def test_stream_routes_apply_on_disconnect_only_for_the_creating_request(monkeypatch):
+    """Only the request that created a run cancels it by closing its stream.
+
+    A same-worker retry with the same Idempotency-Key streams the creator's
+    own cached record, so the store_only guard does not stop it. A stream on
+    a managed worker's thread did not create its run either: the task driver
+    did, and both stream routes pass that through as /runs/wait does.
+    """
+    from support.run_start import reporting_reuse
+
+    from app.gateway.routers import runs as runs_router
+    from app.gateway.routers import thread_runs
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import RunStart
+
+    monkeypatch.setattr(thread_runs, "_scope_http_run_idempotency_key", lambda req, tid, key: key)
+
+    async def exercise_same_key_retry():
+        # create_or_reject sets idempotency_reused on the shared record and
+        # never clears it; the creator must keep its policy after a retry.
+        for retry_first in (True, False):
+            rec = _running_record()
+            mgr = _RouteRunManager(rec)
+
+            async def fake_start_run(*args, r=rec, **kwargs):
+                return r
+
+            monkeypatch.setattr(thread_runs, "get_run_manager", lambda _r, m=mgr: m)
+            monkeypatch.setattr(thread_runs, "get_stream_bridge", lambda _r: _StubBridge())
+            monkeypatch.setattr(thread_runs, "start_run_reporting_reuse", reporting_reuse(fake_start_run))
+            creator = await thread_runs.stream_run("t1", RunCreateRequest(), _route_req(), idempotency_key="k1")
+            rec.idempotency_reused = True
+            retry = await thread_runs.stream_run("t1", RunCreateRequest(), _route_req(), idempotency_key="k1")
+            if retry_first:
+                await _drive_disconnect(retry.body_iterator)
+                assert mgr.cancelled == []
+            await _drive_disconnect(creator.body_iterator)
+            assert mgr.cancelled == ["run-1"]
+            if not retry_first:
+                await _drive_disconnect(retry.body_iterator)
+                assert mgr.cancelled == ["run-1"]
+
+    asyncio.run(exercise_same_key_retry())
+
+    async def exercise_managed_worker_stream():
+        for router_mod, call in (
+            (thread_runs, lambda req: thread_runs.stream_run("t1", RunCreateRequest(), req, idempotency_key=None)),
+            (runs_router, lambda req: runs_router.stateless_stream(RunCreateRequest(), req)),
+        ):
+            rec = _running_record()
+            mgr = _RouteRunManager(rec)
+
+            async def driver_started(*args, r=rec, **kwargs):
+                return RunStart(r, created=False, reused=False)
+
+            monkeypatch.setattr(router_mod, "get_run_manager", lambda _r, m=mgr: m)
+            monkeypatch.setattr(router_mod, "get_stream_bridge", lambda _r: _StubBridge())
+            monkeypatch.setattr(router_mod, "start_run_reporting_reuse", driver_started)
+            resp = await call(_route_req())
+            await _drive_disconnect(resp.body_iterator)
+            assert mgr.cancelled == []
+
+    asyncio.run(exercise_managed_worker_stream())
