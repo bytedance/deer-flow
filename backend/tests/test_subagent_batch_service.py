@@ -913,6 +913,87 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch) -> None:
+    """A provider outage is requeued with a wait, not finalized as a failure.
+
+    The item did nothing wrong: the shared endpoint was down. Finalizing it
+    would charge the outage against the item's attempts, which is how #8972
+    lost 66 items in 11 minutes.
+    """
+    result = SimpleNamespace(
+        status=FakeStatus.FAILED,
+        result=None,
+        error="The configured LLM provider is temporarily unavailable after multiple retries.",
+        stop_reason=None,
+        token_usage_records=None,
+        admission_failure=False,
+        provider_outage=True,
+    )
+
+    class Repository:
+        def __init__(self) -> None:
+            self.requeued = None
+            self.finalized = False
+
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {
+                        "id": "batch-1",
+                        "thread_id": "thread-1",
+                        "user_id": "user-1",
+                        "run_id": "run-1",
+                        "execution_spec": _request().execution_spec,
+                    },
+                }
+            ]
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            return {"valid": True, "cancel_requested": False}
+
+        async def requeue_item_after_provider_outage(self, item_id, **kwargs):
+            self.requeued = (item_id, kwargs)
+            return True
+
+        async def finalize_item(self, *_args, **_kwargs):
+            self.finalized = True
+            return True
+
+    class Executor:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def execute_async(self, _prompt, task_id=None):
+            assert task_id == "item-1"
+            return "execution-1"
+
+    repository = Repository()
+    monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+    )
+
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.gather(*list(service._executions.values()))
+
+    assert repository.requeued is not None
+    assert repository.requeued[0] == "item-1"
+    assert repository.requeued[1]["error"] == result.error
+    assert repository.finalized is False
+
+
+@pytest.mark.asyncio
 async def test_cancel_during_tool_assembly_skips_launch(monkeypatch, tmp_path) -> None:
     """A batch cancelled while tool assembly is blocked must not launch.
 

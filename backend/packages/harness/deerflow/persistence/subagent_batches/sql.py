@@ -66,6 +66,43 @@ _ITEM_PUBLIC_FIELDS = (
 )
 _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_at")
 
+# A provider outage is a property of the shared endpoint, not of the item that
+# happened to be running: charging it against ``max_attempts`` is what lost 66
+# items in 11 minutes (#8972). Such an attempt gives its attempt back, like an
+# admission refusal does, and the item waits before the scheduler may claim it
+# again. The delay doubles per consecutive outage so a short blip costs one
+# short wait, and ``_MAX_ITEM_PROVIDER_RETRIES`` keeps a dead endpoint from
+# parking the batch forever (the cap is reached after roughly three hours of
+# waiting, well past an outage a restart does not fix).
+_PROVIDER_BACKOFF_BASE_SECONDS = 30
+_PROVIDER_BACKOFF_MAX_SECONDS = 1800
+MAX_ITEM_PROVIDER_RETRIES = 12
+
+
+def provider_backoff_delay(retries: int) -> timedelta:
+    """Return the wait before an attempt that follows ``retries`` outages.
+
+    Args:
+        retries (`int`):
+            Consecutive provider outages on this item, counting the one
+            just recorded (1 for the first).
+
+    Returns:
+        `timedelta`: 30s doubling per outage, capped at 30 minutes.
+    """
+    exponent = min(max(retries, 1) - 1, 8)
+    return timedelta(seconds=min(_PROVIDER_BACKOFF_BASE_SECONDS * 2**exponent, _PROVIDER_BACKOFF_MAX_SECONDS))
+
+
+def _due(now: datetime) -> ColumnElement[bool]:
+    """Restrict a claim to items whose provider backoff has elapsed.
+
+    The same predicate guards the select and the conditional update: SQLite
+    does not lock readers, so the write is what actually decides ownership and
+    must re-check the deadline against the row it is about to take.
+    """
+    return or_(SubagentBatchItemRow.not_before.is_(None), SubagentBatchItemRow.not_before <= now)
+
 
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
 
@@ -715,6 +752,7 @@ class SubagentBatchRepository:
                                 self._dependencies_ready(),
                                 SubagentBatchItemRow.cancel_requested_at.is_(None),
                                 SubagentBatchItemRow.id.not_in(exclude_item_ids),
+                                _due(now),
                             )
                             .order_by(SubagentBatchItemRow.position)
                             .limit(take)
@@ -735,8 +773,9 @@ class SubagentBatchRepository:
                             self._dependencies_ready(),
                             SubagentBatchItemRow.cancel_requested_at.is_(None),
                             SubagentBatchItemRow.batch_id.in_(runnable_batch),
+                            _due(now),
                         )
-                        .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None)
+                        .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
                         .execution_options(synchronize_session=False)
                     )
                     if won.rowcount != 1:
@@ -847,6 +886,10 @@ class SubagentBatchRepository:
                 "updated_at": completed_at,
                 "acceptance_verdict": None,
                 "result_artifact": None,
+                # A finished attempt is not a provider outage: any backoff the
+                # item carried is over, whatever this attempt turned out to be.
+                "not_before": None,
+                "provider_retries": 0,
             }
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=completed_at)
@@ -907,6 +950,59 @@ class SubagentBatchRepository:
             if not await self._write_owned_item(session, item_id, lease_owner, values):
                 return False
             if batch is not None:
+                await session.refresh(batch)
+                await self._refresh_batch_status(session, batch, now=now)
+            await session.commit()
+            return True
+
+    async def requeue_item_after_provider_outage(
+        self,
+        item_id: str,
+        *,
+        lease_owner: str,
+        error: str | None,
+        now: datetime,
+    ) -> bool:
+        """Release an attempt the shared provider outage ended, and back off.
+
+        A failing provider is not evidence about the item: the same endpoint
+        fails for every item in the batch, so retrying immediately only spends
+        the remaining attempts against a dead service (#8972). The attempt is
+        given back the way an admission refusal gives it back, and the item
+        carries a ``not_before`` the claim query honours, so the scheduler
+        cannot pick it up again until the wait has passed.
+
+        The wait doubles per consecutive outage. Once
+        ``MAX_ITEM_PROVIDER_RETRIES`` consecutive outages land on the same
+        item, the provider is not coming back within any useful window and the
+        item fails normally, so a batch cannot stay open forever.
+        """
+        async with self._sf() as session:
+            item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
+            if item is None:
+                return False
+            cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
+            values: dict[str, Any] = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
+            if cancelled:
+                values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None)
+            else:
+                retries = (item.provider_retries or 0) + 1
+                if retries > MAX_ITEM_PROVIDER_RETRIES:
+                    values.update(status="failed", error=error, completed_at=now, not_before=None, provider_retries=retries)
+                else:
+                    values.update(
+                        status="queued",
+                        attempt=max(0, item.attempt - 1),
+                        started_at=None,
+                        error=error,
+                        not_before=now + provider_backoff_delay(retries),
+                        provider_retries=retries,
+                    )
+            if not await self._write_owned_item(session, item_id, lease_owner, values):
+                return False
+            if batch is not None:
+                # A SQLite parent read has no row lock: preserve a concurrent
+                # pause before deriving the batch projection under our write lock.
                 await session.refresh(batch)
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
@@ -1019,6 +1115,8 @@ class SubagentBatchRepository:
                     acceptance_verdict=None,
                     completed_at=None,
                     cancel_requested_at=None,
+                    not_before=None,
+                    provider_retries=0,
                     updated_at=now,
                 )
                 .execution_options(synchronize_session=False)

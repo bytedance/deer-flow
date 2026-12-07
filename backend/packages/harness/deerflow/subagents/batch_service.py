@@ -719,6 +719,17 @@ class SubagentBatchService:
                     now=datetime.now(UTC),
                 )
                 return
+            if getattr(result, "provider_outage", False):
+                # The endpoint, not this item, ended the attempt: hand the
+                # attempt back and let the item wait instead of spending the
+                # rest of its tries on a service that is down (#8972).
+                await self._repository.requeue_item_after_provider_outage(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error=result.error,
+                    now=datetime.now(UTC),
+                )
+                return
             truncated = len(raw_result) > self._config.max_result_chars
             stored_result = raw_result[: self._config.max_result_chars] if raw_result else None
             preview = raw_result[: self._config.result_preview_max_chars] if raw_result else None
