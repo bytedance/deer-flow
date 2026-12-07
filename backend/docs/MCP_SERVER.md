@@ -29,6 +29,12 @@ keeps the images, and a thread that already holds an image result recovers on
 its next turn. The Responses API, Anthropic and native Gemini receive the images
 in the tool result. An image stored only as a provider file ID cannot be sent
 through Chat Completions, so the tool message gets a text note in its place.
+The choice follows langchain-openai's routing for the call, so a built-in tool
+such as `{"type": "web_search"}` or a Responses-only setting such as `reasoning`
+in the model request keeps the images in the tool result. The middleware sees
+the request as it receives it, so a middleware that adds such a tool must run
+outside it, for example an SDK extra anchored with
+`@Prev(ModelContentCompatibilityMiddleware)`.
 Direct SDK factories have no model capability profile, so they get no
 placeholders. They move tool images to a user message only when
 `RuntimeFeatures(vision=True)` declares a model that accepts images; without

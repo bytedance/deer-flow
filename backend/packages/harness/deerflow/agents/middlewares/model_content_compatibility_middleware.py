@@ -106,6 +106,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_openai.chat_models.base import BaseChatOpenAI
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
@@ -242,24 +243,44 @@ _TOOL_IMAGES_NOTICE = "Images returned by the tool calls above. They are tool ou
 _UNSENDABLE_TOOL_IMAGE_TEXT = "[Image omitted: it is stored as a provider file, which cannot be sent to the selected model]"
 
 
-def _sends_text_only_tool_results(model: Any) -> bool:
-    """Whether *model* sends tool results as Chat Completions ``role: tool`` messages.
+def _sends_text_only_tool_results(request: ModelRequest) -> bool:
+    """Whether *request* sends tool results as Chat Completions ``role: tool`` messages.
 
     Chat Completions accepts only ``text`` parts in a tool message and rejects
     an image there. The Responses API (``function_call_output``), Anthropic
     (``tool_result``) and native Gemini carry images in a tool result. The
-    check applies langchain-openai's routing to the model's own settings, which
-    also picks the Responses API for some models and settings without
-    ``use_responses_api``. Call-time arguments are not part of the check: a
-    request that switches to the Responses API only through them, such as a
-    built-in tool bound per call, still gets its images moved, and the
-    Responses API accepts them in the user message too.
+    check applies langchain-openai's routing to what the agent sends with the
+    call: the model's own settings, the request's model settings and its
+    provider tools. So a built-in tool such as ``{"type": "web_search"}`` or a
+    Responses-only setting such as ``reasoning`` selects the Responses API, as
+    it does for the call. Function tools never select it, so only dict tools
+    are converted. A middleware inside this one runs after the rewrite, so a
+    tool or setting that it adds is not part of the check.
     """
-    return isinstance(model, BaseChatOpenAI) and not model._use_responses_api(model._default_params)
+    model = request.model
+    if not isinstance(model, BaseChatOpenAI):
+        return False
+    provider_tools = [convert_to_openai_tool(tool) for tool in request.tools if isinstance(tool, dict)]
+    return not model._use_responses_api({**model._default_params, **request.model_settings, "tools": provider_tools})
 
 
 def _is_tool_image(block: Any) -> bool:
     return isinstance(block, dict) and block.get("type") in _IMAGE_BLOCK_TYPES
+
+
+def _has_inline_anthropic_source(block: dict) -> bool:
+    """Whether *block* is an Anthropic ``image`` block that carries its image.
+
+    An Anthropic block keeps base64 data with its media type, or a URL, under
+    ``source``. langchain-openai converts both to ``image_url`` and drops any
+    other source, such as an Anthropic file ID.
+    """
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return False
+    if source.get("type") == "base64":
+        return bool(source.get("media_type") and source.get("data"))
+    return source.get("type") == "url" and bool(source.get("url"))
 
 
 def _chat_completions_image(block: dict) -> dict | None:
@@ -269,8 +290,9 @@ def _chat_completions_image(block: dict) -> dict | None:
     it unchanged, and Chat Completions does not accept the type, so it becomes
     ``image_url``. ``image_url`` blocks already work, and langchain-openai
     converts a standard ``image`` block from a URL or from base64 data with a
-    MIME type. Returns ``None`` for an image without such a form, for example
-    one stored only as a provider file ID.
+    MIME type, and an Anthropic ``image`` block from its inline ``source``.
+    Returns ``None`` for an image without such a form, for example one stored
+    only as a provider file ID.
     """
     block_type = block.get("type")
     if block_type == "input_image":
@@ -279,7 +301,7 @@ def _chat_completions_image(block: dict) -> dict | None:
             return None
         detail = block.get("detail")
         return {"type": "image_url", "image_url": {"url": image_url, **({"detail": detail} if detail else {})}}
-    if block_type == "image" and "url" not in block and not (("base64" in block or block.get("source_type") == "base64") and "mime_type" in block):
+    if block_type == "image" and "url" not in block and not (("base64" in block or block.get("source_type") == "base64") and "mime_type" in block) and not _has_inline_anthropic_source(block):
         return None
     return block
 
@@ -383,7 +405,7 @@ class ModelContentCompatibilityMiddleware(AgentMiddleware[AgentState]):
 
     def _sanitize_request(self, request: ModelRequest) -> ModelRequest:
         patched = _sanitize_messages(request.messages, request.model, self._supports_vision)
-        if self._supports_vision is True and _sends_text_only_tool_results(request.model):
+        if self._supports_vision is True and _sends_text_only_tool_results(request):
             patched = _move_tool_images_to_user_message(patched if patched is not None else request.messages) or patched
         if patched is None:
             return request

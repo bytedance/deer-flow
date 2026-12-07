@@ -804,6 +804,7 @@ _UNSENDABLE_IMAGE_NOTE = {"type": "text", "text": "[Image omitted: it is stored 
     [
         pytest.param({"type": "input_image", "file_id": "file-screenshot", "detail": "high"}, id="native-responses"),
         pytest.param({"type": "image", "file_id": "file-screenshot"}, id="standard"),
+        pytest.param({"type": "image", "source": {"type": "file", "file_id": "file-screenshot"}}, id="anthropic"),
     ],
 )
 def test_chat_completions_tool_image_stored_as_a_file_id_becomes_a_note(stored):
@@ -828,6 +829,93 @@ def test_chat_completions_tool_image_stored_as_a_file_id_becomes_a_note(stored):
     assert prepared.messages[5].content[2::2] == [shot]
     assert "call_1" not in prepared.messages[5].id
     assert only.content[1] == mixed.content[0] == stored
+
+
+@pytest.mark.parametrize(
+    ("source", "url"),
+    [
+        pytest.param({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}, "data:image/png;base64,iVBORw0KGgo=", id="base64"),
+        pytest.param({"type": "url", "url": "https://example.com/shot.png"}, "https://example.com/shot.png", id="url"),
+    ],
+)
+def test_chat_completions_tool_image_in_anthropic_form_moves_to_user_message(source, url):
+    """An Anthropic ``image`` block with an inline ``source`` is sendable, not a file reference."""
+    shot = {"type": "image", "source": source}
+    result = _tool_message([{"type": "text", "text": "Screenshot captured"}, shot])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    model = _chat_model("chat-completions")
+
+    prepared = _run_sync(ModelContentCompatibilityMiddleware(supports_vision=True), _model_request([HumanMessage(content="Capture the page"), call, result], model=model))
+
+    assert prepared.messages[2].content == [{"type": "text", "text": "Screenshot captured"}, {"type": "text", "text": "[Image 1: attached in the next user message]"}]
+    assert prepared.messages[3].content[2] == shot
+    sent = model._get_request_payload(prepared.messages)["messages"]
+    assert [message["role"] for message in sent] == ["user", "assistant", "tool", "user"]
+    assert sent[3]["content"][2] == {"type": "image_url", "image_url": {"url": url}}
+
+
+_FUNCTION_TOOL = {"type": "function", "function": {"name": "lookup", "description": "Look up a page.", "parameters": {"type": "object", "properties": {}}}}
+_SCHEMA_TOOL = {"title": "lookup", "description": "Look up a page.", "type": "object", "properties": {}}
+
+
+@pytest.mark.parametrize(
+    ("tools", "model_settings", "moved"),
+    [
+        pytest.param([{"type": "web_search"}], {}, False, id="built-in-tool"),
+        pytest.param([], {"reasoning": {"effort": "low"}}, False, id="responses-only-setting"),
+        pytest.param([_FUNCTION_TOOL, _SCHEMA_TOOL], {}, True, id="function-tools"),
+    ],
+)
+def test_request_tools_and_settings_select_the_api_for_tool_images(tools, model_settings, moved):
+    """The agent binds the request's tools and model settings, and they can select the Responses API."""
+    stored = {"type": "input_image", "file_id": "file-screenshot", "detail": "high"}
+    result = _tool_message([{"type": "text", "text": "Screenshot stored"}, stored])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    request = _model_request([HumanMessage(content="Capture the page"), call, result], model=_chat_model("chat-completions")).override(tools=tools, model_settings=model_settings)
+
+    prepared = _run_sync(ModelContentCompatibilityMiddleware(supports_vision=True), request)
+
+    if moved:
+        assert prepared.messages[2].content == [{"type": "text", "text": "Screenshot stored"}, _UNSENDABLE_IMAGE_NOTE]
+    else:
+        assert prepared is request
+
+
+def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():
+    """A built-in tool added outside the compatibility middleware sends the call to the Responses API."""
+    import json
+
+    import httpx
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import Prev, RuntimeFeatures
+
+    @Prev(ModelContentCompatibilityMiddleware)
+    class WebSearchMiddleware(AgentMiddleware):
+        def wrap_model_call(self, request, handler):
+            return handler(request.override(tools=[*request.tools, {"type": "web_search"}]))
+
+    stored = {"type": "input_image", "file_id": "file-screenshot", "detail": "high"}
+    result = _tool_message([{"type": "text", "text": "Screenshot captured"}, stored])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    payloads = {}
+
+    def respond(request):
+        payloads[request.url.path] = json.loads(request.content)
+        output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Responses answer", "annotations": []}]}]
+        return httpx.Response(200, json={"id": "resp_answer", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", http_client=client, max_retries=0)
+        graph = create_deerflow_agent(model, features=RuntimeFeatures(sandbox=False, vision=True), extra_middleware=[WebSearchMiddleware()], checkpointer=InMemorySaver())
+        graph.invoke({"messages": [HumanMessage(content="Capture the page"), call, result, HumanMessage(content="Describe it")]}, config={"configurable": {"thread_id": "built-in-tool"}})
+
+    assert list(payloads) == ["/v1/responses"]
+    (output,) = [item for item in payloads["/v1/responses"]["input"] if item.get("type") == "function_call_output"]
+    assert stored in output["output"]
 
 
 def test_tool_image_stored_as_a_file_id_is_kept_for_a_later_responses_turn():
