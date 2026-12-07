@@ -230,28 +230,33 @@ def test_windows_exclusive_listener_access_denied_is_reported_as_in_use(probes, 
     assert "123" in result["detail"]
 
 
-def test_local_mode_does_not_require_docker(probes, monkeypatch):
+@pytest.mark.parametrize("host", ["::1", "::", "192.0.2.10"])
+def test_local_mode_probes_only_one_nginx_listener_for_single_bind(probes, monkeypatch, host):
     ports = []
     monkeypatch.setattr(probes, "check_docker", lambda: pytest.fail("local mode must not probe Docker"))
     monkeypatch.setattr(probes, "check_port", lambda host, port: ports.append((host, port)) or {"status": "ok"})
-    probes.collect_startup_diagnostics("local", host="::1")
-    assert ports == [("::1", 2026), ("127.0.0.1", 3000), ("127.0.0.1", 8001)]
+    probes.collect_startup_diagnostics("local", host=host)
+    assert ports == [(host, 2026), ("127.0.0.1", 3000), ("127.0.0.1", 8001)]
 
 
-def test_default_local_mode_reports_ipv6_nginx_port_conflict(probes, monkeypatch):
+@pytest.mark.parametrize(
+    ("host", "ipv4_host", "ipv6_host"),
+    [(None, "127.0.0.1", "::1"), ("127.0.0.1", "127.0.0.1", "::1"), ("0.0.0.0", "0.0.0.0", "::")],
+)
+def test_local_dual_stack_reports_ipv6_nginx_port_conflict(probes, monkeypatch, host, ipv4_host, ipv6_host):
     def check_port(host, port):
-        if (host, port) == ("::1", 2026):
-            return probes._finding("port_in_use", "warn", "TCP bind [::1]:2026")
+        if (host, port) == (ipv6_host, 2026):
+            return probes._finding("port_in_use", "warn", f"TCP bind [{host}]:{port}")
         return probes._finding("port_available", "ok", f"TCP bind {host}:{port}")
 
     monkeypatch.setattr(probes, "check_port", check_port)
-    report = probes.collect_startup_diagnostics("local")
-    assert report["host"] == "127.0.0.1"
-    assert [(check["label"], check["status"]) for check in report["checks"]] == [
-        ("TCP bind 127.0.0.1:2026", "ok"),
-        ("TCP bind [::1]:2026", "warn"),
-        ("TCP bind 127.0.0.1:3000", "ok"),
-        ("TCP bind 127.0.0.1:8001", "ok"),
+    report = probes.collect_startup_diagnostics("local", host=host)
+    assert report["host"] == ipv4_host
+    assert [(check["label"], check["code"], check["status"]) for check in report["checks"]] == [
+        (f"TCP bind {ipv4_host}:2026", "port_available", "ok"),
+        (f"TCP bind [{ipv6_host}]:2026", "port_in_use", "warn"),
+        ("TCP bind 127.0.0.1:3000", "port_available", "ok"),
+        ("TCP bind 127.0.0.1:8001", "port_available", "ok"),
     ]
 
 

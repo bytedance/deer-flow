@@ -228,7 +228,6 @@ def collect_startup_diagnostics(mode: str, *, host: str | None = None, port: int
         raise ValueError("startup mode must be local or docker")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("startup port must be between 1 and 65535")
-    default_host = host is None
     if host is None:
         host = "127.0.0.1"
     try:
@@ -255,8 +254,10 @@ def collect_startup_diagnostics(mode: str, *, host: str | None = None, port: int
             checks.append(check_port(host, port))
     else:
         checks = [check_port(host, 2026)]
-        if default_host:
-            checks.append(check_port("::1", 2026))
+        # nginx-local-conf.sh keeps both loopbacks and renders both wildcards.
+        ipv6_companion = {"127.0.0.1": "::1", "0.0.0.0": "::"}.get(host)
+        if ipv6_companion is not None:
+            checks.append(check_port(ipv6_companion, 2026))
         checks.extend(
             [
                 check_port("127.0.0.1", 3000),

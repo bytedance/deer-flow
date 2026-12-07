@@ -33,9 +33,12 @@ make doctor STARTUP_MODE=docker STARTUP_HOST=0.0.0.0 STARTUP_PORT=3026
 uv run --no-sync --project backend python scripts/support_bundle.py --startup-mode docker --startup-host 0.0.0.0 --startup-port 3026
 ```
 
-Local mode checks both stock nginx listeners (**127.0.0.1:2026** and
-**[::1]:2026**) unless you pass an explicit numeric IPv4 or IPv6 bind address.
-It also checks Next.js at 127.0.0.1:3000 and the Gateway at 127.0.0.1:8001.
+Local mode checks both nginx loopback listeners (**127.0.0.1:2026** and
+**[::1]:2026**) by default and when you explicitly pass `--startup-host 127.0.0.1`.
+With `--startup-host 0.0.0.0`, it checks both wildcard listeners
+(**0.0.0.0:2026** and **[::]:2026**). For any other numeric bind address, it checks
+only that nginx listener. It also checks Next.js at 127.0.0.1:3000 and the Gateway
+at 127.0.0.1:8001.
 The local nginx port cannot be changed with `--startup-port`.
 
 Docker mode checks the selected engine and Compose 2.24+, then the published
