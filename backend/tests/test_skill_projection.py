@@ -130,42 +130,63 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
     source_root = env.skills_root / "public" / "lesson"
     _write_skill(env.skills_root / "public", "lesson")
     support = Path("scripts", "nested-" + "a" * 40, "outputs-" + "b" * 40, "projected-lesson-output.txt")
-    source_support = source_root / support
-    source_support.parent.mkdir(parents=True)
+    source_support = extended_length_path(source_root / support)
+    source_support.parent.mkdir(parents=True, exist_ok=True)
     source_support.write_text("projected through a long thread path\n", encoding="utf-8")
 
-    probe_root = env.paths.thread_skills_view_dir("thread", user_id="u")
-    probe_manifest_temp = probe_root / ".projection-manifest-xxxxxxxx.tmp"
-    projection_user_id = "u" * (1 + max(0, 260 - len(str(probe_manifest_temp))))
+    thread_id = "thread-" + "c" * 57
+    probe_root = env.paths.thread_skills_view_dir(thread_id, user_id="u")
+    # Ensure the projection lock directory itself exceeds Windows' legacy
+    # 248-character CreateDirectory limit when LongPathsEnabled is 0 (#9047).
+    projection_user_id = "u" * (1 + max(0, 248 - len(str(probe_root.parent))))
     projection_storage = UserScopedSkillStorage(
         projection_user_id,
         host_path=str(env.skills_root),
         app_config=env.config,
     )
-    thread_id = "thread-" + "c" * 57
     expected_root = env.paths.thread_skills_view_dir(
         thread_id,
         user_id=projection_user_id,
     )
+    lock_path = expected_root.parent / f".{expected_root.name}.projection.lock"
     target = expected_root / "public" / "lesson" / support
     manifest_temp = expected_root / ".projection-manifest-xxxxxxxx.tmp"
+    assert len(str(lock_path.parent)) >= 248
+    assert len(str(lock_path)) >= 260
     assert len(str(manifest_temp)) >= 260
     assert len(str(target)) >= 300
 
     real_open = projection.os.open
+    real_mkdir = os.mkdir
+    real_path_open = Path.open
     real_rmtree = projection.shutil.rmtree
     real_mkstemp = projection.tempfile.mkstemp
 
-    def legacy_path_error(path) -> OSError | None:
+    def legacy_path_error(path, *, limit: int = 260, winerror: int = 206) -> OSError | None:
         value = os.fspath(path)
         if str(value).startswith("\\\\?\\"):
             return None
         ordinary = Path(value)
-        if len(str(ordinary.absolute())) >= 260 and ordinary.is_relative_to(expected_root):
-            error = OSError(206, "The filename or extension is too long")
-            error.winerror = 206
+        if len(str(ordinary.absolute())) >= limit and ordinary.is_relative_to(expected_root.parent):
+            if winerror == 3:
+                error: OSError = FileNotFoundError(2, "The system cannot find the path specified", str(ordinary))
+            else:
+                error = OSError(206, "The filename or extension is too long")
+            error.winerror = winerror
             return error
         return None
+
+    def strict_mkdir(path, *args, **kwargs):
+        error = legacy_path_error(path, limit=248, winerror=3)
+        if error is not None:
+            raise error
+        return real_mkdir(path, *args, **kwargs)
+
+    def strict_path_open(self, *args, **kwargs):
+        error = legacy_path_error(self)
+        if error is not None:
+            raise error
+        return real_path_open(self, *args, **kwargs)
 
     def strict_open(path, *args, **kwargs):
         error = legacy_path_error(path)
@@ -190,6 +211,8 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
                 raise error
         return real_mkstemp(*args, **kwargs)
 
+    monkeypatch.setattr(os, "mkdir", strict_mkdir)
+    monkeypatch.setattr(Path, "open", strict_path_open)
     monkeypatch.setattr(projection.os, "open", strict_open)
     monkeypatch.setattr(projection.shutil, "rmtree", strict_rmtree)
     monkeypatch.setattr(projection.tempfile, "mkstemp", strict_mkstemp)
@@ -199,12 +222,28 @@ def test_thread_projection_handles_long_paths(projection_env, monkeypatch) -> No
     assert projected is not None
     assert projected.public == expected_root / "public"
     assert not str(projected.public).startswith("\\\\?\\")
+    assert projection.thread_skill_projection_exists(projection_storage, thread_id) is True
     assert extended_length_path(target).read_text(encoding="utf-8") == "projected through a long thread path\n"
+
+    # Unchanged long-path projection must be recognized as fresh without rebuilding.
+    rebuilds = 0
+    real_rebuild = projection._rebuild_thread_locked
+
+    def count_rebuild(*args, **kwargs):
+        nonlocal rebuilds
+        rebuilds += 1
+        return real_rebuild(*args, **kwargs)
+
+    monkeypatch.setattr(projection, "_rebuild_thread_locked", count_rebuild)
+    cached = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
+    assert cached is not None
+    assert rebuilds == 0
 
     source_support.write_text("rebuilt through the same long thread path\n", encoding="utf-8")
     rebuilt = ensure_thread_skill_projection(projection_storage, thread_id, {"lesson"})
 
     assert rebuilt is not None
+    assert rebuilds == 1
     assert extended_length_path(target).read_text(encoding="utf-8") == "rebuilt through the same long thread path\n"
 
 
