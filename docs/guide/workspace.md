@@ -41,6 +41,21 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
+Fill in selected template fields before sending, appending a follow-up, or
+using **Send update**. You can send bracketed text you type yourself, including
+a replacement of an entire field with the same spelling. An edit that covers
+only part of the field and preserves its text keeps the field unfinished.
+A partially changed field becomes unfinished again if consecutive edits in
+the same spot restore its original text. For example, delete the closing bracket
+and the following comma, then retype the bracket in place. Dragging the field
+to another position within the same draft keeps it unfinished.
+
+Drafts keep unfinished fields across reloads and reference edits. Undo and
+redo restore the corresponding send check, including after pasting into a draft
+with references. A draft restored by undo survives an older send of identical
+text. Polishing preserves the field or keeps the original draft if the rewrite
+cannot identify it. Choosing a new template cancels the current polish request.
+
 ## Search conversations and messages
 
 Use **Search** in the sidebar or **⌘K / Ctrl+K** to find conversation titles and

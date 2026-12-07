@@ -164,6 +164,7 @@ VEFAAS_EXTRA_CONFIG_KEYS = frozenset(
         "max_snapshots_per_sandbox",
         "precache_images",
         "precache_on_startup",
+        "command",
     }
 )
 _TOS_MOUNT_KEYS = frozenset({"enabled", "bucket", "prefix", "local_mount_path", "read_only", "endpoint"})
@@ -498,6 +499,19 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             DEFAULT_COMMAND_TIMEOUT,
         )
 
+        raw_command = opt("command")
+        if raw_command is None:
+            command = None
+        elif isinstance(raw_command, str) and raw_command.strip():
+            command = raw_command.strip()
+        else:
+            raise ValueError("sandbox.command must be a non-empty string")
+
+        image = getattr(sandbox_config, "image", None)
+        port = getattr(sandbox_config, "port", None)
+        if (command or image) and port is None:
+            raise ValueError("sandbox.port is required when sandbox.vefaas.command or sandbox.image is set (veFaaS CreateSandbox requires InstanceImageInfo.Port whenever InstanceImageInfo is supplied)")
+
         return {
             "region": region,
             "endpoint": endpoint,
@@ -514,8 +528,9 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
             "ready_timeout": self._positive_float("ready_timeout", opt("ready_timeout"), DEFAULT_READY_TIMEOUT),
             "request_timeout": self._positive_float("request_timeout", opt("request_timeout"), DEFAULT_REQUEST_TIMEOUT),
             "allow_insecure_http": allow_insecure_http,
-            "image": getattr(sandbox_config, "image", None),
-            "port": getattr(sandbox_config, "port", None),
+            "image": image,
+            "port": port,
+            "command": command,
             "tos_mount": tos_mount_cfg,
             "metadata": dict(raw_metadata),
             "snapshot_id": snapshot_id,
@@ -1774,12 +1789,14 @@ class VeFaaSSandboxProvider(WarmPoolLifecycleMixin[_TrackedVeFaaSSandbox], Sandb
         metadata = self._scoped_metadata(sandbox_id)
 
         image_info: dict[str, Any] | None = None
-        if self._config["image"] or self._config["port"]:
+        if self._config["image"] or self._config["port"] or self._config["command"]:
             image_info = {}
             if self._config["image"]:
                 image_info["Image"] = self._config["image"]
             if self._config["port"]:
                 image_info["Port"] = self._config["port"]
+            if self._config["command"]:
+                image_info["Command"] = self._config["command"]
 
         tos_mount_config = self._build_tos_mount_config(sandbox_id)
         auto_pause_config: dict[str, Any] | None = None
