@@ -526,8 +526,7 @@ async def disconnect_channel_connection(connection_id: str, request: Request) ->
 @router.delete("/{provider}/runtime-config", response_model=ChannelProviderResponse)
 async def disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-    definition = get_channel_definition(provider)
-    if definition is not None and definition.setup_mode == "wechat_qr":
+    if provider == "wechat":
         async with _get_wechat_qr_login(request).mutation():
             return await _disconnect_channel_provider_runtime(provider, request)
     return await _disconnect_channel_provider_runtime(provider, request)
@@ -631,8 +630,7 @@ async def configure_channel_provider_runtime(
     request: Request,
 ) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-    definition = get_channel_definition(provider)
-    if definition is not None and definition.setup_mode == "wechat_qr":
+    if provider == "wechat":
         async with _get_wechat_qr_login(request).mutation():
             return await _configure_channel_provider_runtime(provider, body, request)
     return await _configure_channel_provider_runtime(provider, body, request)

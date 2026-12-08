@@ -1664,19 +1664,42 @@ def test_wechat_qr_routes_reject_cookie_requests_without_csrf(method, path):
     assert response.status_code == 403
 
 
-def test_manual_wechat_setup_invalidates_pending_qr(monkeypatch):
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize(("provider", "expected_poll_status"), [("wechat", 404), ("catalog-text", 200)])
+def test_runtime_config_change_invalidates_qr_only_for_wechat(monkeypatch, method, provider, expected_poll_status):
+    from app.channels import service as channels
+    from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelCredentialField, ChannelDefinition
     from app.channels.wechat_qr_login import WechatQRLogin
 
-    app = _make_app(_enabled_connections_config(), None)
+    monkeypatch.setitem(
+        CHANNEL_DEFINITIONS,
+        "catalog-text",
+        ChannelDefinition(
+            "Catalog Text",
+            f"{__name__}:_CatalogTextChannel",
+            setup_mode="wechat_qr",
+            credential_fields=(ChannelCredentialField("bot_token", "Bot token", secret=True),),
+        ),
+    )
+    monkeypatch.setattr(channels, "_channel_service", None)
+    config = ChannelConnectionsConfig(enabled=True, wechat={"enabled": True}, **{"catalog-text": {"enabled": True}})
+    app = _make_app(config, None, {provider: {"enabled": True, "bot_token": "old-token"}})
     login = WechatQRLogin()
-    login.request = AsyncMock(return_value={"qrcode": "id", "qrcode_img_content": "scan"})
+    login.request = AsyncMock(side_effect=[{"qrcode": "id", "qrcode_img_content": "scan"}, {"status": "wait"}])
     app.state.wechat_qr_login = login
-    monkeypatch.setattr(channel_connections, "_restart_runtime_channel_if_available", AsyncMock(return_value=True))
     with TestClient(app) as client:
-        session = client.post("/api/channels/wechat/qr-login").json()
-        assert client.post("/api/channels/wechat/runtime-config", json={"values": {"bot_token": "manual-token"}}).status_code == 200
-        assert client.post(f"/api/channels/wechat/qr-login/{session['id']}/poll").status_code == 404
-    assert _channels(app)["wechat"]["bot_token"] == "manual-token"
+        started = client.post("/api/channels/wechat/qr-login")
+        assert started.status_code == 200
+        session_id = started.json()["id"]
+        body = {"values": {"bot_token": "manual-token"}} if method == "POST" else None
+        response = client.request(method, f"/api/channels/{provider}/runtime-config", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["configured"] is (method == "POST")
+        poll = client.post(f"/api/channels/wechat/qr-login/{session_id}/poll")
+        assert poll.status_code == expected_poll_status
+        if expected_poll_status == 200:
+            assert poll.json()["status"] == "pending"
+    assert _channels(app).get(provider, {}).get("bot_token") == ("manual-token" if method == "POST" else None)
 
 
 def test_wechat_pairing_code_is_validated_and_forwarded_without_echo(monkeypatch):
