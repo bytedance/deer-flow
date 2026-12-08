@@ -1093,7 +1093,7 @@ def _write_extensions_skill_state(
     try:
         with managed_global_state_write(storage, skill_name), projection_update:
             saved = write_locked()
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         # Projection rebuild reads the active configuration. A confirmed
         # rotation takes precedence over a read error on the replacement.
         if saved is not None and os.fspath(config_path.resolve()) != os.fspath(saved[0]):

@@ -1749,7 +1749,7 @@ class DeerFlowClient:
                             post_write_error = exc
                         else:
                             logger.warning("Failed to publish skills cache reset after update error", exc_info=True)
-        except (OSError, ValueError):
+        except Exception:
             verify_destination()
             raise
         finally:

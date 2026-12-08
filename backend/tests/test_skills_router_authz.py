@@ -198,7 +198,7 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     assert written["mcpInterceptors"] == ["pkg.interceptor:build"]
 
 
-@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync", "local-invalidation", "same-path-reload", "malformed-replacement"])
+@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync", "local-invalidation", "same-path-reload", "malformed-replacement", "schema-invalid-replacement"])
 def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(monkeypatch, tmp_path, switch_at):
     from deerflow.agents.lead_agent import prompt
     from deerflow.config.app_config import AppConfig
@@ -213,8 +213,9 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
     original = {"skills": {"demo": {"enabled": True}}}
     for path in (retired, live):
         path.write_text(json.dumps(original), encoding="utf-8")
-    if switch_at == "malformed-replacement":
-        live.write_text("{", encoding="utf-8")
+    invalid_content = {"malformed-replacement": "{", "schema-invalid-replacement": '{"skills": []}'}.get(switch_at)
+    if invalid_content is not None:
+        live.write_text(invalid_content, encoding="utf-8")
     symlink_or_skip(configured, retired)
     symlink_or_skip(replacement, live)
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(configured))
@@ -264,7 +265,7 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
         monkeypatch.setattr(skills_router, "validate_raw_extensions_config", validate_then_switch)
     elif switch_at in {"reload", "same-path-reload"}:
         monkeypatch.setattr(skills_router, "reload_extensions_config", reload_then_switch)
-    elif switch_at in {"local-invalidation", "malformed-replacement"}:
+    elif switch_at == "local-invalidation" or invalid_content is not None:
         monkeypatch.setattr(skills_router, "clear_skills_system_prompt_cache", clear_then_switch)
     else:
         monkeypatch.setattr(os, "replace", require_in_place_write)
@@ -274,8 +275,8 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
     assert response.status_code == (500 if switch_at == "in-place-sync" else 409), response.text
     if switch_at == "in-place-sync":
         assert response.json() == {"detail": "Failed to update skill."}
-    if switch_at == "malformed-replacement":
-        assert live.read_text(encoding="utf-8") == "{"
+    if invalid_content is not None:
+        assert live.read_text(encoding="utf-8") == invalid_content
     else:
         assert json.loads(live.read_text(encoding="utf-8")) == original
     assert marker.read(live) == (None, None)

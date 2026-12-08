@@ -67,6 +67,7 @@ from deerflow.uploads.manager import PathTraversalError
         ("skill", "after-reload"),
         ("skill", "reload-error"),
         ("skill", "marker-publish"),
+        ("skill", "marker-publish-schema"),
         ("skill", "conflict-and-cache-error"),
     ],
 )
@@ -115,7 +116,8 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
     initial = {"mcpServers": mcp_config("fixture_before") if update == "mcp" else {}, "skills": {"fixture-skill": {"enabled": True}}}
     original = {"mcpServers": mcp_config("fixture_live") if update == "mcp" else {}, "skills": {"fixture-skill": {"enabled": False}}}
     retired.write_text(json.dumps(initial), encoding="utf-8")
-    live.write_text(json.dumps(original), encoding="utf-8")
+    invalid_replacement = fault == "marker-publish-schema"
+    live.write_text('{"skills": []}' if invalid_replacement else json.dumps(original), encoding="utf-8")
     symlink_or_skip(configured, retired)
     replacement = tmp_path / "replacement"
     symlink_or_skip(replacement, live)
@@ -190,7 +192,7 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
         real_fsync = os.fsync
         real_marker_publish = marker.publish_locked
         conflict_during_publish = fault in {"publish", "conflict-and-finish-error", "conflict-and-cache-error"}
-        rotated = conflict_during_publish or fault in {"before-write", "after-reload", "marker-publish"}
+        rotated = conflict_during_publish or fault in {"before-write", "after-reload", "marker-publish", "marker-publish-schema"}
         wrapped = fault in {"after-reload", "signature-error", "prepare-error"} and update == "mcp"
         committed = fault not in {"validation-error", "before-write", "write-error"}
         with monkeypatch.context() as patch:
@@ -214,7 +216,7 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
                 patch.setattr(mcp_cache, "finish_mcp_reconciliation", finish_then_fail)
             if fault == "conflict-and-cache-error":
                 patch.setattr(prompt, "clear_skills_system_prompt_cache", clear_then_fail)
-            if fault == "marker-publish":
+            if fault in {"marker-publish", "marker-publish-schema"}:
                 patch.setattr(marker, "publish_locked", publish_marker_then_rotate)
 
             if fault == "success":
@@ -233,7 +235,12 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
                     assert primary is injection
 
         assert configured.resolve() == (live if rotated else retired).resolve()
-        assert json.loads(live.read_text(encoding="utf-8")) == original
+        if invalid_replacement:
+            assert json.loads(live.read_text(encoding="utf-8")) == {"skills": []}
+            # Resume after the operator repairs the active configuration.
+            live.write_text(json.dumps(original), encoding="utf-8")
+        else:
+            assert json.loads(live.read_text(encoding="utf-8")) == original
         saved = json.loads(retired.read_text(encoding="utf-8"))
         if not committed:
             assert saved == initial
