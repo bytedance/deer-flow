@@ -159,11 +159,13 @@ def _render(tmp_path: Path, variant: str, env_file: str | None, *, overlay: str 
 
 
 @requires_docker_compose
-def test_nightly_overlay_selects_published_amd64_images(tmp_path):
-    services = _render(tmp_path, "prod", "", overlay="docker-compose.nightly.yaml")
+@pytest.mark.parametrize("tag", ["", "sha-0123456"])
+def test_nightly_overlay_selects_published_amd64_images(tmp_path, tag):
+    services = _render(tmp_path, "prod", f"DEER_FLOW_NIGHTLY_TAG={tag}\n", overlay="docker-compose.nightly.yaml")
+    expected_tag = tag or "nightly"
 
     for service, component in (("gateway", "backend"), ("frontend", "frontend"), ("provisioner", "provisioner")):
-        assert services[service]["image"] == f"ghcr.io/bytedance/deer-flow-{component}:nightly"
+        assert services[service]["image"] == f"ghcr.io/bytedance/deer-flow-{component}:{expected_tag}"
         assert services[service]["platform"] == "linux/amd64"
 
 

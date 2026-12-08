@@ -645,6 +645,23 @@ The published DeerFlow nightly images are `linux/amd64`. On an ARM64 host
 nightly Compose overlay selects `linux/amd64` for the frontend, Gateway, and
 optional provisioner.
 
+By default, each start checks the rolling `:nightly` tag for updates. To pin
+all three DeerFlow images to a published build, use the same commit tag:
+
+```bash
+DEER_FLOW_NIGHTLY_TAG=sha-0123456 make docker-start-nightly
+```
+
+Replace the example SHA with a published tag. You can also set
+`DEER_FLOW_NIGHTLY_TAG` in the deployment `.env`. Date tags in the form
+`nightly-YYYYMMDD` can be republished on the same day.
+
+The nightly Gateway image bundles the `postgres`, `opensandbox`, and `redis`
+extras. Startup checks configuration and `UV_EXTRAS` for dependencies outside
+that set. For configurations using Ollama, Discord, or other extras, use
+`make up` to build locally with the required dependencies. If you set
+`UV_EXTRAS` explicitly, include all the extras your configuration requires.
+
 ### Bundled PostgreSQL on one host
 
 For a new single-host installation, create the bootstrap administrator's

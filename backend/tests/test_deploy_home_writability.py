@@ -172,6 +172,29 @@ def test_deploy_starts_nightly_without_building(deploy_fixture, use_provisioner)
     assert ("provisioner" in args[up_index:]) == use_provisioner
 
 
+@pytest.mark.parametrize(
+    ("config", "uv_extras", "missing"),
+    [
+        ("models:\n- use: langchain_ollama:ChatOllama\n", "redis", "ollama"),
+        ("channels:\n  discord:\n    enabled: true\n", "", "discord"),
+        ("", "postgres, discord", "discord"),
+    ],
+)
+def test_deploy_rejects_extras_missing_from_nightly_image(deploy_fixture, config, uv_extras, missing):
+    worktree, env, _, capture = deploy_fixture
+    config_path = worktree / "config.yaml"
+    with config_path.open("a", encoding="utf-8") as stream:
+        stream.write(config)
+    env["UV_EXTRAS"] = uv_extras
+
+    result = _run_deploy(deploy_fixture, "start-nightly")
+
+    assert result.returncode == 1
+    assert missing in result.stderr
+    assert "make up" in result.stderr
+    assert not capture.exists() or "up" not in capture.read_text(encoding="utf-8").splitlines()
+
+
 def test_deploy_down_allows_unwritable_home(deploy_fixture, unwritable_home):
     _, env, _, capture = deploy_fixture
     env.pop("BETTER_AUTH_SECRET")

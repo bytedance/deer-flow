@@ -470,7 +470,7 @@ fi
 # adds the --extra prefix itself. Convert the detector's uv flag string
 # ("--extra postgres --extra discord") to a comma-joined name token.
 
-if [ -z "$UV_EXTRAS" ]; then
+if [ "$CMD" = "start-nightly" ] || [ -z "$UV_EXTRAS" ]; then
     _detect_python=""
     for _python in python3 python; do
         if command -v "$_python" >/dev/null 2>&1 && \
@@ -481,7 +481,30 @@ if [ -z "$UV_EXTRAS" ]; then
     done
 fi
 
-if [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
+if [ "$CMD" = "start-nightly" ]; then
+    if [ -z "$_detect_python" ]; then
+        echo "Python 3 is required to check the nightly image's optional dependencies." >&2
+        exit 1
+    fi
+    _extras_detector="$REPO_ROOT/scripts/detect_uv_extras.py"
+    # Check config-derived extras even when UV_EXTRAS overrides build detection.
+    _nightly_extras="$(UV_EXTRAS="" "$_detect_python" "$_extras_detector")"
+    if [ -n "$UV_EXTRAS" ]; then
+        _nightly_extras+=" $("$_detect_python" "$_extras_detector")"
+    fi
+    # The detector emits validated names as space-separated --extra flags.
+    # shellcheck disable=SC2086
+    for _extra in $_nightly_extras; do
+        # Keep this list in sync with nightly.yaml and the Dockerfile's base extras.
+        case "$_extra" in
+            --extra|postgres|opensandbox|redis) ;;
+            *)
+                echo "The nightly Gateway image does not include the '$_extra' extra. Run make up to build with the required extras." >&2
+                exit 1
+                ;;
+        esac
+    done
+elif [ -z "$UV_EXTRAS" ] && [ -n "$_detect_python" ]; then
     _uv_extras_flags="$("$_detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py" 2>/dev/null || true)"
     _uv_extras=""
     set -- $_uv_extras_flags
@@ -608,6 +631,7 @@ report_startup_failure() {
 if [ "$CMD" = "start-nightly" ]; then
     echo "Pulling nightly images and starting containers..."
     echo ""
+    # shellcheck disable=SC2086
     if ! "${COMPOSE_CMD[@]}" up --no-build --pull always -d --remove-orphans --wait --wait-timeout 180 $services; then
         report_startup_failure
         exit 1
