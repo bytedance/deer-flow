@@ -132,6 +132,17 @@ def test_failed_loader_leaves_no_database_for_retry(tmp_path, input_file):
     "bad_name, bad_data, diagnostic",
     [
         ("second.csv", b"\xff\xfe\x00\x00\xff", "Failed to load CSV"),
+        (
+            "second.csv",
+            "城市\n北京\n".encode("gbk"),
+            'not valid UTF-8. Convert it to UTF-8 (for example, save it as "CSV UTF-8"',
+        ),
+        # Valid UTF-8 rejected beyond the sniffer sample keeps DuckDB's reason.
+        (
+            "second.csv",
+            b"value\n" + b"1\n" * 20481 + b"2,3\n",
+            "csv': Invalid Input Error: CSV Error on Line: ",
+        ),
         ("second.csv", None, "File not found"),
         ("second.txt", b"value\n13\n", "Unsupported file format"),
     ],
