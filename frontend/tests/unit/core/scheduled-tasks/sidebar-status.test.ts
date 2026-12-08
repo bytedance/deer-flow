@@ -6,58 +6,39 @@ import {
 } from "@/core/scheduled-tasks/sidebar-status";
 import type { ScheduledTask } from "@/core/scheduled-tasks/types";
 
-const task = (overrides: Partial<ScheduledTask> = {}): ScheduledTask => ({
-  id: "reminder",
-  title: "Send an update",
-  origin_thread_id: "creator",
-  thread_id: null,
-  context_mode: "fresh_thread_per_run",
-  assistant_id: null,
-  prompt: "Update",
-  schedule_type: "interval",
-  schedule_spec: {},
-  timezone: "UTC",
-  status: "enabled",
-  next_run_at: "2027-01-03T10:00:00Z",
-  run_count: 0,
-  last_error: null,
-  last_run_id: null,
-  last_thread_id: null,
-  last_run_at: null,
-  created_at: "2027-01-01T10:00:00Z",
-  updated_at: "2027-01-01T10:00:00Z",
-  ...overrides,
-});
+import { makeScheduledTask } from "../../helpers/scheduled-fixtures";
 
-const status = (task: ScheduledTask, id = "creator") =>
-  resolveSidebarStatus(
-    "completed",
-    indexSidebarSchedules([task]).byThread.get(id),
-  ).state;
+const task = (overrides: Partial<ScheduledTask> = {}) =>
+  makeScheduledTask({
+    id: "reminder",
+    origin_thread_id: "creator",
+    updated_at: "2027-01-01T10:00:00Z",
+    ...overrides,
+  });
+
+const markerFor = (tasks = [task()]) =>
+  indexSidebarSchedules(tasks).byThread.get("creator");
 
 describe("sidebar schedule markers", () => {
   it("replaces the setup reply's blue dot with a clock, then a spinner, then the result of the occurrence", () => {
-    expect(status(task())).toBe("scheduled");
-    expect(status(task({ active_run_status: "queued" }))).toBe("scheduled");
-    expect(status(task({ active_run_status: "running" }))).toBe("running");
-    expect(
-      status(task({ latest_occurrence_status: "success", run_count: 1 })),
-    ).toBe("completed");
-    expect(
-      status(task({ latest_occurrence_status: "failed", run_count: 1 })),
-    ).toBe("failed");
-    expect(
-      status(task({ latest_occurrence_status: "unmet", run_count: 1 })),
-    ).toBe("failed");
-    expect(
-      status(task({ latest_occurrence_status: "interrupted", run_count: 1 })),
-    ).toBe("stopped");
-    expect(
-      status(task({ status: "failed", latest_occurrence_status: null })),
-    ).toBe("failed");
+    const cases = [
+      [{}, "scheduled"],
+      [{ active_run_status: "queued" }, "scheduled"],
+      [{ active_run_status: "running" }, "running"],
+      [{ latest_occurrence_status: "success", run_count: 1 }, "completed"],
+      [{ latest_occurrence_status: "failed", run_count: 1 }, "failed"],
+      [{ latest_occurrence_status: "unmet", run_count: 1 }, "failed"],
+      [{ latest_occurrence_status: "interrupted", run_count: 1 }, "stopped"],
+      [{ status: "failed", latest_occurrence_status: null }, "failed"],
+    ] as const;
+    for (const [overrides, expected] of cases) {
+      expect(
+        resolveSidebarStatus("completed", markerFor([task(overrides)])).state,
+      ).toBe(expected);
+    }
   });
   it("does not hide live, waiting, failed or manually stopped chat turns under a setup clock", () => {
-    const marker = indexSidebarSchedules([task()]).byThread.get("creator");
+    const marker = markerFor();
     for (const state of [
       "queued",
       "running",
@@ -68,7 +49,7 @@ describe("sidebar schedule markers", () => {
       expect(resolveSidebarStatus(state, marker).state).toBe(state);
   });
   it("a later ordinary turn is not masked by an older schedule and a new schedule can replace an older failed turn", () => {
-    const marker = indexSidebarSchedules([task()]).byThread.get("creator");
+    const marker = markerFor();
     expect(
       resolveSidebarStatus("completed", marker, "2027-01-02T10:00:00Z").state,
     ).toBe("completed");
@@ -111,24 +92,16 @@ describe("sidebar schedule markers", () => {
       latest_occurrence_status: "success",
     });
     const older = task();
+    const active = task({ id: "active", active_run_status: "running" });
     for (const rows of [
       [older, newer],
       [newer, older],
     ]) {
+      expect(resolveSidebarStatus(null, markerFor(rows)).state).toBe(
+        "completed",
+      );
       expect(
-        resolveSidebarStatus(
-          null,
-          indexSidebarSchedules(rows).byThread.get("creator"),
-        ).state,
-      ).toBe("completed");
-      expect(
-        resolveSidebarStatus(
-          null,
-          indexSidebarSchedules([
-            ...rows,
-            task({ id: "active", active_run_status: "running" }),
-          ]).byThread.get("creator"),
-        ).state,
+        resolveSidebarStatus(null, markerFor([...rows, active])).state,
       ).toBe("running");
     }
   });

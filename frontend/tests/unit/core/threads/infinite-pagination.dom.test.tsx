@@ -168,6 +168,10 @@ test("removing a row from a full page keeps the list open for more pages", async
 
 test("the sidebar refetches a running chat after navigation and stops polling when it settles", async () => {
   rs.useFakeTimers();
+  const advance = (ms: number) =>
+    act(async () => {
+      await rs.advanceTimersByTimeAsync(ms);
+    });
   try {
     const thread = {
       ...makeServerRows(1)[0]!,
@@ -175,22 +179,16 @@ test("the sidebar refetches a running chat after navigation and stops polling wh
     };
     serverRows = [thread];
     const { result } = renderInfiniteThreads(true);
-    await act(async () => {
-      await rs.advanceTimersByTimeAsync(100);
-    });
+    await advance(100);
     expect(result.current.data?.pages[0]?.[0]?.execution_status).toBe(
       "running",
     );
 
     serverRows = [{ ...thread, execution_status: "failed" }];
-    await act(async () => {
-      await rs.advanceTimersByTimeAsync(5_100);
-    });
+    await advance(5_100);
     expect(result.current.data?.pages[0]?.[0]?.execution_status).toBe("failed");
     const settledCalls = apiMocks.search.mock.calls.length;
-    await act(async () => {
-      await rs.advanceTimersByTimeAsync(20_000);
-    });
+    await advance(20_000);
     expect(apiMocks.search.mock.calls).toHaveLength(settledCalls);
   } finally {
     rs.useRealTimers();

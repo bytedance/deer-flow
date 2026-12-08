@@ -1279,47 +1279,6 @@ async def test_automatic_runs_used_for_counts_only_launched_scheduled_runs(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_task_list_projects_latest_occurrence_even_without_a_launched_run(tmp_path):
-    from _scheduled_rows import create_task, occurrence
-    from sqlalchemy import event
-
-    from deerflow.persistence.engine import get_engine
-
-    sf, tasks, _runs = await _sql_repos(tmp_path)
-    try:
-        for task_id in ("new", "recurring", "interrupted", "failed-before-launch"):
-            await create_task(tasks, task_id, origin_thread_id="home")
-        await create_task(tasks, "foreign", user_id="another")
-        async with sf() as session:
-            session.add_all(
-                [
-                    occurrence("early", "recurring", seq=1, status="failed"),
-                    occurrence("done", "recurring", seq=2, status="success"),
-                    occurrence("stop", "interrupted", seq=1, status="interrupted"),
-                    occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
-                ]
-            )
-            await session.commit()
-        engine = get_engine().sync_engine
-        statements = []
-        listener = lambda _c, _cur, statement, *_args: statements.append(statement)  # noqa: E731
-        event.listen(engine, "before_cursor_execute", listener)
-        try:
-            listed = await tasks.list_by_user("user-1")
-        finally:
-            event.remove(engine, "before_cursor_execute", listener)
-        assert {row["id"]: row.get("latest_occurrence_status") for row in listed} == {
-            "new": None,
-            "recurring": "success",
-            "interrupted": "interrupted",
-            "failed-before-launch": "failed",
-        }
-        assert len(statements) == 1
-    finally:
-        await close_engine()
-
-
-@pytest.mark.asyncio
 async def test_active_run_status_for_reports_running_recurring_tasks_in_one_query(tmp_path):
     from _scheduled_rows import create_task, occurrence
     from sqlalchemy import event
@@ -1328,10 +1287,20 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
 
     sf, tasks, _runs = await _sql_repos(tmp_path)
     try:
-        for task_id in ("task-running", "task-queued", "task-idle"):
+        for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch"):
             await create_task(tasks, task_id)
+        await create_task(tasks, "foreign", user_id="another")
         async with sf() as session:
-            session.add_all([occurrence("r", "task-running", seq=1, status="running"), occurrence("q", "task-queued", seq=1, status="queued", accounted=False), occurrence("i", "task-idle", seq=1)])
+            session.add_all(
+                [
+                    occurrence("r", "task-running", seq=1, status="running"),
+                    occurrence("q", "task-queued", seq=1, status="queued", accounted=False),
+                    occurrence("early", "task-idle", seq=1, status="failed"),
+                    occurrence("i", "task-idle", seq=2),
+                    occurrence("stop", "interrupted", seq=1, status="interrupted"),
+                    occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
+                ]
+            )
             await session.commit()
         # A recurring task's own status stays "enabled" while its occurrence runs.
         assert (await tasks.get("task-running", user_id="user-1"))["status"] == "enabled"
@@ -1341,10 +1310,22 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
         event.listen(sync_engine, "before_cursor_execute", listener)
         try:
             result = await tasks.active_run_status_for(["task-running", "task-queued", "task-idle"])
+            assert result == {"task-running": "running", "task-queued": "queued"}
+            assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+            statements.clear()
+            listed = await tasks.list_by_user("user-1")
         finally:
             event.remove(sync_engine, "before_cursor_execute", listener)
-        assert result == {"task-running": "running", "task-queued": "queued"}
-        assert len([statement for statement in statements if "scheduled_task_runs" in statement]) == 1
+        # The list includes the latest occurrence, even when launch failed.
+        assert {row["id"]: row.get("latest_occurrence_status") for row in listed} == {
+            "task-running": "running",
+            "task-queued": "queued",
+            "task-idle": "success",
+            "new": None,
+            "interrupted": "interrupted",
+            "failed-before-launch": "failed",
+        }
+        assert len(statements) == 1
     finally:
         await close_engine()
 

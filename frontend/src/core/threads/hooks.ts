@@ -4435,17 +4435,16 @@ export function useInfiniteThreads(
     select: selectInfiniteThreads,
     // The workspace sidebar outlives the stream when the user opens another
     // chat. Refresh its shared list, not one runs endpoint per sidebar row.
-    refetchInterval: watchExecution
-      ? (query) =>
-          query.state.data?.pages.some((page) =>
-            page.threads.some(
-              ({ execution_status }) =>
-                execution_status === "running" || execution_status === "queued",
-            ),
-          )
-            ? THREAD_SEARCH_REFETCH_INTERVAL_MS
-            : false
-      : false,
+    refetchInterval: (query) =>
+      watchExecution &&
+      query.state.data?.pages.some((page) =>
+        page.threads.some(
+          ({ execution_status }) =>
+            execution_status === "running" || execution_status === "queued",
+        ),
+      )
+        ? THREAD_SEARCH_REFETCH_INTERVAL_MS
+        : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: watchExecution,
     enabled,

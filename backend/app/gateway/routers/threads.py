@@ -1504,8 +1504,6 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
     thread_ids = [r["thread_id"] for r in rows]
     unread_ids = await _unread_thread_ids(request, thread_ids)
     latest = await _latest_run_statuses(request, thread_ids)
-
-    rows_with_runs = ((row, latest.get(row["thread_id"])) for row in rows)
     return [
         ThreadResponse(
             thread_id=r["thread_id"],
@@ -1518,20 +1516,16 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             metadata=r.get("metadata", {}),
             values={"title": r["display_name"]} if r.get("display_name") else {},
             interrupts={},
-            execution_status=run.execution_status() if run else None,
+            execution_status=run.execution_status() if (run := latest.get(r["thread_id"])) else None,
             execution_created_at=run.execution_created_at if run else None,
             unread=(r["thread_id"] in unread_ids) if unread_ids is not None else None,
         )
-        for r, run in rows_with_runs
+        for r in rows
     ]
 
 
 async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[str, LatestRunStatus]:
-    """Read the current user's latest run per thread on this page in one batch.
-
-    If the run store is unavailable or the lookup fails, return an empty
-    mapping so the list still loads with unknown execution statuses.
-    """
+    """Load latest owned runs for this page in one batch; keep status unknown on failure."""
     store = getattr(request.app.state, "run_store", None)
     if not thread_ids or store is None:
         return {}

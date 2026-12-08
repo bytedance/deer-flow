@@ -2,9 +2,11 @@
 
 import {
   Archive,
+  Clock3,
   Download,
   FileJson,
   FileText,
+  MessageCircleQuestionMark,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -69,7 +71,11 @@ import {
   type ThreadBranchEntry,
 } from "@/core/threads/thread-branch-tree";
 import { buildThreadListModel } from "@/core/threads/thread-list-model";
-import type { AgentThread, AgentThreadState } from "@/core/threads/types";
+import type {
+  AgentThread,
+  AgentThreadState,
+  ThreadExecutionStatus,
+} from "@/core/threads/types";
 import {
   channelSourceOfThread,
   isThreadPinned,
@@ -79,6 +85,7 @@ import {
 } from "@/core/threads/utils";
 import { env } from "@/env";
 import { isIMEComposing } from "@/lib/ime";
+import { cn } from "@/lib/utils";
 
 import { MoveToProjectMenu, NewProjectDialog } from "./move-to-project-menu";
 import {
@@ -92,7 +99,6 @@ import {
 } from "./thread-channel-source";
 import { useThreadDeleteDialog } from "./thread-delete-dialog";
 import { VirtualThreadList } from "./thread-list-virtualizer";
-import { ThreadRunStatusIndicator } from "./thread-run-status-indicator";
 import { ThreadShareDialog } from "./thread-share-dialog";
 import { useThreadArchiveAction } from "./use-thread-archive-action";
 
@@ -237,17 +243,23 @@ export function ThreadSidebarItem({
     status && Object.hasOwn(t.chats.runStatus, status)
       ? t.chats.runStatus[status]
       : undefined;
-  const rowLabel = unread
+  const baseLabel = unread
     ? unreadLabelOfThread(branchLabel ?? title, t, origin)
     : branchLabel;
+  const rowLabel =
+    baseLabel && statusLabel ? `${baseLabel} · ${statusLabel}` : baseLabel;
+  const indicator =
+    status && statusLabel ? (
+      <ThreadRunStatusIndicator status={status} label={statusLabel} />
+    ) : unread ? (
+      <ThreadUnreadDot />
+    ) : null;
 
   return (
     <SidebarMenuItem className="group/side-menu-item">
       <SidebarMenuButton isActive={isActive} asChild>
         <Link
-          aria-label={
-            rowLabel && statusLabel ? `${rowLabel} · ${statusLabel}` : rowLabel
-          }
+          aria-label={rowLabel}
           className="text-muted-foreground min-w-0 whitespace-nowrap md:pr-2! md:group-focus-within/side-menu-item:pr-8! md:group-hover/side-menu-item:pr-8! md:group-has-[[data-state=open]]/side-menu-item:pr-8!"
           data-unread={unread ? "true" : undefined}
           data-branch-depth={
@@ -286,7 +298,7 @@ export function ThreadSidebarItem({
             />
           )}
           <span className="min-w-0 truncate">{title}</span>
-          {(channelSource !== null || unread || statusLabel) && (
+          {(channelSource !== null || indicator) && (
             <span className="ml-auto inline-flex shrink-0 items-center gap-1.5">
               {channelSource && (
                 <span
@@ -296,11 +308,7 @@ export function ThreadSidebarItem({
                   <span className="truncate">{channelSource.label}</span>
                 </span>
               )}
-              {status && statusLabel ? (
-                <ThreadRunStatusIndicator status={status} label={statusLabel} />
-              ) : unread ? (
-                <ThreadUnreadDot />
-              ) : null}
+              {indicator}
             </span>
           )}
         </Link>
@@ -441,6 +449,67 @@ export function ThreadSidebarItem({
         onOpenChange={setNewProjectDialogOpen}
       />
     </SidebarMenuItem>
+  );
+}
+
+const runSpinner = (
+  <svg
+    aria-hidden="true"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    className="text-muted-foreground size-3 motion-safe:animate-spin"
+  >
+    <circle cx="8" cy="8" r="6.5" strokeOpacity=".28" />
+    <path d="M8 1.5a6.5 6.5 0 0 1 6.5 6.5" strokeLinecap="round" />
+  </svg>
+);
+
+const runStatusIcons = {
+  queued: runSpinner,
+  running: runSpinner,
+  scheduled: (
+    <Clock3
+      aria-hidden="true"
+      strokeWidth={1.75}
+      className="text-muted-foreground size-[13px]"
+    />
+  ),
+  waiting: (
+    <MessageCircleQuestionMark
+      aria-hidden="true"
+      className="text-run-attention size-3.5"
+    />
+  ),
+};
+
+function ThreadRunStatusIndicator({
+  status,
+  label,
+}: {
+  status: Exclude<ThreadExecutionStatus, "stopped"> | "scheduled";
+  label: string;
+}) {
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className="inline-grid size-4 shrink-0 place-items-center"
+    >
+      {status === "completed" || status === "failed" ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "size-2 rounded-full",
+            status === "completed" ? "bg-run-completed" : "bg-destructive",
+          )}
+        />
+      ) : (
+        runStatusIcons[status]
+      )}
+    </span>
   );
 }
 
