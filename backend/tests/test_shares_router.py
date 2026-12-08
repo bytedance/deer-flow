@@ -159,6 +159,19 @@ async def test_anonymous_snapshot_and_files_are_immutable_and_scoped(share_app):
     assert (await ctx.client.get("/api/threads/source/state", headers=headers("bob"))).status_code == 404
 
 
+@pytest.mark.parametrize("byte_range", ["bytes=0-3", "bytes=999-"])
+async def test_shared_artifact_head_ignores_range(share_app, byte_range):
+    share = await make_share(share_app)
+    url = f"/api/shares/{share['token']}/artifacts/report.html"
+
+    response = await share_app.client.head(url, headers={"Range": byte_range})
+
+    assert response.status_code == 200
+    assert response.headers["content-length"] == str(len(share_app.output.read_bytes()))
+    assert "content-range" not in response.headers
+    assert response.content == b""
+
+
 async def test_share_mutations_require_owner_and_csrf(share_app):
     ctx = share_app
     assert (await ctx.client.post("/api/threads/source/shares", json={}, headers=headers("bob"))).status_code == 404

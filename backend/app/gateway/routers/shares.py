@@ -98,7 +98,8 @@ async def read_share_artifact(share_token: ShareToken, path: str, request: Reque
     artifact = await share_repository().get_artifact(share_token, path)
     if artifact is None:
         raise HTTPException(404, "Shared artifact unavailable", headers=PRIVATE_HEADERS)
-    content, status, range_headers = _slice_byte_range(artifact["content"], request.headers.get("range"))
+    range_header = request.headers.get("range") if request.method == "GET" else None
+    content, status, range_headers = _slice_byte_range(artifact["content"], range_header)
     # Even a direct tab navigation cannot run active content with our origin.
     # HTML previews render in an opaque sandbox and cannot contact the network.
     headers = {

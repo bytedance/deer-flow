@@ -89,7 +89,7 @@ All paths below are relative to `/api`.
 | `GET /threads/{id}/shares` | Owner with `threads:read`; returns up to 100 link summaries, with active links first and expired links awaiting cleanup before revoked links. Tokens are never listed. |
 | `DELETE /threads/{id}/shares/{share_id}` | Owner with `threads:write`; revokes access and removes stored snapshot bytes. |
 | `GET /shares/{token}` | Anonymous capability read; returns visible messages, artifact manifest, checkpoint and sequence. |
-| `GET`, `HEAD /shares/{token}/artifacts/{path}` | Reads only a copied manifest entry. Supports byte ranges and `?download=true`. |
+| `GET`, `HEAD /shares/{token}/artifacts/{path}` | Reads only a copied manifest entry. `GET` supports byte ranges. `HEAD` ignores `Range` and returns headers for the full artifact. Both methods support `?download=true`. |
 | `POST /shares/{token}/fork` | Signed-in visitor with `threads:write`; body contains a UUID `request_id`. Returns the new `thread_id`. Retrying the same request reuses a completed import. Importing a share that carries artifacts requires a POSIX host; other hosts answer `422` before creating any state. |
 
 Creation captures the latest idle root checkpoint and its persisted visible
