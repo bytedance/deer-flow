@@ -1562,6 +1562,7 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
     published = threading.Event()
     release = threading.Event()
     waiting = asyncio.Event()
+    acquired = asyncio.Event()
     publish = store.publish_for_live_update
     guard = channel_connections._runtime_config_mutation
 
@@ -1575,9 +1576,12 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
 
     @asynccontextmanager
     async def observe_guard(request, provider=None):
-        if request.url.path == url and provider == target_provider:
+        observe = request.url.path == url and provider == target_provider
+        if observe:
             waiting.set()
         async with guard(request, provider):
+            if observe:
+                acquired.set()
             yield
 
     monkeypatch.setattr(store, "publish_for_live_update", pause_after_publication)
@@ -1594,11 +1598,12 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
             read = asyncio.create_task(client.request(method, url))
             tasks.append(read)
             await asyncio.wait_for(waiting.wait(), timeout=5)
-            assert not read.done()
+            assert not acquired.is_set()
             release.set()
             assert (await write).status_code == 400
             response = await read
             assert response.status_code == 200
+            assert acquired.is_set()
             if method == "POST":
                 assert response.json()["success"]
             assert service.get_channel_config(provider) == before
