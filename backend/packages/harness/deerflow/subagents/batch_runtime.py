@@ -43,9 +43,13 @@ class BatchSubmitRequest:
 class SubagentBatchSubmitter(Protocol):
     """Durable batch backend used by the batch tools.
 
-    Optional attributes: ``accepts_continuation_authority`` (bool) and
-    ``max_items_per_batch`` (int). With the latter, ``batch_task`` rejects an
-    ``item_template`` whose count exceeds it before building any item.
+    Optional attributes: ``accepts_continuation_authority`` (bool),
+    ``max_items_per_batch`` (int) and ``has_submission`` (async, keyword
+    arguments ``user_id``, ``thread_id``, ``submission_key``). With the limit,
+    ``batch_task`` rejects an ``item_template`` whose count exceeds it before
+    building any item, unless ``has_submission`` reports that the same model
+    call already created a batch: that replay is built and submitted, so the
+    digest check returns the original batch or a conflict.
     """
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]: ...

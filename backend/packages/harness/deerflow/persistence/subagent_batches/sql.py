@@ -183,6 +183,12 @@ class SubagentBatchRepository:
                 data[key] = coerce_iso(data[key])
         return data
 
+    async def has_submission(self, *, user_id: str, thread_id: str, submission_key: str) -> bool:
+        """Whether a batch exists for this submission key, without loading or verifying it."""
+        async with self._sf() as session:
+            query = select(SubagentBatchRow.id).filter_by(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
+            return await session.scalar(query.limit(1)) is not None
+
     async def find_submission(self, *, user_id: str, thread_id: str, submission_key: str, digest: str) -> dict[str, Any] | None:
         """Return the receipt for an exact replay before applying new-batch limits."""
         async with self._sf() as session:

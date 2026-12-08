@@ -230,6 +230,14 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
     )
 
 
+async def _submission_exists(submitter: SubagentBatchSubmitter, *, user_id: str, thread_id: str, submission_key: str) -> bool:
+    """Whether this model call already created a batch, so a lowered limit must not reject its replay."""
+    has_submission = getattr(submitter, "has_submission", None)
+    if not callable(has_submission):
+        return False
+    return bool(await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key))
+
+
 @tool("batch_task", parse_docstring=True)
 async def batch_task(
     runtime: Runtime,
@@ -334,19 +342,24 @@ async def batch_task(
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
         return _result(tool_call_id, content="Durable batches require a thread_id.", error=True)
+    user_id = resolve_runtime_user_id(runtime)
+    identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
+    submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     if item_template is not None:
         # Built after the cheap checks and off the event loop. The configured
         # limit is checked before any item exists and the size bound after the
         # largest one, so the bounded work fits the assembly pool's precedent
         # (the batch service digests submissions there too).
         limit = getattr(submitter, "max_items_per_batch", None)
-        if isinstance(limit, int) and item_template.count > limit:
+        if isinstance(limit, int) and item_template.count > limit and not await _submission_exists(submitter, user_id=user_id, thread_id=str(thread_id), submission_key=submission_key):
+            # A replay of an accepted call is built anyway (its count is still
+            # bounded by the ceiling and the size limit): the service returns
+            # the original batch once the digest matches, or a conflict.
             return _result(tool_call_id, content=f"item_template.count is {item_template.count}; this deployment allows at most {limit} items per batch.", error=True)
         try:
             items = await run_assembly(expand_item_template, item_template)
         except ValueError as exc:
             return _result(tool_call_id, content=str(exc), error=True)
-    user_id = resolve_runtime_user_id(runtime)
     continuation_context = None
     if continuation:
         goal = state.get("goal") if isinstance(state, dict) else None
@@ -358,8 +371,6 @@ async def batch_task(
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]
     run_id = context.get("run_id")
-    identity = json.dumps((str(thread_id), context.get(THREAD_INCARNATION_CONTEXT_KEY), dispatch.id, tool_call_id), separators=(",", ":"))
-    submission_key = BATCH_SUBMISSION_KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
     execution_spec = {
         "subagent_config": {**asdict(config), "prompt_overlay": config.prompt_overlay.model_dump()},
         "parent_model": metadata.get("model_name"),

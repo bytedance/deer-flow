@@ -340,6 +340,56 @@ async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service
     assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
 
 
+@pytest.mark.asyncio
+async def test_item_template_checkpoint_replay_survives_a_lowered_limit(batch_service) -> None:
+    service, repository = batch_service
+    receipts = []
+
+    @wrap_tool_call
+    async def lose_first_receipt(request, handler):
+        command = await handler(request)
+        receipts.append(_message(command))
+        if len(receipts) == 1:
+            raise RuntimeError("Lost receipt before checkpoint")
+        return command
+
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "thread-1"}}
+    model = _ScriptedModel(messages=iter([_template_dispatch({"item_template": _CHUNK_TEMPLATE}), AIMessage(content="Done")]))
+
+    def graph(submitter):
+        return create_agent(
+            model=model,
+            tools=tool_module.bind_batch_tools(submitter),
+            checkpointer=checkpointer,
+            middleware=[lose_first_receipt],
+        )
+
+    with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
+        await graph(service).ainvoke({"messages": [HumanMessage("Process the chunks")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
+    # The Gateway restarts with a limit below the accepted batch's three items.
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+    await graph(lowered).ainvoke(None, config, context={"user_id": "user-1", "run_id": "resumed-run"})
+
+    batch_id = receipts[0].additional_kwargs["subagent_batch_id"]
+    assert [receipt.status for receipt in receipts] == ["success", "success"], receipts[1].content
+    assert receipts[1].additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+
+
+@pytest.mark.asyncio
+async def test_new_over_limit_template_is_rejected_before_building_items(batch_service, monkeypatch) -> None:
+    service, repository = batch_service
+    monkeypatch.setattr(tool_module, "expand_item_template", lambda template: pytest.fail("built items for a rejected template"))
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+
+    receipt = await _submit_through_graph(lowered, _template_dispatch({"item_template": _CHUNK_TEMPLATE}))
+
+    assert receipt.status == "error" and "at most 2 items per batch" in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
 def test_batch_schema_advertises_continuation_only_with_run_capability():
     tools = list(tool_module.bind_batch_tools(AsyncMock()))
     limited = tool_module.restrict_batch_continuation(tools, available=False)
