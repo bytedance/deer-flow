@@ -169,7 +169,9 @@ Shutdown first closes admission and cancels follow-up watchers, but keeps provid
 
 ## Sync vs Streaming Channels
 
-The two paths split on `ChannelRunPolicy.supports_streaming` (per-channel registration in `CHANNEL_CAPABILITIES`):
+`ChannelManager` uses the adapter instance's `supports_streaming` property to
+choose the streaming or synchronous path. If no adapter instance is available,
+it uses `ChannelDefinition.supports_streaming` from the built-in channel catalog.
 
 ```mermaid
 graph TB
