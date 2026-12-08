@@ -41,6 +41,13 @@ class BatchSubmitRequest:
 
 
 class SubagentBatchSubmitter(Protocol):
+    """Durable batch backend used by the batch tools.
+
+    Optional attributes: ``accepts_continuation_authority`` (bool) and
+    ``max_items_per_batch`` (int). With the latter, ``batch_task`` rejects an
+    ``item_template`` whose count exceeds it before building any item.
+    """
+
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]: ...
 
     async def get_batch(self, *, batch_id: str, user_id: str) -> dict[str, Any] | None: ...

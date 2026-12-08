@@ -16,10 +16,11 @@ from langchain.tools import InjectedToolCallId, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import Command
-from pydantic import BaseModel, Field, StrictInt, create_model
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, create_model
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.authz.principal import normalize_authz_attributes
+from deerflow.config.subagent_batches_config import MAX_ITEMS_PER_BATCH_CEILING
 from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
@@ -39,6 +40,7 @@ from deerflow.subagents.batch_runtime import (
 )
 from deerflow.subagents.config import resolve_subagent_skills
 from deerflow.subagents.registry import get_available_subagent_names, get_subagent_config
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
 from deerflow.utils.assembly_io import run_assembly
@@ -49,6 +51,76 @@ class BatchTaskItem(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000)
     acceptance_criteria: list[str] | None = Field(default=None, description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.")
     depends_on: list[str] = Field(default_factory=list, description="Keys of prerequisite items in this batch. Supply the required result paths in this item's prompt; no result text is copied automatically.")
+
+
+ITEM_NUMBER_PLACEHOLDER = "{n}"
+# Upper bound on the text one item_template may expand to: count times the
+# size of its largest built item. Listed items are bounded by the model's
+# output; a template is not, so a short call could otherwise make the Gateway
+# build gigabytes of prompts. At the 100,000-item ceiling this leaves about 100
+# characters per item; long shared instructions belong in a file that the item
+# prompt names, and larger runs split into several batches.
+MAX_TEMPLATE_EXPANSION_CHARS = 10_000_000
+# Item numbers stay short, so the size of the largest item bounds every item.
+MAX_TEMPLATE_FIRST = 1_000_000_000
+
+
+class BatchTaskItemTemplate(BaseModel):
+    """Items that differ only by a number, built in code instead of listed by the model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=100_000, description="Self-contained item prompt; every {n} becomes the item number.")
+    count: StrictInt = Field(ge=1, le=MAX_ITEMS_PER_BATCH_CEILING, description="Number of items, at most the configured items-per-batch limit.")
+    first: StrictInt = Field(default=1, ge=0, le=MAX_TEMPLATE_FIRST, description="Number of the first item; the last is first + count - 1.")
+    key: str = Field(default="item-{n}", min_length=1, max_length=128, description="Item key; every {n} becomes the item number.")
+    acceptance_criteria: list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None = Field(
+        default=None,
+        max_length=MAX_ACCEPTANCE_CRITERIA,
+        description="Optional criteria as for items; every {n} becomes the item number.",
+    )
+
+
+def _item_chars(item: BatchTaskItem) -> int:
+    return len(item.key) + len(item.prompt) + sum(len(criterion) for criterion in item.acceptance_criteria or ())
+
+
+def expand_item_template(template: BatchTaskItemTemplate) -> list[BatchTaskItem]:
+    """Return the items a template stands for, in item-number order.
+
+    Only the literal ``{n}`` is replaced, so other braces in a prompt stay as
+    written. Raises ``ValueError`` when the items would not be distinct or a
+    built item breaks a ``BatchTaskItem`` limit, or when ``count`` times the
+    size of the largest item exceeds ``MAX_TEMPLATE_EXPANSION_CHARS``. The item
+    with the highest number is built first: no item is longer, so both checks
+    fail before the others are built.
+    """
+    if template.count > 1:
+        missing = [name for name in ("key", "prompt") if ITEM_NUMBER_PLACEHOLDER not in getattr(template, name)]
+        if missing:
+            raise ValueError(f"The item template needs {ITEM_NUMBER_PLACEHOLDER} in {' and '.join(missing)} so its items differ.")
+
+    def build(number: int) -> BatchTaskItem:
+        def render(text: str) -> str:
+            return text.replace(ITEM_NUMBER_PLACEHOLDER, str(number))
+
+        item: dict[str, Any] = {"key": render(template.key), "prompt": render(template.prompt)}
+        if template.acceptance_criteria is not None:
+            item["acceptance_criteria"] = [render(criterion) for criterion in template.acceptance_criteria]
+            # Storage cuts longer criteria, which could cut off a file path.
+            if any(len(criterion) > MAX_CRITERION_CHARS for criterion in item["acceptance_criteria"]):
+                raise ValueError(f"Item {number} of the template is invalid: acceptance_criteria: a criterion is longer than {MAX_CRITERION_CHARS} characters once {ITEM_NUMBER_PLACEHOLDER} is replaced")
+        try:
+            return BatchTaskItem(**item)
+        except ValidationError as exc:
+            problem = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors())
+            raise ValueError(f"Item {number} of the template is invalid: {problem}") from None
+
+    last = template.first + template.count - 1
+    built_last = build(last)
+    if template.count * _item_chars(built_last) > MAX_TEMPLATE_EXPANSION_CHARS:
+        raise ValueError(f"The item template would expand to more than {MAX_TEMPLATE_EXPANSION_CHARS:,} characters. Shorten its prompt, for example by naming a file with the shared instructions, or use fewer items per batch.")
+    return [build(number) for number in range(template.first, last)] + [built_last]
 
 
 _NO_EXPLICIT_BATCH_SUBMITTER = object()
@@ -162,9 +234,10 @@ def _result(tool_call_id: str, *, content: str, batch: dict[str, Any] | None = N
 async def batch_task(
     runtime: Runtime,
     title: str,
-    items: list[BatchTaskItem],
     subagent_type: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
+    items: list[BatchTaskItem] | None = None,
+    item_template: BatchTaskItemTemplate | None = None,
     max_live_items: int | None = None,
     max_running_items: int | None = None,
     continuation: str | None = None,
@@ -189,9 +262,17 @@ async def batch_task(
     JSON syntax up to 50,000 bytes, rejecting NaN/Infinity. Oversize files or incomplete
     reads return UNVERIFIED. No schema or business validation is performed.
 
+    Give exactly one of ``items`` and ``item_template``. When items differ only
+    by a number, such as chunk files 1..M, use ``item_template``: every ``{n}``
+    in its key, prompt and criteria becomes the item number, so the call stays
+    the same size for any count. Template items have no ``depends_on``, and a
+    template cannot contain a literal ``{n}``. Keep the template prompt short;
+    put long shared instructions in a file the prompt names.
+
     Args:
         title: Short batch name shown to the user.
-        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria.
+        items: Stable item keys, self-contained prompts, and optional per-item acceptance_criteria. Omit when item_template is given.
+        item_template: Instead of items: one key, prompt and criteria with {n}, plus count and optional first.
         subagent_type: Native subagent definition used for every item.
         max_live_items: Optional queued-plus-running item window; when set it must be >= 1.
         max_running_items: Optional per-batch real execution concurrency; when set it must be >= 1.
@@ -206,11 +287,13 @@ async def batch_task(
             content="Durable subagent batches are unavailable. Enable subagent_batches with a SQL database and restart Gateway.",
             error=True,
         )
-    if not items:
+    if item_template is not None and items:
+        return _result(tool_call_id, content="Give either items or item_template, not both.", error=True)
+    if item_template is None and not items:
         return _result(tool_call_id, content="A batch must contain at least one item.", error=True)
     if continuation is not None and (not continuation.strip() or len(continuation) > 4000):
         return _result(tool_call_id, content="The follow-up must contain 1 to 4000 characters.", error=True)
-    keys = [item.key for item in items]
+    keys = [item.key for item in items or ()]
     if len(set(keys)) != len(keys):
         return _result(tool_call_id, content="Batch item keys must be unique.", error=True)
 
@@ -251,6 +334,18 @@ async def batch_task(
     thread_id = context.get("thread_id") or runtime.config.get("configurable", {}).get("thread_id")
     if not thread_id:
         return _result(tool_call_id, content="Durable batches require a thread_id.", error=True)
+    if item_template is not None:
+        # Built after the cheap checks and off the event loop. The configured
+        # limit is checked before any item exists and the size bound after the
+        # largest one, so the bounded work fits the assembly pool's precedent
+        # (the batch service digests submissions there too).
+        limit = getattr(submitter, "max_items_per_batch", None)
+        if isinstance(limit, int) and item_template.count > limit:
+            return _result(tool_call_id, content=f"item_template.count is {item_template.count}; this deployment allows at most {limit} items per batch.", error=True)
+        try:
+            items = await run_assembly(expand_item_template, item_template)
+        except ValueError as exc:
+            return _result(tool_call_id, content=str(exc), error=True)
     user_id = resolve_runtime_user_id(runtime)
     continuation_context = None
     if continuation:
@@ -470,10 +565,10 @@ async def read_batch_result(runtime: Runtime, batch_id: str, position: StrictInt
         max_chars: Window character limit, between 1 and 8192 (default 4000).
         expected_revision: Previous revision required when offset is nonzero.
     """
-    # 100_000 is SubagentBatchesConfig.max_items_per_batch's schema ceiling.
-    # Keep these bounds in lockstep; use the ceiling rather than today's configured
-    # cap so lowering the submission limit does not hide existing batch items.
-    if any(type(value) is not int for value in (position, offset, max_chars)) or not 0 <= position < 100_000 or offset < 0 or not 1 <= max_chars <= 8192:
+    # Bound positions by the schema ceiling of max_items_per_batch rather than
+    # today's configured cap, so lowering the submission limit does not hide
+    # existing batch items.
+    if any(type(value) is not int for value in (position, offset, max_chars)) or not 0 <= position < MAX_ITEMS_PER_BATCH_CEILING or offset < 0 or not 1 <= max_chars <= 8192:
         return json.dumps({"status": "invalid_request"})
     if expected_revision is not None and (not isinstance(expected_revision, str) or re.fullmatch(r"[a-f0-9]{64}", expected_revision) is None):
         return json.dumps({"status": "invalid_request"})

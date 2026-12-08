@@ -548,6 +548,11 @@ class SubagentBatchService:
                 )
             )
 
+    @property
+    def max_items_per_batch(self) -> int:
+        """The configured item limit; batch_task checks a template's count against it before building items."""
+        return self._config.max_items_per_batch
+
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
         continuation = None
         if request.continuation:
