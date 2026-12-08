@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
@@ -102,6 +103,7 @@ class BoxdSandbox(Sandbox):
     #: Every call is a fresh ``bash -lc`` exec; no shell state survives.
     persistent_shell_sessions = False
     artifact_root = VIRTUAL_PATH_PREFIX
+    marks_read_failures = True
 
     def __init__(
         self,
@@ -373,7 +375,7 @@ class BoxdSandbox(Sandbox):
                     path,
                 ) from None
             logger.error("read_file %s failed: %s", path, e)
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
         if start_line is None and end_line is None:
             return content
         lines = split_file_lines(content)

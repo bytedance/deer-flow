@@ -2718,6 +2718,8 @@ class _AioFileRoutes:
         self.files: dict[str, bytes] = {}
         self.streams: dict[str, Iterator[bytes]] = {}
         self.failures: dict[str, type[httpx.TransportError]] = {}
+        #: Paths whose download answers with this HTTP status instead of content.
+        self.statuses: dict[str, int] = {}
         self.routes: list[str] = []
 
     @staticmethod
@@ -2731,6 +2733,8 @@ class _AioFileRoutes:
             path = request.url.params["path"]
             if path in self.failures:
                 raise self.failures[path]("connection reset", request=request)
+            if path in self.statuses:
+                return self._envelope(self.statuses[path], f"forced HTTP {self.statuses[path]}: {path}")
             if path in self.streams:
                 return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=self.streams.pop(path))
             if path in self.files:
@@ -2886,6 +2890,59 @@ class TestReadFile:
 
         assert sandbox.read_file("/mnt/user-data/workspace/root600.txt") == "Error: file not found or unreadable: /mnt/user-data/workspace/root600.txt"
 
+    def test_read_file_marks_a_failed_read_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+
+        assert isinstance(sandbox.read_file("/mnt/user-data/workspace/missing.py"), ReadFailureText)
+
+    def test_read_file_keeps_error_prefixed_content_unmarked(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/log.txt"] = b"Error: first entry\nsecond entry\n"
+
+        content = sandbox.read_file("/mnt/user-data/workspace/log.txt")
+
+        assert content == "Error: first entry\nsecond entry\n"
+        assert not isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_an_http_failure_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.statuses["/mnt/user-data/workspace/busy.txt"] = 503
+
+        content = sandbox.read_file("/mnt/user-data/workspace/busy.txt")
+
+        assert content == "Error: failed to read /mnt/user-data/workspace/busy.txt (HTTP 503)"
+        assert isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_a_non_efbig_oserror_as_failure_text(self, aio_files, monkeypatch):
+        import deerflow.community.aio_sandbox.aio_sandbox as aio_module
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.files["/mnt/user-data/workspace/broken.txt"] = b"content"
+        monkeypatch.setattr(aio_module, "read_download_stream", lambda *args, **kwargs: (_ for _ in ()).throw(OSError(errno.EIO, "input/output error")))
+
+        content = sandbox.read_file("/mnt/user-data/workspace/broken.txt")
+
+        assert content == f"Error: [Errno {errno.EIO}] input/output error"
+        assert isinstance(content, ReadFailureText)
+
+    def test_read_file_marks_a_transport_failure_as_failure_text(self, aio_files):
+        from deerflow.sandbox.read_failure import ReadFailureText
+
+        sandbox, routes = aio_files
+        routes.failures["/mnt/user-data/workspace/down.txt"] = httpx.ConnectError
+
+        content = sandbox.read_file("/mnt/user-data/workspace/down.txt")
+
+        assert content.startswith("Error:")
+        assert isinstance(content, ReadFailureText)
+
 
 _AIO_PATH = "/mnt/user-data/outputs/f.txt"
 
@@ -3008,24 +3065,23 @@ def test_str_replace_on_aio_reports_a_missing_file_even_with_an_empty_old_str(ai
     assert "/v1/file/write" not in routes.routes
 
 
-def test_str_replace_on_aio_leaves_a_file_that_starts_with_the_error_prefix_unchanged(aio_files):
-    # A genuine file can start with the text providers use for a failed read.
-    # The guard cannot tell the two apart, so the edit is refused and the whole
-    # file comes back unchanged; write_file replaces it as a whole.
+def test_str_replace_on_aio_edits_a_file_that_starts_with_the_error_prefix(aio_files):
+    # A successful read stays plain text even when the file starts with the
+    # provider failure text, so the edit happens normally.
     _, routes = aio_files
-    source = "Error: connection reset\nretry after 30s\n"
-    routes.files[_AIO_PATH] = source.encode()
+    source = b"Error: connection reset\nretry after 30s\n"
+    routes.files[_AIO_PATH] = source
 
     result = _aio_str_replace("30s", "60s")
 
-    assert result == source
-    assert routes.files[_AIO_PATH] == source.encode()
-    assert "/v1/file/write" not in routes.routes
+    assert result == "OK"
+    assert routes.files[_AIO_PATH] == b"Error: connection reset\nretry after 60s\n"
+    assert "/v1/file/write" in routes.routes
 
 
 def test_str_replace_on_aio_edits_a_file_whose_error_prefix_is_not_at_the_start(aio_files):
-    # Only a leading "Error:" marks a failed read; the same text further down
-    # is ordinary content, so the edit still happens.
+    # The provider marks a failed read; the text itself does not decide, so
+    # content that only contains the prefix stays editable.
     _, routes = aio_files
     routes.files[_AIO_PATH] = b"log\nError: disk full\nretry\n"
 

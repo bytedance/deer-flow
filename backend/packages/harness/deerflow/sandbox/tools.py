@@ -55,6 +55,7 @@ from deerflow.sandbox.local.local_sandbox import LocalSandbox, escape_powershell
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.path_patterns import PATH_START_BOUNDARY, build_output_mask_pattern, normalize_mask_tail, replace_output_path_matches
 from deerflow.sandbox.prewarm import claim_sandbox_prewarm
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import (
     READ_FILE_EMPTY,
     READ_FILE_INVALID_END_LINE,
@@ -140,9 +141,10 @@ _DEFAULT_GREP_MAX_RESULTS = 100
 _MAX_GREP_MAX_RESULTS = 500
 _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS = 2000
 
-# Several remote providers report a missing or unreadable file as an
-# "Error: ..." string instead of raising. The local provider raises, so
-# genuine local content that starts with this prefix is never mistaken for one.
+# A provider that does not mark failed reads (an out-of-tree provider or a test
+# double) keeps the older check: a remote ``read_file`` result starting with
+# this text is refused instead of written back. Shipped providers that report
+# failures as text wrap them in ReadFailureText and set ``marks_read_failures``.
 _READ_ERROR_PREFIX = "Error:"
 
 # Maximum bytes accepted in a single non-append write_file call (issue #3189).
@@ -3430,6 +3432,47 @@ def read_current_file_content(runtime: Runtime | None, path: str) -> str:
     return _read_file_from_sandbox(runtime, path)
 
 
+def _lookup_runtime_sandbox(runtime: Runtime | None) -> Sandbox | None:
+    """Return the runtime's sandbox without acquiring one, or None.
+
+    The read-before-write gate already ran a read through the sandbox, so the
+    instance is registered; the lookup performs no I/O. A runtime without a
+    concrete sandbox id, or an older provider without the class, yields None
+    and the caller keeps the conservative prefix check.
+    """
+    if runtime is None or runtime.state is None:
+        return None
+    sandbox_state, _ = unwrap_sandbox(runtime.state.get("sandbox"))
+    if not isinstance(sandbox_state, dict):
+        return None
+    sandbox_id = sandbox_state.get("sandbox_id")
+    if not isinstance(sandbox_id, str):
+        return None
+    try:
+        return get_sandbox_provider().get(sandbox_id)
+    except Exception:
+        return None
+
+
+def read_result_reports_failure(runtime: Runtime | None, content: str, *, sandbox: Sandbox | None = None) -> bool:
+    """Whether a ``read_file`` result reports a failed read instead of file content.
+
+    A provider that declares ``marks_read_failures`` wraps failures in
+    ``ReadFailureText``, so a genuine file whose content starts with ``Error:``
+    is content. A provider that does not declare it — an out-of-tree provider
+    or a test double — keeps the older conservative prefix check, so its error
+    strings cannot open the write gate.
+    """
+    if isinstance(content, ReadFailureText):
+        return True
+    if is_local_sandbox(runtime):
+        return False
+    if not content.startswith(_READ_ERROR_PREFIX):
+        return False
+    target = sandbox if sandbox is not None else _lookup_runtime_sandbox(runtime)
+    return target is None or not getattr(target, "marks_read_failures", False)
+
+
 def _ranged_read_hits_a_line(runtime: Runtime | None, path: str, line: int) -> bool:
     """Whether ``line`` exists, given that a ranged read of it came back empty.
 
@@ -3547,7 +3590,7 @@ def read_file_tool(
             and call_id
             and requested_path.startswith((f"{VIRTUAL_PATH_PREFIX}/uploads/", f"{VIRTUAL_PATH_PREFIX}/workspace/"))
             and output == content
-            and not content.startswith("Error:")
+            and not read_result_reports_failure(runtime, content)
             and content.strip() not in READ_FILE_NO_CONTENT_RESULTS
         ):
             # A provider's ranged result joins source lines, including a trailing empty line.
@@ -3985,10 +4028,12 @@ def str_replace_tool(
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
             content = sandbox.read_file(path)
-            if not is_local and content.startswith(_READ_ERROR_PREFIX):
-                # read_file reported a missing or unreadable file as text.
-                # Writing it back would replace text inside the message and
-                # either create the file or overwrite the file it describes.
+            if read_result_reports_failure(runtime, content, sandbox=sandbox):
+                # read_file reported a failed read as text. Writing it back
+                # would replace text inside the message and either create the
+                # file or overwrite the file it describes. A provider that
+                # does not mark its failures is judged by the older prefix
+                # check, so an unmarked error string cannot be written back.
                 return content
             if not old_str:
                 # A no-op edit. str.replace("", new_str) would insert new_str at
