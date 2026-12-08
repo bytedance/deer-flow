@@ -7,6 +7,7 @@ import json
 import os
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -18,12 +19,14 @@ from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
 from support.symlinks import symlink_or_skip
 
+from app.channels.base import Channel
+from app.channels.catalog import CHANNEL_DEFINITIONS
 from app.channels.runtime_config_store import ChannelRuntimeConfigStore, merge_runtime_channel_configs
-from app.channels.service import _CHANNEL_REGISTRY, ChannelService
+from app.channels.service import ChannelService
 from app.gateway.auth.models import User
 from app.gateway.routers import channel_connections, channels
 from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-from deerflow.config.channel_connections_config import ChannelConnectionsConfig
+from deerflow.config.channel_connections_config import BindingCodeChannelConnectionConfig, ChannelConnectionsConfig
 from deerflow.persistence.engine import close_engine
 from deerflow.utils.file_lock import advisory_lock_path, legacy_advisory_lock_path
 
@@ -97,6 +100,91 @@ def _channels(app) -> dict:
     result = dict((get_app_config().model_extra or {}).get("channels") or {})
     merge_runtime_channel_configs(result, app.state.channel_connections_config, store=app.state.channel_runtime_config_store)
     return result
+
+
+class _CatalogTextChannel(Channel):
+    def __init__(self, bus, config):
+        super().__init__("catalog-text", bus, config)
+
+    async def start(self):
+        self._running = True
+
+    async def stop(self):
+        self._running = False
+
+    async def send(self, msg):
+        return None
+
+    async def confirm(self, code):
+        repo = self._connection_repo
+        state = await repo.consume_oauth_state(provider=self.name, state=code)
+        assert state is not None
+        return await repo.upsert_connection(
+            provider=self.name,
+            owner_user_id=state["owner_user_id"],
+            external_account_id="catalog-account",
+            external_account_name="Catalog account",
+            binding_attempt_id=state["attempt_id"],
+        )
+
+
+@pytest.mark.parametrize("binding", [{"enabled": True}, BindingCodeChannelConnectionConfig(enabled=True)], ids=["mapping", "model"])
+def test_catalog_entry_uses_shared_setup_and_binding_routes(tmp_path, monkeypatch, binding):
+    import anyio
+
+    from app.channels import service as channels
+    from app.channels.catalog import ChannelCredentialField, ChannelDefinition
+    from app.channels.store import JsonChannelStore
+    from deerflow.config.app_config import get_app_config
+
+    provider = "catalog-text"
+    monkeypatch.setitem(
+        CHANNEL_DEFINITIONS,
+        provider,
+        ChannelDefinition("Catalog Text", f"{__name__}:_CatalogTextChannel", credential_fields=(ChannelCredentialField("token", "Token", secret=True),)),
+    )
+    repo = anyio.run(_make_repo, tmp_path)
+    config = ChannelConnectionsConfig(enabled=True, **{provider: binding, "unregistered": {"enabled": True}, "github": {"enabled": True}})
+    runtime = {provider: {"enabled": True, "token": "local-fixture"}}
+    app = _make_app(config, repo, runtime, user_factory=_non_admin_user)
+    service = channels.ChannelService(runtime, connection_repo=repo, store=JsonChannelStore(tmp_path / "threads.json"))
+    monkeypatch.setattr(channels, "_channel_service", service)
+
+    try:
+        binding_only_config = get_app_config().model_copy(update={"channels": {}, "channel_connections": config})
+        assert channels.enabled_transport_providers(binding_only_config) == [provider]
+        with TestClient(app) as client:
+            client.portal.call(service.start)
+            try:
+                transport = service.get_channel(provider)
+                assert isinstance(transport, _CatalogTextChannel) and transport.is_running
+                response = client.get("/api/channels/providers")
+                assert response.status_code == 200
+                [entry] = response.json()["providers"]
+                assert entry["provider"] == provider and entry["connectable"] and entry["setup_mode"] == "credentials"
+                assert entry["credential_values"] == {"token": "********"} and "adapter" not in entry
+                assert not entry["proactive_notifications"] and not entry["proactive_group_notifications"]
+                for other in ("unregistered", "github"):
+                    assert client.post(f"/api/channels/{other}/connect").status_code == 404
+                assert client.post(f"/api/channels/{provider}/connect", json={"group_name": "test group"}).status_code == 422
+                response = client.post(f"/api/channels/{provider}/connect")
+                assert response.status_code == 200
+                bind = response.json()
+                assert bind["mode"] == "binding_code"
+                receipt = f"/api/channels/{provider}/connect/{bind['attempt_id']}"
+                assert client.get(receipt).json() == {"connection_id": None}
+                connection = client.portal.call(transport.confirm, bind["code"])
+                assert client.get(receipt).json() == {"connection_id": connection["id"]}
+                [row] = client.get("/api/channels/connections").json()["connections"]
+                assert row["id"] == connection["id"] and row["external_account_name"] == "Catalog account"
+                assert client.delete(f"/api/channels/{provider}/runtime-config").status_code == 403
+                assert client.delete(f"/api/channels/connections/{row['id']}").status_code == 204
+                assert client.get(receipt).json() == {"connection_id": None}
+                assert service.get_channel(provider).is_running
+            finally:
+                client.portal.call(service.stop)
+    finally:
+        anyio.run(close_engine)
 
 
 def _enabled_connections_config() -> ChannelConnectionsConfig:
@@ -628,9 +716,11 @@ def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, 
 
     monkeypatch.setattr(slack._web_client, "_perform_urllib_http_request", post_reply)
 
-    def bind(code, workspace):
-        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "text": f"/connect {code}"}, team_id=workspace)
-        assert code not in replies.get(timeout=5)
+    def bind(code, workspace, *, ts="1710000000.000100"):
+        slack._handle_message_event({"type": "message", "user": "U1", "channel": "C1", "ts": ts, "text": f"/connect {code}"}, team_id=workspace)
+        reply = replies.get(timeout=5)
+        assert code not in reply
+        return reply
 
     try:
         with TestClient(app) as client:
@@ -659,9 +749,20 @@ def test_connect_attempt_reports_only_its_own_completed_slack_binding(tmp_path, 
             assert poll(first) == {"connection_id": next(row["id"] for row in rows if row["workspace_id"] == "T1")}
             assert poll(second) == second_receipt
             assert poll(incomplete) == poll({"attempt_id": "unknown"}) == pending
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connected to DeerFlow."
+            assert poll(incomplete) == poll(first)
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connection request was already processed."
+            assert bind(incomplete["code"], "T1", ts="1710000000.000300") == "Slack connection code is invalid or expired."
             assert poll(first, "discord") == pending
+            original_user = user
             user = _user()
             assert poll(first) == pending
+            user = original_user
+            first_id = poll(first)["connection_id"]
+            assert client.delete(f"/api/channels/connections/{first_id}").status_code == 204
+            assert bind(incomplete["code"], "T1", ts="1710000000.000200") == "Slack connection request was already processed."
+            assert poll(incomplete) == pending
+            assert poll(second) == second_receipt
     finally:
         anyio.run(close_engine)
 
@@ -1091,7 +1192,7 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
     app = _make_app(_enabled_connections_config(), repo, {"slack": before}, runtime_config_store=store)
     service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
-    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "slack", replace(CHANNEL_DEFINITIONS["slack"], adapter=f"{__name__}:_RuntimeConfigTransport"))
 
     def rotate(target=second):
         replacement = path.with_suffix(".next")
@@ -1286,7 +1387,7 @@ def test_runtime_config_post_uses_the_selected_file_through_transport_start(tmp_
     store = ChannelRuntimeConfigStore(path)
     service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
-    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "slack", replace(CHANNEL_DEFINITIONS["slack"], adapter=f"{__name__}:_RuntimeConfigTransport"))
     start = _RuntimeConfigTransport.start
 
     async def start_with_rotation(transport):
@@ -1364,7 +1465,7 @@ def test_runtime_config_disconnect_keeps_committed_tombstone_when_selected_file_
     repo = anyio.run(_make_repo, tmp_path)
     service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
-    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, "slack", replace(CHANNEL_DEFINITIONS["slack"], adapter=f"{__name__}:_RuntimeConfigTransport"))
     revoke = repo.disconnect_provider_connections
 
     async def revoke_and_rotate(**kwargs):
@@ -1406,7 +1507,7 @@ async def test_pending_readiness_allows_an_unrelated_runtime_update(tmp_path, mo
     service = ChannelService(channels_config={}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
     for provider in ("slack", "telegram"):
-        monkeypatch.setitem(_CHANNEL_REGISTRY, provider, f"{__name__}:_RuntimeConfigTransport")
+        monkeypatch.setitem(CHANNEL_DEFINITIONS, provider, replace(CHANNEL_DEFINITIONS[provider], adapter=f"{__name__}:_RuntimeConfigTransport"))
 
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1445,17 +1546,19 @@ async def test_pending_readiness_allows_an_unrelated_runtime_update(tmp_path, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "url"), [("GET", "/api/channels/providers"), ("POST", "/api/channels/slack/restart")])
-async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path, monkeypatch, method, url):
-    config = _enabled_connections_config()
+@pytest.mark.parametrize("provider", ["slack", "catalog-text"])
+async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path, monkeypatch, method, url, provider):
+    url = url.replace("slack", provider)
+    config = ChannelConnectionsConfig(enabled=True, **{provider: {"enabled": True}})
     before = {"enabled": True, "bot_token": "xoxb-old", "app_token": "xapp-old"}
     path = tmp_path / "runtime-config.json"
     store = ChannelRuntimeConfigStore(path)
-    await asyncio.to_thread(store.set_provider_config, "slack", before)
-    app = _make_app(config, None, {"slack": before}, runtime_config_store=store)
+    await asyncio.to_thread(store.set_provider_config, provider, before)
+    app = _make_app(config, None, {provider: before}, runtime_config_store=store)
     app.include_router(channels.router)
-    service = ChannelService(channels_config={"slack": before}, runtime_config_store=store)
+    service = ChannelService(channels_config={provider: before}, runtime_config_store=store)
     monkeypatch.setattr("app.channels.service.get_channel_service", lambda: service)
-    monkeypatch.setitem(_CHANNEL_REGISTRY, "slack", f"{__name__}:_RuntimeConfigTransport")
+    monkeypatch.setitem(CHANNEL_DEFINITIONS, provider, replace(CHANNEL_DEFINITIONS["slack"], adapter=f"{__name__}:_RuntimeConfigTransport"))
     published = threading.Event()
     release = threading.Event()
     waiting = asyncio.Event()
@@ -1468,9 +1571,11 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
         assert release.wait(timeout=10)
         return restore
 
+    target_provider = provider
+
     @asynccontextmanager
     async def observe_guard(request, provider=None):
-        if request.url.path == url and provider == "slack":
+        if request.url.path == url and provider == target_provider:
             waiting.set()
         async with guard(request, provider):
             yield
@@ -1483,7 +1588,7 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
         tasks = []
         try:
             bad = {"bot_token": "reject-start", "app_token": "xapp-new"}
-            write = asyncio.create_task(client.post("/api/channels/slack/runtime-config", json={"values": bad}))
+            write = asyncio.create_task(client.post(f"/api/channels/{provider}/runtime-config", json={"values": bad}))
             tasks.append(write)
             assert await asyncio.to_thread(published.wait, 5)
             read = asyncio.create_task(client.request(method, url))
@@ -1496,10 +1601,10 @@ async def test_runtime_readiness_waits_for_a_pending_credential_change(tmp_path,
             assert response.status_code == 200
             if method == "POST":
                 assert response.json()["success"]
-            assert service.get_channel_config("slack") == before
-            assert service.get_channel("slack").is_running
-            assert service.get_channel("slack").token == before["bot_token"]
-            assert await asyncio.to_thread(store.get_provider_config, "slack") == before
+            assert service.get_channel_config(provider) == before
+            assert service.get_channel(provider).is_running
+            assert service.get_channel(provider).token == before["bot_token"]
+            assert await asyncio.to_thread(store.get_provider_config, provider) == before
         finally:
             release.set()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -2214,19 +2319,42 @@ def test_wechat_qr_routes_reject_cookie_requests_without_csrf(method, path):
     assert response.status_code == 403
 
 
-def test_manual_wechat_setup_invalidates_pending_qr(monkeypatch):
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize(("provider", "expected_poll_status"), [("wechat", 404), ("catalog-text", 200)])
+def test_runtime_config_change_invalidates_qr_only_for_wechat(monkeypatch, method, provider, expected_poll_status):
+    from app.channels import service as channels
+    from app.channels.catalog import ChannelCredentialField, ChannelDefinition
     from app.channels.wechat_qr_login import WechatQRLogin
 
-    app = _make_app(_enabled_connections_config(), None)
+    monkeypatch.setitem(
+        CHANNEL_DEFINITIONS,
+        "catalog-text",
+        ChannelDefinition(
+            "Catalog Text",
+            f"{__name__}:_CatalogTextChannel",
+            setup_mode="wechat_qr",
+            credential_fields=(ChannelCredentialField("bot_token", "Bot token", secret=True),),
+        ),
+    )
+    monkeypatch.setattr(channels, "_channel_service", None)
+    config = ChannelConnectionsConfig(enabled=True, wechat={"enabled": True}, **{"catalog-text": {"enabled": True}})
+    app = _make_app(config, None, {provider: {"enabled": True, "bot_token": "old-token"}})
     login = WechatQRLogin()
-    login.request = AsyncMock(return_value={"qrcode": "id", "qrcode_img_content": "scan"})
+    login.request = AsyncMock(side_effect=[{"qrcode": "id", "qrcode_img_content": "scan"}, {"status": "wait"}])
     app.state.wechat_qr_login = login
-    monkeypatch.setattr(channel_connections, "_restart_runtime_channel_if_available", AsyncMock(return_value=True))
     with TestClient(app) as client:
-        session = client.post("/api/channels/wechat/qr-login").json()
-        assert client.post("/api/channels/wechat/runtime-config", json={"values": {"bot_token": "manual-token"}}).status_code == 200
-        assert client.post(f"/api/channels/wechat/qr-login/{session['id']}/poll").status_code == 404
-    assert _channels(app)["wechat"]["bot_token"] == "manual-token"
+        started = client.post("/api/channels/wechat/qr-login")
+        assert started.status_code == 200
+        session_id = started.json()["id"]
+        body = {"values": {"bot_token": "manual-token"}} if method == "POST" else None
+        response = client.request(method, f"/api/channels/{provider}/runtime-config", json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["configured"] is (method == "POST")
+        poll = client.post(f"/api/channels/wechat/qr-login/{session_id}/poll")
+        assert poll.status_code == expected_poll_status
+        if expected_poll_status == 200:
+            assert poll.json()["status"] == "pending"
+    assert _channels(app).get(provider, {}).get("bot_token") == ("manual-token" if method == "POST" else None)
 
 
 def test_wechat_pairing_code_is_validated_and_forwarded_without_echo(monkeypatch):
