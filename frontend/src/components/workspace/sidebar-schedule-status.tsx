@@ -2,7 +2,9 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
+  useEffect,
   useMemo,
   useSyncExternalStore,
   type ReactNode,
@@ -13,6 +15,7 @@ import { hasPermission } from "@/core/auth/permissions";
 import { useScheduledTasks } from "@/core/scheduled-tasks/hooks";
 import {
   indexSidebarSchedules,
+  isSidebarResult,
   resolveSidebarStatus,
 } from "@/core/scheduled-tasks/sidebar-status";
 import { safeLocalStorage } from "@/core/settings/local";
@@ -35,12 +38,15 @@ function subscribeToViewedResults(onChange: () => void) {
 
 const noSubscription = () => () => undefined;
 
+const readViewedResult = (key: string) =>
+  viewedWithoutStorage.get(key) ?? safeLocalStorage.getItem(key);
+
 export function SidebarScheduleProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   const enabled =
     !!user && hasPermission(user, "threads:read") && !isStaticWebsiteOnly();
   // A single shared list query for the expanded sidebar, never one per chat.
-  const { data } = useScheduledTasks({ enabled });
+  const { data } = useScheduledTasks({ enabled, pollWhenEmpty: false });
   const index = useMemo(
     () => (enabled && data ? indexSidebarSchedules(data) : empty),
     [enabled, data],
@@ -52,41 +58,47 @@ export function SidebarScheduleProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function useSidebarThreadStatus(thread: AgentThread, userId?: string) {
+export function useSidebarThreadStatus(
+  thread: AgentThread,
+  userId: string | undefined,
+  isActive: boolean,
+) {
   const { byThread } = useContext(ScheduleContext);
   const { state, revision } = resolveSidebarStatus(
     thread.execution_status,
     byThread.get(thread.thread_id),
     thread.execution_created_at,
   );
-  const result =
-    state === "completed" || state === "failed"
-      ? `${state}:${revision ?? thread.updated_at}`
-      : null;
+  const result = isSidebarResult(state)
+    ? `${state}:${revision ?? thread.updated_at}`
+    : null;
   const key =
     userId && result
       ? `deerflow.sidebar-result-viewed.${JSON.stringify([userId, thread.thread_id])}`
       : null;
   const viewed = useSyncExternalStore(
     key ? subscribeToViewedResults : noSubscription,
-    () =>
-      key !== null &&
-      (viewedWithoutStorage.get(key) ?? safeLocalStorage.getItem(key)) ===
-        result,
+    () => key !== null && readViewedResult(key) === result,
     () => false,
   );
 
-  function markViewed() {
-    if (!key || !result || viewed) return;
+  const markViewed = useCallback(() => {
+    if (!key || !result || readViewedResult(key) === result) return;
     if (safeLocalStorage.setItem(key, result)) {
       viewedWithoutStorage.delete(key);
     } else {
       viewedWithoutStorage.set(key, result);
     }
     window.dispatchEvent(new Event(VIEWED_RESULT));
-  }
+  }, [key, result]);
 
-  return { state, viewed, markViewed };
+  // Hide the active row's result immediately and remember it when navigating away.
+  const autoViewed = isActive && result !== null;
+  useEffect(() => {
+    if (autoViewed) markViewed();
+  }, [autoViewed, markViewed]);
+
+  return { state, viewed: viewed || autoViewed, markViewed };
 }
 
 export function useUnattachedSidebarTasks() {

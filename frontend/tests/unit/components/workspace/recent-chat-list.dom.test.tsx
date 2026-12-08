@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 
@@ -88,6 +90,16 @@ const THREADS: AgentThread[] = [
 
 const clients: QueryClient[] = [];
 
+function cacheThreads(queryClient: QueryClient, threads: AgentThread[]) {
+  queryClient.setQueryData<InfiniteThreadsData>(
+    [...INFINITE_THREADS_QUERY_KEY_PREFIX, { archived: false }],
+    {
+      pages: [{ threads, hiddenCount: 0, hasMore: false }],
+      pageParams: [0],
+    },
+  );
+}
+
 function renderList(
   locale: Locale,
   activeThreadId: string | null = null,
@@ -104,19 +116,13 @@ function renderList(
   });
   clients.push(queryClient);
   queryClient.setQueryData(["scheduled-tasks"], schedules);
-  queryClient.setQueryData<InfiniteThreadsData>(
-    [...INFINITE_THREADS_QUERY_KEY_PREFIX, { archived: false }],
-    {
-      pages: [{ threads, hiddenCount: 0, hasMore: false }],
-      pageParams: [0],
-    },
-  );
+  cacheThreads(queryClient, threads);
   const user = {
     id: userId,
     email: "user@example.test",
     system_role: "user",
   } as User;
-  return render(
+  const view = render(
     <I18nProvider initialLocale={locale}>
       <QueryClientProvider client={queryClient}>
         <AuthProvider initialUser={user}>
@@ -131,6 +137,7 @@ function renderList(
       </QueryClientProvider>
     </I18nProvider>,
   );
+  return { ...view, queryClient };
 }
 
 function rowLink(threadId: string): HTMLElement {
@@ -296,6 +303,41 @@ describe("RecentChatList execution status", () => {
     },
   );
 
+  test.each([
+    ["completed", "Completed"],
+    ["failed", "Run failed"],
+  ] as const)(
+    "acknowledges an active %s result, not the result on another chat",
+    async (state, label) => {
+      const running = {
+        ...thread(OWN_THREAD, "Daily summary", {}, true),
+        execution_status: "running" as const,
+        execution_created_at: "2026-12-08T09:45:00Z",
+      };
+      const other = { ...THREADS[0]!, execution_status: state };
+      const result = { ...running, execution_status: state };
+      const open = renderList("en-US", OWN_THREAD, [running, other]);
+      expect(ownStatus("Running")).not.toBeNull();
+
+      act(() => cacheThreads(open.queryClient, [result, other]));
+      await waitFor(() => expect(ownStatus("Running")).toBeNull());
+      expect(ownStatus(label)).toBeNull();
+      expect(
+        within(rowLink(RUN_THREAD)).getByRole("img", { name: label }),
+      ).not.toBeNull();
+      open.unmount();
+
+      const away = renderList("en-US", null, [result, other]);
+      expect(ownStatus(label)).toBeNull();
+      away.unmount();
+
+      renderList("en-US", null, [
+        { ...result, execution_created_at: "2026-12-08T11:00:00Z" },
+      ]);
+      expect(ownStatus(label)).not.toBeNull();
+    },
+  );
+
   test("future or unrecognized statuses leave the chat link usable", () => {
     const unknown = ["future_status", "constructor"].map(
       (execution_status) => ({
@@ -405,6 +447,27 @@ describe("configured schedule rows", () => {
     );
     expect(within(link).getAllByRole("img")).toHaveLength(1);
   });
+  test.each([
+    ["en-US", "Goal not met"],
+    ["zh-CN", "目标未达成"],
+  ] as const)(
+    "shows an amber unmet goal distinct from failure (%s)",
+    (locale, label) => {
+      const chat = thread(OWN_THREAD, "Daily report", {}, false);
+      const once = {
+        ...scheduled,
+        origin_thread_id: OWN_THREAD,
+        schedule_type: "once",
+        status: "failed",
+        latest_occurrence_status: "unmet",
+      } as const;
+      renderList(locale, null, [chat], [once]);
+      const marker = ownStatus(label);
+      expect(marker?.querySelector(".bg-run-attention")).toBeTruthy();
+      expect(marker?.querySelector(".bg-destructive")).toBeNull();
+    },
+  );
+
   test("acknowledging a linked schedule survives task edits, not a new occurrence", () => {
     const chat = thread(OWN_THREAD, "Daily report", {}, false);
     const task = {

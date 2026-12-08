@@ -52,9 +52,14 @@ import { getAPIClient } from "@/core/api";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
 import { useI18n } from "@/core/i18n/hooks";
+import type { Translations } from "@/core/i18n/locales/types";
 import { useProjects } from "@/core/projects";
 import { taskPagePath } from "@/core/scheduled-tasks/events";
-import type { UnattachedSidebarTask } from "@/core/scheduled-tasks/sidebar-status";
+import {
+  isSidebarResult,
+  type SidebarStatus,
+  type UnattachedSidebarTask,
+} from "@/core/scheduled-tasks/sidebar-status";
 import { useLocalSettings } from "@/core/settings";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import { exportThread, type ThreadExportFormat } from "@/core/threads/export";
@@ -71,11 +76,7 @@ import {
   type ThreadBranchEntry,
 } from "@/core/threads/thread-branch-tree";
 import { buildThreadListModel } from "@/core/threads/thread-list-model";
-import type {
-  AgentThread,
-  AgentThreadState,
-  ThreadExecutionStatus,
-} from "@/core/threads/types";
+import type { AgentThread, AgentThreadState } from "@/core/threads/types";
 import {
   channelSourceOfThread,
   isThreadPinned,
@@ -232,17 +233,14 @@ export function ThreadSidebarItem({
     state: current,
     viewed,
     markViewed,
-  } = useSidebarThreadStatus(thread, user?.id);
+  } = useSidebarThreadStatus(thread, user?.id, isActive);
   // A locally acknowledged result must not fall back to the old unread dot.
   const unread = thread.unread === true && !isActive && !viewed;
   // Without execution state, the schedule clock is origin information,
   // not a replacement for the existing unread dot.
   const showOrigin = origin?.kind !== "schedule" || current == null;
   const status = current === "stopped" || viewed ? null : current;
-  const statusLabel =
-    status && Object.hasOwn(t.chats.runStatus, status)
-      ? t.chats.runStatus[status]
-      : undefined;
+  const statusLabel = sidebarStatusLabel(status, t);
   const baseLabel = unread
     ? unreadLabelOfThread(branchLabel ?? title, t, origin)
     : branchLabel;
@@ -484,11 +482,29 @@ const runStatusIcons = {
   ),
 };
 
+type VisibleSidebarStatus = Exclude<SidebarStatus, "stopped">;
+
+function sidebarStatusLabel(
+  status: VisibleSidebarStatus | null | undefined,
+  t: Translations,
+) {
+  if (status === "unmet") return t.scheduledTasks.runStatus.unmet;
+  return status && Object.hasOwn(t.chats.runStatus, status)
+    ? t.chats.runStatus[status]
+    : undefined;
+}
+
+const runResultColors = {
+  completed: "bg-run-completed",
+  failed: "bg-destructive",
+  unmet: "bg-run-attention",
+} as const;
+
 function ThreadRunStatusIndicator({
   status,
   label,
 }: {
-  status: Exclude<ThreadExecutionStatus, "stopped"> | "scheduled";
+  status: VisibleSidebarStatus;
   label: string;
 }) {
   return (
@@ -498,13 +514,10 @@ function ThreadRunStatusIndicator({
       title={label}
       className="inline-grid size-4 shrink-0 place-items-center"
     >
-      {status === "completed" || status === "failed" ? (
+      {isSidebarResult(status) ? (
         <span
           aria-hidden="true"
-          className={cn(
-            "size-2 rounded-full",
-            status === "completed" ? "bg-run-completed" : "bg-destructive",
-          )}
+          className={cn("size-2 rounded-full", runResultColors[status])}
         />
       ) : (
         runStatusIcons[status]
@@ -518,6 +531,7 @@ function UnattachedScheduleItem({ task }: { task: UnattachedSidebarTask }) {
   const { t } = useI18n();
   const path = usePathname();
   const params = useSearchParams();
+  const label = sidebarStatusLabel(task.state, t);
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -532,12 +546,11 @@ function UnattachedScheduleItem({ task }: { task: UnattachedSidebarTask }) {
           href={taskPagePath(task.id)}
         >
           <span className="min-w-0 truncate">{task.title}</span>
-          <span className="ml-auto inline-flex shrink-0">
-            <ThreadRunStatusIndicator
-              status={task.state}
-              label={t.chats.runStatus[task.state]}
-            />
-          </span>
+          {label && (
+            <span className="ml-auto inline-flex shrink-0">
+              <ThreadRunStatusIndicator status={task.state} label={label} />
+            </span>
+          )}
         </Link>
       </SidebarMenuButton>
     </SidebarMenuItem>

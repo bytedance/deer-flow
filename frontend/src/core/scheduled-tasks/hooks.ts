@@ -70,12 +70,16 @@ function isNotFound(error: unknown): boolean {
 
 export function useScheduledTasks({
   enabled = true,
-}: { enabled?: boolean } = {}) {
+  pollWhenEmpty = true,
+}: { enabled?: boolean; pollWhenEmpty?: boolean } = {}) {
   return useQuery({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: fetchScheduledTasks,
     enabled,
-    refetchInterval: (query) => scheduledTasksRefetchInterval(query.state.data),
+    refetchInterval: ({ state }) =>
+      pollWhenEmpty || state.data?.length
+        ? scheduledTasksRefetchInterval(state.data)
+        : false,
     refetchIntervalInBackground: false,
   });
 }

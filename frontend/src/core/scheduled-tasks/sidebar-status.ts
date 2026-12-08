@@ -7,7 +7,17 @@ type ScheduleState =
   | "running"
   | "completed"
   | "failed"
+  | "unmet"
   | "stopped";
+
+export type SidebarStatus = ThreadExecutionStatus | ScheduleState;
+
+export function isSidebarResult(
+  state: SidebarStatus | null | undefined,
+): state is "completed" | "failed" | "unmet" {
+  return state === "completed" || state === "failed" || state === "unmet";
+}
+
 type Marker = {
   state: ScheduleState;
   changedAt: number;
@@ -33,11 +43,12 @@ function scheduleState(task: ScheduledTask): ScheduleState | null {
   if (isTaskBusy(task)) return "running";
   if (task.active_run_status === "queued") return "scheduled";
   if (task.status === "cancelled" || task.status === "paused") return null;
+  // An unmet one-time occurrence also marks its parent task as failed.
+  if (task.latest_occurrence_status === "unmet") return "unmet";
   if (task.status === "failed") return "failed";
   switch (task.latest_occurrence_status) {
     case "success":
       return "completed";
-    case "unmet":
     case "failed":
       return "failed";
     case "interrupted":

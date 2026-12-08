@@ -27,7 +27,7 @@ describe("sidebar schedule markers", () => {
       [{ active_run_status: "running" }, "running"],
       [{ latest_occurrence_status: "success", run_count: 1 }, "completed"],
       [{ latest_occurrence_status: "failed", run_count: 1 }, "failed"],
-      [{ latest_occurrence_status: "unmet", run_count: 1 }, "failed"],
+      [{ latest_occurrence_status: "unmet", run_count: 1 }, "unmet"],
       [{ latest_occurrence_status: "interrupted", run_count: 1 }, "stopped"],
       [{ status: "failed", latest_occurrence_status: null }, "failed"],
     ] as const;
@@ -36,6 +36,15 @@ describe("sidebar schedule markers", () => {
         resolveSidebarStatus("completed", markerFor([task(overrides)])).state,
       ).toBe(expected);
     }
+  });
+  it("keeps a one-time unmet occurrence distinct from its failed parent", () => {
+    const once = task({
+      schedule_type: "once",
+      status: "failed",
+      latest_occurrence_status: "unmet",
+      run_count: 1,
+    });
+    expect(resolveSidebarStatus(null, markerFor([once])).state).toBe("unmet");
   });
   it("does not hide live, waiting, failed or manually stopped chat turns under a setup clock", () => {
     const marker = markerFor();
