@@ -33,7 +33,7 @@ from deerflow.mcp_scope import (
 from deerflow.models.selection import authorize_selected_model
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
-from deerflow.sandbox.skill_view import resolve_shared_thread_skill_view
+from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
 from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
 from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
@@ -58,6 +58,7 @@ from deerflow.tools.types import Runtime
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
+from deerflow.utils.file_io import run_file_io
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -310,6 +311,61 @@ async def _await_subagent_terminal(execution_id: str, max_polls: int, *, trace_i
         else:
             await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
         polls += 1
+
+
+def _task_view_pin_ttl_seconds(config: SubagentConfig, capacity: SubagentExecutionCapacity | None) -> float:
+    """Cover queue wait plus execution, like the poller's own budget."""
+    queue_timeout_seconds = getattr(capacity, "queue_timeout_seconds", None)
+    if queue_timeout_seconds is None:
+        queue_timeout_seconds = configured_subagent_queue_timeout_seconds()
+    return float(queue_timeout_seconds + config.timeout_seconds + _POLL_COMPLETION_MARGIN_SECONDS * 2)
+
+
+async def _pin_resumed_shared_skill_view(
+    snapshot: SharedThreadSkillViewSnapshot,
+    *,
+    config: SubagentConfig,
+    thread_id: str,
+    user_id: str,
+    app_config: "AppConfig",
+    tool_call_id: str,
+    capacity: SubagentExecutionCapacity | None,
+) -> object | None:
+    """Verify and pin a checkpointed view before a resumed task reuses it.
+
+    The pin both checks the revision against the current projection and the
+    provider's copy, and keeps that view from being rebuilt while the
+    subagent runs. Any failure keeps the task on its own isolated view.
+    """
+    from deerflow.subagents.batch_service import pin_parent_sandbox_skill_view
+
+    revision = snapshot.revision
+    if revision is None:
+        return None
+    try:
+        return await run_assembly(
+            pin_parent_sandbox_skill_view,
+            {"skills": list(snapshot.skills), "revision": revision.to_json()},
+            item_skills=config.skills,
+            thread_id=thread_id,
+            user_id=user_id,
+            app_config=app_config,
+            owner=f"task:{tool_call_id}:{uuid.uuid4().hex}",
+            holder=f"task {tool_call_id}",
+            ttl_seconds=_task_view_pin_ttl_seconds(config, capacity),
+        )
+    except Exception:
+        logger.warning("Could not verify the checkpointed skill view of thread %s; the task keeps its own view", thread_id, exc_info=True)
+        return None
+
+
+async def _release_task_view_pin(pin: object | None) -> None:
+    if pin is None:
+        return
+    try:
+        await run_file_io(pin.release)
+    except Exception:
+        logger.warning("Could not release a task skill view pin; it expires on its own", exc_info=True)
 
 
 def _main_wait_poll_budget(timeout_seconds: int, queue_timeout_seconds: int | None = None) -> int:
@@ -1173,10 +1229,33 @@ async def task_tool(
         # system-channel authority over framework instructions.
         "acceptance_criteria": acceptance_criteria,
     }
+    explicit_capacity = _explicit_execution_capacity.get()
     # A run continued from a checkpoint (for example, after a Gateway restart)
     # resumes at this tool node without running before_agent, so its live
-    # context carries no view. The checkpointed private channel still does.
-    parent_sandbox_skills = resolve_shared_thread_skill_view(parent_context, getattr(runtime, "state", None))
+    # context carries no view. The checkpointed private channel still does, but
+    # its saved names can outlive the projection they describe. Verify the
+    # revision and pin it before reusing the lead's sandbox; anything that
+    # cannot be verified keeps the task on its own isolated view.
+    view_snapshot = resolve_shared_thread_skill_view_snapshot(parent_context, getattr(runtime, "state", None))
+    parent_sandbox_skills = view_snapshot.skills if view_snapshot is not None else None
+    view_pin = None
+    if view_snapshot is not None and view_snapshot.from_checkpoint:
+        parent_sandbox_skills = None
+        if view_snapshot.revision is not None and thread_id is not None:
+            pin_app_config = resolved_app_config or runtime_app_config
+            if pin_app_config is None:
+                pin_app_config = await run_assembly(get_app_config)
+            view_pin = await _pin_resumed_shared_skill_view(
+                view_snapshot,
+                config=config,
+                thread_id=str(thread_id),
+                user_id=user_id,
+                app_config=pin_app_config,
+                tool_call_id=tool_call_id,
+                capacity=explicit_capacity,
+            )
+            if view_pin is not None:
+                parent_sandbox_skills = view_pin.skills
     if parent_sandbox_skills is not None:
         executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
     approval_runtime = parent_context.get("__tool_approval_runtime")
@@ -1205,18 +1284,21 @@ async def task_tool(
         executor_kwargs["app_config"] = resolved_app_config
     if run_extensions is not None:
         executor_kwargs["extensions"] = run_extensions
-    explicit_capacity = _explicit_execution_capacity.get()
     if explicit_capacity is not None:
         executor_kwargs["execution_capacity"] = explicit_capacity
     if input_gate is not None:
         executor_kwargs["input_gate"] = input_gate
-    executor = SubagentExecutor(**executor_kwargs)
+    try:
+        executor = SubagentExecutor(**executor_kwargs)
 
-    # Keep the provider tool-call ID for stream/message correlation, but use a
-    # server-generated execution ID for process-wide background task control.
-    execution_id = executor.execute_async(prompt, task_id=tool_call_id)
-    if input_control is not None:
-        input_control.bind_execution(tool_call_id, execution_id)
+        # Keep the provider tool-call ID for stream/message correlation, but use a
+        # server-generated execution ID for process-wide background task control.
+        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+        if input_control is not None:
+            input_control.bind_execution(tool_call_id, execution_id)
+    except BaseException:
+        await _release_task_view_pin(view_pin)
+        raise
 
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
@@ -1522,5 +1604,6 @@ async def task_tool(
             raise asyncio.CancelledError
         raise
     finally:
+        await _release_task_view_pin(view_pin)
         if middleware_recorder is not None:
             await middleware_recorder.aclose()

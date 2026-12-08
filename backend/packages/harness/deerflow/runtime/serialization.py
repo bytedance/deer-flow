@@ -13,11 +13,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 
 #: Middleware-internal channels that are checkpoint bookkeeping, not public
 #: state. They stay readable inside the graph but never reach an API response.
-_CHECKPOINT_ONLY_CHANNELS = frozenset({"durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY})
+_CHECKPOINT_ONLY_CHANNELS = frozenset({"durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY})
 
 
 def serialize_lc_object(obj: Any) -> Any:
@@ -86,8 +86,9 @@ def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
     Only ``__pregel_*`` keys are removed — ``__interrupt__`` is deliberately
     preserved so the LangGraph SDK can detect interrupt events from values
     chunks (see issue #3595). The middleware-owned ``durable_context_snapshot``
-    and ``shared_thread_skill_view`` channels are also removed because they
-    are model/checkpoint state, not public API data.
+    and ``shared_thread_skill_view`` / ``shared_thread_skill_view_revision``
+    channels are also removed because they are model/checkpoint state, not
+    public API data.
     """
     result: dict[str, Any] = {}
     for key, value in channel_values.items():

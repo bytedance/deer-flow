@@ -30,11 +30,15 @@ from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_pro
 from deerflow.sandbox.search import GrepMatch
 from deerflow.sandbox.skill_view import (
     SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
     SHARED_THREAD_SKILL_VIEW_STATE_KEY,
     normalize_shared_thread_skill_view,
     resolve_shared_thread_skill_view,
+    resolve_shared_thread_skill_view_snapshot,
 )
 from deerflow.sandbox.tools import ensure_sandbox_initialized, ensure_sandbox_initialized_async, ls_tool
+from deerflow.skills.projection import ThreadSkillViewRevision
 
 
 class _SyncProvider(SandboxProvider):
@@ -208,11 +212,14 @@ def test_sandbox_middleware_state_matches_thread_state_sandbox_field() -> None:
     assert middleware_hints["sandbox"] == thread_hints["sandbox"]
 
 
+_TEST_REVISION = ThreadSkillViewRevision(("allowed",), "source-signature", "view-signature")
+
+
 class _SharedSkillViewMiddleware(SandboxMiddleware):
     """Publish a fixed shared view without building a filesystem projection."""
 
     def _prepare_projection_and_shared_view(self, thread_id, *, user_id):
-        return None, ("allowed",), None
+        return None, ("allowed",), _TEST_REVISION
 
 
 class _NoSharedSkillViewMiddleware(SandboxMiddleware):
@@ -231,22 +238,27 @@ async def test_before_agent_records_the_shared_skill_view_in_process_and_state(a
 
     update = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
 
-    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
+    assert update == {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
     assert context[SHARED_THREAD_SKILL_VIEW_KEY] == ("allowed",)
+    assert context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] == _TEST_REVISION
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_hook", [False, True])
 async def test_before_agent_clears_a_stale_shared_skill_view(async_hook) -> None:
     middleware = _NoSharedSkillViewMiddleware()
-    context = {"thread_id": "thread-shared-view", "user_id": "alice", SHARED_THREAD_SKILL_VIEW_KEY: ("stale",)}
+    context = {"thread_id": "thread-shared-view", "user_id": "alice", SHARED_THREAD_SKILL_VIEW_KEY: ("stale",), SHARED_THREAD_SKILL_VIEW_REVISION_KEY: _TEST_REVISION}
     runtime = Runtime(context=context)
-    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["stale"]}
+    state = {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["stale"], SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json()}
 
     update = await middleware.abefore_agent(state, runtime) if async_hook else middleware.before_agent(state, runtime)
 
-    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None}
+    assert update == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
     assert SHARED_THREAD_SKILL_VIEW_KEY not in context
+    assert SHARED_THREAD_SKILL_VIEW_REVISION_KEY not in context
     # A thread without a recorded view keeps the hook a no-op.
     assert (await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)) is None
 
@@ -267,6 +279,7 @@ def test_before_agent_keeps_the_shared_skill_view_with_an_eager_sandbox_update(m
     assert update == {
         "sandbox": {"sandbox_id": "sync-sandbox"},
         SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",),
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None,
     }
 
 
@@ -293,6 +306,22 @@ def test_resolve_shared_skill_view_prefers_the_live_context_and_falls_back_to_th
     assert resolve_shared_thread_skill_view({}, {}) is None
 
 
+def test_resolve_shared_skill_view_keeps_names_and_revision_from_one_channel() -> None:
+    state = {
+        SHARED_THREAD_SKILL_VIEW_STATE_KEY: ["from-state"],
+        SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: _TEST_REVISION.to_json(),
+    }
+
+    live = resolve_shared_thread_skill_view_snapshot({SHARED_THREAD_SKILL_VIEW_KEY: ("from-context",)}, state)
+    assert live is not None and live.skills == ("from-context",) and live.revision is None and live.from_checkpoint is False
+
+    checkpointed = resolve_shared_thread_skill_view_snapshot({}, state)
+    assert checkpointed is not None
+    assert checkpointed.skills == ("from-state",)
+    assert checkpointed.revision == _TEST_REVISION
+    assert checkpointed.from_checkpoint is True
+
+
 def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
     """A run continued from a checkpoint skips ``before_agent`` (the
     coordination-worker path after a Gateway restart), so the view must ride
@@ -302,7 +331,7 @@ def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.checkpoint.memory import InMemorySaver
 
-    seen: list[tuple[object, tuple[str, ...] | None]] = []
+    seen: list[tuple[object, object]] = []
 
     @tool
     def inspect_shared_view(runtime: ToolRuntime) -> str:
@@ -310,7 +339,7 @@ def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
         seen.append(
             (
                 runtime.context.get(SHARED_THREAD_SKILL_VIEW_KEY),
-                resolve_shared_thread_skill_view(runtime.context, runtime.state),
+                resolve_shared_thread_skill_view_snapshot(runtime.context, runtime.state),
             )
         )
         return "ok"
@@ -346,9 +375,16 @@ def test_shared_skill_view_survives_a_checkpointed_resume() -> None:
     resumed_context = {"thread_id": "thread-resumed-view", "user_id": "alice"}
     agent.invoke(None, config, context=resumed_context)
 
-    assert seen == [(None, ("allowed",))]
+    assert seen[0][0] is None
+    snapshot = seen[0][1]
+    assert snapshot is not None
+    assert snapshot.skills == ("allowed",)
+    assert snapshot.revision == _TEST_REVISION
+    assert snapshot.from_checkpoint is True
     assert SHARED_THREAD_SKILL_VIEW_KEY not in resumed_context
-    assert normalize_shared_thread_skill_view(agent.get_state(config).values[SHARED_THREAD_SKILL_VIEW_STATE_KEY]) == ("allowed",)
+    values = agent.get_state(config).values
+    assert normalize_shared_thread_skill_view(values[SHARED_THREAD_SKILL_VIEW_STATE_KEY]) == ("allowed",)
+    assert values[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] == _TEST_REVISION.to_json()
 
 
 @pytest.mark.anyio
@@ -465,7 +501,7 @@ async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatc
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
         # No sandbox is bound yet, but the shared view is checkpointed for a
         # resumed run.
-        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",)}
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ("allowed",), SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
         assert prepared == [("thread-lazy-policy", "owner-policy")]
         assert provider.thread_ids == []
         assert provider.skill_syncs == []
@@ -504,7 +540,7 @@ async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: ()}
+        assert result == {SHARED_THREAD_SKILL_VIEW_STATE_KEY: (), SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: None}
         tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
         with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
             if async_hook:

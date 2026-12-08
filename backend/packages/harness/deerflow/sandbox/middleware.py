@@ -45,6 +45,7 @@ from deerflow.sandbox.skill_view import (
     DEFERRED_SKILL_VIEW_KEY,
     SHARED_THREAD_SKILL_VIEW_KEY,
     SHARED_THREAD_SKILL_VIEW_REVISION_KEY,
+    SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY,
     SHARED_THREAD_SKILL_VIEW_STATE_KEY,
     DeferredSkillView,
 )
@@ -72,6 +73,9 @@ class SandboxMiddlewareState(AgentState):
     # Checkpointed copy of the shared thread skill view. Kept out of the agent
     # input/output schemas: it is middleware bookkeeping, not conversation data.
     shared_thread_skill_view: NotRequired[Annotated[tuple[str, ...] | None, PrivateStateAttr]]
+    # The revision that view was published as, in the same JSON shape as the
+    # live context, so a resumed run can verify the view before reusing it.
+    shared_thread_skill_view_revision: NotRequired[Annotated[dict[str, object] | None, PrivateStateAttr]]
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
@@ -151,25 +155,34 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             runtime.context.pop(SHARED_THREAD_SKILL_VIEW_REVISION_KEY, None)
             return
         runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
-        if revision is not None:
-            runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = revision
+        if revision is None:
+            runtime.context.pop(SHARED_THREAD_SKILL_VIEW_REVISION_KEY, None)
+            return
+        runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = revision
 
     @staticmethod
     def _shared_thread_skill_view_update(
         state: SandboxMiddlewareState,
         shared_view: tuple[str, ...] | None,
+        revision: "ThreadSkillViewRevision | None" = None,
     ) -> dict | None:
-        """Persist this run's shared view so a resumed run can still find it.
+        """Persist this run's shared view and revision so a resumed run can verify it.
 
         ``before_agent`` does not run when a run continues from a checkpoint
         (for example after a Gateway restart), so the in-process context alone
         loses the view. The update is only emitted when it changes something:
         a run without a shared view clears a value an earlier run on the same
         thread left behind, so a restricted subagent can never inherit it.
+        The revision is written (or cleared) alongside the names, so a stale
+        revision can never be paired with a newer view.
         """
-        if shared_view is None and state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) is None:
+        revision_json = revision.to_json() if revision is not None else None
+        if shared_view is None and state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) is None and state.get(SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY) is None:
             return None
-        return {SHARED_THREAD_SKILL_VIEW_STATE_KEY: shared_view}
+        return {
+            SHARED_THREAD_SKILL_VIEW_STATE_KEY: shared_view,
+            SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY: revision_json,
+        }
 
     @staticmethod
     def _merge_state_update(update: dict | None, shared_view_update: dict | None) -> dict | None:
@@ -405,7 +418,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         user_id = resolve_runtime_user_id(runtime)
         projection, shared_view, revision = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
         self._record_shared_thread_skill_view(runtime, shared_view, revision)
-        shared_view_update = self._shared_thread_skill_view_update(state, shared_view)
+        shared_view_update = self._shared_thread_skill_view_update(state, shared_view, revision)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
@@ -535,7 +548,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         user_id = resolve_runtime_user_id(runtime)
         projection, shared_view, revision = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
         self._record_shared_thread_skill_view(runtime, shared_view, revision)
-        shared_view_update = self._shared_thread_skill_view_update(state, shared_view)
+        shared_view_update = self._shared_thread_skill_view_update(state, shared_view, revision)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
