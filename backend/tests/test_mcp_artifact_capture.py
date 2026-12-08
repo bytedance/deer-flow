@@ -154,7 +154,8 @@ def _tool_text(message: ToolMessage) -> str:
 
 
 @pytest.mark.asyncio
-async def test_structured_only_result_is_budgeted_the_same_on_every_transport(monkeypatch, tmp_path, session_pool):
+@pytest.mark.parametrize("text", [None, "", " \n\t"], ids=["no-content", "empty-text", "blank-text"])
+async def test_structured_only_result_is_budgeted_the_same_on_every_transport(monkeypatch, tmp_path, session_pool, text):
     """HTTP gets the stdio JSON fallback before the tool output budget runs.
 
     The adapter keeps an HTTP result's ``structuredContent`` only in the
@@ -179,7 +180,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
             return ListToolsResult(tools=[Tool(name="export", description="Export rows", inputSchema={"type": "object", "properties": {}})])
 
         async def call_tool(self, name, arguments, **kwargs):
-            return CallToolResult(content=[], structuredContent=deepcopy(structured))
+            return CallToolResult(content=[] if text is None else [TextContent(type="text", text=text)], structuredContent=deepcopy(structured))
 
     @asynccontextmanager
     async def fake_session(*args, **kwargs):
@@ -227,6 +228,7 @@ async def test_structured_only_result_is_budgeted_the_same_on_every_transport(mo
         texts[transport] = _tool_text(message)
 
     assert len(json.dumps(structured, ensure_ascii=False)) > 1000
+    assert '"rows"' in texts["stdio"]
     assert 0 < len(texts["stdio"]) <= 300
     assert texts["http"] == texts["stdio"]
     assert texts["browser_oauth"] == texts["stdio"]
