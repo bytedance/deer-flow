@@ -1,0 +1,6 @@
+# Workflows and the website deploy script can reach the website-production
+# secrets once merged, so a maintainer who owns the deployment approves them.
+# Branch protection on main requires a code-owner review for these paths.
+/.github/workflows/        @YukoOshima @WillemJiang @kevinisbest
+/.github/CODEOWNERS        @YukoOshima @WillemJiang @kevinisbest
+/scripts/deploy_website.py @YukoOshima @WillemJiang @kevinisbest

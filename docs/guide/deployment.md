@@ -515,8 +515,9 @@ veFaaS staging function, then to production.
 
 - The release job runs in the `website-production` GitHub environment and waits
   for its required reviewer. Approve the run from its page in GitHub Actions.
-  A newer run replaces an older one that is still waiting, so approving the
-  latest run deploys the latest `main`.
+  A run that waits for approval holds the deployment queue, and newer runs wait
+  behind it. To deploy the latest `main`, cancel the older waiting run, then
+  approve the latest one.
 - Each release is smoke-checked against its public URL, including the new build's
   own manifest. A failed check publishes the previous revision again, and a failed
   rollout leaves the previous revision serving. Production is released only after
@@ -528,6 +529,11 @@ veFaaS staging function, then to production.
   `VEFAAS_PRODUCTION_FUNCTION_ID`, `WEBSITE_STAGING_URL` and
   `WEBSITE_PRODUCTION_URL` variables. It is restricted to `main`, and
   administrators cannot bypass the review.
+- Any workflow merged into `main` can request this environment, so
+  `.github/CODEOWNERS` assigns `.github/workflows/` and
+  `scripts/deploy_website.py` to the website maintainers, and a change to them
+  needs a code-owner approval before it merges. An approval also has to come
+  after the last push to the pull request.
 - The workflow uploads code only. Runtime settings such as `GITHUB_OAUTH_TOKEN`
   stay on the veFaaS function.
 
