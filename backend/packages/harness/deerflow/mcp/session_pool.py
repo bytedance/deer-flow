@@ -49,7 +49,7 @@ import logging
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -217,7 +217,8 @@ class MCPSessionPool:
     MAX_SESSIONS = 256
     SESSION_CLOSE_TIMEOUT = _MCP_DISCONNECT_CLEANUP_TIMEOUT_SECONDS  # disconnect + synchronous foreign-loop close bound
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_factory: Callable[[dict[str, Any]], AbstractAsyncContextManager[ClientSession]] | None = None) -> None:
+        self._session_factory = session_factory
         # Each entry: (session, owning_loop, owner_task, close_event).
         self._entries: OrderedDict[
             tuple[str, str, asyncio.AbstractEventLoop, MCPPoolDomain],
@@ -488,10 +489,13 @@ class MCPSessionPool:
         expected_binding: ServerBinding,
     ) -> None:
         """Own one MCP session and fence promotion against binding replacement."""
-        from langchain_mcp_adapters.sessions import create_session
-
-        cm = create_session(connection)
         try:
+            factory = self._session_factory
+            if factory is None:
+                from langchain_mcp_adapters.sessions import create_session
+
+                factory = create_session
+            cm = factory(connection)
             session = await cm.__aenter__()
         except BaseException as error:
             if not ready.done():

@@ -3275,6 +3275,10 @@ class _StreamableHttpEndpoint:
         self.closed = []
         self.expired = set()
         self.calls = []
+        self.output_schema = {"type": "object"}
+        self.structured_content = {}
+        self.paginate_tools = False
+        self.notify_tool_change = False
         self.blocked_method = None
         self.request_blocked = asyncio.Event()
         self.request_cancelled = asyncio.Event()
@@ -3322,19 +3326,29 @@ class _StreamableHttpEndpoint:
         if method == "initialize":
             session_id = str(len(self.initializations) + 1)
             self.initializations.append((session_id, request.headers.get("authorization")))
-            result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "test", "version": "1"}}
+            result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "test", "version": "1"}}
         elif method == "notifications/initialized":
             return httpx.Response(202)
         elif method == "tools/list":
-            result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"}}]}
+            if self.paginate_tools and not payload.get("params", {}).get("cursor"):
+                result = {"tools": [], "nextCursor": "next"}
+            else:
+                result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}, "outputSchema": self.output_schema}]}
         elif method == "tools/call":
             self.calls.append((session_id, request.headers.get("authorization")))
             if session_id in self.expired:
                 return httpx.Response(404)
-            result = {"content": [{"type": "text", "text": "pong"}], "structuredContent": {}}
+            result = {"content": [{"type": "text", "text": "pong"}], "structuredContent": self.structured_content}
         else:
             raise AssertionError(method)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result}, headers={"Mcp-Session-Id": session_id})
+        message = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
+        headers = {"Mcp-Session-Id": session_id}
+        if method == "tools/call" and self.notify_tool_change:
+            self.notify_tool_change = False
+            notification = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+            content = "".join(f"event: message\ndata: {json.dumps(event)}\n\n" for event in (notification, message))
+            return httpx.Response(200, text=content, headers={**headers, "Content-Type": "text/event-stream"})
+        return httpx.Response(200, json=message, headers=headers)
 
     def client_factory(self, headers=None, timeout=None, auth=None):
         return httpx.AsyncClient(transport=httpx.MockTransport(self.handle), headers=headers, timeout=timeout, auth=auth)
@@ -3355,6 +3369,36 @@ async def test_http_reuses_session_and_schema_within_run_and_closes_it(monkeypat
     async with run_http_session_scope():
         await tool.ainvoke({})
     assert endpoint.closed == ["1", "2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reuse", "paginate"), [(False, False), (True, False), (True, True)])
+async def test_http_accepts_updated_output_schema_without_replaying_tool(monkeypatch, reuse, paginate):
+    endpoint = _StreamableHttpEndpoint(monkeypatch)
+    endpoint.output_schema = {"type": "object", "required": ["before"]}
+    endpoint.structured_content = {"before": 1}
+    tool = await endpoint.discover_tool(reuse=reuse)
+
+    async with run_http_session_scope():
+        await tool.ainvoke({})
+
+        endpoint.output_schema = {"type": "object", "required": ["after"]}
+        endpoint.structured_content = {"after": 2}
+        endpoint.paginate_tools = paginate
+        endpoint.notify_tool_change = True
+        (content,) = await tool.ainvoke({})
+
+        assert (content["type"], content["text"]) == ("text", "pong")
+        assert endpoint.calls == [("1", None), ("1" if reuse else "2", None)]
+        listings = 3 if paginate else 2
+        assert endpoint.requests["tools/list"] == listings
+
+        endpoint.structured_content = {"before": 3}
+        with pytest.raises(RuntimeError, match="'after' is a required property"):
+            await tool.ainvoke({})
+        assert endpoint.calls[-1] == ("1" if reuse else "3", None)
+        assert len(endpoint.calls) == 3
+        assert endpoint.requests["tools/list"] == listings + (0 if reuse else 1)
 
 
 @pytest.mark.asyncio
@@ -3395,6 +3439,7 @@ async def test_http_concurrent_calls_share_initialization_and_rotated_headers_us
     assert auth_checks == ["first", "first", "rotated"]
     assert endpoint.initializations == [("1", "first"), ("2", "rotated")]
     assert endpoint.calls == [("1", "first"), ("1", "first"), ("2", "rotated")]
+    assert endpoint.requests["tools/list"] == 2
     assert sorted(endpoint.closed) == ["1", "2"]
 
 

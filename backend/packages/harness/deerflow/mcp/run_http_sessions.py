@@ -9,12 +9,15 @@ import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_REQUEST
+from mcp.types import INVALID_REQUEST, CallToolResult, PaginatedRequestParams, ServerNotification, ToolListChangedNotification
 
 from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool
 
@@ -22,6 +25,68 @@ if TYPE_CHECKING:
     from langchain_mcp_adapters.interceptors import MCPToolCallRequest, ToolCallInterceptor
 
 logger = logging.getLogger(__name__)
+
+
+class _RunHttpClientSession(ClientSession):
+    def __init__(self, read_stream, write_stream, **kwargs: Any) -> None:
+        super().__init__(read_stream, write_stream, **kwargs)
+        self._tool_list_revision = 0
+        self._schema_cache_revision = -1
+        self._schema_refresh_lock = asyncio.Lock()
+
+    async def _received_notification(self, notification: ServerNotification) -> None:
+        if isinstance(notification.root, ToolListChangedNotification):
+            self._tool_list_revision += 1
+        await super()._received_notification(notification)
+
+    async def _validate_tool_result(self, name: str, result: CallToolResult) -> None:
+        # The SDK invokes this after tools/call returns. Refresh here so a
+        # notification received during that call also reaches its validation.
+        async with self._schema_refresh_lock:
+            if self._schema_cache_revision != self._tool_list_revision:
+                await self._refresh_tool_schemas()
+            if name not in self._tool_output_schemas:
+                logger.warning("Tool %s not listed by server, cannot validate its structured content", name)
+                return
+            await super()._validate_tool_result(name, result)
+
+    async def _refresh_tool_schemas(self) -> None:
+        # ClientSession.list_tools adds to this cache, even on the first page.
+        # Clear it so removed entries cannot survive a refresh.
+        self._tool_output_schemas.clear()
+        revision = self._tool_list_revision
+        cursor = None
+        for _ in range(1000):
+            page = await self.list_tools(params=PaginatedRequestParams(cursor=cursor) if cursor else None)
+            if revision != self._tool_list_revision:
+                self._tool_output_schemas.clear()
+                revision = self._tool_list_revision
+                cursor = None
+                continue
+            cursor = page.nextCursor
+            if not cursor:
+                self._schema_cache_revision = revision
+                return
+        raise RuntimeError("MCP tool schema refresh exceeded 1000 tools/list requests")
+
+
+@asynccontextmanager
+async def _create_run_http_session(connection: dict[str, Any]) -> AsyncIterator[ClientSession]:
+    from langchain_mcp_adapters.sessions import DEFAULT_STREAMABLE_HTTP_SSE_READ_TIMEOUT, DEFAULT_STREAMABLE_HTTP_TIMEOUT
+
+    timeout = connection.get("timeout", DEFAULT_STREAMABLE_HTTP_TIMEOUT)
+    read_timeout = connection.get("sse_read_timeout", DEFAULT_STREAMABLE_HTTP_SSE_READ_TIMEOUT)
+    client_factory = connection.get("httpx_client_factory") or httpx.AsyncClient
+    async with (
+        client_factory(
+            headers=connection.get("headers"),
+            timeout=httpx.Timeout(timeout.total_seconds() if isinstance(timeout, timedelta) else timeout, read=read_timeout.total_seconds() if isinstance(read_timeout, timedelta) else read_timeout),
+            auth=connection.get("auth"),
+        ) as client,
+        streamable_http_client(connection["url"], http_client=client, terminate_on_close=connection.get("terminate_on_close", True)) as (read, write, _),
+        _RunHttpClientSession(read, write, **(connection.get("session_kwargs") or {})) as session,
+    ):
+        yield session
 
 
 class _RunSessions:
@@ -34,7 +99,7 @@ class _RunSessions:
         if self.closed:
             raise RuntimeError("The MCP session scope for this run has closed")
         if self.pool is None:
-            self.pool = MCPSessionPool()
+            self.pool = MCPSessionPool(session_factory=_create_run_http_session)
         return self.pool
 
     async def aclose(self) -> None:

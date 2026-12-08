@@ -351,6 +351,8 @@ session during a Gateway agent run. Enable it per server in
 The default is `false`. With reuse enabled, repeated calls with the same effective
 headers reuse the initialized session and its tool output schemas. Credentials
 are still resolved on every call. Different headers start a separate session.
+When the session receives a `tools/list_changed` notification, it refreshes the
+output schemas before validating the next successful tool result.
 The Gateway closes the sessions when graph execution completes or is cancelled.
 If the server expires a session, the failed call returns its error and the next
 call starts a new session.
