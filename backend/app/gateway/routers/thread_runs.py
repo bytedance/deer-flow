@@ -773,6 +773,7 @@ def _clean_human_message_for_edit(
     *,
     replacement_id: str,
     content: list,
+    edited_text: str,
     preserve_unchanged_context: bool,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
@@ -781,7 +782,7 @@ def _clean_human_message_for_edit(
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
     if not preserve_unchanged_context:
-        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), replacement_text))
+        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
 
     clean_message: dict[str, Any] = {
         "type": "human",
@@ -1274,6 +1275,7 @@ async def _prepare_edit_regenerate_payload(
                 source_human,
                 replacement_id=replacement_human_message_id,
                 content=_replay_content(source_content, replay_text),
+                edited_text=replay_text,
                 preserve_unchanged_context=is_unchanged_text,
             )
         ]
