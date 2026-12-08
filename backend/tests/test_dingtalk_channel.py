@@ -1427,23 +1427,19 @@ class TestUploadMediaValidation:
 
 class TestChannelRegistration:
     def test_dingtalk_in_channel_registry(self):
-        from app.channels.service import _CHANNEL_REGISTRY
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in _CHANNEL_REGISTRY
-        assert _CHANNEL_REGISTRY["dingtalk"] == "app.channels.dingtalk:DingTalkChannel"
+        assert CHANNEL_DEFINITIONS["dingtalk"].adapter == "app.channels.dingtalk:DingTalkChannel"
 
     def test_dingtalk_in_credential_keys(self):
-        from app.channels.service import _CHANNEL_CREDENTIAL_KEYS
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in _CHANNEL_CREDENTIAL_KEYS
-        assert "client_id" in _CHANNEL_CREDENTIAL_KEYS["dingtalk"]
-        assert "client_secret" in _CHANNEL_CREDENTIAL_KEYS["dingtalk"]
+        assert [field.name for field in CHANNEL_DEFINITIONS["dingtalk"].credential_fields if field.transport_required] == ["client_id", "client_secret"]
 
     def test_dingtalk_in_channel_capabilities(self):
-        from app.channels.manager import CHANNEL_CAPABILITIES
+        from app.channels.catalog import CHANNEL_DEFINITIONS
 
-        assert "dingtalk" in CHANNEL_CAPABILITIES
-        assert CHANNEL_CAPABILITIES["dingtalk"]["supports_streaming"] is False
+        assert CHANNEL_DEFINITIONS["dingtalk"].supports_streaming is False
 
 
 # ---------------------------------------------------------------------------
