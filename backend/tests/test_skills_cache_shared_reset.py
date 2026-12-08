@@ -498,9 +498,10 @@ def test_public_skill_toggle_publishes_global_marker(shared_config, monkeypatch)
     events: list[tuple[str, str | None]] = []
     real_publish = skills_router.publish_skills_cache_reset
 
-    def _publish(*, user_id=None):
+    def _publish(*, user_id=None, locked_config_path=None):
         events.append(("publish", user_id))
-        return real_publish(user_id=user_id)
+        assert locked_config_path == shared_config.path.resolve()
+        return real_publish(user_id=user_id, locked_config_path=locked_config_path)
 
     monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: SimpleNamespace(load_skills=_load_skills))
     monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
@@ -700,6 +701,7 @@ def _marker_write_raises_file_not_found(monkeypatch: pytest.MonkeyPatch, shared_
         raise FileNotFoundError(2, "No such file or directory", missing)
 
     monkeypatch.setattr(prompt_module.SKILLS_CACHE_RESET_MARKER, "publish", _publish)
+    monkeypatch.setattr(prompt_module.SKILLS_CACHE_RESET_MARKER, "publish_locked", _publish)
     return missing
 
 

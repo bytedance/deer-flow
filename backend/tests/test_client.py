@@ -59,12 +59,14 @@ from deerflow.uploads.manager import PathTraversalError
         ("mcp", "prepare-error"),
         ("mcp", "finish-error"),
         ("mcp", "conflict-and-finish-error"),
+        ("skill", "success"),
         ("skill", "before-write"),
         ("skill", "write-error"),
         ("skill", "in-place-sync-error"),
         ("skill", "publish"),
         ("skill", "after-reload"),
         ("skill", "reload-error"),
+        ("skill", "marker-publish"),
         ("skill", "conflict-and-cache-error"),
     ],
 )
@@ -167,6 +169,11 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
             real_clear()
             raise injection
 
+        def publish_marker_then_rotate(target, *, user_id=None):
+            generation = real_marker_publish(target, user_id=user_id)
+            replacement.replace(configured)
+            return generation
+
         def fail_replacement(source, destination, **kwargs):
             if Path(destination) == retired:
                 if fault == "in-place-sync-error":
@@ -181,8 +188,9 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
 
         real_replace = os.replace
         real_fsync = os.fsync
+        real_marker_publish = marker.publish_locked
         conflict_during_publish = fault in {"publish", "conflict-and-finish-error", "conflict-and-cache-error"}
-        rotated = conflict_during_publish or fault in {"before-write", "after-reload"}
+        rotated = conflict_during_publish or fault in {"before-write", "after-reload", "marker-publish"}
         wrapped = fault in {"after-reload", "signature-error", "prepare-error"} and update == "mcp"
         committed = fault not in {"validation-error", "before-write", "write-error"}
         with monkeypatch.context() as patch:
@@ -206,18 +214,23 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
                 patch.setattr(mcp_cache, "finish_mcp_reconciliation", finish_then_fail)
             if fault == "conflict-and-cache-error":
                 patch.setattr(prompt, "clear_skills_system_prompt_cache", clear_then_fail)
+            if fault == "marker-publish":
+                patch.setattr(marker, "publish_locked", publish_marker_then_rotate)
 
-            error_type = RuntimeError if rotated or wrapped else OSError
-            with pytest.raises(error_type) as raised:
-                if update == "mcp":
-                    client.update_mcp_config(mcp_config("fixture_committed"))
-                else:
-                    client.update_skill("fixture-skill", enabled=False)
-            primary = raised.value.__cause__ if wrapped or fault == "in-place-sync-error" else raised.value
-            if rotated:
-                assert primary is not None and "Extensions config moved" in str(primary)
+            if fault == "success":
+                assert client.update_skill("fixture-skill", enabled=False)["enabled"] is False
             else:
-                assert primary is injection
+                error_type = RuntimeError if rotated or wrapped else OSError
+                with pytest.raises(error_type) as raised:
+                    if update == "mcp":
+                        client.update_mcp_config(mcp_config("fixture_committed"))
+                    else:
+                        client.update_skill("fixture-skill", enabled=False)
+                primary = raised.value.__cause__ if wrapped or fault == "in-place-sync-error" else raised.value
+                if rotated:
+                    assert primary is not None and "Extensions config moved" in str(primary)
+                else:
+                    assert primary is injection
 
         assert configured.resolve() == (live if rotated else retired).resolve()
         assert json.loads(live.read_text(encoding="utf-8")) == original

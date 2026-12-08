@@ -1695,6 +1695,7 @@ class DeerFlowClient:
 
         public = skill.category == SkillCategory.PUBLIC
         invalidate_caches = False
+        config_path = None
         try:
             if not public and isinstance(storage, UserScopedSkillStorage):
                 # The state can be published before the projection is rebuilt.
@@ -1725,8 +1726,11 @@ class DeerFlowClient:
                         if os.fspath(config_path.resolve()) != os.fspath(target):
                             raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
                         reload_extensions_config()
+                        signature = read_written_extensions_config_signature(target, config_data)
                         if os.fspath(config_path.resolve()) != os.fspath(target):
                             raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
+                        if signature is None:
+                            raise RuntimeError("Extensions config changed during the update. Retry against the current file.")
                     except Exception as exc:
                         if published or isinstance(exc, ExtensionsConfigWriteUncertainError):
                             try:
@@ -1734,14 +1738,19 @@ class DeerFlowClient:
                             except Exception:
                                 logger.warning("Failed to publish skills cache reset after update error", exc_info=True)
                         raise
+                    SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=None if public else user_id)
         finally:
             if invalidate_caches:
                 self._invalidate_skill_cache(user_id=None if public else user_id)
                 self.reset_agent()
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
+        if config_path is not None and os.fspath(config_path.resolve()) != os.fspath(target):
+            raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
         if updated is None:
             raise RuntimeError(f"Skill '{name}' disappeared after update")
+        if config_path is not None and updated.enabled != enabled:
+            raise RuntimeError("Skill state changed during the update. Retry against the current configuration.")
         return {
             "name": updated.name,
             "description": updated.description,

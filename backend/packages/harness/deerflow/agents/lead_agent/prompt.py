@@ -28,6 +28,8 @@ from deerflow.subagents import get_available_subagent_names
 from deerflow.tools.builtins.tool_search import get_deferred_tools_prompt_section
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from deerflow.config.app_config import AppConfig
     from deerflow.skills.storage.skill_storage import SkillStorage
 
@@ -129,7 +131,7 @@ class SkillCacheResetPublishError(RuntimeError):
     """
 
 
-def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
+def publish_skills_cache_reset(*, user_id: str | None = None, locked_config_path: Path | None = None) -> str | None:
     """Publish a skills cache reset to every Gateway process sharing the config directory.
 
     Call after the skill change is durable on disk and this process has
@@ -141,7 +143,9 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
     whole-catalog changes.
 
     Blocking filesystem IO (path resolution, a lock file, an atomic replace):
-    call via ``asyncio.to_thread`` from the event loop.
+    call via ``asyncio.to_thread`` from the event loop. A writer that already
+    holds both configuration locks can provide its resolved destination as
+    ``locked_config_path`` to notify the peers using that exact file.
 
     Returns:
         The published generation, or ``None`` when no extensions config path
@@ -156,10 +160,13 @@ def publish_skills_cache_reset(*, user_id: str | None = None) -> str | None:
             error: :func:`resolve_shared_config_path` maps it to ``None``.
     """
     try:
-        config_path = resolve_shared_config_path()
-        if config_path is None:
-            return None
-        generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
+        if locked_config_path is None:
+            config_path = resolve_shared_config_path()
+            if config_path is None:
+                return None
+            generation = SKILLS_CACHE_RESET_MARKER.publish(config_path, user_id=user_id)
+        else:
+            generation = SKILLS_CACHE_RESET_MARKER.publish_locked(locked_config_path, user_id=user_id)
     except (OSError, ValueError) as exc:
         raise SkillCacheResetPublishError(f"Could not publish the shared skills cache reset marker ({type(exc).__name__})") from exc
     _skills_cache_reset_tracker.note_own_publication(generation)

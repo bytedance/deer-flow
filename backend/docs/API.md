@@ -1284,8 +1284,8 @@ Requires an authenticated admin session.
 
 If a shared skill toggle reports a file I/O error after publication starts,
 the change may already be saved. The Gateway signals peers using the affected
-file to reload their skills caches. Read the current skill state before
-retrying.
+file to reload their skills caches. If the active configuration changes during
+the update, the Gateway returns `409`. Read the current state before retrying.
 
 #### Install Skill
 

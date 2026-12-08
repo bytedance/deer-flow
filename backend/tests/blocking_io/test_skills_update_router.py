@@ -67,9 +67,17 @@ def _make_skill(name: str, *, enabled: bool) -> Skill:
     )
 
 
-def _patch_config_infra(monkeypatch, config_path: Path, *, reload_hook=None) -> ExtensionsConfig:
-    mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [_make_skill("demo-skill", enabled=True)])
-    shared_config = ExtensionsConfig()
+def _patch_config_infra(monkeypatch, config_path: Path, *, reload_hook=None, existing_states=None, names=("demo-skill",)) -> ExtensionsConfig:
+    def load_skills(*, enabled_only: bool):
+        try:
+            states = json.loads(config_path.read_text(encoding="utf-8")).get("skills", {})
+        except FileNotFoundError:
+            states = {}
+        skills = [_make_skill(name, enabled=states.get(name, {}).get("enabled", True)) for name in names]
+        return [skill for skill in skills if not enabled_only or skill.enabled]
+
+    mock_storage = SimpleNamespace(load_skills=load_skills)
+    shared_config = ExtensionsConfig(skills=existing_states or {})
     monkeypatch.setattr("app.gateway.routers.skills._get_user_skill_storage", lambda _config: mock_storage)
     monkeypatch.setattr("app.gateway.routers.skills.get_extensions_config", lambda: shared_config)
     monkeypatch.setattr("app.gateway.routers.skills.reload_extensions_config", reload_hook or (lambda: None))
@@ -87,20 +95,14 @@ async def test_update_skill_does_not_block_event_loop(tmp_path: Path, monkeypatc
     result = await update_skill("demo-skill", SkillUpdateRequest(enabled=False), _admin_request(), SimpleNamespace())
 
     assert result.name == "demo-skill"
+    assert result.enabled is False
     # the real config write ran off the loop
     assert await asyncio.to_thread(config_path.exists)
 
 
 async def test_update_skill_writes_from_snapshot_without_mutating_singleton(tmp_path: Path, monkeypatch) -> None:
     config_path = tmp_path / "extensions_config.json"
-    mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [_make_skill("demo-skill", enabled=True)])
-    shared_config = ExtensionsConfig(skills={"existing-skill": SkillStateConfig(enabled=True)})
-
-    monkeypatch.setattr("app.gateway.routers.skills._get_user_skill_storage", lambda _config: mock_storage)
-    monkeypatch.setattr("app.gateway.routers.skills.get_extensions_config", lambda: shared_config)
-    monkeypatch.setattr("app.gateway.routers.skills.reload_extensions_config", lambda: None)
-    monkeypatch.setattr(skills_router.ExtensionsConfig, "resolve_config_path", staticmethod(lambda _path=None: config_path))
-    monkeypatch.setattr("app.gateway.routers.skills.clear_skills_system_prompt_cache", lambda: None)
+    shared_config = _patch_config_infra(monkeypatch, config_path, existing_states={"existing-skill": SkillStateConfig(enabled=True)})
 
     result = await update_skill("demo-skill", SkillUpdateRequest(enabled=False), _admin_request(), SimpleNamespace())
 
@@ -151,15 +153,18 @@ async def test_update_skill_serializes_concurrent_writes(tmp_path: Path, monkeyp
         with state_lock:
             counters["active"] -= 1
 
-    _patch_config_infra(monkeypatch, tmp_path / "extensions_config.json", reload_hook=_tracking_reload)
+    config_path = tmp_path / "extensions_config.json"
+    _patch_config_infra(monkeypatch, config_path, reload_hook=_tracking_reload, names=("demo-skill", "second-skill"))
 
-    await asyncio.gather(
+    first, second = await asyncio.gather(
         update_skill("demo-skill", SkillUpdateRequest(enabled=False), _admin_request(), SimpleNamespace()),
-        update_skill("demo-skill", SkillUpdateRequest(enabled=True), _admin_request(), SimpleNamespace()),
+        update_skill("second-skill", SkillUpdateRequest(enabled=False), _admin_request(), SimpleNamespace()),
     )
 
     # The shared threading.Lock must serialize the offloaded read-modify-write.
     assert counters["max"] == 1
+    assert first.enabled is False and second.enabled is False
+    assert json.loads(config_path.read_text(encoding="utf-8"))["skills"] == {"demo-skill": {"enabled": False}, "second-skill": {"enabled": False}}
 
 
 @pytest.mark.allow_blocking_io  # gate-exempt: needs real worker-thread overlap to observe serialization

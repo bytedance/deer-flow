@@ -167,6 +167,7 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     )
 
     def _load_skills(*, enabled_only: bool):
+        saved = json.loads(config_path.read_text(encoding="utf-8"))["skills"]
         return [
             Skill(
                 name="demo",
@@ -176,7 +177,7 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
                 skill_file=Path("/tmp/demo/SKILL.md"),
                 relative_path=Path("demo"),
                 category="public",
-                enabled=True,
+                enabled=saved.get("demo", {}).get("enabled", True),
             )
         ]
 
@@ -188,19 +189,16 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     monkeypatch.setattr(skills_router, "reload_extensions_config", lambda: None)
     monkeypatch.setattr(skills_router.ExtensionsConfig, "resolve_config_path", staticmethod(lambda _config_path=None: config_path))
 
-    async def _refresh(_user_id: str):
-        return None
-
-    monkeypatch.setattr(skills_router, "refresh_user_skills_system_prompt_cache_async", _refresh)
     with TestClient(app) as client:
         resp = client.put("/api/skills/demo", json={"enabled": False})
         assert resp.status_code == 200, f"admin toggle should succeed, got {resp.status_code}"
+        assert resp.json()["enabled"] is False
     written = json.loads(config_path.read_text(encoding="utf-8"))
     assert written["middlewares"] == ["pkg:Middleware"]
     assert written["mcpInterceptors"] == ["pkg.interceptor:build"]
 
 
-@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync"])
+@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync", "local-invalidation", "same-path-reload"])
 def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(monkeypatch, tmp_path, switch_at):
     from deerflow.agents.lead_agent import prompt
     from deerflow.config.app_config import AppConfig
@@ -232,8 +230,17 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
 
     def reload_then_switch():
         parsed = reload()
-        replacement.replace(configured)
+        if switch_at == "same-path-reload":
+            peer = retired.with_suffix(".peer")
+            peer.write_text(json.dumps(original), encoding="utf-8")
+            peer.replace(retired)
+        else:
+            replacement.replace(configured)
         return parsed
+
+    def clear_then_switch():
+        clear()
+        replacement.replace(configured)
 
     def require_in_place_write(source, destination):
         if destination == retired:
@@ -248,12 +255,15 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
 
     real_replace = os.replace
     real_fsync = os.fsync
+    clear = skills_router.clear_skills_system_prompt_cache
     app = _make_app(system_role="admin")
     app.dependency_overrides[get_config] = lambda: app_config
     if switch_at == "validation":
         monkeypatch.setattr(skills_router, "validate_raw_extensions_config", validate_then_switch)
-    elif switch_at == "reload":
+    elif switch_at in {"reload", "same-path-reload"}:
         monkeypatch.setattr(skills_router, "reload_extensions_config", reload_then_switch)
+    elif switch_at == "local-invalidation":
+        monkeypatch.setattr(skills_router, "clear_skills_system_prompt_cache", clear_then_switch)
     else:
         monkeypatch.setattr(os, "replace", require_in_place_write)
         monkeypatch.setattr(os, "fsync", fail_live_fsync)
@@ -269,7 +279,7 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
         assert json.loads(retired.read_text(encoding="utf-8")) == original
         assert change is None
     else:
-        assert json.loads(retired.read_text(encoding="utf-8"))["skills"]["demo"]["enabled"] is False
+        assert json.loads(retired.read_text(encoding="utf-8"))["skills"]["demo"]["enabled"] is (switch_at == "same-path-reload")
         payload, _ = marker.read(retired)
         assert payload is not None
         assert change == SharedResetChange(None, payload.generation)
