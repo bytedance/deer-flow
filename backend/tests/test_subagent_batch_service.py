@@ -913,14 +913,16 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("status_code", "error_code", "pauses_batch"),
+    ("status_code", "error_code", "pauses_batch", "tool_executed"),
     [
-        (None, None, True),
-        (429, "rate_limit_exceeded", False),
+        (None, None, True, False),
+        # The outage came after a tool ran, so the attempt cannot be refunded.
+        (None, None, True, True),
+        (429, "rate_limit_exceeded", False, True),
     ],
 )
 @pytest.mark.asyncio
-async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch) -> None:
+async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch, tool_executed) -> None:
     """A provider outage is requeued with a wait, not finalized as a failure.
 
     The item did nothing wrong: the shared endpoint was down. Finalizing it
@@ -950,6 +952,7 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
         ],
         admission_failure=False,
         provider_outage=True,
+        tool_executed=tool_executed,
     )
 
     class Repository:
@@ -1013,6 +1016,8 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
     assert repository.requeued[0] == "item-1"
     assert repository.requeued[1]["error"] == result.error
     assert repository.requeued[1]["pauses_batch"] is pauses_batch
+    # Handing the attempt back is only honest while nothing has run.
+    assert repository.requeued[1]["refund_attempt"] is not tool_executed
     # The turn that did run before the outage spent real tokens; handing the
     # attempt back must not lose them from the usage views.
     assert repository.requeued[1]["token_usage"]["input_tokens"] == 13

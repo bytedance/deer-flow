@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from alembic import command
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from support.subagent_batches import RetrySession, finalize_item, item_state
@@ -25,7 +25,7 @@ from deerflow.persistence.subagent_batches.sql import (
     MAX_ITEM_PROVIDER_RETRIES,
     provider_backoff_delay,
 )
-from deerflow.subagents.provider_failures import is_provider_outage
+from deerflow.subagents.provider_failures import is_provider_outage, tool_ran
 
 _MISSING = object()
 
@@ -1228,6 +1228,72 @@ async def test_a_cancel_that_lands_mid_outage_ends_like_any_other_cancel(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_an_attempt_that_ran_a_tool_is_charged_instead_of_refunded(tmp_path) -> None:
+    """A tool that already ran costs the attempt, so the budget still binds.
+
+    With ``max_attempts=1`` the refunded shape let the item come back and write
+    the same record a second time: the tool had run, but the outage handed the
+    attempt back as if the try had never happened.
+    """
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    now = datetime.now(UTC)
+    item = (await _claim_one(repo, now))[0]
+
+    assert await repo.requeue_item_after_provider_outage(
+        item["id"],
+        lease_owner="worker-1",
+        error="502 Bad Gateway",
+        now=now,
+        token_usage={
+            "input_tokens": 13,
+            "output_tokens": 7,
+            "total_tokens": 20,
+            "by_model": {"model-a": {"input_tokens": 13, "output_tokens": 7, "total_tokens": 20}},
+        },
+        model_name="model-a",
+        refund_attempt=False,
+    )
+
+    done = await item_state(repo._sf, item["id"])
+    # The attempt that ran its tool is the item's one attempt.
+    assert (done["status"], done["attempt"], done["not_before"]) == ("failed", 1, None)
+    # A spent attempt is not a wait: nothing is claimable afterwards.
+    assert await _claim_one(repo, now + timedelta(hours=1), owner="worker-2") == []
+
+    # The tokens the aborted turn spent are still the provider's bill.
+    entries = await repo.list_item_token_usage(user_id="user-1")
+    spent = [entry for entry in entries if entry["item_id"] == item["id"]]
+    assert [(entry["input_tokens"], entry["output_tokens"]) for entry in spent] == [(13, 7)]
+
+
+@pytest.mark.asyncio
+async def test_a_charged_attempt_with_budget_left_waits_for_its_next_try(tmp_path) -> None:
+    """Charging the attempt removes the refund, not the backoff."""
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=2)
+    now = datetime.now(UTC)
+    item = (await _claim_one(repo, now))[0]
+
+    assert await repo.requeue_item_after_provider_outage(
+        item["id"],
+        lease_owner="worker-1",
+        error="502 Bad Gateway",
+        now=now,
+        refund_attempt=False,
+    )
+
+    queued = await item_state(repo._sf, item["id"])
+    # The claim counter is not decremented: this try was really spent.
+    assert (queued["status"], queued["attempt"]) == ("queued", 1)
+    assert queued["not_before"] is not None
+    assert await _claim_one(repo, now + timedelta(seconds=29), owner="worker-2") == []
+
+    second = (await _claim_one(repo, now + timedelta(seconds=31), owner="worker-2"))[0]
+    assert second["attempt"] == 2
+
+
+@pytest.mark.asyncio
 async def test_the_tokens_spent_before_the_outage_survive_the_requeue(tmp_path) -> None:
     """A tool turn that ran, then a 502 on the next one, still cost tokens.
 
@@ -1388,3 +1454,20 @@ def test_ordinary_output_is_not_a_provider_outage() -> None:
     state = {"messages": [AIMessage(content="Here is the summary you asked for.")]}
     assert is_provider_outage(state) is False
     assert is_provider_outage(None) is False
+
+
+def test_tool_ran_counts_the_result_the_model_received() -> None:
+    """A request the middleware answered itself must not look like side effects.
+
+    The refund decision hangs on this: a ``tool_calls`` message the model never
+    got a result for did no work, so the attempt can still be handed back.
+    """
+    request = AIMessage(
+        content="",
+        tool_calls=[{"name": "append_record", "args": {}, "id": "call-1"}],
+    )
+    assert tool_ran({"messages": [request]}) is False
+    assert tool_ran({"messages": [request, ToolMessage(content="written", tool_call_id="call-1")]}) is True
+    assert tool_ran({"messages": [{"type": "tool", "content": "written"}]}) is True
+    assert tool_ran({"messages": []}) is False
+    assert tool_ran(None) is False

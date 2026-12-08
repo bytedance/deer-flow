@@ -13,7 +13,7 @@ The classification lives here rather than in ``executor`` so it can be imported
 
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 # Reasons that describe the endpoint rather than this item. ``quota`` and
 # ``auth`` also need a human, but waiting does not fix them, and
@@ -75,3 +75,34 @@ def is_provider_outage(final_state: Any) -> bool:
         `bool`: True for the ``busy`` / ``transient`` / ``circuit_open`` reasons.
     """
     return llm_error_reason(final_state) in PROVIDER_OUTAGE_REASONS
+
+
+def tool_ran(final_state: Any) -> bool:
+    """Whether this attempt executed a tool before the outage ended it.
+
+    A provider outage refunds the attempt so the item can come back later
+    without spending its budget. That refund is only honest while nothing has
+    run: once a tool has executed, the turn has had side effects, and handing
+    the attempt back lets the item run its tools more often than the batch's
+    ``max_attempts`` allows. Such an attempt has to be charged instead.
+
+    A ``ToolMessage`` in the terminal state is the signal: it is the only
+    message that means work actually happened. An ``AIMessage`` that merely
+    carries ``tool_calls`` does not count — a run cut short ends with one of
+    those and the middleware answers it itself, so no tool ran.
+
+    Args:
+        final_state (`Any`): The subagent's terminal graph state.
+
+    Returns:
+        `bool`: True when at least one tool result reached the state.
+    """
+    if final_state is None:
+        return False
+
+    for message in final_state.get("messages", []):
+        if isinstance(message, ToolMessage):
+            return True
+        if isinstance(message, dict) and message.get("type") == "tool":
+            return True
+    return False

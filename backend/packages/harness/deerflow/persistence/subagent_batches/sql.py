@@ -984,6 +984,7 @@ class SubagentBatchRepository:
         token_usage: dict[str, Any] | None = None,
         model_name: str | None = None,
         pauses_batch: bool = True,
+        refund_attempt: bool = True,
     ) -> bool:
         """Release an attempt the shared provider outage ended, and back off.
 
@@ -1013,6 +1014,14 @@ class SubagentBatchRepository:
         built, the pause would never fire, and the batch would keep handing
         items to a struggling endpoint. Only an attempt that ends normally —
         one that reaches ``finalize_item`` — says the endpoint recovered.
+
+        ``refund_attempt`` is the third judgement. The admission-refusal path
+        this mirrors has no work behind it, so it can hand the attempt back
+        freely; here the attempt may already have run tools. When it has, the
+        caller passes ``refund_attempt=False`` and the attempt is charged — and
+        if that exhausts ``max_attempts`` the item fails, exactly as it would
+        have without the outage. Otherwise a side-effecting item would run its
+        tools more often than the batch allows.
         """
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
@@ -1026,12 +1035,16 @@ class SubagentBatchRepository:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None, provider_retries=0)
             else:
                 retries = (item.provider_retries or 0) + 1
-                if retries > MAX_ITEM_PROVIDER_RETRIES:
+                attempt = max(0, item.attempt - 1) if refund_attempt else item.attempt
+                # A batch-less item was already classified as cancelled above,
+                # so the guard is only here to keep the read obviously safe.
+                spent = not refund_attempt and batch is not None and attempt >= batch.max_attempts
+                if retries > MAX_ITEM_PROVIDER_RETRIES or spent:
                     values.update(status="failed", error=error, completed_at=now, not_before=None, provider_retries=retries)
                 else:
                     values.update(
                         status="queued",
-                        attempt=max(0, item.attempt - 1),
+                        attempt=attempt,
                         started_at=None,
                         error=error,
                         not_before=now + provider_backoff_delay(retries),

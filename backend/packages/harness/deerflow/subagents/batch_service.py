@@ -736,6 +736,11 @@ class SubagentBatchService:
                     # batch is a claim the endpoint is down for everyone, and it
                     # uses the same classification as the pause below.
                     pauses_batch=_has_provider_unavailable_fallback(result),
+                    # Handing the attempt back is only safe while nothing ran:
+                    # a tool that already executed had side effects, and the
+                    # item's remaining budget still has to bound how often it
+                    # runs. A 502 before the first tool keeps the refund.
+                    refund_attempt=not getattr(result, "tool_executed", False),
                 )
                 return
             truncated = len(raw_result) > self._config.max_result_chars

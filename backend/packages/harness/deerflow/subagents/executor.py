@@ -51,7 +51,7 @@ from deerflow.subagents.capacity import (
 )
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.context_snapshot import SNAPSHOT_SYSTEM_NOTE, ParentContextSnapshot
-from deerflow.subagents.provider_failures import is_provider_outage
+from deerflow.subagents.provider_failures import is_provider_outage, tool_ran
 from deerflow.subagents.report_contract import (
     build_acceptance_criteria_system_note,
     build_report_contract_section,
@@ -158,6 +158,10 @@ class SubagentResult:
             ``busy`` / ``transient``). A durable batch gives such an attempt
             back and waits instead of spending the item's remaining attempts on
             a dead endpoint (#8972).
+        tool_executed: Whether a tool ran before the run ended. The batch's
+            outage requeue refunds an attempt only when this is false — once a
+            tool has had side effects, the attempt is charged so ``max_attempts``
+            still bounds how many times the tools can run.
         tool_receipts: The child's tool receipts harvested from its terminal
             message stream (RFC #4651 PR2). ``None`` when the run ended before
             streaming produced a state (e.g. pre-stream cancellation), when
@@ -198,6 +202,7 @@ class SubagentResult:
     usage_reported: bool = False
     admission_failure: bool = False
     provider_outage: bool = False
+    tool_executed: bool = False
     tool_receipts: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     bash_executions: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     knowledge_sources: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
@@ -296,6 +301,7 @@ class SubagentResult:
         token_usage_records: list[dict[str, int | str | None]] | None = None,
         admission_failure: bool = False,
         provider_outage: bool = False,
+        tool_executed: bool = False,
         tool_receipts: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Set a terminal status exactly once.
@@ -332,6 +338,7 @@ class SubagentResult:
                 self.tool_receipts = [dict(receipt) for receipt in tool_receipts]
             self.admission_failure = admission_failure
             self.provider_outage = provider_outage
+            self.tool_executed = tool_executed
             self.completed_at = completed_at or _utcnow()
             self.status = status
             return True
@@ -2206,6 +2213,7 @@ class SubagentExecutor:
                     SubagentStatus.FAILED,
                     error=llm_error,
                     provider_outage=is_provider_outage(final_state),
+                    tool_executed=tool_ran(final_state),
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2279,6 +2287,7 @@ class SubagentExecutor:
                     error=llm_error,
                     stop_reason=stop_reason,
                     provider_outage=is_provider_outage(final_state),
+                    tool_executed=tool_ran(final_state),
                     token_usage_records=records,
                     tool_receipts=terminal_receipts(),
                 )
