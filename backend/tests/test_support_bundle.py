@@ -1896,3 +1896,13 @@ def test_config_path_carries_the_launchers_dotenv_switch_with_the_selector(tmp_p
 
     assert launcher["DEER_FLOW_ENV_FILE"] == str(backend / "profile.env")
     assert launcher["PYTHON_DOTENV_DISABLED"] == "0"
+
+
+def test_upgraded_global_summary_ignores_stale_raw_directory(tmp_path, monkeypatch):
+    home = tmp_path / "data"
+    (home / "threads" / "Notes" / "user-data").mkdir(parents=True)
+    (home / ".global-thread-directories-v1").touch()
+    monkeypatch.setenv("DEER_FLOW_HOME", str(home))
+    assert not support_bundle.collect_thread_summary(tmp_path, "Notes")["found"]
+    (home / "threads" / "~4e6f746573" / "user-data").mkdir(parents=True)
+    assert support_bundle.collect_thread_summary(tmp_path, "Notes")["layout_kind"] == "global"

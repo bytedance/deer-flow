@@ -15,14 +15,16 @@ The script is idempotent — re-running it after a successful migration is a no-
 """
 
 import argparse
+import errno
 import logging
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from deerflow.config.app_config import get_app_config
 from deerflow.config.database_config import DatabaseConfig
-from deerflow.config.paths import Paths, get_paths
+from deerflow.config.paths import Paths, get_paths, thread_directory_name, thread_id_from_directory
 from deerflow.persistence.thread_meta.directory_upgrade import classify_thread_directories, is_provisioner_thread_bucket
 
 logger = logging.getLogger(__name__)
@@ -62,22 +64,55 @@ def migrate_thread_dirs(
 
         entry = {"thread_id": thread_id, "user_id": user_id, "action": ""}
 
-        if dest.exists():
-            conflicts_dir = paths.base_dir / "migration-conflicts" / dest.name
-            if conflicts_dir.exists() and not dry_run:
-                raise FileExistsError(f"Cannot migrate {thread_dir}: {conflicts_dir} already exists")
-            entry["action"] = f"conflict -> {conflicts_dir}"
+        # JSONL deliberately stays global. Stage the rest so a retry can finish
+        # an interrupted split without publishing a partial workspace.
+        payload = thread_dir
+        runs = thread_dir / "runs"
+        if runs.is_symlink() or runs.is_junction():
+            raise ValueError(f"Cannot migrate linked event history at {runs}")
+        if runs.is_dir():
+            canonical = paths.thread_dir(thread_id)
+            if canonical != thread_dir and not dry_run:
+                if canonical.exists():
+                    raise FileExistsError(canonical)
+                thread_dir.rename(canonical)
+                thread_dir = canonical
+            payload = thread_dir / ".user-isolation-payload"
+            if payload.is_symlink() or payload.is_junction():
+                raise ValueError(f"Cannot migrate linked workspace staging directory at {payload}")
+            children = [child for child in thread_dir.iterdir() if child.name not in ("runs", payload.name)]
+            if not children and not payload.exists():
+                continue
             if not dry_run:
-                conflicts_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(thread_dir), str(conflicts_dir))
-            logger.warning("Conflict for thread %s: moved to %s", thread_id, conflicts_dir)
-        else:
-            entry["action"] = f"moved -> {dest}"
-            if not dry_run:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(thread_dir), str(dest))
-            logger.info("Migrated thread %s -> user %s", thread_id, user_id)
+                payload.mkdir(exist_ok=True)
+                shutil.copymode(thread_dir, payload)
+                for child in children:
+                    target = payload / child.name
+                    if target.exists() or target.is_symlink():
+                        raise FileExistsError(target)
+                    child.rename(target)
 
+        action = "moved"
+        if dest.exists():
+            action = "conflict"
+            dest = paths.base_dir / "migration-conflicts" / dest.name
+            if dest.exists() and not dry_run:
+                raise FileExistsError(f"Cannot migrate {payload}: {dest} already exists")
+            logger.warning("Preserving conflicting workspace for %s at %s", thread_id, dest)
+        entry["action"] = f"{action} -> {dest}"
+        if not dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                payload.rename(dest)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Publish only a complete copy when the user bucket is a separate mount.
+                with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".user-import-") as staging:
+                    copy = Path(staging) / "workspace"
+                    shutil.copytree(payload, copy, symlinks=True)
+                    copy.rename(dest)
+                shutil.rmtree(payload)
         report.append(entry)
 
     # Clean up empty legacy threads dir
@@ -306,7 +341,16 @@ class OwnerMapUnavailable(RuntimeError):
 
 def _has_legacy_thread_dirs(paths: Paths) -> bool:
     legacy_threads = paths.base_dir / "threads"
-    return legacy_threads.is_dir() and not is_provisioner_thread_bucket(legacy_threads) and any(entry.is_dir() for entry in legacy_threads.iterdir())
+    if not legacy_threads.is_dir() or is_provisioner_thread_bucket(legacy_threads):
+        return False
+    for entry in legacy_threads.iterdir():
+        try:
+            thread_id = thread_id_from_directory(entry.name)
+        except ValueError:
+            continue
+        if entry.is_dir() and (entry.name != thread_directory_name(thread_id) or not (entry / "runs").is_dir() or any(child.name != "runs" for child in entry.iterdir())):
+            return True
+    return False
 
 
 def _build_owner_map_from_db(database: DatabaseConfig) -> dict[str, str]:
