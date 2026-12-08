@@ -1,11 +1,13 @@
 """Personal MCP persistence, HTTP ownership and real MCP credential routing."""
 
 import asyncio
+import errno
 import ipaddress
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -936,6 +938,60 @@ def test_competing_personal_save_preserves_the_current_connections_oauth_rows(pe
     assert read_user_mcp_config("alice") == installed
     assert keys("alice") == {runtime_name}
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize("failure", ["verify", "fsync"])
+@pytest.mark.parametrize("superseded", [False, True], ids=["committed", "superseded"])
+def test_personal_delete_prunes_oauth_only_if_saved_config_is_confirmed_after_io_error(personal_client, stored_oauth_rows, monkeypatch, failure, superseded):
+    seed, keys = stored_oauth_rows
+    assert create(personal_client, "alice").status_code == 200
+    path = user_mcp_config_path("alice").resolve()
+    original = path.read_bytes()
+    (runtime_name,) = load_user_mcp_config("alice").mcp_servers
+    seed("alice", runtime_name)
+    seed("bob", "bob-connection")
+    read_bytes = Path.read_bytes
+    real_replace = os.replace
+    real_fsync = os.fsync
+    failed = False
+
+    def fail_after_publication():
+        nonlocal failed
+        assert json.loads(read_bytes(path)) == {"mcpServers": {}}
+        failed = True
+        if superseded:
+            path.write_bytes(original)
+        raise OSError(errno.EIO, "temporary file I/O failure")
+
+    def fail_first_verification(config_path):
+        if config_path == path and not failed:
+            fail_after_publication()
+        return read_bytes(config_path)
+
+    def require_in_place_write(source, target):
+        if target == path:
+            raise OSError(errno.EBUSY, "fixture destination disallows rename")
+        return real_replace(source, target)
+
+    def fail_destination_fsync(fd):
+        if not failed and os.path.samestat(os.fstat(fd), path.stat()):
+            fail_after_publication()
+        return real_fsync(fd)
+
+    with monkeypatch.context() as fault:
+        if failure == "verify":
+            fault.setattr(Path, "read_bytes", fail_first_verification)
+        else:
+            fault.setattr(os, "replace", require_in_place_write)
+            fault.setattr(os, "fsync", fail_destination_fsync)
+        response = personal_client.delete("/api/mcp/personal/config/servers/github", headers={"test-user": "alice"})
+
+    assert failed
+    assert response.status_code == 500
+    current = personal_client.get("/api/mcp/personal/config", headers={"test-user": "alice"})
+    assert set(current.json()["mcp_servers"]) == ({"github"} if superseded else set())
+    assert keys("alice") == ({runtime_name} if superseded else set())
+    assert keys("bob") == {"bob-connection"}
 
 
 @pytest.mark.parametrize("failure_stage", ["resolve", "read", "write"])

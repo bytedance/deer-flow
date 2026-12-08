@@ -1131,6 +1131,11 @@ retires its cached MCP tools and pooled sessions before returning the conflict.
 Retry against the current configuration. Removed servers lose their stored
 OAuth tokens when the committed snapshot still backs the configured path.
 
+Personal MCP mutations under `/api/mcp/personal/config` follow the same
+confirmation rule before pruning stored tokens for that owner. If a file I/O
+error happens after publication starts, a request can fail even when the change
+was saved. Read the current personal configuration before retrying.
+
 #### Runtime MCP Agent Grants
 
 Owners and approved definition digests of `mcp_agent_auth` bindings declared
@@ -1276,6 +1281,11 @@ Requires an authenticated admin session.
   "editable": false
 }
 ```
+
+If a shared skill toggle reports a file I/O error after publication starts,
+the change may already be saved. The Gateway signals peers using the affected
+file to reload their skills caches. Read the current skill state before
+retrying.
 
 #### Install Skill
 

@@ -17,6 +17,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -595,6 +596,19 @@ async def test_delete_mcp_server_prunes_tokens_for_the_committed_active_config(s
 
     calls = []
     real_reload = mcp_router.reload_extensions_config
+    real_read_bytes = Path.read_bytes
+    reloaded = False
+
+    def reload_before_signature_read():
+        nonlocal reloaded
+        config = real_reload()
+        reloaded = True
+        return config
+
+    def fail_first_signature_read(path):
+        if path == target and reloaded and not calls:
+            fail_after_save()
+        return real_read_bytes(path)
 
     def fail_after_save(*_args):
         assert set(json.loads(target.read_text(encoding="utf-8"))["mcpServers"]) == {"kept"}
@@ -608,7 +622,11 @@ async def test_delete_mcp_server_prunes_tokens_for_the_committed_active_config(s
     monkeypatch.setattr(mcp_router, "require_admin_user", admin)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         with monkeypatch.context() as faults:
-            faults.setattr(mcp_router, "read_config_with_signature" if failure == "signature" else "reload_extensions_config", fail_after_save)
+            if failure == "signature":
+                faults.setattr(mcp_router, "reload_extensions_config", reload_before_signature_read)
+                faults.setattr(Path, "read_bytes", fail_first_signature_read)
+            else:
+                faults.setattr(mcp_router, "reload_extensions_config", fail_after_save)
             response = await client.delete(f"/api/mcp/config/servers/{SERVER}")
         assert calls == [failure]
         assert response.status_code == (409 if failure == "rotation" else 500)

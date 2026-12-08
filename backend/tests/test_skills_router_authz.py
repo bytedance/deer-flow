@@ -19,7 +19,9 @@ These tests pin the access-control boundary: a normal authenticated
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -198,7 +200,7 @@ def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
     assert written["mcpInterceptors"] == ["pkg.interceptor:build"]
 
 
-@pytest.mark.parametrize("switch_at", ["validation", "reload"])
+@pytest.mark.parametrize("switch_at", ["validation", "reload", "in-place-sync"])
 def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(monkeypatch, tmp_path, switch_at):
     from deerflow.agents.lead_agent import prompt
     from deerflow.config.app_config import AppConfig
@@ -233,15 +235,31 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
         replacement.replace(configured)
         return parsed
 
+    def require_in_place_write(source, destination):
+        if destination == retired:
+            raise OSError(errno.EBUSY, "fixture destination disallows rename")
+        return real_replace(source, destination)
+
+    def fail_live_fsync(fd):
+        if os.path.samestat(os.fstat(fd), retired.stat()):
+            replacement.replace(configured)
+            raise OSError(errno.EIO, "fixture destination sync failure")
+        return real_fsync(fd)
+
+    real_replace = os.replace
+    real_fsync = os.fsync
     app = _make_app(system_role="admin")
     app.dependency_overrides[get_config] = lambda: app_config
     if switch_at == "validation":
         monkeypatch.setattr(skills_router, "validate_raw_extensions_config", validate_then_switch)
-    else:
+    elif switch_at == "reload":
         monkeypatch.setattr(skills_router, "reload_extensions_config", reload_then_switch)
+    else:
+        monkeypatch.setattr(os, "replace", require_in_place_write)
+        monkeypatch.setattr(os, "fsync", fail_live_fsync)
     with TestClient(app) as client:
         response = client.put("/api/skills/demo", json={"enabled": False})
-    assert response.status_code == 409, response.text
+    assert response.status_code == (500 if switch_at == "in-place-sync" else 409), response.text
     assert json.loads(live.read_text(encoding="utf-8")) == original
     assert marker.read(live) == (None, None)
     change = retired_peer.poll()

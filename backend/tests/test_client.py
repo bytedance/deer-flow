@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import errno
 import json
 import os
 import shutil
@@ -60,6 +61,7 @@ from deerflow.uploads.manager import PathTraversalError
         ("mcp", "conflict-and-finish-error"),
         ("skill", "before-write"),
         ("skill", "write-error"),
+        ("skill", "in-place-sync-error"),
         ("skill", "publish"),
         ("skill", "after-reload"),
         ("skill", "reload-error"),
@@ -167,10 +169,18 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
 
         def fail_replacement(source, destination, **kwargs):
             if Path(destination) == retired:
+                if fault == "in-place-sync-error":
+                    raise OSError(errno.EBUSY, "fixture destination disallows rename")
                 raise injection
             return real_replace(source, destination, **kwargs)
 
+        def fail_live_fsync(fd):
+            if os.path.samestat(os.fstat(fd), retired.stat()):
+                raise injection
+            real_fsync(fd)
+
         real_replace = os.replace
+        real_fsync = os.fsync
         conflict_during_publish = fault in {"publish", "conflict-and-finish-error", "conflict-and-cache-error"}
         rotated = conflict_during_publish or fault in {"before-write", "after-reload"}
         wrapped = fault in {"after-reload", "signature-error", "prepare-error"} and update == "mcp"
@@ -180,8 +190,10 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
                 patch.setattr(embedded, "validate_raw_extensions_config", validate_then_rotate)
             elif fault == "validation-error":
                 patch.setattr(embedded, "validate_raw_extensions_config", fail)
-            elif fault == "write-error":
+            elif fault in {"write-error", "in-place-sync-error"}:
                 patch.setattr(os, "replace", fail_replacement)
+                if fault == "in-place-sync-error":
+                    patch.setattr(os, "fsync", fail_live_fsync)
             elif conflict_during_publish:
                 patch.setattr(client, "_atomic_write_json", publish_then_rotate)
             elif fault in {"after-reload", "reload-error"}:
@@ -201,7 +213,7 @@ def test_config_update_failure_on_a_running_client(tmp_path, monkeypatch, update
                     client.update_mcp_config(mcp_config("fixture_committed"))
                 else:
                     client.update_skill("fixture-skill", enabled=False)
-            primary = raised.value.__cause__ if wrapped else raised.value
+            primary = raised.value.__cause__ if wrapped or fault == "in-place-sync-error" else raised.value
             if rotated:
                 assert primary is not None and "Extensions config moved" in str(primary)
             else:

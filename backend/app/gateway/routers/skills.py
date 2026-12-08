@@ -34,6 +34,7 @@ from deerflow.agents.lead_agent.prompt import (
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
+    ExtensionsConfigWriteUncertainError,
     atomic_write_extensions_config,
     extensions_config_file_lock,
     extensions_config_write_lock,
@@ -1041,23 +1042,27 @@ def _write_extensions_skill_state(
             validate_raw_extensions_config(raw_config)
             if os.fspath(config_path.resolve()) != os.fspath(target):
                 raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
+            write_error = None
             try:
                 atomic_write_extensions_config(target, raw_config, follow_symlinks=False)
+            except ExtensionsConfigWriteUncertainError as exc:
+                write_error = exc
             except OSError as exc:
                 if exc.errno == errno.ESTALE:
                     raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.") from exc
                 raise
 
             try:
+                if write_error is not None:
+                    raise write_error
                 if os.fspath(config_path.resolve()) != os.fspath(target):
                     raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
                 reload_extensions_config()
                 if os.fspath(config_path.resolve()) != os.fspath(target):
                     raise HTTPException(409, "Extensions config moved during the update. Retry against the current file.")
             except Exception:
-                # The write landed at the locked destination. Peers that
-                # still use it need to observe the invalidation even if our
-                # configured link now points elsewhere.
+                # The locked destination may have changed. Notify peers still
+                # using it, even if our configured link moved elsewhere.
                 user_id = None if rebuild_public_projection else get_effective_user_id()
                 try:
                     if user_id is None:

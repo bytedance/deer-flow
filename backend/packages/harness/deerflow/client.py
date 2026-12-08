@@ -46,6 +46,7 @@ from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_
 from deerflow.config.app_config import get_app_config, reload_app_config
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
+    ExtensionsConfigWriteUncertainError,
     active_mcp_servers_key,
     atomic_write_extensions_config,
     extensions_config_file_lock,
@@ -1717,19 +1718,21 @@ class DeerFlowClient:
                     invalidate_caches = True
                     if os.fspath(config_path.resolve()) != os.fspath(target):
                         raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
-                    self._atomic_write_json(target, config_data)
+                    published = False
                     try:
+                        self._atomic_write_json(target, config_data)
+                        published = True
                         if os.fspath(config_path.resolve()) != os.fspath(target):
                             raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
                         reload_extensions_config()
                         if os.fspath(config_path.resolve()) != os.fspath(target):
                             raise RuntimeError("Extensions config moved during the update. Retry against the current file.")
-                    except Exception:
-                        # The committed destination may still be in use by peers.
-                        try:
-                            SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=None if public else user_id)
-                        except Exception:
-                            logger.warning("Failed to publish skills cache reset after update conflict", exc_info=True)
+                    except Exception as exc:
+                        if published or isinstance(exc, ExtensionsConfigWriteUncertainError):
+                            try:
+                                SKILLS_CACHE_RESET_MARKER.publish_locked(target, user_id=None if public else user_id)
+                            except Exception:
+                                logger.warning("Failed to publish skills cache reset after update error", exc_info=True)
                         raise
         finally:
             if invalidate_caches:
