@@ -771,6 +771,9 @@ class SubagentBatchService:
             deployment_only = spec.get("mcp_deployment_only", False)
             if not isinstance(deployment_only, bool):
                 raise ValueError("Invalid MCP deployment scope in subagent batch snapshot")
+            selection = spec.get("mcp_plugins")
+            if (deployment_only or selection is not None) and (not isinstance(selection, list) or not all(isinstance(identity, str) for identity in selection)):
+                raise ValueError("Invalid MCP selection in subagent batch snapshot")
             personal_bindings = spec.get("mcp_personal_bindings", {})
             if not isinstance(personal_bindings, dict) or (personal_bindings and (not deployment_only or not all(isinstance(owner, str) and owner for owner in personal_bindings.values()))):
                 raise ValueError("Invalid personal MCP bindings in subagent batch snapshot")
@@ -795,7 +798,7 @@ class SubagentBatchService:
             tools = await run_assembly(
                 get_available_tools,
                 groups=spec.get("tool_groups"),
-                mcp_plugins=spec.get("mcp_plugins"),
+                mcp_plugins=selection,
                 mcp_deployment_only=deployment_only,
                 mcp_personal_bindings=personal_bindings,
                 model_name=effective_model,

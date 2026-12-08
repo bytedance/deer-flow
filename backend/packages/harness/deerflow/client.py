@@ -46,6 +46,7 @@ from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_
 from deerflow.config.app_config import get_app_config, reload_app_config
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
+    active_mcp_servers_key,
     atomic_write_extensions_config,
     extensions_config_file_lock,
     extensions_config_write_lock,
@@ -1586,7 +1587,7 @@ class DeerFlowClient:
                 # raw $VAR placeholders in untouched sibling keys.
                 previous_raw = read_raw_extensions_config(target)
                 config_data = copy.deepcopy(previous_raw)
-                config_data["mcpServers"] = copy.deepcopy(mcp_servers)
+                config_data[active_mcp_servers_key(previous_raw)] = copy.deepcopy(mcp_servers)
                 config_data[LIFECYCLE_KEY] = plan_mcp_lifecycle(previous_raw, config_data)
                 candidate = validate_raw_extensions_config(config_data)
                 # The old graph can be stale as soon as the destination moves.

@@ -125,6 +125,25 @@ def test_mcp_selection_respects_config_order_after_partial_cache_refresh(collisi
     assert unprefixed is one
 
 
+def test_mcp_selection_refreshes_reloaded_alias_without_a_file_edit(collision_servers, monkeypatch):
+    from deerflow.config.extensions_config import reload_extensions_config
+
+    servers, write_config = collision_servers
+    monkeypatch.setenv("DEER_FLOW_TEST_MCP_ALIAS", "previous-alias")
+    write_config({**servers, "one": {**servers["one"], "capability": {"id": "$DEER_FLOW_TEST_MCP_ALIAS"}}})
+    (original,) = _mcp_tools(["previous-alias"])
+    _assert_lookup(original, "one", "catalog-one")
+
+    monkeypatch.setenv("DEER_FLOW_TEST_MCP_ALIAS", "current-alias")
+    reload_extensions_config()
+
+    (reloaded,) = _mcp_tools(["current-alias"])
+    assert reloaded is original
+    _assert_lookup(reloaded, "one", "catalog-one")
+    assert _mcp_tools(["previous-alias"]) == []
+    assert _mcp_tools(["current-alias"]) == [reloaded]
+
+
 def test_mcp_selection_keeps_catalog_and_cache_on_the_same_revision(collision_servers, monkeypatch):
     from deerflow.mcp import cache
 

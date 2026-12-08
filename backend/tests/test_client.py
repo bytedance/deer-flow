@@ -3108,14 +3108,15 @@ class TestMcpConfig:
         finally:
             tmp_path.unlink()
 
-    def test_update_mcp_config_preserves_raw_sibling_keys(self, client, reconciler, tmp_path, monkeypatch):  # noqa: F811 - imported fixture
-        """Only ``mcpServers`` is replaced; every other key keeps its on-disk ``$VAR`` form."""
+    @pytest.mark.parametrize("map_key", ["mcpServers", "mcp_servers"])
+    def test_update_mcp_config_preserves_raw_sibling_keys(self, client, reconciler, tmp_path, monkeypatch, map_key):  # noqa: F811 - imported fixture
+        """The replacement keeps the active map's spelling and raw sibling fields."""
         monkeypatch.setenv("DEERFLOW_TEST_GH_TOKEN", "ghp_live_secret_value")
         config_file = tmp_path / "extensions_config.json"
         config_file.write_text(
             json.dumps(
                 {
-                    "mcpServers": {"old": {"type": "stdio", "command": "npx"}},
+                    map_key: {"old": {"type": "stdio", "command": "npx"}},
                     "mcpInterceptors": {"auth": "$DEERFLOW_TEST_GH_TOKEN"},
                     "skills": {"kept": {"enabled": False}},
                 }
@@ -3130,7 +3131,8 @@ class TestMcpConfig:
             client.update_mcp_config({"new": {"type": "stdio", "command": "uvx", "env": {"TOKEN": "$DEERFLOW_TEST_GH_TOKEN"}}})
 
         written = json.loads(config_file.read_text(encoding="utf-8"))
-        assert written["mcpServers"] == {"new": {"type": "stdio", "command": "uvx", "env": {"TOKEN": "$DEERFLOW_TEST_GH_TOKEN"}}}
+        assert {"mcpServers", "mcp_servers"}.intersection(written) == {map_key}
+        assert written[map_key] == {"new": {"type": "stdio", "command": "uvx", "env": {"TOKEN": "$DEERFLOW_TEST_GH_TOKEN"}}}
         assert written["mcpInterceptors"] == {"auth": "$DEERFLOW_TEST_GH_TOKEN"}
         assert written["skills"] == {"kept": {"enabled": False}}
         # The controlled writer also commits the shared lifecycle ledger: "old"

@@ -572,6 +572,8 @@ still matches exact tool names, including selected MCP tools, and
 shared MCP cache expose the same tool name, selecting only one retains its
 version of that tool. If tool assembly detects that its deployment catalog
 changed during lookup, that assembly can omit MCP tools until the next run.
+Reloading the deployment config picks up changed environment-backed aliases
+even when the file bytes stay the same.
 The parent tool groups, tool permissions,
 MCP credential authority, user scope, and approval policies still apply.
 A selection saved on a managed definition can combine canonical IDs from the

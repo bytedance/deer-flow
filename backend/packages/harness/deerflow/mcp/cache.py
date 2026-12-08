@@ -568,7 +568,7 @@ def _has_mcp_reconciliation_state() -> bool:
     return _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or (pool is not None and bool(pool.retained_server_names(domain="deployment")))
 
 
-def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
+def _plan_mcp_reconciliation_locked(*, expected_snapshot: str | None = None) -> _McpReconciliation | None:
     """Classify the currently observed MCP configuration against applied state.
 
     Returns ``None`` when there is nothing to apply, a ``selective`` plan when
@@ -617,13 +617,14 @@ def _plan_mcp_reconciliation_locked() -> _McpReconciliation | None:
         logger.info("Extensions config signature has no content digest; treating the MCP cache as stale")
         return _McpReconciliation(_RECONCILE_FULL)
 
-    if current_path == _config_path and current_signature == _config_signature:
+    catalog_changed = expected_snapshot is not None and _cache_initialized and expected_snapshot != _mcp_config_snapshot
+    if current_path == _config_path and current_signature == _config_signature and not catalog_changed:
         return None
 
-    # The resolved path and/or the file content changed. Both are only signals
-    # to re-read the effective MCP slice: the file also carries skills and
-    # middleware settings, and a path switch can land on a file with the same
-    # MCP configuration, so neither is an invalidation reason on its own.
+    # File changes and a caller's revision mismatch are signals to re-read the
+    # effective MCP configuration. A reload can resolve different aliases
+    # from unchanged bytes. Re-read the current state before trusting a caller
+    # that may itself be holding an older snapshot.
     if current_path != _config_path:
         logger.info("MCP config path changed (%s -> %s); re-checking the effective MCP configuration", _config_path, current_path)
 
@@ -1236,7 +1237,7 @@ def get_cached_mcp_tools(*, include_duplicate_names: bool = False, expected_conf
         retired_pool = None
         waiting_generation = None
         with _init_condition:
-            plan = _plan_mcp_reconciliation_locked()
+            plan = _plan_mcp_reconciliation_locked(expected_snapshot=expected_snapshot)
             if plan is not None:
                 if plan.kind == _RECONCILE_SELECTIVE:
                     logger.info("MCP cache is stale, selectively reconciling affected stdio servers...")
