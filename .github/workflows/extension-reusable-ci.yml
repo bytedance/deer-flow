@@ -1,0 +1,62 @@
+name: Extension integration CI
+
+on:
+  workflow_call:
+    inputs:
+      host_ref:
+        description: DeerFlow ref to validate against
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  report-sections:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out DeerFlow host
+        uses: actions/checkout@v6
+        with:
+          repository: bytedance/deer-flow
+          ref: ${{ inputs.host_ref }}
+          path: host
+          persist-credentials: false
+      - name: Check out extension under host test path
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: host/examples/deerflow-extension-report-sections
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+      - name: Install locked host
+        working-directory: host/backend
+        run: uv sync --locked --group dev
+      - name: Check extension wheel and API range
+        working-directory: host
+        run: uv run --project backend --no-sync python scripts/check_extension.py examples/deerflow-extension-report-sections
+      - name: Build and install the extension wheel
+        working-directory: host
+        run: |
+          uv build examples/deerflow-extension-report-sections --wheel --out-dir dist
+          uv pip install --python backend/.venv/bin/python dist/deerflow_extension_report_sections-*.whl
+      - name: Smoke test installed wheel through host loader
+        working-directory: host/backend
+        run: |
+          uv run --no-sync python - <<'PY'
+          from deerflow.extensions.loader import ExtensionSpec, load_extensions
+          from deerflow.extensions.plugin_tools import build_plugin_tools, plugin_tool_name
+          loaded, diagnostics = load_extensions([ExtensionSpec(use='deerflow_extension_report_sections:install', config={'enabled': True})])
+          assert not diagnostics, diagnostics
+          assert [tool.name for tool in build_plugin_tools(loaded)] == [plugin_tool_name('community.report-sections', 'save_section')]
+          PY
+      - name: Run host integration tests against extension source
+        working-directory: host
+        run: uv run --project backend --no-sync python -m pytest backend/tests/test_report_sections_extension.py -q
