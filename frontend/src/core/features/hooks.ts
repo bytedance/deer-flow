@@ -139,9 +139,8 @@ export function useThreadActivityFeature() {
     refetchOnMount: true,
     retry: false,
   });
-  const feature = data ?? DEFAULT_THREAD_ACTIVITY_FEATURE;
   return {
-    available: feature.available,
+    ...(data ?? DEFAULT_THREAD_ACTIVITY_FEATURE),
     isLoading: isPending,
   };
 }

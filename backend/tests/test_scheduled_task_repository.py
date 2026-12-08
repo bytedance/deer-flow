@@ -1290,12 +1290,15 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
         for task_id in ("task-running", "task-queued", "task-idle", "new", "interrupted", "failed-before-launch"):
             await create_task(tasks, task_id)
         await create_task(tasks, "foreign", user_id="another")
+        # The newest sequence wins even if the earlier row has a later timestamp.
+        earlier = occurrence("early", "task-idle", seq=1, status="failed")
+        earlier.created_at += timedelta(days=1)
         async with sf() as session:
             session.add_all(
                 [
                     occurrence("r", "task-running", seq=1, status="running"),
                     occurrence("q", "task-queued", seq=1, status="queued", accounted=False),
-                    occurrence("early", "task-idle", seq=1, status="failed"),
+                    earlier,
                     occurrence("i", "task-idle", seq=2),
                     occurrence("stop", "interrupted", seq=1, status="interrupted"),
                     occurrence("rejected", "failed-before-launch", seq=1, status="failed", accounted=False),
@@ -1317,7 +1320,8 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
         finally:
             event.remove(sync_engine, "before_cursor_execute", listener)
         # The list includes the latest occurrence, even when launch failed.
-        assert {row["id"]: row.get("latest_occurrence_status") for row in listed} == {
+        by_id = {row["id"]: row for row in listed}
+        assert {task_id: row["latest_occurrence_status"] for task_id, row in by_id.items()} == {
             "task-running": "running",
             "task-queued": "queued",
             "task-idle": "success",
@@ -1326,6 +1330,15 @@ async def test_active_run_status_for_reports_running_recurring_tasks_in_one_quer
             "failed-before-launch": "failed",
         }
         assert len(statements) == 1
+        assert by_id["task-idle"]["latest_occurrence_created_at"] == "2026-10-01T01:02:00+00:00"
+        assert by_id["new"]["latest_occurrence_created_at"] is None
+        assert by_id["failed-before-launch"]["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+
+        await tasks.update("task-idle", user_id="user-1", updates={"title": "Renamed task"})
+        renamed = next(row for row in await tasks.list_by_user("user-1") if row["id"] == "task-idle")
+        assert renamed["title"] == "Renamed task"
+        assert renamed["latest_occurrence_status"] == "success"
+        assert renamed["latest_occurrence_created_at"] == by_id["task-idle"]["latest_occurrence_created_at"]
     finally:
         await close_engine()
 

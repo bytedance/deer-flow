@@ -329,6 +329,7 @@ class AppConfig(BaseModel):
     input_polish: InputPolishConfig = Field(default_factory=InputPolishConfig, description="Pre-send input polishing configuration.")
     voice_input: VoiceInputConfig | None = Field(default=None, description="Optional composer transcription service. Omit to hide voice input.")
     suggestions: SuggestionsConfig = Field(default_factory=SuggestionsConfig, description="Follow-up suggestions configuration.")
+    sidebar_run_status: bool = Field(default=False, strict=True, description="Show live and finished run status in the workspace sidebar.")
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig, description="LLM circuit breaker configuration")
     llm_call: LlmCallConfig = Field(default_factory=LlmCallConfig, description="LLM call execution configuration (concurrency / rate shaping)")
     channel_connections: ChannelConnectionsConfig = Field(

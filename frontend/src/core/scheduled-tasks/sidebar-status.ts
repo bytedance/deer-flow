@@ -74,12 +74,20 @@ export function indexSidebarSchedules(tasks: readonly ScheduledTask[]) {
   for (const task of tasks) {
     const state = scheduleState(task);
     if (!state) continue;
+    // Finished results follow the occurrence, not edits to the parent task.
+    const timestamp =
+      state === "scheduled" || state === "running"
+        ? task.updated_at
+        : task.latest_occurrence_created_at;
+    const changedAt = Date.parse(timestamp ?? "");
     const marker = {
       state,
-      changedAt: Date.parse(task.updated_at),
+      changedAt: Number.isFinite(changedAt)
+        ? changedAt
+        : Number.NEGATIVE_INFINITY,
       id: task.id,
-      // Task edits change updated_at, not the identity of a launched result.
-      revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.updated_at}`,
+      // Task edits should not revive a dismissed occurrence result.
+      revision: `schedule:${task.id}:${task.last_run_id ?? task.last_run_at ?? task.latest_occurrence_created_at ?? task.updated_at}`,
     };
     const targets = [
       task.origin_thread_id,

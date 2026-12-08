@@ -58,6 +58,10 @@ cannot identify it. Choosing a new template cancels the current polish request.
 
 ### Run status in the sidebar
 
+Set the top-level `sidebar_run_status` key to `true` in `config.yaml` and
+refresh the workspace to show these markers. It is off by default. Turning it
+off preserves the original unread indicators and does not affect scheduling.
+
 Recent chats and chats grouped under projects have one status slot on the right.
 Hover over a marker for its label; screen readers can read the label too.
 

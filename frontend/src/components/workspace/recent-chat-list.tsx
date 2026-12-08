@@ -90,8 +90,8 @@ import { cn } from "@/lib/utils";
 
 import { MoveToProjectMenu, NewProjectDialog } from "./move-to-project-menu";
 import {
+  useSidebarSchedules,
   useSidebarThreadStatus,
-  useUnattachedSidebarTasks,
 } from "./sidebar-schedule-status";
 import {
   ThreadOriginIcon,
@@ -558,7 +558,8 @@ function UnattachedScheduleItem({ task }: { task: UnattachedSidebarTask }) {
 }
 
 export function RecentChatList() {
-  const unattachedTasks = useUnattachedSidebarTasks();
+  const { enabled: watchExecution, unattached: unattachedTasks } =
+    useSidebarSchedules();
   const { t } = useI18n();
   const pathname = usePathname();
   const { thread_id: threadIdFromPath } = useParams<{
@@ -578,7 +579,7 @@ export function RecentChatList() {
     isFetchingNextPage,
   } = useInfiniteThreads(
     { archived: isStaticWebsiteOnly() ? undefined : false },
-    { watchExecution: !isStaticWebsiteOnly() },
+    { watchExecution },
   );
   // Project discovery doubles as the exclusion oracle for grouped mode: an
   // assigned thread may leave this flat list ONLY when its project group can

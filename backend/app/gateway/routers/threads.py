@@ -1525,11 +1525,13 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
 
 
 async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[str, LatestRunStatus]:
-    """Load latest owned runs for this page in one batch; keep status unknown on failure."""
+    """Load latest owned runs in one batch when the optional sidebar markers are on."""
     store = getattr(request.app.state, "run_store", None)
     if not thread_ids or store is None:
         return {}
     try:
+        if not (await asyncio.to_thread(get_config)).sidebar_run_status:
+            return {}
         return await store.latest_statuses(thread_ids, user_id=str(get_effective_user_id()))
     except Exception:
         logger.warning("Could not load execution statuses for thread search", exc_info=True)

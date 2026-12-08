@@ -106,6 +106,7 @@ function renderList(
   threads: AgentThread[] = THREADS,
   schedules: ScheduledTask[] = [],
   userId = "user-1",
+  sidebarRunStatus = true,
 ) {
   nav.activeThreadId = activeThreadId;
   document.cookie = `locale=${locale}; path=/`;
@@ -128,7 +129,7 @@ function renderList(
         <AuthProvider initialUser={user}>
           <SidebarProvider>
             <ThreadDeleteDialogProvider>
-              <SidebarScheduleProvider>
+              <SidebarScheduleProvider enabled={sidebarRunStatus}>
                 <RecentChatList />
               </SidebarScheduleProvider>
             </ThreadDeleteDialogProvider>
@@ -169,6 +170,24 @@ afterEach(() => {
 });
 
 describe("RecentChatList origin markers and unread state", () => {
+  test("the disabled feature ignores cached status and schedules but keeps the original clock and unread dot", () => {
+    renderList(
+      "en-US",
+      null,
+      [{ ...THREADS[0]!, execution_status: "failed" }],
+      [makeScheduledTask()],
+      "user-1",
+      false,
+    );
+    const row = within(rowLink(RUN_THREAD));
+    expect(row.queryByRole("img", { name: "Run failed" })).toBeNull();
+    expect(row.getByRole("img", { name: "Scheduled run" })).not.toBeNull();
+    expect(row.getByTestId("thread-unread-dot")).not.toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "Daily report Scheduled" }),
+    ).toBeNull();
+  });
+
   test("an unread scheduled run shows the clock, its title and the dot", async () => {
     renderList("en-US");
     const link = await screen.findByRole("link", {

@@ -8,6 +8,7 @@ import {
   SidebarRail,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useThreadActivityFeature } from "@/core/features/hooks";
 import { useThreadActivity } from "@/core/threads/activity";
 
 import { WorkspaceChannelsList } from "./channels/workspace-channels-list";
@@ -41,6 +42,7 @@ export function WorkspaceSidebar({
 }
 
 function WorkspaceSidebarContents() {
+  const { sidebarRunStatus } = useThreadActivityFeature();
   const isSidebarOpen = useWorkspaceSidebarExpanded();
   const { isMobile } = useSidebar();
   return (
@@ -53,7 +55,7 @@ function WorkspaceSidebarContents() {
         <PluginNavigation />
         <WorkspaceChannelsList />
         {isSidebarOpen && (
-          <SidebarScheduleProvider>
+          <SidebarScheduleProvider enabled={sidebarRunStatus}>
             <ProjectsSection />
             <RecentChatList />
           </SidebarScheduleProvider>

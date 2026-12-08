@@ -48,6 +48,8 @@ export type ScheduledTask = {
   active_run_status?: ScheduledTaskActiveRunStatus | null;
   /** List projection. The latest occurrence, including trials and launch failures. */
   latest_occurrence_status?: ScheduledTaskRun["status"] | null;
+  /** Creation time of the same occurrence as latest_occurrence_status. */
+  latest_occurrence_created_at?: string | null;
   created_at: string;
   updated_at: string;
 };

@@ -8,6 +8,7 @@ import {
   fetchConversationReferencesCapability,
   fetchScheduledTasksFeature,
   fetchSubagentBatchesCapability,
+  fetchThreadActivityFeature,
 } from "@/core/features/api";
 
 const mockedFetch = rs.mocked(fetch);
@@ -100,6 +101,28 @@ describe("conversation references feature capability", () => {
     });
   });
 });
+
+it.each([
+  ["missing", undefined, false],
+  ["disabled", false, false],
+  ["malformed", "true", false],
+  ["enabled", true, true],
+] as const)(
+  "reports sidebar run status independently of thread activity: %s",
+  async (_case, sidebar_run_status, enabled) => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        thread_activity: { available: false },
+        sidebar_run_status,
+      }),
+    );
+    await expect(fetchThreadActivityFeature()).resolves.toEqual({
+      available: false,
+      sidebarRunStatus: enabled,
+    });
+  },
+);
 
 describe("scheduled tasks feature", () => {
   it("reads the scheduled_tasks block", async () => {

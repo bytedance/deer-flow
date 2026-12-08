@@ -22,7 +22,7 @@ import { safeLocalStorage } from "@/core/settings/local";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import type { AgentThread } from "@/core/threads/types";
 
-const empty = indexSidebarSchedules([]);
+const empty = { enabled: false, ...indexSidebarSchedules([]) };
 const ScheduleContext = createContext(empty);
 const VIEWED_RESULT = "deerflow:sidebar-result-viewed";
 const viewedWithoutStorage = new Map<string, string>();
@@ -41,14 +41,23 @@ const noSubscription = () => () => undefined;
 const readViewedResult = (key: string) =>
   viewedWithoutStorage.get(key) ?? safeLocalStorage.getItem(key);
 
-export function SidebarScheduleProvider({ children }: { children: ReactNode }) {
+export function SidebarScheduleProvider({
+  children,
+  enabled: featureEnabled,
+}: {
+  children: ReactNode;
+  enabled: boolean;
+}) {
   const { user } = useAuth();
   const enabled =
-    !!user && hasPermission(user, "threads:read") && !isStaticWebsiteOnly();
+    featureEnabled &&
+    !!user &&
+    hasPermission(user, "threads:read") &&
+    !isStaticWebsiteOnly();
   // A single shared list query for the expanded sidebar, never one per chat.
   const { data } = useScheduledTasks({ enabled, pollWhenEmpty: false });
   const index = useMemo(
-    () => (enabled && data ? indexSidebarSchedules(data) : empty),
+    () => (enabled ? { enabled, ...indexSidebarSchedules(data ?? []) } : empty),
     [enabled, data],
   );
   return (
@@ -63,9 +72,9 @@ export function useSidebarThreadStatus(
   userId: string | undefined,
   isActive: boolean,
 ) {
-  const { byThread } = useContext(ScheduleContext);
+  const { enabled, byThread } = useContext(ScheduleContext);
   const { state, revision } = resolveSidebarStatus(
-    thread.execution_status,
+    enabled ? thread.execution_status : undefined,
     byThread.get(thread.thread_id),
     thread.execution_created_at,
   );
@@ -101,6 +110,6 @@ export function useSidebarThreadStatus(
   return { state, viewed: viewed || autoViewed, markViewed };
 }
 
-export function useUnattachedSidebarTasks() {
-  return useContext(ScheduleContext).unattached;
+export function useSidebarSchedules() {
+  return useContext(ScheduleContext);
 }

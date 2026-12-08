@@ -6190,10 +6190,12 @@ def _unread_app(tmp_path, *, owner_check_passes: bool = True):
     return app, store, RunRepository(sf), str(user.id), engine
 
 
-def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
+def test_search_items_carry_unread_until_the_thread_is_read(tmp_path, monkeypatch) -> None:
     from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY
 
     app, store, runs, user_id, engine = _unread_app(tmp_path)
+    app.state.run_store = runs
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=False))
 
     async def _seed():
         for thread_id, metadata in (("sched-thread", {DEERFLOW_ORIGIN_KEY: {"kind": "schedule"}}), ("chat-thread", {})):
@@ -6203,10 +6205,13 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
 
     asyncio.run(_seed())
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as client, patch.object(runs, "latest_statuses", wraps=runs.latest_statuses) as lookup:
             items = {item["thread_id"]: item for item in client.post("/api/threads/search", json={"limit": 10}).json()}
             assert items["sched-thread"]["unread"] is True
             assert items["chat-thread"]["unread"] is False
+            assert items["chat-thread"]["execution_status"] is None
+            assert items["chat-thread"]["execution_created_at"] is None
+            lookup.assert_not_awaited()
 
             read = client.post("/api/threads/sched-thread/read")
             assert read.status_code == 200, read.text
@@ -6218,9 +6223,10 @@ def test_search_items_carry_unread_until_the_thread_is_read(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("storage", ["sqlite", "memory"])
-def test_search_projects_latest_owned_execution_status(tmp_path, storage):
+def test_search_projects_latest_owned_execution_status(tmp_path, monkeypatch, storage):
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(sidebar_run_status=True))
     app, thread_store, runs, user_id, engine = _unread_app(tmp_path)
     runs = MemoryRunStore() if storage == "memory" else runs
     app.state.run_store = runs

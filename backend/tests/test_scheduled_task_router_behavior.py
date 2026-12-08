@@ -176,6 +176,8 @@ class _RunStore:
 
 
 class _Config:
+    sidebar_run_status = False
+
     def __init__(self, min_once_delay_seconds: int = 60) -> None:
         self.scheduler = SimpleNamespace(min_once_delay_seconds=min_once_delay_seconds)
 
@@ -1614,6 +1616,30 @@ async def test_rescheduled_wall_time_follows_the_task_zone(http, fixed_schedule_
         assert (await session.get(ScheduledTaskRow, task["id"])).schedule_spec["run_at"] == local
     moved = await http.client.patch(url, json={"timezone": "UTC"})
     assert moved.json()["next_run_at"] == local + "+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_list_projects_latest_occurrence_only_for_sidebar_opt_in(http, monkeypatch, enabled):
+    config = _Config()
+    config.sidebar_run_status = enabled
+    monkeypatch.setattr(scheduled_tasks, "get_config", lambda: config)
+    task = await _seed(http.repo)
+    async with http.sf.begin() as session:
+        session.add(occurrence("rejected", task["id"], seq=1, status="failed", accounted=False))
+
+    response = await http.client.get("/api/scheduled-tasks")
+    assert response.status_code == 200, response.text
+    [listed] = response.json()
+    assert listed["id"] == task["id"]
+    assert listed["status"] == "enabled"
+    assert listed["active_run_status"] is None
+    if enabled:
+        assert listed["latest_occurrence_status"] == "failed"
+        assert listed["latest_occurrence_created_at"] == "2026-10-01T01:01:00+00:00"
+    else:
+        assert "latest_occurrence_status" not in listed
+        assert "latest_occurrence_created_at" not in listed
 
 
 @pytest.mark.asyncio

@@ -66,6 +66,48 @@ describe("sidebar schedule markers", () => {
       resolveSidebarStatus("failed", marker, "2026-12-31T10:00:00Z").state,
     ).toBe("scheduled");
   });
+  it.each([
+    ["success", "failed", "completed"],
+    ["failed", "completed", "failed"],
+  ] as const)(
+    "does not let renaming a %s schedule override a newer %s chat",
+    (occurrenceStatus, chatStatus, scheduleStatus) => {
+      const chatTime = "2027-01-01T10:00:00Z";
+      const before = task({
+        latest_occurrence_status: occurrenceStatus,
+        latest_occurrence_created_at: "2027-01-01T09:00:00Z",
+        updated_at: "2027-01-01T09:05:00Z",
+        run_count: 1,
+      });
+      const renamed = {
+        ...before,
+        title: "New title",
+        updated_at: "2027-01-01T11:00:00Z",
+      };
+      for (const row of [before, renamed]) {
+        expect(
+          resolveSidebarStatus(chatStatus, markerFor([row]), chatTime).state,
+        ).toBe(chatStatus);
+      }
+      expect(markerFor([renamed])?.revision).toBe(
+        markerFor([before])?.revision,
+      );
+      const reran = {
+        ...renamed,
+        latest_occurrence_created_at: "2027-01-01T12:00:00Z",
+      };
+      expect(
+        resolveSidebarStatus(chatStatus, markerFor([reran]), chatTime).state,
+      ).toBe(scheduleStatus);
+    },
+  );
+  it("does not treat a task edit as a result timestamp on older gateways", () => {
+    const marker = markerFor([task({ latest_occurrence_status: "failed" })]);
+    expect(
+      resolveSidebarStatus("completed", marker, "2027-01-01T09:00:00Z").state,
+    ).toBe("completed");
+    expect(resolveSidebarStatus(null, marker).state).toBe("failed");
+  });
   it("binds the setup marker to creator and reuse threads, never to past fresh run chats", () => {
     const { byThread, unattached } = indexSidebarSchedules([
       task({
@@ -94,13 +136,18 @@ describe("sidebar schedule markers", () => {
       expect(result.unattached).toEqual([]);
     }
   });
-  it("prefers an active occurrence; otherwise the newest task event wins, independent of API order", () => {
+  it("prefers an active occurrence; otherwise the newest occurrence wins, independent of API order", () => {
     const newer = task({
       id: "new",
-      updated_at: "2027-01-02T10:00:00Z",
       latest_occurrence_status: "success",
+      latest_occurrence_created_at: "2027-01-02T10:00:00Z",
+      updated_at: "2027-01-02T11:00:00Z",
     });
-    const older = task();
+    const older = task({
+      latest_occurrence_status: "failed",
+      latest_occurrence_created_at: "2027-01-01T10:00:00Z",
+      updated_at: "2027-01-03T10:00:00Z",
+    });
     const active = task({ id: "active", active_run_status: "running" });
     for (const rows of [
       [older, newer],
