@@ -813,8 +813,12 @@ backend, the Gateway publishes the provider change before starting or stopping
 its transport or revoking its connections. A failed publication returns `503`
 before those operations run. If a later transport or repository step fails, the
 Gateway attempts to restore the previous provider settings while it still owns
-the published revision. A competing file update takes precedence. If recovery
-restores the active settings but encounters a conflict on a retired file, the
+the published revision. If startup failed after an instance connected, the
+Gateway must finish stopping that instance before restoring the previous
+transport. If the instance still cannot stop, the update returns `503` and
+the next readiness check can retry cleanup. A competing file update takes
+precedence. If recovery restores the active settings but encounters a
+conflict on a retired file, the
 Gateway reconciles the active transport and reports the retired file conflict
 with `503`. A newer active provider block can also drive transport
 reconciliation while the Gateway reports the conflict. If the selected

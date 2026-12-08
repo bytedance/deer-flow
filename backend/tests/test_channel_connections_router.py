@@ -1060,6 +1060,8 @@ class _RuntimeConfigTransport:
     [
         ("start", 400),
         ("start-recovery", 400),
+        ("start-retained", 400),
+        ("start-retained-readiness", 503),
         ("stop", 400),
         ("revoke", 500),
         ("revoke-after-rotation", 500),
@@ -1136,6 +1138,29 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
     revoke = AsyncMock(side_effect=fail_revoke)
     readback_failed = threading.Event()
     previous_start_rejected = False
+    retained_stop_attempts = 0
+
+    if failure.startswith("start-retained"):
+        start = _RuntimeConfigTransport.start
+        stop = _RuntimeConfigTransport.stop
+
+        async def fail_started_transport(transport):
+            if transport.token == "reject-start":
+                transport.is_running = True
+                raise OSError("fixture startup failed after connecting")
+            await start(transport)
+
+        async def fail_first_cleanup(transport):
+            nonlocal retained_stop_attempts
+            if transport.token == "reject-start":
+                retained_stop_attempts += 1
+                failures = 2 if failure == "start-retained-readiness" else 1
+                if retained_stop_attempts <= failures:
+                    raise OSError("fixture temporary stop failure")
+            await stop(transport)
+
+        monkeypatch.setattr(_RuntimeConfigTransport, "start", fail_started_transport)
+        monkeypatch.setattr(_RuntimeConfigTransport, "stop", fail_first_cleanup)
 
     if failure == "start-recovery":
         start = _RuntimeConfigTransport.start
@@ -1188,6 +1213,16 @@ def test_runtime_config_keeps_file_binding_and_live_transport_in_sync(tmp_path, 
                     assert readback_failed.is_set()
                 if failure == "start-recovery":
                     assert previous_start_rejected
+                if failure == "start-retained":
+                    assert retained_stop_attempts == 2
+                if failure == "start-retained-readiness":
+                    assert retained_stop_attempts == 2
+                    assert store.get_provider_config("slack") == before
+                    assert service.get_channel_config("slack") == before
+                    assert service.get_status()["channels"]["slack"]["running"] is False
+                    assert service.get_channel("slack") is None
+                    assert client.portal.call(service.ensure_channel_ready, "slack") is True
+                    assert retained_stop_attempts == 3
                 if failure in {"revoke-active-conflict", "revoke-both-conflict"}:
                     expected = peer
                     assert "active channel configuration changed" in response.json()["detail"]

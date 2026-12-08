@@ -1164,13 +1164,13 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
         updated_skill = next((s for s in skills if s.name == skill_name), None)
 
         if updated_skill is None:
-            raise HTTPException(status_code=500, detail=f"Failed to reload skill '{skill_name}' after update")
+            raise HTTPException(status_code=500, detail="Failed to reload skill after update.")
 
         logger.info(f"Skill '{skill_name}' enabled status updated to {body.enabled}")
         return _skill_to_response(updated_skill)
 
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Failed to update skill {skill_name}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update skill: {str(e)}")
+    except Exception:
+        logger.exception("Failed to update skill %r", skill_name)
+        raise HTTPException(status_code=500, detail="Failed to update skill.") from None

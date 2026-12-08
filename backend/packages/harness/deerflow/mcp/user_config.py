@@ -64,9 +64,7 @@ def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     catalog_ids = {}
     for name, definition in definitions.items():
         runtime_name = personal_server_name(user_id, name, definition)
-        identity = installation_id(name, definition)
-        if identity != installation_id(runtime_name, definition):
-            catalog_ids[runtime_name] = identity
+        catalog_ids[runtime_name] = installation_id(name, definition)
         servers[runtime_name] = {**definition, "tool_name_prefix": True}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
     for runtime_name, identity in catalog_ids.items():

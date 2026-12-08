@@ -269,6 +269,9 @@ class ChannelService:
             reply_locale=self._reply_locale,
         )
         self._channels: dict[str, Any] = {}  # name -> Channel instance
+        # A transport can report running before start() succeeds. Keep it
+        # owned for cleanup without admitting it as ready.
+        self._unconfirmed_transports: set[str] = set()
         self._config = config
         self._running = False
         self._stopping = False
@@ -452,7 +455,7 @@ class ChannelService:
                 return False
 
             channel = self._channels.get(name)
-            if channel is not None and channel.is_running:
+            if self._transport_running(name):
                 return True
 
             if channel is not None:
@@ -519,6 +522,7 @@ class ChannelService:
             else:
                 if self._channels.get(name) is channel:
                     self._channels.pop(name, None)
+                    self._unconfirmed_transports.discard(name)
                 logger.info("Channel stopped")
 
         # Hand back the leases of providers whose transport is gone, so a peer
@@ -750,6 +754,7 @@ class ChannelService:
             return
         if self._channels.get(name) is channel:
             self._channels.pop(name, None)
+            self._unconfirmed_transports.discard(name)
 
     async def _start_channel(self, name: str, config: dict[str, Any]) -> bool:
         """Instantiate and start a single channel."""
@@ -823,17 +828,19 @@ class ChannelService:
                 return False
             channel = channel_cls(bus=self.bus, config=config)
             self._channels[name] = channel
+            self._unconfirmed_transports.add(name)
             await channel.start()
             # A concurrent service stop may finish while channel.start() is
             # suspended, removing this instance before it subscribes. Drain
             # the late-started transport rather than leaving an orphan.
-            if self._stopping or not self._running:
+            if self._stopping or not self._running or self._channels.get(name) is not channel:
                 await self._stop_and_discard_channel(name, channel)
                 return False
             if not channel.is_running:
                 logger.error("Channel did not enter a running state after start()")
                 await self._stop_and_discard_channel(name, channel)
                 return False
+            self._unconfirmed_transports.discard(name)
             logger.info("Channel started")
             return True
         except Exception:
@@ -842,6 +849,7 @@ class ChannelService:
                 await self._stop_and_discard_channel(name, channel)
             else:
                 self._channels.pop(name, None)
+                self._unconfirmed_transports.discard(name)
             return False
 
     # -- leader lease ---------------------------------------------------------
@@ -865,7 +873,7 @@ class ChannelService:
 
     def _transport_running(self, name: str) -> bool:
         channel = self._channels.get(name)
-        return channel is not None and bool(channel.is_running)
+        return channel is not None and name not in self._unconfirmed_transports and bool(channel.is_running)
 
     async def _claim_transport(self, name: str) -> bool:
         """True when this instance may start ``name``'s transport, taking its lease if it is free."""
@@ -1135,7 +1143,7 @@ class ChannelService:
         for name in _CHANNEL_REGISTRY:
             config = self._config.get(name, {})
             enabled = isinstance(config, dict) and config.get("enabled", False)
-            running = name in self._channels and self._channels[name].is_running
+            running = self._transport_running(name)
             channels_status[name] = {
                 "enabled": enabled,
                 "running": running,
@@ -1151,7 +1159,7 @@ class ChannelService:
 
     def get_channel(self, name: str) -> Channel | None:
         """Return a running channel instance by name when available."""
-        return self._channels.get(name)
+        return self._channels.get(name) if name not in self._unconfirmed_transports else None
 
     def is_channel_enabled(self, name: str) -> bool:
         """Return whether ``channels.<name>.enabled`` is truthy in the live config.

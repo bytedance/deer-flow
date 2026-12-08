@@ -579,6 +579,9 @@ MCP credential authority, user scope, and approval policies still apply.
 A selection saved on a managed definition can combine canonical IDs from the
 deployment catalog and the editing administrator's personal catalog. A
 deployment entry takes precedence if a submitted ID appears in both catalogs.
+A duplicate ID within the personal catalog is ambiguous even if one entry
+is disabled or derives its ID from its name. Managed writes reject the
+ambiguous personal ID, and existing selections omit the conflicting entries.
 A personal binding applies only to runs owned by the owner of that installation.
 The saved definition records the installation ID and its personal owner.
 If the deployment catalog cannot be loaded, saved personal bindings can still

@@ -1,5 +1,6 @@
 """Stable installation references and agent tool selection, not an authorization system."""
 
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -48,20 +49,28 @@ def ambiguous_installation_ids(servers: Mapping[str, Mapping[str, Any]], *, lega
 
 def unambiguous_mcp_installation_ids(config: ExtensionsConfig, *, canonical_only: bool = False) -> dict[str, set[str]]:
     """IDs by server, checking ambiguity against legacy aliases and disabled entries."""
+    personal_catalog_ids = {name: identity for name, server in config.mcp_servers.items() if (identity := server.personal_catalog_id) is not None}
+    personal_id_counts = Counter(personal_catalog_ids.values())
+    if canonical_only and personal_catalog_ids.keys() == config.mcp_servers.keys():
+        # The managed personal binding uses only the owner's public catalog.
+        # In that namespace a derived ID and an explicit ID have equal weight.
+        return {name: {identity} if personal_id_counts[identity] == 1 else set() for name, identity in personal_catalog_ids.items()}
+
     servers = {name: server.model_dump() for name, server in config.mcp_servers.items()}
     legacy_ids = {name: server.legacy_installation_id for name, server in config.mcp_servers.items() if server.legacy_installation_id is not None}
     ambiguous = ambiguous_installation_ids(servers, legacy_ids=legacy_ids)
     ids = {name: _installation_ids(name, server, None if canonical_only else legacy_ids.get(name)) - ambiguous for name, server in servers.items()}
-    personal_catalog_ids = {name: server.personal_catalog_id for name, server in config.mcp_servers.items() if server.personal_catalog_id is not None}
     if personal_catalog_ids:
-        # A derived catalog ID must never displace a previously valid binding.
-        # For example, same-named legacy deployment and personal entries share
-        # the published name-derived ID but have different runtime names.
+        # An ID duplicated in the personal catalog cannot select either
+        # personal entry. Keep distinct legacy runtime IDs usable.
+        personal_ambiguities = {identity for identity, count in personal_id_counts.items() if count > 1}
+        for name in personal_catalog_ids:
+            ids[name].difference_update(personal_ambiguities)
+        # Preserve existing deployment bindings when a personal ID derived
+        # from a display name also exists in the deployment runtime.
         claimed = set().union(ambiguous, legacy_ids.values(), *ids.values())
         for name, identity in personal_catalog_ids.items():
-            if canonical_only:
-                ids[name].clear()
-            if identity not in claimed:
+            if identity not in claimed and identity not in personal_ambiguities:
                 ids[name].add(identity)
     return ids
 

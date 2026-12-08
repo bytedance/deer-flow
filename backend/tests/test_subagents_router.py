@@ -504,6 +504,62 @@ async def test_managed_binding_saves_personal_installations_for_the_request_owne
         assert unchanged.status_code == 200, unchanged.text
 
 
+async def test_managed_binding_rejects_an_ambiguous_personal_catalog_id(tmp_path, monkeypatch):
+    from app.gateway.routers import capabilities, personal_mcp
+    from deerflow.capabilities.runtime import installation_id, selected_mcp_server_names
+    from deerflow.mcp.user_config import load_user_mcp_config, personal_server_name, user_mcp_config_path
+
+    deployment = tmp_path / "extensions.json"
+    deployment.write_text('{"mcpServers": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(deployment))
+    legacy = {"type": "http", "url": "https://example.invalid/legacy"}
+    identity = installation_id("legacy", legacy)
+    declared = {"type": "http", "url": "https://example.invalid/declared", "enabled": False, "capability": {"id": identity}}
+    path = user_mcp_config_path("alice")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"mcpServers": {"legacy": legacy, "declared": declared}}), encoding="utf-8")
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def provide_test_identity(request: Request, call_next):
+        request.state.user = SimpleNamespace(id="alice", system_role="admin")
+        request.state.auth_source = AUTH_SOURCE_SESSION
+        return await call_next(request)
+
+    for module in (router, capabilities, personal_mcp):
+        app.include_router(module.router)
+    root = "/api/subagents"
+    body = {"name": "planner", "description": "Planner", "system_prompt": "Plan."}
+    runtime_name = personal_server_name("alice", "legacy", legacy)
+    runtime_alias = installation_id(runtime_name, legacy)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        catalog = await client.get("/api/capabilities/installations/mcp?scope=user")
+        assert catalog.status_code == 200, catalog.text
+        assert {item["name"]: (item["selectable"], item["health"]) for item in catalog.json()["items"]} == {
+            "legacy": (False, "ambiguous"),
+            "declared": (False, "ambiguous"),
+        }
+        created = await client.post(root, json={**body, "mcp_plugins": [identity]})
+        assert created.status_code == 422
+        assert (await client.post(root, json=body)).status_code == 201
+        updated = await client.put(f"{root}/planner", json={"mcp_plugins": [identity]})
+        assert updated.status_code == 422
+        assert router.get_managed_subagent_store().get("planner").mcp_plugins is None
+        config = load_user_mcp_config("alice")
+        assert selected_mcp_server_names([identity], config, canonical_only=True) == set()
+        assert selected_mcp_server_names([identity], config) == set()
+        assert selected_mcp_server_names([runtime_alias], config) == {runtime_name}
+
+        deleted = await client.delete("/api/mcp/personal/config/servers/declared")
+        assert deleted.status_code == 200, deleted.text
+        assert router.get_managed_subagent_store().get("planner").mcp_plugins is None
+        saved = await client.put(f"{root}/planner", json={"mcp_plugins": [identity]})
+        assert saved.status_code == 200, saved.text
+        definition = router.get_managed_subagent_store().get("planner")
+        assert definition.mcp_personal_bindings == {identity: "alice"}
+        assert selected_mcp_server_names(definition.mcp_plugins, load_user_mcp_config("alice"), canonical_only=True) == {runtime_name}
+
+
 @pytest.mark.parametrize("backend", ["file", "sqlite"])
 @pytest.mark.parametrize("delete_first", [False, True], ids=["partial-update", "delete"])
 async def test_managed_update_reads_current_definition_under_the_write_lock(tmp_path, monkeypatch, backend, delete_first):

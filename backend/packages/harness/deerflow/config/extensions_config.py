@@ -333,7 +333,7 @@ class McpServerConfig(BaseModel):
 
     @property
     def personal_catalog_id(self) -> str | None:
-        """Return the published ID for a personal entry without a stored ID."""
+        """Return the published ID for a personal entry."""
         return self._personal_catalog_id
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")

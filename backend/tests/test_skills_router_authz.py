@@ -260,6 +260,8 @@ def test_skill_toggle_reports_rotation_and_invalidates_committed_destination(mon
     with TestClient(app) as client:
         response = client.put("/api/skills/demo", json={"enabled": False})
     assert response.status_code == (500 if switch_at == "in-place-sync" else 409), response.text
+    if switch_at == "in-place-sync":
+        assert response.json() == {"detail": "Failed to update skill."}
     assert json.loads(live.read_text(encoding="utf-8")) == original
     assert marker.read(live) == (None, None)
     change = retired_peer.poll()
