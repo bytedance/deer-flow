@@ -62,6 +62,10 @@ def _parse_json_string_list(text: str) -> list[str] | None:
 # Follow-up questions need the gist of each message, not a whole research
 # report resent on every turn (title generation clips the same way).
 _MAX_MESSAGE_CHARS = 1000
+# Bound the total prompt too: only the most recent messages are used (the web
+# UI sends six). Older ones are dropped rather than rejected, so API clients
+# that send a longer history keep working.
+_MAX_MESSAGES = 20
 
 
 def _clip_message(content: str) -> str:
@@ -73,7 +77,7 @@ def _clip_message(content: str) -> str:
 
 def _format_conversation(messages: list[SuggestionMessage]) -> str:
     parts: list[str] = []
-    for m in messages:
+    for m in messages[-_MAX_MESSAGES:]:
         role = m.role.strip().lower()
         text = _clip_message(m.content)
         if role in ("user", "human"):
