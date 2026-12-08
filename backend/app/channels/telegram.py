@@ -1133,7 +1133,7 @@ class TelegramChannel(Channel):
         if self._connection_repo is None or not state_token:
             return False
 
-        message = update.message
+        message = update.effective_message
         if message is None:
             return True
         user = update.effective_user
@@ -1178,7 +1178,7 @@ class TelegramChannel(Channel):
             return False
 
         if self._main_loop and self._main_loop.is_running():
-            msg_id = getattr(getattr(update, "message", None), "message_id", None)
+            msg_id = getattr(update.effective_message, "message_id", None)
             scheduled = self._submit_threadsafe_coroutine(
                 self._bind_connection_from_start_token_on_main(update, state_token),
                 self._main_loop,
@@ -1237,9 +1237,10 @@ class TelegramChannel(Channel):
             handled = await self._bind_connection_from_start_token(update, str(args[0]))
             if handled:
                 return
-        if not self._check_user(update.effective_user.id):
+        message = update.effective_message
+        if message is None or not self._check_user(update.effective_user.id):
             return
-        await update.message.reply_text("Welcome to DeerFlow! Send me a message to start a conversation.\nType /help for available commands.")
+        await message.reply_text("Welcome to DeerFlow! Send me a message to start a conversation.\nType /help for available commands.")
 
     async def _process_incoming_with_reply(
         self,

@@ -40,6 +40,7 @@ def _telegram_update(*, text: str = "/start", user_id: int = 42, chat_id: int = 
     update.message.message_id = 55
     update.message.reply_to_message = None
     update.message.reply_text = AsyncMock()
+    update.effective_message = update.message
     return update
 
 
@@ -122,6 +123,63 @@ async def test_start_with_deep_link_state_binds_telegram_chat(repo):
     await _await_reply(update.message.reply_text)
     update.message.reply_text.assert_awaited_once_with("Telegram connection request was already processed.")
     assert await repo.list_connections("deerflow-user-1") == connections
+
+
+@pytest.mark.anyio
+async def test_editing_start_command_completes_telegram_binding(repo):
+    import httpx
+
+    telegram = pytest.importorskip("telegram")
+    from telegram.ext import Application, CommandHandler
+    from telegram.request import HTTPXRequest
+
+    owner, state = "deerflow-user-1", "telegram-bind-state"
+    await repo.create_oauth_state(owner_user_id=owner, provider="telegram", state=state, expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    channel = TelegramChannel(bus=MessageBus(), config={"bot_token": "test-token", "connection_repo": repo})
+    channel._main_loop = asyncio.get_running_loop()
+    chat = {"id": 42, "type": "private"}
+    sender = {"id": 42, "is_bot": False, "first_name": "Alice"}
+    date = int(datetime.now(UTC).timestamp())
+    replies = []
+
+    def bot_api(request):
+        if request.url.path.endswith("/getMe"):
+            result = {"id": 456, "is_bot": True, "first_name": "Fixture", "username": "fixture_bot"}
+        else:
+            assert request.url.path.endswith("/sendMessage")
+            replies.append(request)
+            result = {"message_id": 90 + len(replies), "date": date, "chat": chat, "text": "Fixture reply"}
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    request = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(bot_api)})
+    application = Application.builder().token("456:test-token").request(request).updater(None).build()
+    application.add_handler(CommandHandler("start", channel._cmd_start))
+
+    async def process_start(update_id, field, code):
+        message = {
+            "message_id": 55,
+            "date": date,
+            "chat": chat,
+            "from": sender,
+            "text": f"/start {code}",
+            "entities": [{"type": "bot_command", "offset": 0, "length": 6}],
+        }
+        if field == "edited_message":
+            message["edit_date"] = date
+        await application.process_update(telegram.Update.de_json({"update_id": update_id, field: message}, application.bot))
+        submissions = tuple(channel._threadsafe_submissions)
+        await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(submission.completion) for submission in submissions)), timeout=5)
+
+    async with application:
+        await process_start(1, "message", "wrong-code")
+        assert await repo.list_connections(owner) == []
+        assert len(replies) == 1
+        await process_start(2, "edited_message", state)
+
+    connections = await repo.list_connections(owner)
+    assert len(connections) == 1
+    assert await repo.get_binding_connection_id(owner_user_id=owner, provider="telegram", attempt_id=repo.hash_state(state)) == connections[0]["id"]
+    assert len(replies) == 2
 
 
 @pytest.mark.anyio
