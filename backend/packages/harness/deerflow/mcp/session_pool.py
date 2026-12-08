@@ -884,9 +884,10 @@ class MCPSessionPool:
         a cancellation of the close call can never strand an owner that is no
         longer reachable through the registries: each has its close event (and,
         for in-flight creations, its guarded cancel) in hand and tears down in
-        its own task regardless. If the close call is cancelled mid-loop, any
-        remaining detached owners are handed to ``_track_detached_owner`` so
-        their teardown stays strongly retained in ``_teardown_tasks``.
+        its own task regardless. If the close call is cancelled mid-loop, the
+        interrupted and remaining detached owners are handed to
+        ``_track_detached_owner`` so their teardown stays strongly retained in
+        ``_teardown_tasks``.
         """
         for _session, loop, ent_task, ent_close in entries:
             self._signal_close(loop, ent_close)
@@ -902,7 +903,7 @@ class MCPSessionPool:
                 idx += 1
                 await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
         except BaseException:
-            for rem_loop, rem_task, _rem_close, _rem_ready in targets[idx:]:
+            for rem_loop, rem_task, _rem_close, _rem_ready in targets[max(idx - 1, 0) :]:
                 self._track_detached_owner(rem_loop, rem_task)
             raise
 
