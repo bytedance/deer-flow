@@ -911,6 +911,38 @@ class TestReviewerFindings:
         # consolidatedAt should be more recent than the source dates
         assert merged[0]["consolidatedAt"] > newer_date
 
+    def test_consolidated_created_at_normalizes_non_utc_offset(self):
+        updater = _make_updater(
+            max_facts=100,
+            consolidation_enabled=True,
+            consolidation_min_facts=2,
+            consolidation_max_groups_per_cycle=3,
+            consolidation_max_sources=8,
+        )
+        facts = [
+            {**_make_fact("fact_old", "Old fact", "knowledge", 0.9), "createdAt": "2025-01-01T00:00:00Z"},
+            {**_make_fact("fact_tz", "Offset fact", "knowledge", 0.85), "createdAt": "2026-01-15T12:00:00+08:00"},
+        ]
+        current_memory = _make_memory(facts)
+        update_data = {
+            "user": {},
+            "history": {},
+            "newFacts": [],
+            "factsToRemove": [],
+            "staleFactsToRemove": [],
+            "factsToConsolidate": [
+                {
+                    "sourceIds": ["fact_old", "fact_tz"],
+                    "consolidated": {**_DURABLE_USER_CLASSIFICATION, "content": "Merged offset", "category": "knowledge", "confidence": 0.9},
+                },
+            ],
+        }
+        result = updater._apply_updates(current_memory, update_data)
+        merged = [f for f in result["facts"] if f.get("source") == "consolidation"]
+        assert len(merged) == 1
+        assert merged[0]["createdAt"] == "2026-01-15T04:00:00Z"
+        assert datetime.fromisoformat(merged[0]["createdAt"]) == datetime(2026, 1, 15, 4, 0, tzinfo=UTC)
+
     def test_consolidated_evd_uses_earliest_source_deadline(self):
         """A merged fact is re-reviewed at the earliest source review deadline
         (createdAt + expected_valid_days), not the longest source window. With

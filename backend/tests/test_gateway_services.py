@@ -6587,6 +6587,81 @@ async def test_knowledge_default_lookup_does_not_break_new_agent_bootstrap(_stub
     load.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("caller", "run_kwargs", "allowed"),
+    [
+        ("admin", {"context": {"is_bootstrap": True}}, True),
+        ("user", {"context": {"is_bootstrap": True}}, False),
+        ("user", {"config": {"configurable": {"is_bootstrap": True}}}, False),
+        ("user", {"config": {"context": {"is_bootstrap": True}}}, False),
+        ("user", {"context": {"is_bootstrap": True, "agent_name": "my-agent"}}, True),
+        # setup_agent reads agent_name from the run context only.
+        ("user", {"context": {"is_bootstrap": True}, "config": {"configurable": {"agent_name": "my-agent"}}}, False),
+        ("admin-pat", {"context": {"is_bootstrap": True}}, False),
+        ("internal-admin-owner", {"context": {"is_bootstrap": True}}, True),
+        ("internal-user-owner", {"context": {"is_bootstrap": True}}, False),
+        ("internal-no-owner", {"context": {"is_bootstrap": True}}, False),
+        # Auth disabled: channels name the single local user, who is an admin.
+        ("internal-auth-disabled", {"context": {"is_bootstrap": True}}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_an_admin_can_bootstrap_the_shared_default_agent(_stub_app_config, caller, run_kwargs, allowed):
+    """A bootstrap run without agent_name lets setup_agent replace the default
+    agent's SOUL.md, which every user's default agent reads. Admission refuses
+    it for anyone but an admin, before a run is created."""
+    from unittest.mock import AsyncMock, patch
+
+    from fastapi import HTTPException
+
+    from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_PAT, AUTH_SOURCE_SESSION
+    from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME, INTERNAL_SYSTEM_ROLE
+    from app.gateway.routers.thread_runs import RunCreateRequest
+    from app.gateway.services import DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL, start_run
+    from deerflow.runtime import RunManager
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    internal_user = SimpleNamespace(id="default", system_role=INTERNAL_SYSTEM_ROLE)
+    owner_role = {"internal-admin-owner": "admin", "internal-user-owner": "user"}.get(caller)
+    auth_source, state_user, headers = {
+        "admin": (AUTH_SOURCE_SESSION, SimpleNamespace(id="u-admin", system_role="admin"), {}),
+        "user": (AUTH_SOURCE_SESSION, SimpleNamespace(id="u-user", system_role="user"), {}),
+        "admin-pat": (AUTH_SOURCE_PAT, SimpleNamespace(id="u-admin", system_role="admin"), {}),
+        "internal-admin-owner": (AUTH_SOURCE_INTERNAL, internal_user, {INTERNAL_OWNER_USER_ID_HEADER_NAME: "owner-1"}),
+        "internal-user-owner": (AUTH_SOURCE_INTERNAL, internal_user, {INTERNAL_OWNER_USER_ID_HEADER_NAME: "owner-1"}),
+        "internal-no-owner": (AUTH_SOURCE_INTERNAL, internal_user, {}),
+        "internal-auth-disabled": (AUTH_SOURCE_INTERNAL, internal_user, {INTERNAL_OWNER_USER_ID_HEADER_NAME: AUTH_DISABLED_USER_ID}),
+    }[caller]
+
+    class _Provider:
+        async def get_user(self, user_id: str):
+            if owner_role is None:
+                return None
+            return SimpleNamespace(id=user_id, system_role=owner_role, oauth_provider=None, oauth_id=None)
+
+    store = MemoryRunStore()
+    request = _make_start_run_request(RunManager(store=store), auth_source=auth_source, state_user=state_user, headers=headers)
+    run_agent = AsyncMock()
+    body = RunCreateRequest(assistant_id="lead_agent", input={"messages": [{"type": "human", "content": "Set up the agent"}]}, **run_kwargs)
+    with (
+        patch("app.gateway.services.get_local_provider", return_value=_Provider()),
+        patch("app.gateway.services.is_auth_disabled", return_value=caller == "internal-auth-disabled"),
+        patch("app.gateway.services.resolve_agent_factory", return_value=object()),
+        patch("app.gateway.services.run_agent", new=run_agent),
+    ):
+        if allowed:
+            record = await start_run(body, "thread-bootstrap", request)
+            await record.task
+            run_agent.assert_awaited_once()
+        else:
+            with pytest.raises(HTTPException) as exc:
+                await start_run(body, "thread-bootstrap", request)
+            assert exc.value.status_code == 403
+            assert exc.value.detail == DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL
+            run_agent.assert_not_awaited()
+            assert await store.list_by_thread("thread-bootstrap", user_id=None) == []
+
+
 # --- Scheduled launch provenance and the browser timezone (PR1 WP2) ---------------------------
 
 

@@ -31,7 +31,8 @@ from langgraph.types import Command
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth_disabled import AUTH_DISABLED_USER_ID, AUTH_SOURCE_INTERNAL, AUTH_SOURCE_SESSION, get_auth_disabled_user, is_auth_disabled
 from app.gateway.authz import require_cancel_permission_if, resolve_route_permissions
-from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge
+from app.gateway.checkpoint_lineage import checkpoint_exists
+from app.gateway.deps import get_checkpointer, get_local_provider, get_run_context, get_run_manager, get_run_store, get_stream_bridge, is_admin_user
 from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.internal_auth import (
     INTERNAL_OWNER_USER_ID_HEADER_NAME,
@@ -87,6 +88,7 @@ from deerflow.runtime import (
     UnsupportedStrategyError,
     build_state_mutation_graph,
     run_agent,
+    serialize_channel_values_for_api,
 )
 from deerflow.runtime.checkpoint_mode import (
     INTERNAL_CHECKPOINT_MODE_KEY,
@@ -1435,6 +1437,40 @@ def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, An
         client_context = _sanitize_request_client_context(context["client"])
         if client_context is not None and isinstance(runtime_context, dict):
             runtime_context.setdefault("client", client_context)
+
+
+DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL = "Only an admin can set up the default agent. Put agent_name in the run context to set up your own custom agent."
+
+
+def is_default_agent_bootstrap(config: Mapping[str, Any]) -> bool:
+    """Whether this run's ``setup_agent`` would write the default agent's SOUL.md.
+
+    The lead agent binds ``setup_agent`` when ``is_bootstrap`` is set in either
+    run-config section. The tool reads ``agent_name`` from the runtime context
+    alone and writes the shared ``{base_dir}/SOUL.md`` when it is absent, so
+    that is the value checked here. A name only in ``configurable`` still
+    reaches agent assembly but not the tool, so it does not count.
+    """
+    configurable = config.get("configurable")
+    runtime_context = config.get("context")
+    sections = [section for section in (configurable, runtime_context) if isinstance(section, Mapping)]
+    if not any(section.get("is_bootstrap") for section in sections):
+        return False
+    return not (isinstance(runtime_context, Mapping) and runtime_context.get("agent_name"))
+
+
+async def may_set_up_default_agent(request: Request, internal_owner_user: Any | None) -> bool:
+    """Whether the caller may replace the default agent's SOUL.md.
+
+    That file is not owned by any user: every user's default agent reads it into
+    its system prompt. Replacing it is therefore a deployment-wide write and
+    needs an admin, like the other admin-only routes. An internal caller (an IM
+    channel or the scheduler) acts for the owner it names, so the owner's role
+    decides, and a request without a resolved owner is refused.
+    """
+    if getattr(getattr(request.state, "user", None), "system_role", None) == INTERNAL_SYSTEM_ROLE:
+        return getattr(internal_owner_user, "system_role", None) == "admin"
+    return await is_admin_user(request)
 
 
 async def resolve_trusted_internal_owner_for_attribution(request: Request, owner_user_id: str | None) -> Any | None:
@@ -2923,6 +2959,8 @@ async def start_run_reporting_reuse(
                 status_code=401,
                 detail=AuthErrorResponse(code=AuthErrorCode.ACCOUNT_DISABLED, message="Account disabled").model_dump(),
             )
+        if is_default_agent_bootstrap(config) and not await may_set_up_default_agent(request, internal_owner_user):
+            raise HTTPException(status_code=403, detail=DEFAULT_AGENT_SETUP_FORBIDDEN_DETAIL)
         inject_authenticated_user_context(
             config,
             request,
@@ -3815,6 +3853,18 @@ async def sse_consumer(
         if disconnect_observed and apply_on_disconnect and not gap_emitted and not terminal_emitted and not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
             if record.on_disconnect == DisconnectMode.cancel:
                 await await_drained(run_mgr.cancel(record.run_id))
+
+
+async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str, Any]:
+    if record.status != RunStatus.error and record.final_checkpoint_id and not record.ownership_lost:
+        try:
+            accessor, config = await abuild_checkpoint_state_accessor(request, thread_id=record.thread_id, assistant_id=record.assistant_id, checkpoint_id=record.final_checkpoint_id)
+            snapshot = await accessor.aget(config)
+            if checkpoint_exists(snapshot):
+                return serialize_channel_values_for_api(snapshot.values)
+        except Exception:
+            logger.exception("Failed to fetch final checkpoint for run %s", record.run_id)
+    return serialize_wait_run_status(record)
 
 
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:

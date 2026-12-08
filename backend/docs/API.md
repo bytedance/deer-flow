@@ -390,7 +390,9 @@ status payload rather than the latest thread checkpoint: a later run on the
 same thread may have advanced the head, and `/wait` does not claim that head
 as this run's result. That status is the durable row after completion, not
 the hydrated record from admission time. The original creating `/wait` still
-returns this run's checkpoint even if a retry overlaps while it is waiting. Retrying a finished run whose SSE log is gone emits a `gap` frame
+reads the checkpoint identified by its worker, even if a later run finishes first.
+If that checkpoint is unavailable, it returns the run status and error.
+Retrying a finished run whose SSE log is gone emits a `gap` frame
 (`stream_replay_gap`, `recovery: reload_durable_state`) on the creating
 `/runs/stream` endpoint and closes without an `end` frame; reload durable
 thread/run state instead of treating the stream as empty. Observer joins of
@@ -450,6 +452,7 @@ thread, whose run the task driver started.
 - `config.configurable` and `config.context` must be objects or `null`; any other value returns `422` (`invalid_run_config_section`)
 - An `assistant_id` that does not normalize to letters, digits and hyphens returns `422`, as does a non-string `agent_name` in `config.configurable`, `config.context` or `context`
 - A message in `input.messages` that cannot be parsed returns `400` naming its index
+- A bootstrap run (`is_bootstrap`) with no `agent_name` in its run context (`context` or `config.context`) returns `403` unless the caller is an admin. Its `setup_agent` call would replace the default agent's `SOUL.md`, which every user's default agent reads; a name only in `config.configurable` does not reach that tool. A personal access token never counts as an admin here, and an internal caller such as an IM channel is judged by the owner it acts for
 - These checks run before a run is created
 
 When outputs changed during the run, `run.delivery` events retain the Slice 1
